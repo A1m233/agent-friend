@@ -55,6 +55,7 @@ IN_PROGRESS
 | 2026-11-29 | 已提交 Release changelog 规则 af8e72fe 与产品实现 14d528fe，并以 ccfeb2e3 合入已刷新主干 99c4812b | 仅生成文件 AGENTS.md 冲突，保留双方源规则后通过 adapter sync/doctor 重新生成；产品代码无冲突 |
 | 2026-11-29 | 集成后 backend 完整阶段通过：lint/format、mypy 1021 files、pytest 5181 passed / 6 skipped，exit 0 | 本次 frontend 业务代码与 origin/main 相同，沿用可信主干；Rust、安装行为输入及新增查询代码与已验 14d528fe 内容相同，复用已有验证，不因 Git 合并重新打包。原安装报告仍绑定原候选与原指纹，不声称是新包验证 |
 | 2026-11-29 | 公开 Guide 增补使用方式、历史未知/缓存限制及数据外发边界；validator、verify 和 diff check 通过，形成本地提交 00831b1b790fc4523b7a2a98a2ecca76d4aee117 | 来源锚点 ccfeb2e3；尚未推送或发布。已发布 0.4.2 不具备新能力，首个正式支持版本待用户确认；只用于指南兼容下界，不修改产品版本或构建安装包 |
+| 2026-11-29 | 用户确认指南兼容下界 0.4.3；Guide 提交 00831b1b 已推送并发布 [r135](https://github.com/A1m233/agent-friend-guide/releases/tag/agent-friend-guide-r135) | 兼容范围 [0.4.3, 0.5.0)，immutable=true；ZIP SHA e646d36934248f4c0eddf309a990726625c7a0780bcbf5c51c31144cdb6d2f72，snapshot SHA d36b251cec218e6245e6dc26dd7ceeec2bd08fcaebc259126e700e70b40092ea；未同步 builtin、未修改产品版本、未重新打包 |
 
 ## 验证入口与证据定位
 
