@@ -39,6 +39,7 @@ REQUIRED_SCENARIOS = {
     "identity_mismatch_rejected",
     "silent_success_exit_code",
     "same_version_repair",
+    "version_history_upgrade_repair_migration",
     "newer_installed_version_rejected_without_mutation",
     "install_root_drift_rejected_without_move_intent",
     "explicit_program_root_migration",
@@ -473,6 +474,59 @@ def _stage_active_fixture(
     return {"install": str(install), "shell": str(shell)}
 
 
+def _stage_history_identity(install_root: Path) -> str:
+    """Rebind an isolated payload fixture to an old version; never run its shell.
+
+    This tests a real new installer consuming old-schema metadata, not execution
+    of an old public binary. All content hashes are updated before installation.
+    """
+    root = install_root.resolve(strict=True)
+    receipt_path = root / "active-install.json"
+    receipt = _read_json(receipt_path)
+    payload = (root / receipt["payloadRelativePath"]).resolve(strict=True)
+    if payload.parent != (root / "packages").resolve(strict=True):
+        raise RuntimeError("history fixture payload is outside its isolated root")
+    build_id = "history-baseline-fixture"
+    destination = (root / "packages" / build_id).resolve()
+    if destination.parent != payload.parent or destination.exists():
+        raise RuntimeError("history fixture destination is unsafe or already exists")
+    payload.rename(destination)
+    identity_path = destination / "build-identity.json"
+    identity = _read_json(identity_path)
+    identity.update(productVersion="0.0.0", buildId=build_id)
+    identity_path.write_text(json.dumps(identity) + "\n", encoding="utf-8")
+    manifest_path = destination / "payload-manifest.json"
+    manifest = _read_json(manifest_path)
+    manifest["buildIdentitySha256"] = sha256(identity_path)
+    for entry in manifest["files"]:
+        if entry["path"] == "build-identity.json":
+            entry.update(size=identity_path.stat().st_size, sha256=sha256(identity_path))
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    receipt.update(
+        buildId=build_id,
+        payloadRelativePath=f"packages/{build_id}",
+        buildIdentitySha256=sha256(identity_path),
+        payloadManifestSha256=sha256(manifest_path),
+        transactionId=build_id,
+    )
+    receipt.pop("versionHistory", None)
+    receipt_path.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+    return "0.0.0"
+
+
+def _assert_version_history(
+    root: Path, *, status: str, previous: str | None = None
+) -> dict[str, Any]:
+    receipt = _read_json(root / "active-install.json")
+    history = receipt.get("versionHistory", {})
+    if history.get("status") != status or history.get("buildId") != receipt["buildId"]:
+        raise RuntimeError("installed version history is missing or belongs to another build")
+    observed = (history.get("previous") or {}).get("productVersion")
+    if observed != previous:
+        raise RuntimeError(f"installed predecessor differs: {observed!r} != {previous!r}")
+    return history
+
+
 def _run_installer(
     installer: Path,
     *,
@@ -638,6 +692,7 @@ def _run_smoke(
         if result.returncode != 0:
             raise RuntimeError(f"fresh installer returned {result.returncode}")
         installed_smoke(paths["install"], profile=INSTALLER_SMOKE_PROFILE)
+        _assert_version_history(paths["install"], status="first_install")
         registered = _read_registered_install()
         if Path(registered["root"]).resolve() != paths["install"]:
             raise RuntimeError("fresh install did not register the isolated install root")
@@ -798,6 +853,34 @@ def _run_smoke(
         return {"exitCode": result.returncode, "version": candidate_version}
 
     scenarios.append(_scenario("same_version_repair", same_version_repair))
+
+    def version_history_upgrade_repair_migration() -> dict[str, Any]:
+        _stage_active_fixture(baseline_shell, baseline_payload, str(baseline["buildId"]))
+        previous = _stage_history_identity(paths["install"])
+        _write_legacy_registry(paths["install"], version=previous)
+        for step, target, move in [
+            ("upgrade", paths["install"], False),
+            ("repair", paths["install"], False),
+            ("migration", paths["move_install"], True),
+        ]:
+            result = _run_installer(installer, target=target, move_install=move)
+            if result.returncode:
+                raise RuntimeError(f"version history {step} returned {result.returncode}")
+            _assert_version_history(target, status="known", previous=previous)
+        installed_smoke(paths["move_install"], profile=INSTALLER_SMOKE_PROFILE)
+        return {
+            "previousVersion": previous,
+            "currentVersion": candidate_version,
+            "repairPreserved": True,
+            "migrationPreserved": True,
+            "baselineKind": "verified-old-identity-fixture",
+        }
+
+    scenarios.append(
+        _scenario(
+            "version_history_upgrade_repair_migration", version_history_upgrade_repair_migration
+        )
+    )
 
     def downgrade_rejected() -> dict[str, Any]:
         _stage_legacy_fixture(

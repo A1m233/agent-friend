@@ -404,13 +404,6 @@ FunctionEnd
     !insertmacro AGENT_FRIEND_FAIL "$(AgentFriendIntegrityFailed)" 34
   ${EndIf}
 
-  !insertmacro AGENT_FRIEND_BEGIN "cleanup"
-  nsExec::ExecToStack '"$PLUGINSDIR\${AGENT_FRIEND_INSTALLER_HELPER}" cleanup --install-root "$INSTDIR" --profile-id "${AGENT_FRIEND_PROFILE_ID}" --build-id "${AGENT_FRIEND_BUILD_ID}"'
-  !insertmacro AGENT_FRIEND_CAPTURE_HELPER_RESULT "cleanup"
-  ${If} $AgentFriendHelperResult != 0
-    DetailPrint "${PRODUCTNAME}: $(AgentFriendCleanupPending)"
-  ${EndIf}
-
   ${If} $AgentFriendInstallRootMove == "1"
     !insertmacro AGENT_FRIEND_BEGIN "retire-source"
     nsExec::ExecToStack '"$PLUGINSDIR\${AGENT_FRIEND_INSTALLER_HELPER}" retire-source --install-root "$INSTDIR" --transaction-id "${AGENT_FRIEND_BUILD_ID}"'
@@ -441,6 +434,12 @@ FunctionEnd
     !insertmacro AGENT_FRIEND_FAIL "$(AgentFriendIntegrityFailed)" 34
   ${EndIf}
   StrCpy $AgentFriendTransactionStarted "0"
+  !insertmacro AGENT_FRIEND_BEGIN "cleanup"
+  nsExec::ExecToStack '"$PLUGINSDIR\${AGENT_FRIEND_INSTALLER_HELPER}" cleanup --install-root "$INSTDIR" --profile-id "${AGENT_FRIEND_PROFILE_ID}" --build-id "${AGENT_FRIEND_BUILD_ID}"'
+  !insertmacro AGENT_FRIEND_CAPTURE_HELPER_RESULT "cleanup"
+  ${If} $AgentFriendHelperResult != 0
+    DetailPrint "${PRODUCTNAME}: $(AgentFriendCleanupPending)"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

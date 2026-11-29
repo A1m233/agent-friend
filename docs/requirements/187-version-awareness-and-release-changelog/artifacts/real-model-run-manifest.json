@@ -1,0 +1,30 @@
+{
+  "status": "completed",
+  "model": "gpt-6-astra",
+  "reasoning_preset": "effort:xhigh",
+  "model_selection_source": "current AF desktop settings chatModel, resolved through the custom model catalog",
+  "cases": [
+    "C19-187-01",
+    "C19-187-02",
+    "C19-187-03"
+  ],
+  "purpose": "first behavioral verification of explicit tool use, skipped releases and stale-history holdout",
+  "repeat": 1,
+  "estimated_main_requests": 6,
+  "retry_scope": "existing bounded provider retries only; no extra cases or whole-run repeats",
+  "case_sha256": "4d6e6f283e88b27e9b08a835326d0f73aa14f0dba03f9f2c5307846c5bcabb18",
+  "approved_tool_sha256": "eda9015662d9dfcd91e8450b52a18d0f23f40973c3ec645c57aa73f163f38485",
+  "leakage_audit": "Synthetic fixture versions and content are absent from tool instructions; case 03 is an adjacent stale-chat/unknown-history holdout. No success-rate generalization from three observations.",
+  "deterministic_validation": "3 positive / 3 negative judge controls passed; factory definition equals approved candidate",
+  "source_base": "ea6f362c0898279df2e7b2b3e195f1d024fe09ad + requirement 187 working-tree overlay",
+  "report_destination": "agent_eval/reports (review and redact private connection metadata before public inclusion)",
+  "authorization": "User explicitly approved these three cases in this chat",
+  "completed_cases": [
+    "C19-187-01",
+    "C19-187-02",
+    "C19-187-03"
+  ],
+  "pending_cases": [],
+  "raw_report_sha256": "fddcc9f1c77a57a6c0b9bd263385ac8a859fcfc562bfb277a8121a5128a2a5f5",
+  "sanitized_report": "real-model-results.json"
+}

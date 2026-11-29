@@ -56,6 +56,11 @@ def sessions_dir() -> Path:
     return user_data_dir() / "sessions"
 
 
+def product_release_cache_path() -> Path:
+    """Public release evidence cache; installation history remains host-owned."""
+    return user_data_dir() / "product-info" / "releases.json"
+
+
 def command_workspaces_dir() -> Path:
     """会话级命令目录根：``<user_data_dir>/command-workspaces``。"""
     return user_data_dir() / "command-workspaces"
