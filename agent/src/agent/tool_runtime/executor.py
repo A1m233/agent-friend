@@ -80,6 +80,8 @@ class ToolBatchExecutor:
         pre_hook: PreToolHook | None = None,
         post_hook: PostToolHook | None = None,
         result_transform: Callable[[ToolResult], ToolResult] | None = None,
+        dispatch: Callable[[Callable[[], Future[_Completed]]], Future[_Completed] | None]
+        | None = None,
     ) -> list[ExecutedToolCall]:
         results: list[ExecutedToolCall] = []
         for batch in self._batches(calls, registry, force_serial=legacy_hook_invoker is not None):
@@ -107,7 +109,20 @@ class ToolBatchExecutor:
                         assert item.invoke is not None
                         item.started_at = time.monotonic()
                         invoke = item.invoke
-                        item.future = self._pool.submit(self._invoke_completed, invoke)
+
+                        def submit(invoke: Callable[[], ToolResult] = invoke) -> Future[_Completed]:
+                            return self._pool.submit(self._invoke_completed, invoke)
+
+                        item.future = dispatch(submit) if dispatch is not None else submit()
+                        if item.future is None:
+                            item.immediate_result = ToolResult(
+                                text="用户补充了新信息，本次工具调用在派发前中止，尚未执行。",
+                                is_error=True,
+                                meta={
+                                    "error_kind": "superseded_before_dispatch",
+                                    "executed": False,
+                                },
+                            )
                         item.invoke = None
                 for item in pending:
                     result = self._finish(item, cancel_check)

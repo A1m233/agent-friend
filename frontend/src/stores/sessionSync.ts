@@ -2,7 +2,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { runsApi } from "@/services";
 import type { PushEnvelope, PushEvent } from "@/types/push";
 import { isTauri } from "@/utils/tauri";
-import { useConversationStore } from "./conversation";
+import { observeWebChatRun, stopWebChatObservation, useConversationStore } from "./conversation";
 import { isSessionBusy } from "./runPresentation";
 import { useCommandRuntimeStore } from "./commandRuntime";
 import { useFilesystemApprovalsStore } from "./filesystemApprovals";
@@ -104,6 +104,12 @@ function applyRunEventEnvelope(env: PushEnvelope, allowReattach: boolean): void 
     || !env.run_id
     || env.events.length === 0
   ) return;
+  const state = useConversationStore.getState();
+  if (state.currentSessionId !== env.session_id && !state.sessionViews[env.session_id]) {
+    // There is no projection to receive this delta. The first open must replay
+    // it from the owner's journal instead of skipping a cursor we never applied.
+    return;
+  }
   const eventRuntimeId = env.runtime_instance_id ?? null;
   const eventSeq = env.run_event_seq;
   if (eventRuntimeId && runtimeInstanceId && eventRuntimeId !== runtimeInstanceId) {
@@ -115,11 +121,10 @@ function applyRunEventEnvelope(env: PushEnvelope, allowReattach: boolean): void 
     const key = runEventKey(env.session_id, env.run_id);
     const cursor = runEventCursors.get(key);
     if (
-      cursor
-      && cursor.runtimeInstanceId === eventRuntimeId
-      && (eventSeq as number) > cursor.eventSeq + 1
+      allowReattach
+      && (eventSeq as number) > (cursor?.runtimeInstanceId === eventRuntimeId ? cursor.eventSeq : 0) + 1
     ) {
-      if (allowReattach) void reattachSessionRuntimeForSync(env.session_id, generation, env);
+      void reattachSessionRuntimeForSync(env.session_id, generation, env);
       return;
     }
     if (cursor?.runtimeInstanceId === eventRuntimeId && (eventSeq as number) <= cursor.eventSeq) {
@@ -179,6 +184,7 @@ export async function reattachSessionRuntimeForSync(
     for (const run of snapshot.runs) {
       if (run.status === "terminal") continue;
       if (run.runtime_instance_id && run.runtime_instance_id !== incomingRuntimeId) continue;
+      if (observeWebChatRun(run)) continue;
       const key = runEventKey(sessionId, run.run_id);
       const cursor = runEventCursors.get(key);
       const afterSeq = cursor?.runtimeInstanceId === incomingRuntimeId ? cursor.eventSeq : 0;
@@ -228,7 +234,7 @@ export async function reattachSessionRuntimeForSync(
       useFilesystemApprovalsStore.getState().refresh(),
     ]);
     if (journalGap && useConversationStore.getState().currentSessionId === sessionId) {
-      await useConversationStore.getState().refreshCurrentSession(sessionId);
+      await useConversationStore.getState().refreshCurrentSession(sessionId, true);
     }
     if (import.meta.env.DEV) {
       console.debug("[session-sync] runtime reattached", {
@@ -450,6 +456,7 @@ export function startSessionSyncSubscriber(): () => void {
   return () => {
     if (stopped) return;
     stopped = true;
+    if (!isTauri()) stopWebChatObservation();
     generation += 1;
     unlisteners.forEach((unlisten) => unlisten());
     unsubscribeConversation();

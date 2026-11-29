@@ -15,14 +15,15 @@ const { isTauriMock } = vi.hoisted(() => ({
 
 vi.mock("@/utils/tauri", () => ({ isTauri: isTauriMock }));
 
-// mock services 层：只控制 runAgentStream / sessionsApi.get 的行为，验证 store 的错误兜底。
+// Ordinary inputs receive a short acknowledgement. Execution events arrive through push or the run journal.
 vi.mock("@/services", () => ({
   StreamAdmissionError: class StreamAdmissionError extends Error {},
   continueToolResultStream: vi.fn(),
   editResendLatestStream: vi.fn(),
   modelsApi: { validate: vi.fn() },
-  runAgentStream: vi.fn(),
+  chatInputsApi: { submit: vi.fn(), get: vi.fn() },
   runsApi: {
+    events: vi.fn(),
     get: vi.fn(async (runId: string) => ({
       run_id: runId,
       session_id: "",
@@ -60,14 +61,15 @@ import {
   continueToolResultStream,
   editResendLatestStream,
   modelsApi,
-  runAgentStream,
+  chatInputsApi,
   runsApi,
   sessionsApi,
   StreamAdmissionError,
 } from "@/services";
 import type { SessionDetail } from "@/types/meta";
 import type { SessionApprovalModeState } from "@/services/api/sessions";
-import type { CancelRunResponse, RunSnapshot } from "@/types/run";
+import type { PushEvent } from "@/types/push";
+import type { CancelRunResponse, RunEventJournalResponse, RunSnapshot } from "@/types/run";
 import type { SessionMessageSearchResult } from "@/types/search";
 import {
   useConversationStore,
@@ -82,7 +84,40 @@ import { emptySnapshotFence } from "./snapshotFence";
 import { isSessionBusy, sessionActiveRun } from "./runPresentation";
 import { buildMessagePresentationSegments } from "@/pages/chat/components/toolActivityPresentation";
 
-const mockStream = vi.mocked(runAgentStream);
+const mockSubmit = vi.mocked(chatInputsApi.submit);
+const mockReceipt = vi.mocked(chatInputsApi.get);
+const mockJournal = vi.mocked(runsApi.events);
+
+type SubmittedInput = Parameters<typeof chatInputsApi.submit>[0];
+type InputReceipt = Awaited<ReturnType<typeof chatInputsApi.submit>>;
+
+function inputReceipt(input: SubmittedInput, ownerRunId = input.runId): InputReceipt {
+  return { sessionId: input.threadId, messageId: input.messageId, ownerRunId, accepted: true, previousEventId: null };
+}
+
+function accepted(result: SendStartResult) {
+  if (!result.accepted) throw new Error(`Unexpected local rejection: ${result.reason}`);
+  return result;
+}
+
+function journal(runId: string, events: PushEvent[], afterSeq = 0): RunEventJournalResponse {
+  const sessionId = useConversationStore.getState().runSnapshots[runId]?.session_id;
+  if (!sessionId) throw new Error(`Unknown run ${runId}`);
+  return {
+    runtime_instance_id: "runtime-a", run_id: runId, session_id: sessionId,
+    first_seq: 1, next_seq: events.length + 1, truncated: false, gap_before_requested_seq: false,
+    events: events.map((event, index) => ({ event, event_seq: index + 1 })).filter((row) => row.event_seq > afterSeq),
+  };
+}
+
+function replyEvents(runId: string, userId: string, text: string): PushEvent[] {
+  const owner = { run_id: runId, reply_to_user_message_id: userId, assistant_segment_id: `segment-${userId}` };
+  return [
+    { type: "assistant_segment_started", ...owner },
+    { type: "text_delta", ...owner, message_id: `block-${userId}`, text },
+    { type: "done", ...owner, stop_reason: "end_turn" },
+  ];
+}
 const mockRunGet = vi.mocked(runsApi.get);
 const mockRunList = vi.mocked(runsApi.list);
 const mockRunCancel = vi.mocked(runsApi.cancel);
@@ -557,6 +592,15 @@ function runSnapshot(
   };
 }
 
+function keepDesktopRunActive() {
+  isTauriMock.mockReturnValue(true);
+  mockRunGet.mockImplementation(async (runId) => {
+    const sessionId = useConversationStore.getState().runSnapshots[runId]?.session_id
+      ?? useConversationStore.getState().currentSessionId!;
+    return runSnapshot(runId, sessionId, "running", 1);
+  });
+}
+
 function firstText() {
   const block = useConversationStore.getState().messages[0]?.blocks[0];
   return block?.kind === "text" ? block.text : "";
@@ -583,6 +627,9 @@ beforeEach(() => {
   mockUpdateApprovalMode.mockReset();
   mockRunCancel.mockReset();
   mockRunList.mockReset().mockResolvedValue({ runs: [] });
+  mockSubmit.mockReset().mockImplementation(async (input) => inputReceipt(input));
+  mockReceipt.mockReset().mockRejectedValue({ status: 404 });
+  mockJournal.mockReset().mockImplementation(async (runId) => journal(runId, []));
   vi.stubGlobal("window", {
     __AGENT_FRIEND_SETTINGS__: {
       chatModel: { provider: "kimi", model: "kimi/kimi-k2.5" },
@@ -658,19 +705,13 @@ describe("conversation store · session approval mode", () => {
     useConversationStore.setState({ currentSessionId: "previous-chat", sessionViews: {} });
     useConversationStore.getState().newSession();
     expect(useConversationStore.getState().approvalMode).toBe("auto_review");
-    mockStream.mockImplementation(async function* () {
-      yield ev({ type: EventType.RUN_FINISHED });
-    });
     await finishAcceptedSend(useConversationStore.getState().send("hello"));
-    expect(mockStream).toHaveBeenCalledWith(
-      expect.objectContaining({ initialApprovalMode: "auto_review" }), expect.any(Object),
+    expect(mockSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ initialApprovalMode: "auto_review" }),
     );
   });
 
   it("stages the risky mode before the first message and bootstraps it with the run", async () => {
-    mockStream.mockImplementation(async function* () {
-      yield ev({ type: EventType.RUN_FINISHED });
-    });
 
     await expect(
       useConversationStore.getState().setApprovalMode("session_auto", true),
@@ -679,9 +720,8 @@ describe("conversation store · session approval mode", () => {
 
     await finishAcceptedSend(useConversationStore.getState().send("hello"));
 
-    expect(mockStream).toHaveBeenCalledWith(
+    expect(mockSubmit).toHaveBeenCalledWith(
       expect.objectContaining({ initialApprovalMode: "session_auto" }),
-      expect.any(Object),
     );
     expect(mockGetApprovalMode).not.toHaveBeenCalled();
     expect(useConversationStore.getState()).toMatchObject({
@@ -903,79 +943,37 @@ describe("conversation store · cancel lifecycle", () => {
     } finally { log.mockRestore(); }
   });
 
-  it("立即进入取消中、去重请求，并在 Runtime 终态前保持 busy", async () => {
-    let streamSignal: AbortSignal | undefined;
-    mockStream.mockImplementation((_input, opts) => (async function* () {
-      const signal = opts?.signal;
-      streamSignal = signal;
-      await new Promise<void>((_resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new Error("aborted"));
-          return;
-        }
-        signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-          once: true,
-        });
-      });
-      yield ev({ type: EventType.RUN_FINISHED, threadId: "unused", runId: "unused" });
-    })());
-
+  it("targets the accepted owner run once and remains busy until its terminal snapshot", async () => {
+    keepDesktopRunActive();
     const cancelGate = deferred<CancelRunResponse>();
-    const terminalGate = deferred<RunSnapshot>();
     mockRunCancel.mockReturnValueOnce(cancelGate.promise);
-    mockRunGet.mockReturnValueOnce(terminalGate.promise);
+    const send = accepted(useConversationStore.getState().send("请停下来"));
+    await send.completion;
+    useConversationStore.getState().applyRunSnapshot(runSnapshot(send.runId, send.sessionId, "running", 2));
+    useConversationStore.getState().applyRunEvents(send.sessionId, send.runId, replyEvents(send.runId, send.messageId, "正在工作").slice(0, 2));
 
-    const sendResult = useConversationStore.getState().send("请停下来");
-    expect(sendResult.accepted).toBe(true);
-    if (!sendResult.accepted) return;
-    expect(streamSignal?.aborted).toBe(false);
-
-    const firstStop = useConversationStore.getState().stop();
-    expect(useConversationStore.getState().stopRequestsByRun[sendResult.runId]).toBe(
-      "requesting",
-    );
+    const stop = useConversationStore.getState().stop();
+    expect(useConversationStore.getState().stopRequestsByRun[send.runId]).toBe("requesting");
     await expect(useConversationStore.getState().stop()).resolves.toBe("already-pending");
     expect(mockRunCancel).toHaveBeenCalledTimes(1);
+    cancelGate.resolve({ result: "accepted", run: runSnapshot(send.runId, send.sessionId, "running", 3) });
+    await expect(stop).resolves.toBe("accepted");
+    expect(useConversationStore.getState().stopRequestsByRun[send.runId]).toBe("accepted");
+    expect(isSessionBusy(useConversationStore.getState(), send.sessionId)).toBe(true);
 
-    cancelGate.resolve({
-      result: "accepted",
-      run: runSnapshot(sendResult.runId, sendResult.sessionId, "running", 2),
-    });
-    await expect(firstStop).resolves.toBe("accepted");
-
-    expect(streamSignal?.aborted).toBe(true);
-    expect(useConversationStore.getState().stopRequestsByRun[sendResult.runId]).toBe(
-      "accepted",
-    );
-    expect(sessionActiveRun(useConversationStore.getState(), sendResult.sessionId)?.run_id)
-      .toBe(sendResult.runId);
-    expect(isSessionBusy(useConversationStore.getState(), sendResult.sessionId)).toBe(true);
-    expect(useConversationStore.getState().send("等待当前执行结束"))
-      .toMatchObject({ accepted: false, reason: "busy" });
-
-    terminalGate.resolve(
-      runSnapshot(sendResult.runId, sendResult.sessionId, "terminal", 3, "cancelled"),
-    );
-    await expect(sendResult.completion).resolves.toBe("interrupted");
-    expect(useConversationStore.getState().stopRequestsByRun[sendResult.runId]).toBeUndefined();
-    expect(sessionActiveRun(useConversationStore.getState(), sendResult.sessionId)).toBeNull();
-    expect(isSessionBusy(useConversationStore.getState(), sendResult.sessionId)).toBe(false);
+    useConversationStore.getState().applyRunSnapshot(runSnapshot(send.runId, send.sessionId, "terminal", 4, "cancelled"));
+    expect(useConversationStore.getState().stopRequestsByRun[send.runId]).toBeUndefined();
+    expect(sessionActiveRun(useConversationStore.getState(), send.sessionId)).toBeNull();
     expect(lastMessage().status).toBe("interrupted");
   });
 
-  it("SSE cancelled 终态直接投影为 interrupted，不进入 RUN_ERROR", async () => {
-    mockStream.mockImplementation(async function* () {
-      yield ev({
-        type: EventType.RUN_FINISHED,
-        threadId: "t",
-        runId: "r",
-        result: { outcome: "cancelled", reasonCode: "explicit_request" },
-      });
-    });
-
-    const outcome = await finishAcceptedSend(useConversationStore.getState().send("主动停止"));
-
-    expect(outcome).toBe("interrupted");
+  it("keeps an accepted input when execution later ends as interrupted", async () => {
+    keepDesktopRunActive();
+    const send = accepted(useConversationStore.getState().send("主动停止"));
+    await expect(send.completion).resolves.toBe("completed");
+    useConversationStore.getState().applyRunEvents(send.sessionId, send.runId, replyEvents(send.runId, send.messageId, "部分输出").slice(0, 2));
+    useConversationStore.getState().applyRunSnapshot(runSnapshot(send.runId, send.sessionId, "terminal", 3, "cancelled"));
+    expect(useConversationStore.getState().messages.find((message) => message.id === send.messageId)).toBeDefined();
     expect(lastMessage().status).toBe("interrupted");
     expect(lastMessage().error).toBeUndefined();
   });
@@ -1019,36 +1017,18 @@ describe("conversation store · cancel lifecycle", () => {
     expect(mockRunList).toHaveBeenCalledWith(true);
   });
 
-  it("终态 push 先到时忽略 SSE 收尾拉到的旧 running 快照", async () => {
-    mockStream.mockImplementation((_input, opts) => (async function* () {
-      await new Promise<void>((_resolve, reject) => {
-        opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-          once: true,
-        });
-      });
-      yield ev({ type: EventType.RUN_FINISHED, threadId: "unused", runId: "unused" });
-    })());
+  it("ignores a stale running snapshot after a terminal push", async () => {
     const stalePull = deferred<RunSnapshot>();
     mockRunGet.mockReturnValueOnce(stalePull.promise);
-
-    const sendResult = useConversationStore.getState().send("测试终态竞态");
-    expect(sendResult.accepted).toBe(true);
-    if (!sendResult.accepted) return;
-    mockRunCancel.mockResolvedValueOnce({
-      result: "accepted",
-      run: runSnapshot(sendResult.runId, sendResult.sessionId, "running", 2),
-    });
-
-    await expect(useConversationStore.getState().stop()).resolves.toBe("accepted");
-    useConversationStore.getState().applyRunSnapshot(
-      runSnapshot(sendResult.runId, sendResult.sessionId, "terminal", 4, "cancelled"),
-    );
-    stalePull.resolve(runSnapshot(sendResult.runId, sendResult.sessionId, "running", 3));
-
-    await expect(sendResult.completion).resolves.toBe("interrupted");
-    expect(useConversationStore.getState().runSnapshots[sendResult.runId].version).toBe(4);
-    expect(sessionActiveRun(useConversationStore.getState(), sendResult.sessionId)).toBeNull();
-    expect(isSessionBusy(useConversationStore.getState(), sendResult.sessionId)).toBe(false);
+    const send = accepted(useConversationStore.getState().send("测试终态竞态"));
+    await send.completion;
+    await vi.waitFor(() => expect(mockRunGet).toHaveBeenCalledWith(send.runId));
+    useConversationStore.getState().applyRunSnapshot(runSnapshot(send.runId, send.sessionId, "terminal", 4, "cancelled"));
+    stalePull.resolve(runSnapshot(send.runId, send.sessionId, "running", 3));
+    await stalePull.promise;
+    await Promise.resolve();
+    expect(useConversationStore.getState().runSnapshots[send.runId].version).toBe(4);
+    expect(isSessionBusy(useConversationStore.getState(), send.sessionId)).toBe(false);
   });
 
   it("终态先于取消响应到达时不会被旧响应重新写回取消中", async () => {
@@ -1098,99 +1078,43 @@ describe("conversation store · cancel lifecycle", () => {
 });
 
 describe("conversation store · presentation ownership", () => {
-  it("desktop run_event owns the optimistic assistant without duplicating direct SSE output", async () => {
-    isTauriMock.mockReturnValue(true);
-    const release = deferred<void>();
-    mockStream.mockImplementation(async function* () {
-      yield ev({
-        type: EventType.TEXT_MESSAGE_START,
-        messageId: "direct-message",
-        role: "assistant",
-      });
-      yield ev({
-        type: EventType.TEXT_MESSAGE_CONTENT,
-        messageId: "direct-message",
-        delta: "不应由直接 SSE 投影",
-      });
-      await release.promise;
-      yield ev({ type: EventType.RUN_FINISHED, threadId: "unused", runId: "unused" });
-    });
-
-    const result = useConversationStore.getState().send("只显示一次");
-    expect(result.accepted).toBe(true);
-    if (!result.accepted) return;
-    const optimisticAssistant = useConversationStore
-      .getState()
-      .messages.find((message) => message.runId === result.runId);
-    expect(optimisticAssistant).toBeDefined();
-    await vi.waitFor(() => expect(mockStream).toHaveBeenCalledTimes(1));
-    await Promise.resolve();
-
-    expect(useConversationStore.getState().messages.filter(
-      (message) => message.runId === result.runId,
-    )).toEqual([expect.objectContaining({ id: optimisticAssistant!.id, blocks: [] })]);
-
-    useConversationStore.getState().applyRunSnapshot(
-      runSnapshot(result.runId, result.sessionId, "running", 2),
-    );
-    useConversationStore.getState().applyRunEvents(result.sessionId, result.runId, [
-      { type: "text_delta", text: "由 run_event 投影" },
-    ]);
-
-    expect(useConversationStore.getState().messages.filter(
-      (message) => message.runId === result.runId,
-    )).toEqual([
-      expect.objectContaining({
-        id: optimisticAssistant!.id,
-        blocks: [expect.objectContaining({ kind: "text", text: "由 run_event 投影" })],
-      }),
-    ]);
-
-    release.resolve();
-    await expect(result.completion).resolves.toBe("completed");
-    expect(useConversationStore.getState().messages.filter(
-      (message) => message.runId === result.runId,
-    )).toHaveLength(1);
+  it("renders a single desktop reply from push without opening an execution observer", async () => {
+    keepDesktopRunActive();
+    const send = accepted(useConversationStore.getState().send("只显示一次"));
+    await expect(send.completion).resolves.toBe("completed");
+    useConversationStore.getState().applyRunEvents(send.sessionId, send.runId, replyEvents(send.runId, send.messageId, "由 run_event 投影"));
+    expect(messageTexts().filter(Boolean)).toEqual(["只显示一次", "由 run_event 投影"]);
+    expect(useConversationStore.getState().messages.filter((message) => message.role === "assistant")).toHaveLength(1);
+    expect(mockJournal).not.toHaveBeenCalled();
   });
 });
 
 describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
-  it("流式失败（带 http 状态的技术错误）→ 用户看到拟人兜底，不漏技术细节", async () => {
-    // 模拟 stream.ts 在 HTTP 非 2xx 时抛的技术错误（store 的 for-await 求值即抛、被 catch）。
-    mockStream.mockImplementation(() => {
-      throw new Error("ag-ui run failed: http 503");
-    });
-
-    await finishAcceptedSend(useConversationStore.getState().send("在吗"));
-
-    const m = lastMessage();
-    expect(m.role).toBe("assistant");
-    expect(m.status).toBe("error");
-    expect(m.error && m.error.length).toBeGreaterThan(0);
-    expect(m.error!).not.toMatch(TECH_LEAK);
-    // 兜底后流式态应复位，可继续对话（"可恢复"）。
-    expect(isSessionBusy(
-      useConversationStore.getState(),
-      useConversationStore.getState().currentSessionId,
-    )).toBe(false);
+  it("offers recovery when receipt lookup fails without exposing transport details", async () => {
+    mockSubmit.mockRejectedValue(new Error("POST input failed: http 503"));
+    mockReceipt.mockRejectedValue(new Error("GET receipt failed: http 503"));
+    const send = accepted(useConversationStore.getState().send("在吗"));
+    await expect(send.completion).resolves.toBe("failed");
+    const user = useConversationStore.getState().messages.find((message) => message.id === send.messageId)!;
+    expect(user.inputDelivery).toBe("unknown");
+    expect(user.error ?? "").not.toMatch(TECH_LEAK);
+    expect(user.blocks).toMatchObject([{ kind: "text", text: "在吗" }]);
   });
 
-  it("RUN_ERROR 事件 → 展示 bridge 清洗后的文案，不漏技术细节", async () => {
-    mockStream.mockImplementation(async function* () {
-      yield ev({
-        type: EventType.RUN_ERROR,
-        message: "模型服务这会儿过载了，这轮没有生成完整回答。稍后可以重试。",
-        code: "rate_limit",
-      });
+  it("uses the friendly error text and code from the authoritative execution", async () => {
+    keepDesktopRunActive();
+    const send = accepted(useConversationStore.getState().send("hi"));
+    await send.completion;
+    const message = "模型服务这会儿过载了，这轮没有生成完整回答。稍后可以重试。";
+    useConversationStore.getState().applyRunEvents(send.sessionId, send.runId, [
+      ...replyEvents(send.runId, send.messageId, "正在查询").slice(0, 2),
+      { type: "run_error", message, code: "rate_limit", assistant_segment_id: `segment-${send.messageId}` },
+    ]);
+    useConversationStore.getState().applyRunSnapshot({
+      ...runSnapshot(send.runId, send.sessionId, "terminal", 3, "failed"), reason_code: "rate_limit",
     });
-
-    const outcome = await finishAcceptedSend(useConversationStore.getState().send("hi"));
-
-    const m = lastMessage();
-    expect(m.status).toBe("error");
-    expect(m.error!).not.toMatch(TECH_LEAK);
-    expect(m.errorCode).toBe("rate_limit");
-    expect(outcome).toBe("failed");
+    expect(lastMessage()).toMatchObject({ status: "error", error: message, errorCode: "rate_limit" });
+    expect(lastMessage().error!).not.toMatch(TECH_LEAK);
   });
 
   it("auth_failed uses the revision captured before the request", async () => {
@@ -1245,15 +1169,15 @@ describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
       reportAuthFailure,
     });
     useConversationStore.setState({ currentModel: "deepseek/deepseek-v4-flash" });
-    mockStream.mockImplementation(async function* () {
-      yield ev({
-        type: EventType.RUN_ERROR,
-        message: "模型凭据无效，请重新配置。",
-        code: "auth_failed",
-      });
+    keepDesktopRunActive();
+    const send = accepted(useConversationStore.getState().send("hi"));
+    await send.completion;
+    useRuntimeCredentialStore.setState((state) => ({ groups: state.groups.map((group) => ({
+      ...group, credentialRevision: "revision-after-input",
+    })) }));
+    useConversationStore.getState().applyRunSnapshot({
+      ...runSnapshot(send.runId, send.sessionId, "terminal", 3, "failed"), reason_code: "auth_failed",
     });
-
-    await finishAcceptedSend(useConversationStore.getState().send("hi"));
 
     expect(reportAuthFailure).toHaveBeenCalledWith(
       "deepseek",
@@ -1414,190 +1338,101 @@ describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
     expect(firstText()).toBe("B 的历史");
   });
 
-  it("正常流式 → 文本累积并完成（兜底不误触发）", async () => {
-    mockStream.mockImplementation(async function* () {
-      yield ev({ type: EventType.TEXT_MESSAGE_START, messageId: "m1", role: "assistant" });
-      yield ev({ type: EventType.TEXT_MESSAGE_CONTENT, messageId: "m1", delta: "你好" });
-      yield ev({ type: EventType.RUN_FINISHED, threadId: "t", runId: "r" });
+  it("applies journal text to the web view and settles execution after the durable receipt", async () => {
+    mockJournal.mockImplementation(async (runId, afterSeq) => {
+      const input = mockSubmit.mock.calls[0]![0];
+      return journal(runId, replyEvents(runId, input.messageId, "你好"), afterSeq);
     });
-
-    const outcome = await finishAcceptedSend(useConversationStore.getState().send("hi"));
-
-    const m = lastMessage();
-    expect(m.status).toBe("complete");
-    expect(outcome).toBe("completed");
-    expect(m.blocks.some((b) => b.kind === "text")).toBe(true);
-    expect(mockSetLastChatSessionId).toHaveBeenCalledWith(
-      useConversationStore.getState().currentSessionId,
-    );
+    const send = accepted(useConversationStore.getState().send("hi"));
+    await expect(send.completion).resolves.toBe("completed");
+    await vi.waitFor(() => expect(messageTexts().filter(Boolean)).toEqual(["hi", "你好"]));
+    await vi.waitFor(() => expect(lastMessage().status).toBe("complete"));
+    expect(mockSetLastChatSessionId).toHaveBeenCalledWith(send.sessionId);
   });
 
-  it("实时 Agent 消息在回答完成时更新左下角时间", async () => {
-    const sentAt = new Date("2026-08-27T01:00:00Z");
-    const completedAt = new Date("2026-08-27T01:00:08Z");
+  it("updates a live assistant's displayed time to its authoritative finish time", async () => {
+    keepDesktopRunActive();
     vi.useFakeTimers();
     try {
-      vi.setSystemTime(sentAt);
-      mockStream.mockImplementation(async function* () {
-        yield ev({ type: EventType.TEXT_MESSAGE_START, messageId: "m1", role: "assistant" });
-        yield ev({ type: EventType.TEXT_MESSAGE_CONTENT, messageId: "m1", delta: "完成" });
-        vi.setSystemTime(completedAt);
-        yield ev({ type: EventType.RUN_FINISHED, threadId: "t", runId: "r" });
+      const sentAt = "2026-08-27T01:00:00.000Z";
+      const finishedAt = "2026-08-27T01:00:08.000Z";
+      vi.setSystemTime(new Date(sentAt));
+      const send = accepted(useConversationStore.getState().send("开始"));
+      await send.completion;
+      vi.setSystemTime(new Date(finishedAt));
+      useConversationStore.getState().applyRunEvents(send.sessionId, send.runId, replyEvents(send.runId, send.messageId, "完成"));
+      useConversationStore.getState().applyRunSnapshot({
+        ...runSnapshot(send.runId, send.sessionId, "terminal", 4, "completed"), finished_at: finishedAt,
       });
-
-      await finishAcceptedSend(useConversationStore.getState().send("开始"));
-
       const [user, assistant] = useConversationStore.getState().messages;
-      expect(user.createdAt).toBe(sentAt.toISOString());
-      expect(assistant.createdAt).toBe(completedAt.toISOString());
-      expect(assistant.createdAt).not.toBe(user.createdAt);
-    } finally {
-      vi.useRealTimers();
-    }
+      expect(user.createdAt).toBe(sentAt);
+      expect(assistant.createdAt).toBe(finishedAt);
+    } finally { vi.useRealTimers(); }
   });
 
-  it("消息接纳不等待流式完成，调用方可立即清空草稿", async () => {
-    const streamGate = deferred<void>();
-    mockStream.mockImplementation(async function* () {
-      await streamGate.promise;
-      yield ev({ type: EventType.RUN_FINISHED, threadId: "t", runId: "r" });
-    });
-
-    const result = useConversationStore.getState().send("立即发送");
-
-    expect(result.accepted).toBe(true);
-    expect(isSessionBusy(
-      useConversationStore.getState(),
-      result.accepted ? result.sessionId : null,
-    )).toBe(true);
+  it("shows user text before the durable receipt and settles the send before execution finishes", async () => {
+    keepDesktopRunActive();
+    const gate = deferred<InputReceipt>();
+    mockSubmit.mockReturnValueOnce(gate.promise);
+    const send = accepted(useConversationStore.getState().send("立即发送"));
     expect(messageTexts()).toContain("立即发送");
-    if (!result.accepted) throw new Error(`send rejected: ${result.reason}`);
-
-    let completed = false;
-    void result.completion.then(() => { completed = true; });
-    await Promise.resolve();
-    expect(completed).toBe(false);
-
-    streamGate.resolve();
-    await expect(result.completion).resolves.toBe("completed");
+    await vi.waitFor(() => expect(mockSubmit).toHaveBeenCalledTimes(1));
+    expect(useConversationStore.getState().messages.find((m) => m.id === send.messageId)?.inputDelivery).toBe("submitting");
+    gate.resolve(inputReceipt(mockSubmit.mock.calls[0]![0]));
+    await expect(send.completion).resolves.toBe("completed");
+    expect(isSessionBusy(useConversationStore.getState(), send.sessionId)).toBe(true);
   });
 
-  it("未接纳的发送明确返回原因且不改动消息", async () => {
-    expect(useConversationStore.getState().send("   ")).toEqual({
-      accepted: false,
-      reason: "empty",
-    });
-
-    const streamGate = deferred<void>();
-    mockStream.mockImplementation(async function* () {
-      await streamGate.promise;
-      yield ev({ type: EventType.RUN_FINISHED, threadId: "t", runId: "r" });
-    });
-    const accepted = useConversationStore.getState().send("第一条");
-    expect(accepted.accepted).toBe(true);
-    expect(useConversationStore.getState().send("第二条")).toEqual({ accepted: false, reason: "busy" });
-    expect(messageTexts()).not.toContain("第二条");
-
-    streamGate.resolve();
-    if (accepted.accepted) await accepted.completion;
+  it("rejects empty input but accepts another user message during execution", async () => {
+    keepDesktopRunActive();
+    expect(useConversationStore.getState().send("   ")).toEqual({ accepted: false, reason: "empty" });
+    const first = accepted(useConversationStore.getState().send("第一条"));
+    await first.completion;
+    mockSubmit.mockImplementationOnce(async (input) => inputReceipt(input, first.runId));
+    const next = accepted(useConversationStore.getState().send("第二条"));
+    expect(messageTexts().filter(Boolean)).toEqual(["第一条", "第二条"]);
+    await expect(next.completion).resolves.toBe("completed");
+    expect(next.messageId).not.toBe(first.messageId);
+    expect(mockSubmit).toHaveBeenCalledTimes(2);
   });
 
-  it("切到新会话后可并发发送，两个 run 只更新各自 session workspace", async () => {
-    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
-    mockStream.mockImplementation((input) => (async function* () {
-      const gate = deferred<void>();
-      gates.set(input.threadId, gate);
-      yield ev({
-        type: EventType.TEXT_MESSAGE_START,
-        messageId: `assistant:${input.threadId}`,
-        role: "assistant",
-      });
-      yield ev({
-        type: EventType.TEXT_MESSAGE_CONTENT,
-        messageId: `assistant:${input.threadId}`,
-        delta: input.text,
-      });
-      await gate.promise;
-      yield ev({ type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId });
-    })());
-
-    const first = useConversationStore.getState().send("A reply");
-    expect(first.accepted).toBe(true);
-    const firstSession = useConversationStore.getState().currentSessionId!;
-
+  it("routes interleaved execution updates to their own session views", async () => {
+    keepDesktopRunActive();
+    const first = accepted(useConversationStore.getState().send("A"));
+    await first.completion;
     useConversationStore.getState().newSession();
     useConversationStore.setState({ currentReasoningPreset: "none" });
-    const second = useConversationStore.getState().send("B reply");
-    expect(second.accepted).toBe(true);
-    const secondSession = useConversationStore.getState().currentSessionId!;
-    expect(secondSession).not.toBe(firstSession);
-
-    await vi.waitFor(() => expect(gates.size).toBe(2));
-    gates.get(secondSession)!.resolve();
-    gates.get(firstSession)!.resolve();
-    if (first.accepted) await first.completion;
-    if (second.accepted) await second.completion;
-
-    const state = useConversationStore.getState();
-    expect(state.sessionViews[firstSession].messages.at(-1)?.blocks).toMatchObject([
-      { kind: "text", text: "A reply" },
-    ]);
-    expect(state.sessionViews[secondSession].messages.at(-1)?.blocks).toMatchObject([
-      { kind: "text", text: "B reply" },
-    ]);
+    const second = accepted(useConversationStore.getState().send("B"));
+    await second.completion;
+    expect(second.sessionId).not.toBe(first.sessionId);
+    for (const [input, text] of [[second, "B reply"], [first, "A reply"]] as const) {
+      useConversationStore.getState().applyRunEvents(input.sessionId, input.runId, replyEvents(input.runId, input.messageId, text));
+    }
+    const views = useConversationStore.getState().sessionViews;
+    expect(views[first.sessionId].messages.at(-1)?.blocks).toMatchObject([{ text: "A reply" }]);
+    expect(views[second.sessionId].messages.at(-1)?.blocks).toMatchObject([{ text: "B reply" }]);
+    expect(messageTexts().filter(Boolean)).toEqual(["B", "B reply"]);
   });
 
-  it("服务端 admission reject 移除乐观消息，供 Composer 恢复 submission", async () => {
-    mockGet.mockReset();
-    mockGet.mockImplementation(async (sessionId) => ({
-      session_id: sessionId,
-      title: sessionId,
-      persona: "default",
-      model: "test",
-      events: [],
-      active_events: [],
-      revision: 0,
-    }));
-    mockStream.mockImplementation(async function* () {
-      yield ev({ type: EventType.RUN_FINISHED, threadId: "t", runId: "r" });
+  it("preserves a rejected input as a recoverable user message", async () => {
+    mockSubmit.mockRejectedValueOnce({ status: 409, code: "target_session_archived", friendly: "会话已归档。" });
+    const send = accepted(useConversationStore.getState().send("保留这条"));
+    await expect(send.completion).resolves.toBe("rejected");
+    expect(useConversationStore.getState().messages.find((m) => m.id === send.messageId)).toMatchObject({
+      role: "user", inputDelivery: "rejected", blocks: [{ text: "保留这条" }],
     });
-    mockRunGet.mockImplementationOnce(async (runId) => ({
-      run_id: runId,
-      session_id: useConversationStore.getState().currentSessionId!,
-      status: "terminal",
-      outcome: "rejected",
-      reason_code: "interactive_busy",
-      channel: "text",
-      origin: "ag_ui",
-      control_scope: "desktop_text",
-      created_at: "2026-07-25T00:00:00Z",
-      started_at: null,
-      finished_at: "2026-07-25T00:00:00Z",
-      version: 2,
-    }));
-
-    const outcome = await finishAcceptedSend(useConversationStore.getState().send("重复发送"));
-
-    expect(outcome).toBe("rejected");
-    expect(useConversationStore.getState().messages).toEqual([]);
   });
 
-  it("transport 断线且 run pull 暂时失败时保持 session busy，等待重连校准", async () => {
-    mockStream.mockImplementation(() => {
-      throw new Error("connection reset");
-    });
-    mockRunGet.mockRejectedValueOnce(new Error("bridge offline"));
-
-    const result = useConversationStore.getState().send("继续后台运行");
-    expect(result.accepted).toBe(true);
-    if (!result.accepted) return;
-    expect(await result.completion).toBe("failed");
-
-    expect(isSessionBusy(useConversationStore.getState(), result.sessionId)).toBe(true);
-    expect(sessionActiveRun(useConversationStore.getState(), result.sessionId)?.run_id)
-      .toBe(result.runId);
-    expect(useConversationStore.getState().send("等待连接恢复"))
-      .toMatchObject({ accepted: false, reason: "busy" });
+  it("recovers a broken receipt connection using the submitted identity", async () => {
+    mockSubmit.mockRejectedValue(new Error("connection reset"));
+    mockReceipt.mockImplementation(async (sessionId, messageId) => ({
+      accepted: true, sessionId, messageId, previousEventId: null, ownerRunId: "existing-owner",
+    }));
+    const send = accepted(useConversationStore.getState().send("继续后台运行"));
+    await expect(send.completion).resolves.toBe("completed");
+    expect(mockReceipt).toHaveBeenCalledWith(send.sessionId, send.messageId);
+    expect(useConversationStore.getState().messages.filter((m) => m.id === send.messageId)).toHaveLength(1);
+    expect(mockSubmit).toHaveBeenCalledTimes(1);
   });
 
   it("打开历史会话时优先投影 active_events", async () => {
@@ -2348,8 +2183,9 @@ describe("conversation store · background detail refresh", () => {
     await useConversationStore.getState().openSession("sid-external");
 
     expect(isSessionBusy(useConversationStore.getState(), "sid-external")).toBe(true);
-    expect(useConversationStore.getState().send("等待外部运行完成"))
-      .toEqual({ accepted: false, reason: "busy" });
+    const sent = accepted(useConversationStore.getState().send("补充信息"));
+    await expect(sent.completion).resolves.toBe("completed");
+    expect(mockSubmit).toHaveBeenCalledWith(expect.objectContaining({ text: "补充信息", threadId: "sid-external" }));
   });
 
   it("keeps an empty inner session detached from the ordinary list and refuses user writes", async () => {
@@ -2361,7 +2197,7 @@ describe("conversation store · background detail refresh", () => {
     expect(state.messages).toEqual([]);
     expect(state.send("hello")).toEqual({ accepted: false, reason: "read-only" });
     expect(state.beginEditingMessage("missing")).toBe(false);
-    expect(mockStream).not.toHaveBeenCalled();
+    expect(mockSubmit).not.toHaveBeenCalled();
   });
 
   it("重连 pull 中缺失的旧 active run 会解除 busy 并刷新当前 detail", async () => {
@@ -2530,9 +2366,6 @@ describe("conversation store · session model selection", () => {
   });
 
   it("已打开的新对话草稿保持模型快照，下一份草稿才读取新默认值", async () => {
-    mockStream.mockImplementation(async function* () {
-      yield ev({ type: EventType.RUN_FINISHED });
-    });
 
     useDraftStore.getState().initialize(
       HOME_DRAFT_KEY,
@@ -2583,11 +2416,10 @@ describe("conversation store · session model selection", () => {
     expect(useDraftStore.getState().workspaces[HOME_DRAFT_KEY]).toEqual(originalDraft);
 
     await finishAcceptedSend(useConversationStore.getState().send("hello"));
-    expect(mockStream).toHaveBeenCalledWith(
+    expect(mockSubmit).toHaveBeenCalledWith(
       expect.objectContaining({
         modelConfig: { model: "kimi/kimi-k2.5", reasoningPreset: "none" },
       }),
-      expect.any(Object),
     );
 
     useConversationStore.getState().newSession();
@@ -2597,9 +2429,6 @@ describe("conversation store · session model selection", () => {
   });
 
   it("新会话先校验 pending model，并把同一模型传给首次 run", async () => {
-    mockStream.mockImplementation(async function* () {
-      yield ev({ type: EventType.RUN_FINISHED });
-    });
 
     const selection = await useConversationStore.getState().selectModel("kimi/kimi-k2.6");
     expect(selection).toEqual({
@@ -2614,11 +2443,10 @@ describe("conversation store · session model selection", () => {
     expect(useConversationStore.getState().currentModel).toBe("kimi/kimi-k2.6");
 
     await finishAcceptedSend(useConversationStore.getState().send("hello"));
-    expect(mockStream).toHaveBeenCalledWith(
+    expect(mockSubmit).toHaveBeenCalledWith(
       expect.objectContaining({
         modelConfig: { model: "kimi/kimi-k2.6", reasoningPreset: "none" },
       }),
-      expect.any(Object),
     );
   });
 
@@ -2672,8 +2500,12 @@ describe("conversation store · session model selection", () => {
     expect(mockUpdateRuntimeConfig).not.toHaveBeenCalled();
     expect(useConversationStore.getState().currentModel).toBe("deepseek/old");
     expect(useDraftStore.getState().workspaces["sid-1"].runtimeConfig).toEqual(config);
-    expect(useConversationStore.getState().send("next")).toEqual({ accepted: false, reason: "busy" });
-    expect(mockStream).not.toHaveBeenCalled();
+    mockSubmit.mockImplementationOnce(async (input) => inputReceipt(input, "active"));
+    await finishAcceptedSend(useConversationStore.getState().send("next"));
+    expect(mockUpdateRuntimeConfig).not.toHaveBeenCalled();
+    expect(useConversationStore.getState().currentModel).toBe("deepseek/old");
+    expect(useDraftStore.getState().workspaces["sid-1"].runtimeConfig).toEqual(config);
+    expect(mockSubmit).toHaveBeenCalledWith(expect.objectContaining({ text: "next" }));
     await useConversationStore.getState().refreshCurrentSession("sid-1");
     await useConversationStore.getState().openSession("sid-2");
     await useConversationStore.getState().openSession("sid-1");
@@ -2689,23 +2521,23 @@ describe("conversation store · session model selection", () => {
     useDraftStore.getState().setText("sid-1", "submitted");
     const applying = deferred<{ sessionId: string; runtimeConfig: typeof config }>();
     mockUpdateRuntimeConfig.mockReturnValueOnce(applying.promise);
-    mockStream.mockImplementation(async function* () { yield ev({ type: EventType.RUN_FINISHED }); });
     const result = useConversationStore.getState().send("submitted");
     if (!result.accepted) throw new Error("send unexpectedly rejected");
-    useDraftStore.getState().beginSubmission("sid-1", "sid-1", result.runId);
+    useDraftStore.getState().beginSubmission("sid-1", "sid-1", result.messageId);
     useDraftStore.getState().setText("sid-1", "later draft");
-    expect(mockStream).not.toHaveBeenCalled();
+    expect(mockSubmit).not.toHaveBeenCalled();
     expect(mockUpdateRuntimeConfig).toHaveBeenCalledWith("sid-1", config);
     if (failure) applying.reject(new Error("config unavailable"));
     else applying.resolve({ sessionId: "sid-1", runtimeConfig: config });
     expect(await result.completion).toBe(failure ? "rejected" : "completed");
-    expect(useDraftStore.getState().workspaces["sid-1"].text).toBe(failure ? "submitted\nlater draft" : "later draft");
+    expect(useDraftStore.getState().workspaces["sid-1"].text).toBe("later draft");
     if (failure) {
-      expect(mockStream).not.toHaveBeenCalled();
-      expect(useDraftStore.getState().workspaces["sid-1"].runtimeConfig).toEqual(config);
+      expect(mockSubmit).not.toHaveBeenCalled();
+      expect(useDraftStore.getState().submissions[result.messageId]).toMatchObject({ runtimeConfig: config, text: "submitted" });
+      expect(useConversationStore.getState().messages.find((message) => message.id === result.messageId)?.inputDelivery).toBe("rejected");
       expect(isSessionBusy(useConversationStore.getState(), "sid-1")).toBe(false);
     } else {
-      expect(mockStream).toHaveBeenCalledWith(expect.objectContaining({ modelConfig: config }), expect.any(Object));
+      expect(mockSubmit).toHaveBeenCalledWith(expect.objectContaining({ modelConfig: config }));
     }
   });
 
@@ -2721,7 +2553,7 @@ describe("conversation store · session model selection", () => {
     await useConversationStore.getState().stop();
     applying.resolve({ sessionId: "sid-1", runtimeConfig: { model: "next", reasoningPreset: "high" } });
     await result.completion;
-    expect(mockStream).not.toHaveBeenCalled();
+    expect(mockSubmit).not.toHaveBeenCalled();
     expect(useConversationStore.getState().stopRequestsByRun[result.runId]).toBeUndefined();
   });
 

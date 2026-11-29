@@ -12,7 +12,7 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { logRunStop } from "@/services/runStop/diagnostics";
 import { STOP_FEEDBACK } from "./stopFeedback";
-import { Ban, Plus, Upload } from "lucide-react";
+import { Ban, Plus, Square, Upload } from "lucide-react";
 import { Attachments, type TdAttachmentItem } from "@tdesign-react/chat";
 import { useDropzone } from "react-dropzone";
 import { Input, TooltipButton, TooltipProvider } from "@/components/ui";
@@ -78,8 +78,8 @@ const VOICE_INPUT_PREWARM_MAX_RENEWS = 6;
  * keydown listener：composition 中的 Enter `stopImmediatePropagation` 阻止冒泡到 textarea
  * 上的 chat-sender handleKeyDown，让 IME 自己处理（confirm 候选词，input 内容更新）。
  *
- * 发送走 conversation store 的自写 fetch-SSE；store 接纳消息后立即清空草稿，
- * 整轮完成与会话列表刷新由 conversation store 独立负责。
+ * 发送时立即显示用户消息并清空输入框；草稿按消息 ID 保留到服务端确认收件。
+ * 助手回复和停止状态由运行事件单独更新。
  */
 interface ComposerProps {
   disabled?: boolean;
@@ -165,7 +165,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const selectedModel = draftRuntimeConfig?.model ?? currentModel ?? DEFAULT_SETTINGS.chatModel.model;
   const configurationPending = Boolean(currentSessionId && !draftRuntimeConfig && !currentModel);
   const selectedModelOption = modelOption(selectedModel);
-  const capabilities = configurationPending ? null : selectedModelOption?.attachmentInputs ?? null;
+  const inputModel = streaming && currentModel ? modelOption(currentModel) : selectedModelOption;
+  const capabilities = configurationPending ? null : inputModel?.attachmentInputs ?? null;
   const [attachmentPreview, setAttachmentPreview] = useState<AttachmentImagePreview | null>(null);
   const draftTextRef = useRef("");
   const submittedValueEchoRef = useRef<{ workspaceKey: string; value: string } | null>(null);
@@ -469,7 +470,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     });
   }, [voiceInputError, voiceInputErrorCode, voiceInputLastEventAt]);
 
-  const sendBlockedByEditor = streaming || showStop || disabled || modelSwitching || editSubmitting
+  const sendBlockedByEditor = disabled || modelSwitching || editSubmitting
     || !attachmentCompatibility.compatible || draftAttachments.some((item) => item.status !== "ready");
   const hasSendableContent = (text: string) => Boolean(text.trim() || draftAttachments.length || draftReferences.length);
   const blockedFeedback = !sendBlockedByEditor && hasSendableContent(draftText) ? preparationFeedback : undefined;
@@ -494,7 +495,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   };
 
   const submit = (text: string) => {
-    if (disabled || sendUnavailable || streaming || cancelling || editSubmitting) return;
+    if (disabled || sendUnavailable || editSubmitting) return;
     if (!catalog) {
       toast.error("模型信息正在加载，请稍后再发送");
       return;
@@ -570,10 +571,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }, 0);
 
       if (workspaceKey === HOME_DRAFT_KEY) claimHomeDraft(result.sessionId);
-      beginDraftSubmission(result.sessionId, result.sessionId, result.runId);
-      void result.completion.then((outcome) => {
-        if (outcome === "rejected") toast.error("消息未发送，草稿已保留，可稍后重试。");
-      });
+      beginDraftSubmission(result.sessionId, result.sessionId, result.messageId, Boolean(runPresentation.run));
 
       if (voiceState.traceId && voiceTargetsSubmission) {
         const pendingTranscript = useVoiceInputStore.getState().latestTranscript;
@@ -660,19 +658,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               value={draftText}
               autosize={COMPOSER_AUTOSIZE}
               disabled={disabled}
-              sendBlocked={streaming || sendUnavailable || editSubmitting}
+              sendBlocked={sendUnavailable || editSubmitting}
               blockedSendReason={feedbackReason}
               onBlockedSend={blockedFeedback ? explainBlockedSend : undefined}
-              loading={showStop}
-              sendBtnLoading={cancelling}
               placeholder={
                 disabled
                   ? disabledReason ?? "暂时不能发送"
-                  : streaming
-                      ? "可以先准备下一条消息…"
-                    : editingMessage
-                      ? "修改后重新发送"
-                      : "说点什么…（Enter 发送）"
+                  : editingMessage ? "修改后重新发送" : "说点什么…（Enter 发送）"
               }
               onNativeValueChange={handleTextChange}
               onNativeEditorChange={handleEditorChange}
@@ -684,27 +676,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 handleTextChange(value);
               }}
               onSend={(e) => submit(e.detail.value)}
-              onNativeStopClick={() => logRunStop("button_click", {
-                sessionId: currentSessionId, runId: runPresentation.run?.run_id,
-                runtimeId: runPresentation.run?.runtime_instance_id,
-                phase: runPresentation.phase, disabled: disabled || cancelling,
-              })}
-              onStop={() => {
-                logRunStop("stop_event", {
-                  sessionId: currentSessionId, runId: runPresentation.run?.run_id,
-                  runtimeId: runPresentation.run?.runtime_instance_id, phase: runPresentation.phase,
-                });
-                void stop().then((outcome) => {
-                  const message = STOP_FEEDBACK[outcome];
-                  if (message) (outcome === "failed" ? toast.error : toast.info)(message);
-                }).catch(() => {
-                  logRunStop("decision", {
-                    sessionId: currentSessionId, runId: runPresentation.run?.run_id,
-                    reason: "unexpected_stop_error", result: "failed",
-                  });
-                  toast.error(STOP_FEEDBACK.failed);
-                });
-              }}
               sendBtnDisabled={(value) => sendUnavailable || sendBlockedByEditor || !hasSendableContent(value)}
             >
               <ComposerAttachmentStrip
@@ -766,6 +737,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       disabledReason={composerControlDisabledReason}
                       onToggle={toggleVoiceInput}
                     />
+                    {showStop && (
+                      <TooltipButton
+                        type="button"
+                        aria-label={cancelling ? "正在停止" : "停止当前回复"}
+                        tooltip={cancelling ? "正在停止" : "停止当前回复"}
+                        loading={cancelling}
+                        disabled={disabled || cancelling}
+                        icon={<Square className="size-4" />}
+                        onClick={() => {
+                          logRunStop("button_click", {
+                            sessionId: currentSessionId, runId: runPresentation.run?.run_id,
+                            runtimeId: runPresentation.run?.runtime_instance_id, phase: runPresentation.phase,
+                          });
+                          void stop().then((outcome) => {
+                            const message = STOP_FEEDBACK[outcome];
+                            if (message) (outcome === "failed" ? toast.error : toast.info)(message);
+                          }).catch(() => toast.error(STOP_FEEDBACK.failed));
+                        }}
+                      />
+                    )}
                   </div>
                 </TooltipProvider>
               </div>

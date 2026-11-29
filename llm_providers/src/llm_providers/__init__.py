@@ -64,6 +64,7 @@ from .errors import (
     LLMStreamTimeoutError,
     LLMTransientProviderError,
     LLMUnsupportedParameterError,
+    ModelSamplingInterrupted,
 )
 from .factory import create_language_model
 from .final_result import final_response_text
@@ -171,6 +172,7 @@ __all__ = [
     "ModelResponse",
     "ModelRouteCapabilities",
     "ModelRuntimeConfig",
+    "ModelSamplingInterrupted",
     "ModelTimeoutPolicy",
     "MultimodalInputAdapter",
     "OperationLineageBinding",

@@ -9,6 +9,7 @@ from memory.maintenance.service import SemanticMaintenance
 
 from ..message_references import parse_quoted_text_references, render_memory_user_text
 from ..sessions.errors import SessionError
+from ..sessions.events import USER_INPUT_EVENT_TYPES
 from ..sessions.reading import EventFilter, session_reader
 from ..sessions.store import SessionStore
 from ..tool_runtime.control import ToolInvocationControl
@@ -59,7 +60,7 @@ class MaintenanceSources:
                     return {**base, "status": "unavailable", "reason": "source_scan_limit"}
                 for _, event in read.scan(
                     EventFilter(
-                        kinds=("user_message", "assistant_message"),
+                        kinds=(*USER_INPUT_EVENT_TYPES, "assistant_message"),
                         after=start - 1,
                         before=end + 1,
                         active=False,
@@ -68,7 +69,7 @@ class MaintenanceSources:
                 ):
                     content = event.payload.get("content", "")
                     content = content if isinstance(content, str) else ""
-                    if event.type == "user_message":
+                    if event.type in USER_INPUT_EVENT_TYPES:
                         content = render_memory_user_text(
                             content,
                             parse_quoted_text_references(event.payload.get("references", [])),
@@ -78,7 +79,9 @@ class MaintenanceSources:
                         selected.append(
                             {
                                 "event_id": event.uuid,
-                                "speaker": event.type.removesuffix("_message"),
+                                "speaker": "assistant"
+                                if event.type == "assistant_message"
+                                else "user",
                                 "timestamp": event.ts.isoformat(),
                                 "request_source": event.payload.get("request_source"),
                                 "partial": bool(event.payload.get("partial")),

@@ -18,6 +18,7 @@ class MessageDedupeKey:
     chat_scope: str
     chat_id: str
     message_id: str
+    provider_bind_id: str = ""
 
 
 class RecentMessageDeduper:
@@ -55,7 +56,9 @@ class RecentMessageDeduper:
         return False
 
     @staticmethod
-    def key_for(im_type: str, event: InboundEvent) -> MessageDedupeKey | None:
+    def key_for(
+        im_type: str, event: InboundEvent, *, provider_bind_id: str = ""
+    ) -> MessageDedupeKey | None:
         message_id = (event.message_id or "").strip()
         if not message_id:
             return None
@@ -64,7 +67,12 @@ class RecentMessageDeduper:
             chat_scope=event.chat_scope,
             chat_id=event.chat_id,
             message_id=message_id,
+            provider_bind_id=provider_bind_id,
         )
+
+    def forget(self, key: MessageDedupeKey) -> None:
+        """Allow retransmission when receipt could not be established."""
+        self._items.pop(key, None)
 
     def _prune(self, now: float) -> None:
         cutoff = now - self._ttl_seconds

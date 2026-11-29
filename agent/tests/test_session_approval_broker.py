@@ -163,6 +163,41 @@ def test_qq_surface_registration_cancellation_and_version_cas(tmp_path: Path) ->
     assert broker.pending() == ()
 
 
+def test_cancel_one_proposal_preserves_its_sibling_and_approval_route(tmp_path: Path) -> None:
+    broker = _broker(tmp_path)
+    broker.register_surface_run("sid-1", "run-1", "im:qq")
+    stale, current = _request(), _request()
+    workers = [
+        threading.Thread(
+            target=broker.request, args=(item,), kwargs={"timeout_seconds": 3, "surface": "im:qq"}
+        )
+        for item in (stale, current)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        _wait_pending(broker, 2)
+        assert not broker.cancel_request("wrong-session", "run-1", stale.request_id)
+        assert not broker.cancel_request("sid-1", "wrong-run", stale.request_id)
+        assert broker.cancel_request("sid-1", "run-1", stale.request_id)
+        assert not broker.cancel_request("sid-1", "run-1", stale.request_id)
+        assert not broker.decide(stale.request_id, stale.fully_approved_decision())
+        assert broker.surface_available("sid-1", "run-1", "im:qq")
+        broker.unregister_surface_run("sid-1", "run-1", cancel_pending=False)
+        assert not broker.surface_available("sid-1", "run-1", "im:qq")
+        assert not broker.request(_request(), timeout_seconds=0.1, surface="im:qq").approved
+        assert current.status == "pending"
+        assert broker.decide(
+            current.request_id, current.fully_approved_decision(), expected_version=current.version
+        )
+    finally:
+        broker.unregister_surface_run("sid-1", "run-1")
+        for worker in workers:
+            worker.join(timeout=2)
+    assert not any(w.is_alive() for w in workers)
+    assert stale.status == "cancelled" and current.to_dict()["status"] == "approved"
+
+
 def test_request_auto_is_scoped_and_preserves_session_default(tmp_path: Path) -> None:
     broker = _broker(tmp_path)
     with broker.run_mode("sid-1", "run-1", "session_auto"):

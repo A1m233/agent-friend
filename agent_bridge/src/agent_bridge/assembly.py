@@ -968,16 +968,18 @@ def build_runtime(
             persona=lambda: persona_store.load().content,
         )
         im_router = IMRouter(
+            request_service=request_service,
             reply_style=im_reply_style,
             session_bridge=session_bridge,
             default_persona=default_persona,
             default_model=default_model,
-            agent_runtime=agent_runtime,
             reference_aliases=im_reference_aliases,
             capability_resolver=base_runtime.attachment_capabilities,
             session_files_available=lambda: base_runtime.session_files_available,
             approvals=im_approvals,
         )
+        request_service.add_output_listener(im_router.on_runtime_event)
+        request_service.add_terminal_listener(im_router.on_runtime_terminal)
         im_binding_coordinator = IMBindingCoordinator()
         im_inbound_coalescer = QQAttachmentTextCoalescer(
             im_binding_coordinator,
@@ -1011,6 +1013,7 @@ def build_runtime(
             IMAttachmentResolver(attachment_store),
         )
         im_runtime = _IMRuntime(
+            lookup_input_source=request_service.lookup_human_source,
             reply_style=im_reply_style,
             reference_aliases=im_reference_aliases,
             router=im_router,

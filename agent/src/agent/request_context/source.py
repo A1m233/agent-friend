@@ -48,8 +48,9 @@ def restore_request_sources(messages: list[Message], events: Iterable[Event]) ->
     """Enrich old model snapshots from their immutable business message, not a live task."""
     from ..message_references import parse_quoted_text_references, render_user_content_for_model
     from ..messages import escape_internal_prompt_markers
+    from ..sessions.events import USER_INPUT_EVENT_TYPES
 
-    sources = {event.uuid: event for event in events if event.type == "user_message"}
+    sources = {event.uuid: event for event in events if event.type in USER_INPUT_EVENT_TYPES}
     candidates: list[tuple[Message, Event | None, bool]] = []
     for message in messages:
         if message.role != "user":

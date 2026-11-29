@@ -51,6 +51,48 @@ def test_drops_empty_content() -> None:
     assert frag.is_empty()
 
 
+def test_same_run_interjections_keep_business_sources_and_only_applied_action_evidence() -> None:
+    run: dict[str, object] = {"run_id": "r"}
+    events = [
+        _ev(
+            "user_input_received", "u1", {"content": "原始任务"}, {**run, "input_starts_run": True}
+        ),
+        _ev("input_applied", "cp1", {"message_ids": ["u1"]}, run),
+        _ev(
+            "assistant_message",
+            "partial",
+            {
+                "content": "这次可能要",
+                "partial": True,
+                "interruption_reason": "sampling_preempted",
+            },
+            run,
+        ),
+        _ev("user_input_received", "u2", {"content": "只查昨天"}, run),
+        _ev("input_applied", "cp2", {"message_ids": ["u2"]}, run),
+        _ev("assistant_message", "a", {"content": "查到两项"}, run),
+        _ev("user_input_received", "pending", {"content": "另一条补充"}, run),
+    ]
+    observation = project_turn(events, session_id="s", persona_id="p")
+    assert [u.source_ref for u in observation.utterances] == ["s#u1", "s#u2", "s#a", "s#pending"]
+    evidence = project_core_action_input(events, session_id="s", persona_id="p")
+    assert [u.source_ref for u in evidence.utterances] == ["s#u1", "s#u2"]
+
+    session = Session.new(title="steering", persona="default", model="m", session_id="s")
+    session.events.extend(events[:-1])
+    start = len(session.events)
+    session.events.extend(
+        [
+            _ev("user_message", "next", {"content": "下一件事"}),
+            _ev("assistant_message", "reply", {"content": "好"}),
+        ]
+    )
+    context = project_post_turn_observation(session, turn_start_idx=start, persona_id="p")
+    assert context.semantic_update_context is not None
+    assert len(context.semantic_update_context.turns) == 1
+    assert context.semantic_update_context.source_refs == ("s#u1", "s#u2", "s#a")
+
+
 @pytest.mark.parametrize("trigger_kind", ["scheduled", "catch_up", "manual"])
 def test_core_action_input_excludes_external_and_host_generated_claims(trigger_kind: str) -> None:
     events = [

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,6 +19,7 @@ from agent_bridge.protocols.im.dedupe import RecentMessageDeduper
 from agent_bridge.protocols.im.event import InboundEvent, InboundInteraction
 from agent_bridge.protocols.im.inbound_resolver import InboundResolveResult
 from agent_bridge.protocols.im.provider import ProviderStatus
+from agent_bridge.protocols.im.reply_segments import platform_message_keys
 from agent_bridge.protocols.im.runtime import IMRuntime
 from agent_bridge.protocols.im.state import ControlCapability, IMBindingKey, IMStateStore
 from qqbot_agent_sdk.dto import MessageAttachment
@@ -148,6 +150,7 @@ def make_runtime(
     deduper: RecentMessageDeduper | None = None,
     coordinator: IMBindingCoordinator | None = None,
     coalescer: QQAttachmentTextCoalescer | None = None,
+    lookup_input_source: Callable[[str, str], object | None] | None = None,
 ) -> IMRuntime:
     state = IMStateStore(tmp_path / "im_state.json")
     state.set_binding(
@@ -164,6 +167,7 @@ def make_runtime(
         coordinator=coordinator,
         session_exists=lambda session_id: session_id in {"SESSION-BOUND", "SESSION-OTHER"},
         inbound_coalescer=coalescer,
+        lookup_input_source=lookup_input_source,
     )
 
 
@@ -650,3 +654,59 @@ async def test_runtime_stale_session_drops_expired_pending_instead_of_cross_rout
 
     assert resolver.calls == []
     router.handle_inbound.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_persisted_component_receipt_precedes_attachment_resolution(tmp_path: Path) -> None:
+    router = MagicMock()
+    router.handle_inbound = AsyncMock()
+    resolver = AttachmentAwareResolver()
+    stored: set[tuple[str, str]] = set()
+    runtime = make_runtime(
+        tmp_path,
+        router=router,
+        resolver=resolver,
+        lookup_input_source=lambda sid, key: True if (sid, key) in stored else None,
+    )
+    provider = StubProvider()
+    key = IMBindingKey("qq", provider.bind_id, "c2c", "OPENID-USER")
+    binding = runtime._state.get_binding(key)
+    assert binding
+    # Reopening the bridge after an image and its caption were accepted together.
+    stored.update(
+        (binding.session_id, k) for k in platform_message_keys(binding, ("image", "caption"))
+    )
+    await runtime._make_inbound_cb(provider)(image_event("image"))
+    await runtime._make_inbound_cb(provider)(
+        replace(
+            make_event(content="new", message_id="another"),
+            timestamp=(binding.updated_at + timedelta(seconds=1)).isoformat(),
+        )
+    )
+    assert [event.message_id for _, event in resolver.calls] == ["another"]
+    router.handle_inbound.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamp", ["old", "", "2020-01-02T05:06:07", "invalid"])
+async def test_unattributed_qq_event_cannot_steer_rebound_session(
+    tmp_path: Path, timestamp: str
+) -> None:
+    router = MagicMock()
+    router.handle_inbound = AsyncMock()
+    resolver = AttachmentAwareResolver()
+    runtime = make_runtime(
+        tmp_path, router=router, resolver=resolver, lookup_input_source=lambda *_: None
+    )
+    provider = StubProvider()
+    runtime._providers[(provider.type, provider.bind_id)] = provider
+    key = IMBindingKey("qq", provider.bind_id, "c2c", "OPENID-USER")
+    binding = runtime._state.set_binding(key, "SESSION-OTHER")
+    event = make_event(message_id="old-qq-event")
+    stamp = (
+        (binding.updated_at - timedelta(seconds=1)).isoformat() if timestamp == "old" else timestamp
+    )
+    await runtime._make_inbound_cb(provider)(replace(event, timestamp=stamp))
+    router.handle_inbound.assert_not_awaited()
+    assert not resolver.calls
+    assert provider.sent and "请重新发送" in provider.sent[0].text

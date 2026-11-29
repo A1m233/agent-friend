@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 
 from llm_providers import ModelRuntimeConfig
 
@@ -16,6 +17,7 @@ from ..store_types import SourceVersion
 
 _RECOVERY_TYPES = {
     "user_message",
+    "user_input_received",
     "system_trigger",
     "run_started",
     "run_terminal",
@@ -32,6 +34,13 @@ _RECOVERY_FIELDS = {
     "tool_call_id",
 }
 
+# Admission marks the first input of a steerable execution. Each later receipt
+# can start a display page, but cannot hide unclosed tools from recovery.
+EXECUTION_START = (
+    "(kind IN ('user_message','system_trigger') OR "
+    "(kind='user_input_received' AND json_extract(recovery,'$.meta.input_starts_run')=1))"
+)
+
 
 def recovery_body(event: Event) -> str | None:
     """Only facts consumed by continuation_target; never duplicate message bodies."""
@@ -42,7 +51,7 @@ def recovery_body(event: Event) -> str | None:
         uuid=event.uuid,
         ts=event.ts,
         payload={key: value for key, value in event.payload.items() if key in _RECOVERY_FIELDS},
-        meta={"run_id": event.meta["run_id"]} if "run_id" in event.meta else {},
+        meta={key: event.meta[key] for key in ("run_id", "input_starts_run") if key in event.meta},
     ).to_jsonl()
 
 
@@ -77,21 +86,21 @@ def page(
             raise ValueError("history cursor is no longer available")
         end = boundary["position"]
         first_turn = db.execute(
-            "SELECT position FROM events WHERE active=1 AND kind IN ('user_message','system_trigger') "
+            "SELECT position FROM events WHERE active=1 AND kind IN ('user_message','user_input_received','system_trigger') "
             "ORDER BY position LIMIT 1"
         ).fetchone()
         if (
             first is not None
             and end != first["position"]
             and (
-                boundary["kind"] not in {"user_message", "system_trigger"}
+                boundary["kind"] not in {"user_message", "user_input_received", "system_trigger"}
                 or (first_turn is not None and end == first_turn["position"])
             )
         ):
             raise ValueError("history cursor must point to a complete turn boundary")
     starts = db.execute(
         "SELECT position,uuid FROM events WHERE active=1 "
-        "AND kind IN ('user_message','system_trigger') AND position<? "
+        "AND kind IN ('user_message','user_input_received','system_trigger') AND position<? "
         "ORDER BY position DESC LIMIT ?",
         (end, turn_limit + 1),
     ).fetchall()
@@ -119,13 +128,24 @@ def page(
         ):
             check_cancel(cancel_check)
             event = Event.from_jsonl(row[0])
+            if display and event.type == "input_applied":
+                continue
             if display and row[1]:
                 event = display_event(event)
                 if missing is not None:
                     missing[event.uuid] = event.to_jsonl()
+            if display and event.type == "user_message" and "input_status" in event.meta:
+                applied = db.execute(
+                    "SELECT 1 FROM applied_inputs a JOIN events e ON e.uuid=a.checkpoint_id "
+                    "WHERE a.message_id=? AND e.active=1 LIMIT 1",
+                    (event.uuid,),
+                ).fetchone()
+                event = replace(
+                    event, meta={**event.meta, "input_status": "applied" if applied else "received"}
+                )
             events.append(event)
     latest_task = db.execute(
-        "SELECT position FROM events WHERE active=1 AND kind IN ('user_message','system_trigger') "
+        f"SELECT position FROM events WHERE active=1 AND {EXECUTION_START} "
         "ORDER BY position DESC LIMIT 1"
     ).fetchone()
     facts = []

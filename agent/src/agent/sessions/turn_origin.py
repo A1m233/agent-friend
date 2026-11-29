@@ -39,6 +39,7 @@ def recover_surviving_prefix(session: Session) -> SessionModelHistory | None:
     suffix_ids = set(current[prefix_size:])
     safe_types = {
         "user_message",
+        "user_input_received",
         "assistant_message",
         "run_error",
         "model_config_change",

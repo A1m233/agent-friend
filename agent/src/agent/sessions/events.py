@@ -18,6 +18,8 @@ from .errors import SessionCorruptError
 EventType = Literal[
     "session_meta",
     "user_message",
+    "user_input_received",
+    "input_applied",
     "assistant_message",
     "assistant_phase",
     "image_delivery",
@@ -49,10 +51,14 @@ EventType = Literal[
     "rollout_value",
 ]
 
+USER_INPUT_EVENT_TYPES: Final[tuple[EventType, ...]] = ("user_message", "user_input_received")
+
 ALLOWED_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {
         "session_meta",
         "user_message",
+        "user_input_received",
+        "input_applied",
         "assistant_message",
         "assistant_phase",
         "image_delivery",

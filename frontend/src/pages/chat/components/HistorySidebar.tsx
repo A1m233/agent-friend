@@ -108,7 +108,7 @@ export function sessionRunIndicator(
   activeRun: RunSnapshot | undefined,
   unreadOutcome: "completed" | "failed" | undefined,
 ): SessionRunIndicator {
-  if (activeRun?.status === "queued") return "queued";
+  if (activeRun?.status === "queued") return activeRun.origin === "human_input" ? "running" : "queued";
   if (activeRun?.status === "running") return "running";
   return unreadOutcome ?? null;
 }

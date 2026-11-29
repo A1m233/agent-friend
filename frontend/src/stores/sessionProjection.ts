@@ -4,7 +4,7 @@
  * 切换到某历史会话时（GET /v1/sessions/{id} → events），把后端事件流投影成可渲染的
  * 消息列表，供继续对话（AC-M3.3：与 agent-cli 看到的是同一份会话视图）。
  *
- * 本期投影：user query 独立成消息；一轮 assistant answer 聚合成单条消息，blocks 内保持
+ * 每条用户输入独立显示；助手内容按回复段聚合，旧记录沿用原有分组，blocks 内保持
  * text → tool → text 顺序（与实时 reducer 一致）。session_meta / persona_change 等元事件忽略；
  * 历史里的工具结果与实时同样兜底 [error] 前缀语义。
  *
@@ -38,6 +38,7 @@ import { parseAssistantContent } from "./assistantContent";
 import { applyAssistantImage } from "./assistantImages";
 import { setAssistantItem } from "./assistantPhase";
 import { toolImagesOf } from "./toolImages";
+import { addMissingTerminalSegment } from "./runPresentation";
 
 function textMessage(
   id: string,
@@ -64,7 +65,7 @@ function interruptionMessage(reason: string): string {
   return "这轮回答因运行错误中断了。你可以重试。";
 }
 
-function attachmentsOf(value: unknown): ChatAttachment[] {
+export function attachmentsOf(value: unknown): ChatAttachment[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => {
     if (!item || typeof item !== "object") return [];
@@ -84,7 +85,7 @@ function attachmentsOf(value: unknown): ChatAttachment[] {
   });
 }
 
-function referencesOf(value: unknown): ChatTextReference[] {
+export function referencesOf(value: unknown): ChatTextReference[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => {
     if (!item || typeof item !== "object") return [];
@@ -137,10 +138,13 @@ function referencesOf(value: unknown): ChatTextReference[] {
 }
 
 export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
-  const messages: ChatMessage[] = [];
+  let messages: ChatMessage[] = [];
   // tool_call_id → 已落入某条消息的工具块引用，待 result 事件回填（同一对象，回填即生效）。
   const toolBlocks = new Map<string, ToolBlock>();
   const hiddenRunIds = new Set<string>();
+  const segments = new Map<string, ChatMessage>();
+  let segmentId: string | undefined;
+  let replyTo: string | undefined;
   let currentAssistant: ChatMessage | null = null;
   // 015 R-4.5.1 · 见模块顶部注释：紧跟 user-visible system_trigger 的 assistant_message 是
   // 主动轮的"用户可见"输出，应被 chat 窗 MessageList 跳过（出口是 pet 气泡，不在 chat 窗）。
@@ -150,6 +154,16 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
   let pendingReminderCard = false;
 
   const ensureAssistant = (id: string, createdAt: string, runId?: string): ChatMessage => {
+    if (segmentId && runId) {
+      const existing = segments.get(segmentId);
+      if (existing?.runId === runId) return existing;
+      const row = { ...assistantMessage(segmentId, createdAt, runId), assistantSegmentId: segmentId,
+        replyToUserMessageId: replyTo };
+      currentAssistant = row;
+      segments.set(segmentId, row);
+      messages.push(row);
+      return row;
+    }
     if (currentAssistant) {
       if (runId && currentAssistant.runId && currentAssistant.runId !== runId) {
         currentAssistant = null;
@@ -166,6 +180,8 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
   for (const ev of events) {
     const p = ev.payload ?? {};
     const runId = asString(ev.meta?.run_id);
+    segmentId = asString(ev.meta?.assistant_segment_id) || undefined;
+    replyTo = asString(ev.meta?.reply_to_user_message_id) || undefined;
 
     if (ev.type !== "system_trigger" && runId && hiddenRunIds.has(runId)) {
       continue;
@@ -233,10 +249,20 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
       continue;
     }
 
-    if (ev.type === "user_message") {
+    if (ev.type === "user_message" || ev.type === "user_input_received") {
       const message = textMessage(ev.uuid, "user", asString(p.content), ev.ts);
       message.attachments = attachmentsOf(p.attachments);
       message.references = referencesOf(p.references);
+      if (ev.meta?.input_status === "received" || ev.meta?.input_status === "applied") {
+        message.inputStatus = ev.meta.input_status;
+      }
+      if (message.inputStatus || ev.meta?.previous_event_id !== undefined || ev.type === "user_input_received") {
+        message.runId = runId || undefined;
+        message.previousEventId = asString(ev.meta?.previous_event_id) || null;
+        for (const prior of segments.values()) {
+          if (prior.runId === runId) prior.segmentClosed = true;
+        }
+      }
       if (p.request_source && typeof p.request_source === "object") {
         const source = p.request_source as Record<string, unknown>;
         if (source.kind === "scheduled_task" && typeof source.task_id === "string" && typeof source.task_name === "string"
@@ -267,7 +293,7 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
           message.messageSource = { kind: "agent_initiated", deliveryId: origin.delivery_id };
         }
       }
-      // 一轮 assistant 可能包含多段文本和工具调用；左下角展示整轮最后回复的完成时间。
+      // 同一回复段可能包含多个文本 item；时间随该段最后一条持久事件更新。
       message.createdAt = ev.ts;
       if (p.generated_image && typeof p.generated_image === "object") {
         const image = p.generated_image as Record<string, unknown>;
@@ -277,6 +303,7 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
         }).blocks;
       } else if (content) {
         message.blocks.push({ kind: "text", mid: ev.uuid, text: content,
+          ...(segmentId ? { durable: true as const } : {}),
           ...(p.content_parts ? { contentParts: parseAssistantContent(p.content_parts) } : {}),
           ...(p.partial === true ? { partial: true } : {}),
           ...(p.phase === undefined ? {} : { phase: normalizeAssistantPhase(p.phase) }) });
@@ -284,7 +311,7 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
       if (!p.generated_image && p.item_index !== undefined) {
         message.blocks = setAssistantItem(message.blocks, ev.uuid, p.phase, p.item_index);
       }
-      if (p.partial === true) {
+      if (p.partial === true && p.interruption_reason !== "sampling_preempted") {
         const reason = asString(p.interruption_reason);
         if (reason && reason !== "explicit_request") {
           message.status = "error";
@@ -390,8 +417,14 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
   for (const ev of events) {
     const runId = asString(ev.meta?.run_id);
     if (!runId) continue;
+    if (ev.type === "run_terminal") messages = addMissingTerminalSegment(messages, runId, asString(ev.payload?.status));
     for (const message of messages) {
+      if (ev.type === "run_terminal" && message.role === "user" && message.runId === runId
+        && message.inputStatus === "received") message.unprocessedAtEnd = true;
       if (message.role !== "assistant" || message.runId !== runId) continue;
+      if (message.segmentClosed && (ev.type === "assistant_phase" || ev.type === "run_terminal" || ev.type === "run_started")) continue;
+      if (ev.type === "assistant_phase" && ev.meta?.assistant_segment_id
+        && ev.meta.assistant_segment_id !== message.assistantSegmentId) continue;
       if (ev.type === "assistant_phase") message.assistantPhase = parseAssistantPhaseState(ev.payload);
       if (ev.type === "run_started") {
         message.sourceRunId = asString(ev.payload?.source_run_id) || undefined;

@@ -36,6 +36,7 @@ from agent.runtime import ConsumerAbandonPolicy, InteractiveBusyPolicy, UserEven
 from agent.runtime.cancellation import CancellationToken
 from agent.runtime.errors import SessionBusyError
 from agent.runtime.models import RunRequest
+from agent.runtime.steering import RunInputBuffer
 from agent.sessions.continuation import continuation_target
 from agent.sessions.query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot
 from agent.sessions.read_views.display import display_event, public_reasoning_payload
@@ -782,9 +783,41 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
 
                 handle = None
                 if runtime.agent_runtime is not None:
+                    notifications = (
+                        runtime.session_request_service.human_events
+                        if runtime.session_request_service
+                        else None
+                    )
+
+                    def _run_continuation(
+                        conv: Conversation,
+                        run_request: RunRequest,
+                        token: CancellationToken,
+                    ) -> Iterator[ConversationEvent]:
+                        stream = conv.continue_after_tool_error(
+                            channel="text",
+                            surface=run_request.surface,
+                            run_id=run_request.run_id,
+                            source_run_id=target.source_run_id,
+                            recovery_mode=body.recovery_mode if body else "automatic",
+                            cancel_check=token.raise_if_cancelled,
+                            input_buffer=run_request.input_buffer,
+                        )
+                        return (
+                            notifications.observe(session_id, run_id, stream)
+                            if notifications
+                            else stream
+                        )
+
                     handle = runtime.agent_runtime.submit(
                         UserEvent(session_id=session_id, user_input=""),
                         run_id=run_id,
+                        input_buffer=RunInputBuffer(session_id, run_id),
+                        control_event_callback=(
+                            (lambda event: notifications.publish(session_id, run_id, event))
+                            if notifications
+                            else None
+                        ),
                         channel="text",
                         surface=DESKTOP_CHAT_SURFACE,
                         conversation_factory=_conversation_for_continue,
@@ -797,18 +830,11 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                         consumer_abandon_policy=ConsumerAbandonPolicy.DETACH,
                         interactive_busy_policy=InteractiveBusyPolicy.REJECT_IF_INTERACTIVE_BUSY,
                         control_scope=DESKTOP_TEXT_CONTROL_SCOPE,
-                        conversation_runner=lambda conv, run_request, token: (
-                            conv.continue_after_tool_error(
-                                channel="text",
-                                surface=run_request.surface,
-                                run_id=run_request.run_id,
-                                source_run_id=target.source_run_id,
-                                recovery_mode=body.recovery_mode if body else "automatic",
-                                cancel_check=token.raise_if_cancelled,
-                            )
-                        ),
+                        conversation_runner=_run_continuation,
                         error_callback=_persist_error,
                     )
+                    if notifications is not None:
+                        notifications.follow(handle, consume=False)
 
         except SessionBusyError as exc:
             raise HTTPException(status_code=409, detail="任务正在运行，请刷新运行状态") from exc

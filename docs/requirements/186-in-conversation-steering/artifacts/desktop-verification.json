@@ -1,0 +1,58 @@
+{
+  "date": "2026-11-29",
+  "platform": "Windows x64",
+  "evidenceLevel": [
+    "desktop screenshot",
+    "desktop DOM via CDP",
+    "desktop interaction",
+    "product E2E with deterministic local model"
+  ],
+  "worktree": "C:/Users/chens/.codex/worktrees/22d8/agent-friend",
+  "branch": "feature/186-in-conversation-steering",
+  "base": "ea6f362c0898279df2e7b2b3e195f1d024fe09ad",
+  "sourceState": "uncommitted overlay",
+  "sourceSha256": {
+    "agent/src/agent/conversation.py": "7e6635a04aeeb801042891675a2c7c5755d2f7f5cbcbc3f1c89ec6b72d406efe",
+    "agent/src/agent/steering/conversation.py": "28207dac69285b5f1bdd5decb2eb6a3373a0a36725bc3b6342ff39ba39b7db51",
+    "agent/src/agent/runtime/steering.py": "49dab061268dc6a639faca47aa193ac7995071115d52ef6a68d6e9350cb58642",
+    "agent_bridge/src/agent_bridge/session_requests/service.py": "0fd6db418076141b5377c1a03ee3dbbfd20b5bccba824de6f352ae1f0e63556f",
+    "frontend/src/stores/conversation.ts": "b1770808f8458940a38ae63ff66dde9a52ce08b5d1b6a843b65a4b35d266e90d",
+    "frontend/src/stores/chatTimeline.ts": "0301b2422e383c9ee87a5f5c39fefb2be9db52e0ebf5597f66842f1960c653a3",
+    "frontend/src/pages/chat/components/Composer.tsx": "4e3aa67abf5cac11ade3c9537024eecaaaace22ac903a16031a21d4409494a2f",
+    "scripts/scheduled-request-desktop/model_double/sitecustomize.py": "6ad1c7decd64a13002c0efe056a385ec9da1ba23fae0606519275520470d57bd"
+  },
+  "runtime": {
+    "mode": "tauri",
+    "configMode": "env-only",
+    "cdp": "http://127.0.0.1:9222",
+    "url": "http://localhost:1420/chat.html",
+    "dataDir": "C:/Users/chens/AppData/Local/Temp/af186-steering-data"
+  },
+  "checks": {
+    "continuousInputs": {
+      "accepted": 4,
+      "sameRun": true,
+      "uniqueMessageIds": 4,
+      "appliedExactlyOnce": true,
+      "latestRequestIncludesAllInputs": true
+    },
+    "prefixPreserved": true,
+    "enterAndNativeSendButton": true,
+    "sendAndStopBothAvailable": true,
+    "historyReloadSame12Rows": true,
+    "restartAll16DurableRowsIdentical": true,
+    "restartDoesNotReplayModel": true,
+    "unprocessedReceivedInputRetained": true,
+    "explicitStopPreservesVisiblePrefix": true
+  },
+  "limitations": [
+    "No real provider or QQ requests. Tools/approvals covered by deterministic integration tests separately.",
+    "One stop-racing unconfirmed input returned HTTP503 twice and is excluded from durable-receipt guarantees.",
+    "Earlier first probe used old fixture and is excluded from streaming-hold evidence."
+  ],
+  "privateArtifacts": "C:/Users/chens/AppData/Local/Temp/agent-friend-186-desktop",
+  "fixtureAfterFormatting": {
+    "sha256": "b55e85a17f0523d9777755c2850fd232b0b6c0306621c757bf6ac9b050c0f4f0",
+    "change": "format only after runtime test; captured sourceSha256 remains the executed version"
+  }
+}

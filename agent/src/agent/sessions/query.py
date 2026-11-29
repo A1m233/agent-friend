@@ -132,7 +132,7 @@ class SessionQuerySnapshot:
         starts = [
             i
             for i, e in enumerate(self.active_events)
-            if e.type in {"user_message", "system_trigger"}
+            if e.type in {"user_message", "user_input_received", "system_trigger"}
         ]
         # Metadata preceding the first turn belongs to that turn, not an extra page.
         return (0, *starts[1:]) if starts else (0,)

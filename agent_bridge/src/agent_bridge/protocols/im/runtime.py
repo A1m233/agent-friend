@@ -38,13 +38,14 @@ from .coalescing import CoalescingDecision, QQAttachmentTextCoalescer
 from .content import OutboundContent, OutboundImage, OutboundTextFormat
 from .coordinator import IMBindingCoordinator
 from .credentials import CredentialStore, ImCredential
-from .dedupe import RecentMessageDeduper
+from .dedupe import MessageDedupeKey, RecentMessageDeduper
 from .event import InboundEvent, InboundInteraction
 from .inbound_resolver import InboundResolver, InboundResolveResult, NoopInboundResolver
 from .provider import IMProvider, OutboundSendResult, ProviderStatus
 from .reference_aliases import IMReferenceAliasIndex
+from .reply_segments import platform_message_keys
 from .reply_style import Bubble, IMReplyStyle, send_bubbles
-from .state import ControlCapability, IMBindingKey, IMStateStore
+from .state import ControlCapability, IMBindingKey, IMSessionBinding, IMStateStore
 
 if TYPE_CHECKING:
     from .control import IMControlService
@@ -123,10 +124,12 @@ class IMRuntime:
         approvals: IMApprovalService | None = None,
         reply_style: IMReplyStyle | None = None,
         reference_aliases: IMReferenceAliasIndex | None = None,
+        lookup_input_source: Callable[[str, str], object | None] | None = None,
     ) -> None:
         self._router = router
         self._reply_style = reply_style
         self._reference_aliases = reference_aliases
+        self._lookup_input_source = lookup_input_source
         self._credentials = credentials
         self._resume_base_dir = resume_base_dir
         self._lock_base_dir = lock_base_dir or resume_base_dir.parent / "im_provider_locks"
@@ -191,6 +194,8 @@ class IMRuntime:
         ]
         self._providers.clear()
         self._provider_locks.clear()
+        if self._lookup_input_source is not None:
+            await self._router.stop_delivery()
         if self._approvals is not None:
             for _key, provider, _lock in records:
                 self._approvals.deactivate(provider)
@@ -567,7 +572,7 @@ class IMRuntime:
                 self._deduper is not None,
             )
             if self._deduper is not None:
-                key = self._deduper.key_for(provider.type, event)
+                key = self._deduper.key_for(provider.type, event, provider_bind_id=provider.bind_id)
                 if self._deduper.seen_or_mark(key):
                     logger.info(
                         "IM inbound duplicate ignored (im_type=%s, chat_scope=%s, "
@@ -597,11 +602,35 @@ class IMRuntime:
         event: InboundEvent,
         binding_key: IMBindingKey,
     ) -> None:
+        if self._lookup_input_source is not None:
+            # Order disk lookups and admission together; concurrent lookups may
+            # otherwise complete in the reverse order of gateway deliveries.
+            async with self._coordinator.turn(binding_key):
+                await self._route_received(provider, event, binding_key, locked=True)
+            return
+        await self._route_received(provider, event, binding_key, locked=False)
+
+    async def _route_received(
+        self, provider: IMProvider, event: InboundEvent, binding_key: IMBindingKey, *, locked: bool
+    ) -> None:
         coalescer = self._inbound_coalescer
         binding = self._state.get_binding(binding_key)
+        if (
+            self._lookup_input_source is not None
+            and binding is not None
+            and not await self._accept_platform_event(provider, event, binding)
+        ):
+            return
         if coalescer is None or binding is None or not self._session_exists(binding.session_id):
+            if locked:
+                await self._handle_bound_inbound(
+                    provider, event, binding_key, expected_binding=binding
+                )
+                return
             async with self._coordinator.turn(binding_key):
-                await self._handle_bound_inbound(provider, event, binding_key)
+                await self._handle_bound_inbound(
+                    provider, event, binding_key, expected_binding=binding
+                )
             return
 
         session_id = binding.session_id
@@ -609,26 +638,75 @@ class IMRuntime:
             provider=provider,
             binding_key=binding_key,
             session_id=session_id,
+            binding_version=binding.updated_at.isoformat(),
             event=event,
             on_timeout=lambda key, token: self._handle_coalescing_timeout(
                 provider,
                 key,
-                session_id,
+                binding,
                 token,
             ),
         )
-        await self._apply_coalescing_decision_ordered(
+        apply = (
+            self._apply_coalescing_decision if locked else self._apply_coalescing_decision_ordered
+        )
+        await apply(
             provider,
             binding_key,
-            expected_session_id=session_id,
+            expected_binding=binding,
             decision=decision,
         )
+
+    async def _accept_platform_event(
+        self, provider: IMProvider, event: InboundEvent, binding: IMSessionBinding
+    ) -> bool:
+        """Check the raw platform identity before resolving or downloading attachments."""
+        lookup = self._lookup_input_source
+        assert lookup is not None
+        keys = platform_message_keys(binding, (event.message_id,))
+        if keys and await asyncio.to_thread(lookup, binding.session_id, keys[0]) is not None:
+            return False
+        sent_at = _platform_timestamp(event)
+        if keys and sent_at is not None and sent_at >= binding.updated_at:
+            return True
+        # An alias is a hint about where to check a committed receipt. Expiration
+        # cannot authorize delivery of an old or unidentifiable message into a new session.
+        if keys and self._reference_aliases is not None:
+            previous = await asyncio.to_thread(
+                self._reference_aliases.resolve,
+                im_type=provider.type,
+                provider_bind_id=provider.bind_id,
+                chat_scope=event.chat_scope,
+                chat_id=event.chat_id,
+                message_aliases=(event.message_id,),
+            )
+            if (
+                previous is not None
+                and previous.session_id != binding.session_id
+                and await asyncio.to_thread(lookup, previous.session_id, keys[0]) is not None
+            ):
+                return False
+        logger.warning("IM input not attributable to current binding im_type=%s", provider.type)
+        if (
+            self._providers.get((provider.type, provider.bind_id)) is provider
+            and self._state.matches_binding(binding)
+            and event.message_id
+        ):
+            await provider.send(
+                OutboundContent(
+                    chat_id=event.chat_id,
+                    chat_scope=event.chat_scope,
+                    reply_to_message_id=event.message_id,
+                    text="无法确认这条消息属于当前绑定的会话。要在当前会话继续，请重新发送。",
+                )
+            )
+        return False
 
     async def _handle_coalescing_timeout(
         self,
         provider: IMProvider,
         binding_key: IMBindingKey,
-        session_id: str,
+        binding: IMSessionBinding,
         token: str,
     ) -> None:
         coalescer = self._inbound_coalescer
@@ -637,13 +715,14 @@ class IMRuntime:
         decision = coalescer.expire(
             provider=provider,
             binding_key=binding_key,
-            session_id=session_id,
+            session_id=binding.session_id,
+            binding_version=binding.updated_at.isoformat(),
             token=token,
         )
         await self._apply_coalescing_decision_ordered(
             provider,
             binding_key,
-            expected_session_id=session_id,
+            expected_binding=binding,
             decision=decision,
         )
 
@@ -652,7 +731,7 @@ class IMRuntime:
         provider: IMProvider,
         binding_key: IMBindingKey,
         *,
-        expected_session_id: str,
+        expected_binding: IMSessionBinding,
         decision: CoalescingDecision,
     ) -> None:
         """Log short state changes immediately and serialize only ready user turns."""
@@ -661,7 +740,7 @@ class IMRuntime:
             await self._apply_coalescing_decision(
                 provider,
                 binding_key,
-                expected_session_id=expected_session_id,
+                expected_binding=expected_binding,
                 decision=decision,
             )
             return
@@ -669,7 +748,7 @@ class IMRuntime:
             await self._apply_coalescing_decision(
                 provider,
                 binding_key,
-                expected_session_id=expected_session_id,
+                expected_binding=expected_binding,
                 decision=decision,
             )
 
@@ -678,7 +757,7 @@ class IMRuntime:
         provider: IMProvider,
         binding_key: IMBindingKey,
         *,
-        expected_session_id: str,
+        expected_binding: IMSessionBinding,
         decision: CoalescingDecision,
     ) -> None:
         coalescer = self._inbound_coalescer
@@ -731,7 +810,8 @@ class IMRuntime:
                 provider,
                 dispatch.event,
                 binding_key,
-                expected_session_id=expected_session_id,
+                expected_binding=expected_binding,
+                source_message_ids=dispatch.source_message_ids,
             )
 
     async def _handle_bound_inbound(
@@ -740,7 +820,8 @@ class IMRuntime:
         event: InboundEvent,
         binding_key: IMBindingKey,
         *,
-        expected_session_id: str | None = None,
+        expected_binding: IMSessionBinding | None,
+        source_message_ids: tuple[str, ...] = (),
     ) -> None:
         binding = self._state.get_binding(binding_key)
         if binding is None:
@@ -753,7 +834,7 @@ class IMRuntime:
                 )
             )
             return
-        if expected_session_id is not None and binding.session_id != expected_session_id:
+        if expected_binding is None or not self._state.matches_binding(expected_binding):
             logger.info(
                 "IM inbound stale binding ignored im_type=%s provider_bind=%s chat_id=%s "
                 "message_id=%s expected_session_id=%s actual_session_id=%s",
@@ -761,7 +842,7 @@ class IMRuntime:
                 provider.bind_id,
                 event.chat_id,
                 event.message_id,
-                expected_session_id,
+                expected_binding.session_id if expected_binding else None,
                 binding.session_id,
             )
             return
@@ -853,15 +934,36 @@ class IMRuntime:
             _text_len((resolved_event.content or "").strip()),
             _attachment_count(resolved_event),
         )
-        await self._router.handle_inbound(
-            provider.type,
-            resolved_event,
-            provider_or_send=provider,
-            attachments=result.attachments,
-            media=result.media,
-            references=result.references,
-            session_id=binding.session_id,
-        )
+        source_ids = source_message_ids or (event.message_id,)
+        try:
+            await self._router.handle_inbound(
+                provider.type,
+                resolved_event,
+                provider_or_send=provider,
+                attachments=result.attachments,
+                media=result.media,
+                references=result.references,
+                session_id=binding.session_id,
+                source_message_ids=source_ids,
+                binding=binding,
+                binding_current=lambda: (
+                    self._providers.get((provider.type, provider.bind_id)) is provider
+                    and self._state.matches_binding(binding)
+                ),
+            )
+        except Exception:
+            if self._deduper is not None:
+                for source_id in source_ids:
+                    self._deduper.forget(
+                        MessageDedupeKey(
+                            provider.type,
+                            event.chat_scope,
+                            event.chat_id,
+                            source_id,
+                            provider.bind_id,
+                        )
+                    )
+            logger.exception("IM input admission failed im_type=%s", provider.type)
 
     def _cancel_provider_pending(self, provider: IMProvider, *, reason: str) -> None:
         if self._approvals is not None:
@@ -969,6 +1071,18 @@ def _provider_bind_id(cred: ImCredential) -> str:
     if cred.im_type == "qq":
         return cred.user_openid or cred.bind_id
     return cred.bind_id
+
+
+def _platform_timestamp(event: InboundEvent) -> datetime | None:
+    try:
+        value = (
+            datetime.fromisoformat(event.timestamp)
+            if isinstance(event.timestamp, str)
+            else event.timestamp
+        )
+    except ValueError:
+        return None
+    return value if isinstance(value, datetime) and value.tzinfo is not None else None
 
 
 def _text_len(value: object) -> int:

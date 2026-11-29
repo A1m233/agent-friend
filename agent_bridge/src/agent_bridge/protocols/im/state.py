@@ -82,6 +82,10 @@ class IMStateStore:
                     return binding
         return None
 
+    def matches_binding(self, expected: IMSessionBinding) -> bool:
+        with self.binding_guard(expected) as matches:
+            return matches
+
     def set_binding(self, key: IMBindingKey, session_id: str) -> IMSessionBinding:
         binding = IMSessionBinding(key=key, session_id=session_id, updated_at=datetime.now(UTC))
         with self._lock:

@@ -1,0 +1,253 @@
+"""Durable receipt and application records for human input to a running session."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from copy import deepcopy
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+from uuid import NAMESPACE_URL, uuid5
+
+from .errors import SessionCorruptError
+from .events import Event
+
+if TYPE_CHECKING:
+    from ..session_requests.user_input import UserInput
+
+
+def received_user_input(message: UserInput, run_id: str) -> Event:
+    """Preserve the trusted input origin separately from displayable user content."""
+    event = received_input_event(
+        message.message_id,
+        run_id,
+        message.event_payload(),
+        request_fingerprint=message.fingerprint,
+        source=message.source,
+    )
+    return replace(
+        event,
+        meta={
+            **event.meta,
+            "input_route": {
+                "surface": message.surface,
+                "interaction_destination_id": message.interaction_destination_id,
+                "turn_context": message.turn_context,
+            },
+        },
+    )
+
+
+def restore_user_input(event: Event) -> UserInput:
+    """Reconstruct a previously admitted input for an explicitly resumed execution."""
+    from ..attachments.models import AttachmentRef
+    from ..message_references import parse_quoted_text_references
+    from ..session_requests.user_input import UserInput
+    from ..skills.models import SkillSelection
+    from ..system_prompt.surfaces import InteractionSurfaceId
+
+    try:
+        if event.type != "user_input_received":
+            raise ValueError("expected a receipt")
+        route = event.meta["input_route"]
+        if not isinstance(route, dict) or any(
+            val is not None and not isinstance(val, str) for val in route.values()
+        ):
+            raise ValueError("invalid route")
+        surface = route.get("surface")
+        message = UserInput(
+            message_id=event.uuid,
+            text=event.payload["content"],
+            attachments=tuple(
+                AttachmentRef.from_dict(ref) for ref in event.payload.get("attachments", [])
+            ),
+            references=tuple(parse_quoted_text_references(event.payload.get("references", []))),
+            skills=tuple(SkillSelection(**item) for item in event.payload.get("skills", [])),
+            source=event.meta["input_source"],
+            surface=InteractionSurfaceId(surface) if surface is not None else None,
+            interaction_destination_id=route.get("interaction_destination_id"),
+            turn_context=route.get("turn_context"),
+        )
+        if message.fingerprint != event.meta["request_fingerprint"]:
+            raise ValueError("input fingerprint mismatch")
+        return message
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SessionCorruptError("persisted user input failed verification") from exc
+
+
+def received_input_event(
+    message_id: str,
+    run_id: str,
+    payload: dict[str, Any],
+    *,
+    request_fingerprint: str,
+    source: dict[str, Any],
+    previous_event_id: str | None = None,
+    ts: datetime | None = None,
+) -> Event:
+    """Create the receipt. The writer assigns the authoritative journal predecessor."""
+    if not message_id or not run_id or not request_fingerprint:
+        raise ValueError("received input requires message, run and request fingerprint")
+    if not isinstance(payload.get("content"), str):
+        raise ValueError("received input requires a text field")
+    return Event(
+        type="user_input_received",
+        uuid=message_id,
+        ts=ts or datetime.now(UTC),
+        payload=deepcopy(payload),
+        meta={
+            "run_id": run_id,
+            "request_fingerprint": request_fingerprint,
+            "input_source": deepcopy(source),
+            "previous_event_id": previous_event_id,
+        },
+    )
+
+
+def applied_input_event(
+    run_id: str,
+    generation: int,
+    message_ids: Sequence[str],
+    *,
+    ts: datetime | None = None,
+) -> Event:
+    """An immutable ordered batch. Retrying a generation reuses its checkpoint ID."""
+    ids = list(message_ids)
+    if (
+        not run_id
+        or type(generation) is not int
+        or generation < 0
+        or isinstance(message_ids, str)
+        or not ids
+        or not all(isinstance(uid, str) and uid for uid in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("invalid input application batch")
+    key = json.dumps(["agent-friend/input_applied", run_id, generation])
+    return Event(
+        type="input_applied",
+        uuid=str(uuid5(NAMESPACE_URL, key)),
+        ts=ts or datetime.now(UTC),
+        payload={"run_id": run_id, "generation": generation, "message_ids": ids},
+        meta={"run_id": run_id},
+    )
+
+
+def starts_execution(event: Event) -> bool:
+    """Display history has one boundary per message, recovery one per execution."""
+    if event.type == "user_input_received" or (
+        event.type == "user_message" and "input_starts_run" in event.meta
+    ):
+        return event.meta.get("input_starts_run") is True
+    return event.type in {"user_message", "system_trigger"}
+
+
+def platform_message_keys(event: Event) -> tuple[str, ...]:
+    source = event.meta.get("input_source")
+    keys = source.get("platform_message_keys", []) if isinstance(source, dict) else []
+    if not isinstance(keys, list) or any(not isinstance(key, str) or not key for key in keys):
+        raise ValueError("invalid platform message keys")
+    return tuple(dict.fromkeys(keys))
+
+
+def user_message(event: Event, *, applied: bool = False) -> Event:
+    """Render a receipt as a product message, keeping routing and retry data private."""
+    return replace(
+        event,
+        type="user_message",
+        payload={
+            key: event.payload[key]
+            for key in ("content", "attachments", "references")
+            if key in event.payload
+        },
+        meta={
+            **{
+                key: event.meta[key]
+                for key in ("run_id", "input_starts_run", "previous_event_id")
+                if key in event.meta
+            },
+            "input_status": "applied" if applied else "received",
+        },
+    )
+
+
+def events_at_application(active: list[Event]) -> list[Event]:
+    """Restore model order from the original bodies and the ordered application checkpoints."""
+    if not any(e.type in {"user_input_received", "input_applied"} for e in active):
+        return active
+    result: list[Event] = []
+    pending: dict[str, Event] = {}
+    for event in active:
+        if event.type == "user_input_received":
+            pending[event.uuid] = event
+        elif event.type == "input_applied":
+            ids = event.payload.get("message_ids")
+            if not isinstance(ids, list) or not ids:
+                raise SessionCorruptError("invalid input application checkpoint")
+            for uid in ids:
+                receipt = pending.pop(uid, None) if isinstance(uid, str) else None
+                if receipt is None:
+                    raise SessionCorruptError("input application has no active unconsumed receipt")
+                result.append(replace(user_message(receipt), meta={"run_id": event.meta["run_id"]}))
+        else:
+            result.append(event)
+    return result
+
+
+def active_application(event: Event, inactive: set[str]) -> Event | None:
+    """An edit can invalidate only one message from a single sampling batch."""
+    if event.type == "input_applied":
+        ids = event.payload["message_ids"]
+        surviving = [uid for uid in ids if uid not in inactive]
+        if len(surviving) != len(ids):
+            return (
+                replace(event, payload={**event.payload, "message_ids": surviving})
+                if surviving
+                else None
+            )
+    return event
+
+
+def steered_rewrite_prefix(
+    active_events: list[Event], target_index: int, *, control_types: frozenset[str]
+) -> tuple[list[Event], list[str]]:
+    """Preserve earlier inputs and their already-dispatched work when editing a follow-up."""
+    target = active_events[target_index]
+    prefix = list(active_events[:target_index])
+    tail = active_events[target_index:]
+    if target.type != "user_input_received":
+        return prefix, [e.uuid for e in tail if e.type not in control_types]
+    prior_inputs = {e.uuid for e in prefix if e.type in {"user_message", "user_input_received"}}
+    run_id = target.meta.get("run_id")
+
+    def call_key(event: Event) -> str | None:
+        if not run_id or event.meta.get("run_id") != run_id:
+            return None
+        key = event.payload.get("event_tool_call_id") or event.payload.get("tool_call_id")
+        return key if isinstance(key, str) and key else None
+
+    dispatched = {
+        key for e in prefix if e.type == "tool_call_request" and (key := call_key(e)) is not None
+    }
+    inactive: list[str] = []
+    for event in tail:
+        if event.type in control_types:
+            continue
+        if event.type == "input_applied":
+            survivors = [uid for uid in event.payload["message_ids"] if uid in prior_inputs]
+            if survivors:
+                prefix.append(replace(event, payload={**event.payload, "message_ids": survivors}))
+                continue
+        elif (
+            event.type in {"tool_call_result", "tool_execution_checkpoint"}
+            and call_key(event) in dispatched
+        ) or (
+            event.type == "assistant_message"
+            and event.meta.get("run_id") == run_id
+            and event.meta.get("reply_to_user_message_id") in prior_inputs
+        ):
+            prefix.append(event)
+            continue
+        inactive.append(event.uuid)
+    return prefix, inactive

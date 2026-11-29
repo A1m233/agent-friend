@@ -1,11 +1,11 @@
 /**
  * AG-UI 事件 → 领域消息（{@link ChatMessage}）的投影（纯函数，核心逻辑）。
  *
- * 把一轮 assistant 的 SSE 事件流累积进**单条 assistant 消息**的有序块列表：
+ * 将一次回复段的事件累积进有序块列表：
  * 文本段（被工具调用打断会成多段）、工具调用卡片、（预留）思考块。
  *
  * 设计见 010 design §3.5 / §4.3；事件结构见 006 encoders。纯函数便于单测，
- * store 只负责把它套到"最后一条 assistant 消息"上。
+ * 时间线按段、文本 item 和工具调用身份选择事件所属的消息。
  */
 
 import {
@@ -215,11 +215,8 @@ function isInterruptedRunResult(value: unknown): boolean {
 }
 
 /**
- * 把 Runtime 主动续跑的原始 ConversationEvent 应用到 assistant 消息。
- *
- * 普通用户轮继续走 AG-UI；这里只在 Tauri push 的 ``run_event`` 通道使用。
- * 映射语义与 bridge 的 AG-UI encoder 保持一致，但文本块 id 由 run + 块序号
- * 稳定生成，因为原始 TextDelta 本身没有 message id。
+ * 将桌面 push 或浏览器运行日志中的 ConversationEvent 应用到所属回复段。
+ * 模型文本使用服务端 item ID；没有该 ID 的旧事件使用运行与块序号定位。
  */
 export function applyPushConversationEvent(
   msg: ChatMessage,
@@ -340,6 +337,12 @@ export function applyPushConversationEvent(
       }, `${runId}:caller-skill`);
       return block ? appendUniqueTool(msg, block) : msg;
     }
+
+    case "run_error":
+      return { ...msg, status: "error", runStatus: undefined,
+        error: pushString(evt.message) || "这轮回答中断了，请稍后重试。",
+        errorCode: pushString(evt.code) || undefined,
+        ...parseRunErrorRecovery(evt, "snake") };
 
     case "done":
       return {

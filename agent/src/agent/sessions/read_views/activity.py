@@ -13,7 +13,7 @@ from ..store_types import SourceVersion
 from .configuration import write_cache
 from .journal import _record_starts, records_reverse
 
-_MESSAGES = {"user_message", "assistant_message"}
+_MESSAGES = {"user_message", "user_input_received", "assistant_message"}
 _STARTS = _record_starts(ALLOWED_EVENT_TYPES - _MESSAGES)
 
 

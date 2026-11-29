@@ -87,3 +87,23 @@ def test_new_input_binding_does_not_overwrite_old_input_flags() -> None:
     assert result[0].meta == old.meta
     assert result[1].meta["source_user_event_uuid"] == "new"
     assert result[1].meta["request_source"] == current.meta["request_source"]
+
+
+def test_human_receipt_restores_manual_provenance_without_importing_unapplied_input() -> None:
+    message = Message(
+        role="user", uuid="u", content="补充", meta={"request_source": {"kind": "scheduled_task"}}
+    )
+    receipt = Event(
+        type="user_input_received",
+        uuid="u",
+        ts=datetime.now(UTC),
+        payload={"content": message.content},
+        meta={"input_source": {"binding": "private"}},
+    )
+    another = Event(
+        type="user_input_received", uuid="v", ts=receipt.ts, payload={"content": "稍后"}
+    )
+    restored = restore_request_sources([message], [receipt, another])
+    assert len(restored) == 1
+    assert restored[0].meta == {}
+    assert restored[0].to_openai() == {"role": "user", "content": "补充"}
