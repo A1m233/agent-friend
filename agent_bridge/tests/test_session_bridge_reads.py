@@ -5,10 +5,64 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from agent.sessions.reading.snapshot import SessionRead
 from agent_bridge.attachment_reconciliation import reconcile_attachments
 from agent_bridge.session_bridge import SessionBridge
 
 from agent import AttachmentStore, Event, JsonlSessionStore, Session, SessionManager
+
+
+@pytest.mark.parametrize("deactivate", [False, True])
+def test_outbound_point_read_retries_with_current_active_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deactivate: bool
+) -> None:
+    store = JsonlSessionStore(tmp_path)
+    session = Session.new("probe", "default", "test/model")
+    store.create(session)
+    answer = Event(
+        type="assistant_message", uuid="answer", ts=session.created_at, payload={"content": "hello"}
+    )
+    store.append_event(session.session_id, answer)
+    runtime = MagicMock(persistent_store=store)
+    bridge = SessionBridge(runtime)
+    original = SessionRead.event
+    reads = 0
+
+    def read_while_appending(
+        read: SessionRead, event_id: str, *, active: bool = True
+    ) -> Event | None:
+        nonlocal reads
+        result = original(read, event_id, active=active)
+        reads += 1
+        if reads == 1:
+            store.append_event(
+                session.session_id,
+                Event(
+                    type="turn_rewrite" if deactivate else "assistant_message",
+                    uuid="concurrent",
+                    ts=session.created_at,
+                    payload={"inactive_event_uuids": ["answer"]}
+                    if deactivate
+                    else {"content": "next segment"},
+                ),
+            )
+        return result
+
+    monkeypatch.setattr(SessionRead, "event", read_while_appending)
+    assert bridge.persistent_event(session.session_id, "answer") == (None if deactivate else answer)
+    assert reads == 2
+
+
+@pytest.mark.parametrize("message,attempts", [("history_changed", 3), ("invalid_event", 1)])
+def test_outbound_point_read_preserves_errors_and_bounds_retries(
+    monkeypatch: pytest.MonkeyPatch, message: str, attempts: int
+) -> None:
+    reader = MagicMock()
+    reader.event.side_effect = ValueError(message)
+    monkeypatch.setattr("agent_bridge.session_bridge.session_reader", lambda _: reader)
+    with pytest.raises(ValueError, match=message):
+        SessionBridge(MagicMock()).persistent_event("session", "answer")
+    assert reader.event.call_count == attempts
 
 
 def test_polling_and_outbound_reads_use_presence_and_active_projection(
