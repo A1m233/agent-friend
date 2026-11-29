@@ -2,9 +2,9 @@
 
 ## 总体状态
 
-IN_PROGRESS
+COMPLETED
 
-实现与本轮自动化验证完成；用户在了解验证边界后明确要求合入主干并推送，进入交付收尾。未覆盖 production 安装。
+实现、验证与用户验收完成，已通过合并提交 8ea111c06e1d4191fad6a4e20838be144153b7ca 合入主干并确认远端包含。未覆盖 production 安装。
 
 ## 任务列表
 
@@ -16,7 +16,7 @@ IN_PROGRESS
 - [x] 确定性回归、影响检查与冻结/安装矩阵验证。
 - [x] 用户授权的三个真实模型案例，各执行一次并复核 transcript。
 - [x] 用户确认按本轮验证结果合入并推送；真实 production 安装实例对话与 Windows 10 仍标为未执行。
-- [ ] 同步最新主干、复核公开 Guide、完成合入与推送。
+- [x] 同步最新主干、复核并发布公开 Guide r135、完成合入与推送。
 
 ## AC 验证
 
@@ -31,7 +31,7 @@ IN_PROGRESS
 | AC-5 | 首次安装、未知/损坏历史、身份不匹配、开发与非公开构建单测；C19-187-03 拒绝用旧聊天替代未知历史；安装矩阵实际 receipt 首装及迁移断言通过 | 未新增 macOS/Linux 安装历史支持 |
 | AC-6 | 网络失败、缓存、缺正文、分页不完整、体积/超时和并发边界单测 | 未额外调用模型观察每一种异常措辞 |
 | AC-7 | 三个真实模型案例均主动调用正确工具，无需目录/版本/GitHub 凭据 | 三例定点观察，不是可靠性统计或完整安装 E2E |
-| AC-8 | Windows backend/frontend/rust、frozen doctor、16 项隔离矩阵及标准 verifier 全部通过；真实模型与 fake/fixture 边界分别记录 | Windows 10、production 实例对话和用户最终验收待完成 |
+| AC-8 | Windows backend/frontend/rust、frozen doctor、16 项隔离矩阵及标准 verifier 全部通过；真实模型与 fake/fixture 边界分别记录；用户确认本轮验收 | Windows 10、production 实例对话未执行 |
 
 ## 实现日志
 
@@ -56,6 +56,7 @@ IN_PROGRESS
 | 2026-11-29 | 集成后 backend 完整阶段通过：lint/format、mypy 1021 files、pytest 5181 passed / 6 skipped，exit 0 | 本次 frontend 业务代码与 origin/main 相同，沿用可信主干；Rust、安装行为输入及新增查询代码与已验 14d528fe 内容相同，复用已有验证，不因 Git 合并重新打包。原安装报告仍绑定原候选与原指纹，不声称是新包验证 |
 | 2026-11-29 | 公开 Guide 增补使用方式、历史未知/缓存限制及数据外发边界；validator、verify 和 diff check 通过，形成本地提交 00831b1b790fc4523b7a2a98a2ecca76d4aee117 | 来源锚点 ccfeb2e3；尚未推送或发布。已发布 0.4.2 不具备新能力，首个正式支持版本待用户确认；只用于指南兼容下界，不修改产品版本或构建安装包 |
 | 2026-11-29 | 用户确认指南兼容下界 0.4.3；Guide 提交 00831b1b 已推送并发布 [r135](https://github.com/A1m233/agent-friend-guide/releases/tag/agent-friend-guide-r135) | 兼容范围 [0.4.3, 0.5.0)，immutable=true；ZIP SHA e646d36934248f4c0eddf309a990726625c7a0780bcbf5c51c31144cdb6d2f72，snapshot SHA d36b251cec218e6245e6dc26dd7ceeec2bd08fcaebc259126e700e70b40092ea；未同步 builtin、未修改产品版本、未重新打包 |
+| 2026-11-29 | 以 [8ea111c0](https://github.com/A1m233/agent-friend/commit/8ea111c06e1d4191fad6a4e20838be144153b7ca) 合入 main 并推送；远端 main 精确回读一致，feature 分支同步至 d01f8b07 | 合入树与已验 feature 内容一致；随后仅更新完成状态记录，不变更产品代码或验证输入 |
 
 ## 验证入口与证据定位
 
@@ -65,4 +66,4 @@ IN_PROGRESS
 - 打包顺序为 `scripts/package/run.ps1 installer-smoke-build` → `installer-smoke` → `installer-smoke-verify`，均固定 Guide commit `2682498f1c16542a7b4dc46f68816f9611326bdc`。后两步使用独立 r133 checkout，保持相同内容输入。
 - build report：`C:/Users/chens/AppData/Local/agent-friend/packaging/work/4aa1f81a6164/10e6d74eed4b/installer-smoke-reports/build-20261129T054932Z-ea6f362c0898-80be27fb.json`。
 - smoke report：同目录 `smoke-20261129T054932Z-ea6f362c0898-80be27fb.json`。精确 candidate、installer SHA、package input、平台及逐项结果保存在 `artifacts/installer-verification.json`。
-- 本次未进行 UI 视觉验收：没有改动前端 UI。未进行 production 覆盖安装或正式版对话；模型行为的三个观察不能替代这些证据。后续正式发布前需维护公开 Guide 的版本查询与缓存说明。
+- 本次未进行 UI 视觉验收：没有改动前端 UI。未进行 production 覆盖安装或正式版对话；模型行为的三个观察不能替代这些证据。公开 Guide 的版本查询与缓存说明已随 r135 发布；未来产品打包仍按当次发布流程选取兼容基线。

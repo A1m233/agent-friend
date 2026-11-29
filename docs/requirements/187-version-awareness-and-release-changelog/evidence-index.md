@@ -2,14 +2,14 @@
 
 ## 用途与范围
 
-- 归属：[需求 187](./requirement.md)，需求和方案已确认，当前处于实现验证阶段。
+- 归属：[需求 187](./requirement.md)，需求和方案已确认，实现、验收和主干交付已完成。
 - 采集日期：2026-11-29；Windows 开发环境。证据分为基线代码阅读、候选代码确定性检查、真实模型配合合成工具结果、真实公共 GitHub 读取、真实 frozen doctor 与 Windows 11 隔离安装矩阵；未进行 production 安装。
 - 基线代码锚点：`ea6f362c0898279df2e7b2b3e195f1d024fe09ad`。实现与本需求证据位于当前未提交工作树；另保留上一轮已知 `package-release` Skill 与生成 AGENTS 索引修改。构建身份和验证指纹由标准打包报告绑定。
 - 分支：`feature/187-version-awareness-and-release-changelog`，从刷新后的 `origin/main` 创建并推送占号。编号来源为本地目录 185、远端主干目录 185、远端 feature 分支 186。
 
 ## 当前综合判断
 
-初始代码事实见 E-001～E-008。版本历史已接入安装事务，版本信息仅经只读工具提供。源码门禁、真实模型三个定点观察、真实 GitHub 读取、frozen doctor、16 项隔离安装矩阵及标准 verifier 均通过。不能把模型夹具验证写成真实 production 安装实例的 E2E；用户最终验收仍待完成。
+初始代码事实见 E-001～E-008。版本历史已接入安装事务，版本信息仅经只读工具提供。源码门禁、真实模型三个定点观察、真实 GitHub 读取、frozen doctor、16 项隔离安装矩阵及标准 verifier 均通过。不能把模型夹具验证写成真实 production 安装实例的 E2E。用户已接受本轮证据边界并确认交付，main 已合入并推送。
 
 ## 证据账本
 
@@ -34,11 +34,12 @@
 | E-015 | 安装状态转换与已有行为是否通过 | artifacts/installer-verification.json：16/16 场景通过；标准 installer-smoke-verify exit 0，源码输入与 candidate build/hash 绑定成功；新增历史场景修复与迁移后均保留前版 | runtime-observed / confirmed / active | Windows 11 / installer-smoke 隔离 profile；旧身份为校验后的 0.0.0 夹具，不是旧公开二进制；未覆盖 production 安装或 Windows 10 |
 | E-016 | 并发依赖变化如何处理 | 首次矩阵入口检测共享 Guide HEAD 前移，在安装 mutation 前拒绝；本任务创建独立 detached r133 checkout，以原 commit 和同一 candidate 完成矩阵与 verifier | runtime-observed / confirmed / active | 未回退共享工作区，未改产品代码或绕过指纹校验；保留独立 checkout 供复验 |
 | E-017 | 最新主干集成是否影响交付 | ccfeb2e3 合入 99c4812b；backend 5181 passed / 6 skipped、lint/typecheck 通过；安装器和新增查询模块相对已验实现 14d528fe 无内容变化，adapter doctor 通过 | test-observed / confirmed / active | 原安装报告绑定原验证候选；未因合并生成新包或追加真实模型调用 |
+| E-018 | 交付是否已到远端 | 产品 main 的合并提交 8ea111c06e1d4191fad6a4e20838be144153b7ca 已推送并精确回读；Guide r135 的 commit/immutable/asset digest 经标准发布入口核验 | remote-observed / confirmed / active | Guide 下界按用户确认设为 0.4.3；产品仍为 0.4.2，未构建或发布新的产品安装包 |
 
 ## 未决问题
 
 - 真实安装实例上的对话和 Windows 10 尚无证据；本次三个获授权模型案例仅使用合成版本及 Release 结果，不扩大为额外付费调用。
-- 用户已在获知证据边界后要求合入并推送，并确认 Guide 从 0.4.3 起适用；Guide r135 已完成不可变发布，产品合入与推送进入最后步骤。
+- 用户已在获知证据边界后要求合入并推送，并确认 Guide 从 0.4.3 起适用；Guide r135 与产品 main 均已完成远端交付。
 
 ## 决策影响
 
@@ -53,4 +54,4 @@
 - `artifacts/eval-cases/c19-product-version.yaml`、`real-model-run-manifest.json` 与 `real-model-results.json`：三例真实模型的固定输入、调用授权、完成状态和脱敏结果；原始报告 SHA 保留用于对账，私有连接信息不入库。
 - `artifacts/public-release-smoke.json`：真实公共 Release 读取结果，明确两端安装身份来自制品夹具。
 - `artifacts/installer-verification.json`：原始 build/smoke 报告 hash、精确候选及安装器 SHA、package input、Guide pin、16 项结果与 verifier 状态。
-- 确定性检查、打包入口、原始报告路径与各 AC 对应证据见 `progress.md`；实现和主干同步均已形成 feature 提交，后续只整理交付记录。
+- 确定性检查、打包入口、原始报告路径与各 AC 对应证据见 `progress.md`；实现已合入并推送，完成状态更新仅涉及文档。
