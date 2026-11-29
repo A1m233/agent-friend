@@ -27,6 +27,12 @@ const RENDER_EVIDENCE_DESKTOP_FILE: &str = "windows-desktop.png";
 const RENDER_EVIDENCE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_ARMED_HIDDEN_DURATION_MS: u64 = 500;
 const FAILURE_REPORT_LIMIT: usize = 16;
+// Unoptimized RGBA scanning and PNG encoding of a 4000x2560 desktop take
+// ~1.4 s in debug (vs ~90 ms in release). Keep development recovery bounded
+// without mistaking that CPU cost for an unsafe presented frame.
+#[cfg(debug_assertions)]
+const DISPLAY_PRESENTED_RECOVERY_PROBE_TIMEOUT_MS: u64 = 2_500;
+#[cfg(not(debug_assertions))]
 const DISPLAY_PRESENTED_RECOVERY_PROBE_TIMEOUT_MS: u64 = 750;
 const GPU_PRESENTED_RECOVERY_PROBE_TIMEOUT_MS: u64 = 2_500;
 const GPU_PROCESS_FAILURE_DEDUP_WINDOW_MS: u64 = 1_000;
@@ -1038,6 +1044,7 @@ impl WebViewDiagnosticsManager {
     ) -> Result<bool, String> {
         self.begin_manual_render_capture()?;
         let timeout_ms = trigger.presented_probe_timeout_ms();
+        let started = std::time::Instant::now();
         #[cfg(target_os = "windows")]
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(timeout_ms),
@@ -1066,13 +1073,20 @@ impl WebViewDiagnosticsManager {
                         "generation": generation,
                         "captureId": record.capture_id,
                         "safe": safe,
+                        "elapsedMs": started.elapsed().as_millis() as u64,
+                        "timeoutMs": timeout_ms,
                         "assessment": record.recovery_assessment.as_ref(),
                     }),
                 ),
                 Err(error) => observer.record(
                     "webview2",
                     &format!("{}-presented-probe-failed", trigger.observer_prefix()),
-                    json!({"generation": generation, "message": error}),
+                    json!({
+                        "generation": generation,
+                        "message": error,
+                        "elapsedMs": started.elapsed().as_millis() as u64,
+                        "timeoutMs": timeout_ms,
+                    }),
                 ),
             }
         }
@@ -1386,15 +1400,39 @@ mod tests {
     }
 
     #[test]
-    fn gpu_presented_probe_has_a_larger_budget_than_display_resume() {
+    fn presented_probe_budgets_account_for_build_profile() {
         assert_eq!(
             RenderRecoveryTrigger::DisplayResume.presented_probe_timeout_ms(),
-            750
+            if cfg!(debug_assertions) { 2_500 } else { 750 }
         );
         assert_eq!(
             RenderRecoveryTrigger::WebView2GpuProcessExit.presented_probe_timeout_ms(),
             2_500
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debug_display_probe_allows_measured_multi_monitor_capture_cost() {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(
+                RenderRecoveryTrigger::DisplayResume.presented_probe_timeout_ms(),
+            ),
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)),
+        )
+        .await;
+        // Release retains its shorter safety window; only debug needs this margin.
+        assert_eq!(result.is_ok(), cfg!(debug_assertions));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_display_probe_still_times_out_in_both_profiles() {
+        let started = tokio::time::Instant::now();
+        let budget = std::time::Duration::from_millis(
+            RenderRecoveryTrigger::DisplayResume.presented_probe_timeout_ms(),
+        );
+        let result = tokio::time::timeout(budget, std::future::pending::<()>()).await;
+        assert!(result.is_err());
+        assert_eq!(started.elapsed(), budget);
     }
 
     #[test]
