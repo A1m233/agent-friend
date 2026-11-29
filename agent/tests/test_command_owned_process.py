@@ -9,6 +9,12 @@ import pytest
 from agent.command_runtime.lifecycle.process import OwnedWindowsProcess
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="non-Windows API boundary")
+def test_owned_windows_process_rejects_non_windows_before_launch() -> None:
+    with pytest.raises(OSError, match="Windows native libraries require Windows"):
+        OwnedWindowsProcess([sys.executable, "-c", "raise AssertionError('must not run')"], env={})
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows native Job ownership")
 def test_process_is_contained_before_start_and_descendants_survive_normal_root_exit() -> None:
     code = (

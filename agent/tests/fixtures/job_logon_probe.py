@@ -11,6 +11,9 @@ import types
 from ctypes import wintypes
 from pathlib import Path
 
+if sys.platform != "win32":
+    raise SystemExit("The logon broker probe requires Windows")
+
 package = types.ModuleType("af_native_probe")
 package.__path__ = [str(Path(__file__).parents[2] / "src/agent/command_runtime/lifecycle")]
 sys.modules[package.__name__] = package

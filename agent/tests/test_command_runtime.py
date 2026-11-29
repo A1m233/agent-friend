@@ -2774,8 +2774,13 @@ def test_environment_read_access_is_prepared_after_approval_before_launch(
         )
         thread.join(timeout=5)
         assert not thread.is_alive()
-        assert events == ([] if not allow else ["acl"] if acl_fails else ["acl", "launch"])
-        if allow and acl_fails:
+        expected = []
+        if allow:
+            expected = ["launch"]
+            if os.name == "nt":
+                expected = ["acl"] if acl_fails else ["acl", "launch"]
+        assert events == expected
+        if allow and acl_fails and os.name == "nt":
             assert json.loads(results[0].text)["executed"] is False
     finally:
         context.close_commands()

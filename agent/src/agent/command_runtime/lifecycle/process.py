@@ -5,13 +5,22 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Mapping
 from ctypes import wintypes
 from typing import BinaryIO
 from uuid import uuid4
 
-from .windows import _api, _check
+from .windows import _api, _check, _library
+
+
+def _os_handle(descriptor: int) -> int:
+    if sys.platform != "win32":
+        raise OSError("Windows process handles require Windows")
+    import msvcrt
+
+    return msvcrt.get_osfhandle(descriptor)
 
 
 class _BasicLimits(ctypes.Structure):
@@ -110,11 +119,9 @@ class OwnedWindowsProcess:
     def __init__(
         self, command: list[str], *, env: Mapping[str, str], cwd: str | None = None
     ) -> None:
-        import msvcrt
-
         self.command = command
         self._service_handles: dict[int, int] = {}
-        self.kernel = kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel = kernel = _library("kernel32")
         self._close_handle = _api(kernel, "CloseHandle", [wintypes.HANDLE], wintypes.BOOL)
         self._wait = _api(
             kernel, "WaitForSingleObject", [wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD
@@ -166,7 +173,7 @@ class OwnedWindowsProcess:
             children = [input_read, output_write, error_write]
             for descriptor in children:
                 os.set_inheritable(descriptor, True)
-            handles = (wintypes.HANDLE * 3)(*(msvcrt.get_osfhandle(fd) for fd in children))
+            handles = (wintypes.HANDLE * 3)(*(_os_handle(fd) for fd in children))
             jobs = (wintypes.HANDLE * 1)(self.job)
             size = ctypes.c_size_t()
             initialize = _api(
@@ -263,8 +270,7 @@ class OwnedWindowsProcess:
         result = self._wait(self.handle, 0)
         if result == 258:
             return None
-        if result != 0:
-            raise ctypes.WinError(ctypes.get_last_error())
+        _check(result == 0)
         code = wintypes.DWORD()
         _check(self._exit(self.handle, ctypes.byref(code)))
         self.returncode = code.value
