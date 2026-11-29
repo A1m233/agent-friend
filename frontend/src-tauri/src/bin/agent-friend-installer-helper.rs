@@ -34,6 +34,8 @@ struct TransactionState {
     target_preserved_paths: Vec<PathBuf>,
     #[serde(default)]
     target_existed_before_install: bool,
+    #[serde(default)]
+    version_history: Option<serde_json::Value>,
     committed: bool,
 }
 
@@ -159,8 +161,10 @@ fn read_state(path: &Path) -> Result<TransactionState, String> {
 fn write_state(path: &Path, state: &TransactionState) -> Result<(), String> {
     let state_path = path.join("state.json");
     let bytes = serde_json::to_vec(state).map_err(|error| error.to_string())?;
-    write_and_sync(&state_path, &bytes)
-        .map_err(|error| format!("transaction state write failed: {error}"))
+    let pending = path.join("state.json.pending");
+    write_and_sync(&pending, &bytes)
+        .map_err(|error| format!("transaction state write failed: {error}"))?;
+    atomic_replace(&pending, &state_path)
 }
 
 fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -233,6 +237,7 @@ fn rollback_transaction(install_root: &Path, path: &Path) -> Result<(), String> 
     let main = install_root.join(format!("{}.exe", state.main_binary_name));
     let receipt = install_root.join(install_contract::ACTIVE_INSTALL_FILE);
     if state.committed {
+        persist_committed_version_history(install_root, &state)?;
         if let Some(backup) = &state.move_source_backup {
             if backup.exists() {
                 fs::remove_dir_all(backup).map_err(|error| {
@@ -380,6 +385,15 @@ fn begin_transaction(
         let registry_snapshot =
             snapshot_registry(registry_product_name, manufacturer, autostart_value_name)?;
         let shortcut_snapshots = snapshot_shortcuts(&preparing, shortcut_paths)?;
+        let source_root = move_source_root.as_deref().unwrap_or(install_root);
+        let prior_install_exists = source_root
+            .join(install_contract::ACTIVE_INSTALL_FILE)
+            .exists()
+            || source_root.join(format!("{main_binary_name}.exe")).exists()
+            || registry_snapshot.uninstall_key.existed;
+        let version_history = install_contract::embedded_identity()?.map(|(identity, _)| {
+            install_contract::version_history::prepare(source_root, &identity, prior_install_exists)
+        });
         write_state(
             &preparing,
             &TransactionState {
@@ -395,6 +409,7 @@ fn begin_transaction(
                 source_preserved_paths,
                 target_preserved_paths,
                 target_existed_before_install,
+                version_history,
                 committed: false,
             },
         )?;
@@ -1297,6 +1312,7 @@ fn activate(args: &[String]) -> Result<serde_json::Value, String> {
         payload_manifest_sha256: verified.manifest_sha256.clone(),
         activated_at: chrono::Utc::now().to_rfc3339(),
         transaction_id: transaction_id.clone(),
+        version_history: None,
     };
     let temporary = install_root.join("active-install.json.pending");
     write_and_sync(
@@ -1348,6 +1364,37 @@ fn retire_source(args: &[String]) -> Result<serde_json::Value, String> {
     Ok(json!({"ok": true, "sourceRetired": true}))
 }
 
+fn persist_committed_version_history(
+    install_root: &Path,
+    state: &TransactionState,
+) -> Result<(), String> {
+    let Some(history) = &state.version_history else {
+        return Ok(());
+    };
+    if !state.committed {
+        return Err("version_history_transaction_not_committed".into());
+    }
+    let destination = install_root.join(install_contract::ACTIVE_INSTALL_FILE);
+    let mut receipt: ActiveInstallReceipt =
+        serde_json::from_slice(&fs::read(&destination).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    if receipt.transaction_id != state.transaction_id
+        || history["buildId"] != receipt.build_id
+        || history["profileId"] != receipt.profile_id
+        || history["schemaVersion"] != 1
+    {
+        return Err("version_history_receipt_mismatch".into());
+    }
+    receipt.version_history = Some(history.clone());
+    let pending = install_root.join("active-install.json.pending");
+    write_and_sync(
+        &pending,
+        &serde_json::to_vec(&receipt).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    atomic_replace(&pending, &destination)
+}
+
 fn commit(args: &[String]) -> Result<serde_json::Value, String> {
     let install_root = PathBuf::from(required_arg(args, "--install-root")?)
         .canonicalize()
@@ -1368,6 +1415,11 @@ fn commit(args: &[String]) -> Result<serde_json::Value, String> {
     state.committed = true;
     write_state(&transaction, &state)?;
     let mut pending = Vec::new();
+    if persist_committed_version_history(&install_root, &state).is_err() {
+        // The durable commit is authoritative. Retain its history for readonly
+        // runtime recovery and retry finalization before deleting this journal.
+        return Ok(json!({"ok": true, "pending": ["version-history"]}));
+    }
     if let Some(backup) = &state.move_source_backup {
         if backup.exists() && fs::remove_dir_all(backup).is_err() {
             pending.push("retired-program-root".to_string());
@@ -1600,6 +1652,60 @@ mod tests {
         assert!(state.registry_snapshot.is_none());
         assert!(state.source_preserved_paths.is_empty());
         assert!(state.target_preserved_paths.is_empty());
+    }
+
+    #[test]
+    fn committed_history_is_retryable_before_journal_cleanup() {
+        let root = test_root("history-finalize");
+        let journal = root.join(TRANSACTIONS_DIR).join("new");
+        fs::create_dir_all(&journal).unwrap();
+        let history = json!({"schemaVersion":1,"buildId":"new","profileId":"production","currentVersion":"0.4.2","status":"unknown","previous":null});
+        let state: TransactionState = serde_json::from_value(json!({"schemaVersion":1,"transactionId":"new","mainBinaryName":"agent-friend","mainExisted":false,"receiptExisted":false,"committed":true,"versionHistory":history})).unwrap();
+        write_state(&journal, &state).unwrap();
+        let receipt = json!({"schemaVersion":1,"profileId":"production","buildIdentitySha256":"hash","buildId":"new","payloadRelativePath":"packages/new","payloadManifestSha256":"manifest","activatedAt":"now","transactionId":"new"});
+        fs::write(
+            root.join(install_contract::ACTIVE_INSTALL_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir(root.join("active-install.json.pending")).unwrap();
+        assert!(rollback_transaction(&root, &journal).is_err());
+        assert!(journal.join("state.json").is_file());
+        fs::remove_dir(root.join("active-install.json.pending")).unwrap();
+        rollback_transaction(&root, &journal).unwrap();
+        assert!(!journal.exists());
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join(install_contract::ACTIVE_INSTALL_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["versionHistory"], history);
+        assert_eq!(saved["buildId"], "new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uncommitted_install_restores_previous_history() {
+        let root = test_root("history-rollback");
+        let journal = root.join(TRANSACTIONS_DIR).join("new");
+        fs::create_dir_all(&journal).unwrap();
+        let state: TransactionState = serde_json::from_value(json!({"schemaVersion":1,"transactionId":"new","mainBinaryName":"agent-friend","mainExisted":false,"receiptExisted":true,"committed":false,"versionHistory":{"status":"known"}})).unwrap();
+        write_state(&journal, &state).unwrap();
+        fs::write(
+            journal.join("active-install.json.backup"),
+            b"old receipt and history",
+        )
+        .unwrap();
+        fs::write(
+            root.join(install_contract::ACTIVE_INSTALL_FILE),
+            b"candidate",
+        )
+        .unwrap();
+        rollback_transaction(&root, &journal).unwrap();
+        assert_eq!(
+            fs::read(root.join(install_contract::ACTIVE_INSTALL_FILE)).unwrap(),
+            b"old receipt and history"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "windows")]

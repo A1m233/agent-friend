@@ -111,6 +111,7 @@ enum RuntimeLaunchContext {
         memory_model_dir: PathBuf,
         identity: install_contract::BuildIdentity,
         identity_sha256: String,
+        version_history: serde_json::Value,
         profile: install_contract::InstallProfile,
     },
     Unavailable(String),
@@ -1044,6 +1045,11 @@ fn discover_packaged_runtime(
     let Some(active) = result? else {
         return Ok(None);
     };
+    let version_history = install_contract::version_history::resolve(
+        &active.install_root,
+        &active.receipt,
+        &active.identity,
+    );
     let runtime_root = active.runtime_root;
     let launcher = runtime_root.join("python").join("agent-friend-runtime.exe");
     let memory_model_dir = runtime_root.join("models").join("bge-small-zh-v1.5");
@@ -1062,6 +1068,7 @@ fn discover_packaged_runtime(
             memory_model_dir,
             identity: active.identity,
             identity_sha256: active.identity_sha256,
+            version_history,
             profile: active.profile,
         }))
     } else {
@@ -1102,12 +1109,19 @@ fn spawn_service(
     start_reason: &str,
 ) -> Result<ServiceProcess, String> {
     let mut command = match context {
-        RuntimeLaunchContext::Source(root) => super::source::command(root, service)?,
+        RuntimeLaunchContext::Source(root) => {
+            let mut command = super::source::command(root, service)?;
+            command
+                .env_remove("AGENT_FRIEND_BUILD_IDENTITY_JSON")
+                .env_remove(install_contract::version_history::ENV_NAME);
+            command
+        }
         RuntimeLaunchContext::Packaged {
             launcher,
             memory_model_dir,
             identity,
             profile,
+            version_history,
             ..
         } => {
             let mut command = Command::new(launcher);
@@ -1155,6 +1169,10 @@ fn spawn_service(
                     "AGENT_FRIEND_BUILD_IDENTITY_JSON",
                     serde_json::to_string(identity)
                         .map_err(|error| format!("runtime_identity_serialize_failed: {error}"))?,
+                )
+                .env(
+                    install_contract::version_history::ENV_NAME,
+                    version_history.to_string(),
                 );
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             configure_packaged_process(&mut command);
@@ -1460,6 +1478,7 @@ mod tests {
                 profile_id: "production".to_string(),
             },
             identity_sha256: "c".repeat(64),
+            version_history: serde_json::Value::Null,
             profile: install_contract::embedded_profile().unwrap(),
         };
         match context {
@@ -1513,6 +1532,7 @@ mod tests {
                 profile_id: "production".to_string(),
             },
             identity_sha256: "c".repeat(64),
+            version_history: serde_json::Value::Null,
             profile: install_contract::embedded_profile().unwrap(),
         }
     }

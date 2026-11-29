@@ -47,6 +47,7 @@ BASE_TOOL_NAMES = {
     "semantic_memory_changes",
     "calculate",
     "datetime_calculate",
+    "get_product_info",
     "nearby_place_search",
     "weather_query",
     "social_search",

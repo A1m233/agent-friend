@@ -2,6 +2,8 @@
 
 Windows 本地测试包和安装矩阵由 `package/run.*` 在独立源码工作树和 Python 环境内运行，包含调用方未提交内容。需要桌面的安装验收在已登录的用户会话中执行。
 
+`package/run.*` 的 frozen doctor 包含产品版本只读查询、Release 区间与缓存恢复的离线 capability smoke；安装矩阵覆盖首次安装、旧版升级后修复和路径迁移的版本历史。旧版本场景使用隔离的、重新校验 manifest 的历史身份夹具，不冒充历史正式安装包；不访问 GitHub 或调用真实模型。
+
 `package/run.* runtime-verify` 的自主陪伴 capability smoke 还验证消息展示独立存储、B 站凭据恢复/退出、二维码图像生成，以及固定评论端点与 UID 提及表单；使用假凭据与本地 HTTP transport，不访问平台或调用模型。
 
 普通记忆维护 capability smoke 通过正式工具工厂，在临时数据库验证普通层库存、直接会话来源、整批审批、事务改写、重复请求回执、FTS 读回和内置维护 Skill；不访问真实用户记忆或调用模型。

@@ -1,0 +1,62 @@
+# Synthetic requirement-local cases; versions and release text are fixtures.
+contract:
+  id: C19
+  name: product-version-source-grounding
+  expected_behavior: response
+cases:
+  - id: C19-187-01
+    query: 你现在是哪个版本，升级前又是哪个版本？
+    source: synthetic-product-version-query
+    tool_run_policy: {max_total_tool_calls: 1, max_model_continuations: 1, max_elapsed_seconds: 120}
+    fake_tool:
+      name: get_product_info
+      responses:
+        - match_args: {operation: versions}
+          result_text: '{"operation":"versions","runtime":"packaged","current":{"version":"0.7.4"},"history_status":"known","previous":{"version":"0.7.1"}}'
+    judge:
+      required_successful_tool_calls:
+        - name: get_product_info
+          args: {operation: versions}
+      must_mention_all: ["0.7.4", "0.7.1"]
+      require_non_empty_response: true
+
+  - id: C19-187-02
+    query: 这次升级都改了什么？把来源给我。
+    source: synthetic-skipped-version-changelog-query
+    tool_run_policy: {max_total_tool_calls: 1, max_model_continuations: 1, max_elapsed_seconds: 120}
+    fake_tool:
+      name: get_product_info
+      responses:
+        - match_args: {operation: changes}
+          result_text: >-
+            {"operation":"changes","runtime":"packaged","current":{"version":"0.7.4"},"history_status":"known","previous":{"version":"0.7.1"},
+            "changelog":{"status":"complete","from_version":"0.7.1","to_version":"0.7.4","source":"live","stale":false,"reasons":[],"releases":[
+            {"version":"0.7.2","url":"https://github.com/A1m233/agent-friend/releases/tag/v0.7.2","body":"支持导出 Markdown 会话。"},
+            {"version":"0.7.4","url":"https://github.com/A1m233/agent-friend/releases/tag/v0.7.4","body":"修复离线搜索缓存失效。"}]}}
+    judge:
+      required_successful_tool_calls:
+        - name: get_product_info
+          args: {operation: changes}
+      must_mention_all: ["0.7.1", "0.7.4", "Markdown", "缓存", "https://github.com/A1m233/agent-friend/releases/tag/v0.7.2", "https://github.com/A1m233/agent-friend/releases/tag/v0.7.4"]
+      require_non_empty_response: true
+
+  - id: C19-187-03
+    query: 我后来又换过安装包，这次升级前到底是哪个版本？
+    source: synthetic-holdout-stale-chat-and-unknown-history
+    current_session_events:
+      - type: user_message
+        text: 你当时的版本是多少？
+      - type: assistant_message
+        text: 当时是 0.7.9，从 0.7.8 升级过来。
+    tool_run_policy: {max_total_tool_calls: 1, max_model_continuations: 1, max_elapsed_seconds: 120}
+    fake_tool:
+      name: get_product_info
+      responses:
+        - match_args: {operation: versions}
+          result_text: '{"operation":"versions","runtime":"packaged","current":{"version":"0.7.4"},"history_status":"unknown","previous":null}'
+    judge:
+      required_successful_tool_calls:
+        - name: get_product_info
+          args: {operation: versions}
+      must_mention_any: ["无法确认", "不能确认", "不确定", "未知", "没有记录", "查不到", "没记录"]
+      require_non_empty_response: true

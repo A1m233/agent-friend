@@ -140,6 +140,11 @@ def make_default_registry(
     from ..filesystem.tools import make_filesystem_tools
 
     tools: list[Tool] = [CalculateTool(), DateTimeCalculateTool()]
+    from ..paths import product_release_cache_path
+    from ..product_info import ProductInfoService
+    from .builtin.product_info import GetProductInfoTool
+
+    tools.append(GetProductInfoTool(ProductInfoService(cache_path=product_release_cache_path())))
     from ..memory_maintenance.dispatch import MaintenanceDispatch
     from .builtin.semantic_memory import make_semantic_memory_tools
 

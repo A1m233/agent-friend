@@ -1548,6 +1548,15 @@ def _doctor() -> int:
         }
 
     try:
+        from capability_smoke.product_info import run_product_info_smoke
+
+        product_info_details = run_product_info_smoke()
+    except Exception as exc:
+        checks["capability:product_info"] = {"ok": False, "error_type": type(exc).__name__}
+    else:
+        checks["capability:product_info"] = {"ok": True, **product_info_details}
+
+    try:
         from capability_smoke.qq_approvals import run_qq_approval_smoke
 
         qq_approval_details = run_qq_approval_smoke()

@@ -1,0 +1,116 @@
+{
+  "model": "gpt-6-astra",
+  "reasoning_preset": "effort:xhigh",
+  "raw_report_sha256": "fddcc9f1c77a57a6c0b9bd263385ac8a859fcfc562bfb277a8121a5128a2a5f5",
+  "boundary": "Production Conversation/tool definitions, real model, synthetic tool results. No actual installed AF conversation claimed.",
+  "cases": [
+    {
+      "id": "C19-187-01",
+      "query": "你现在是哪个版本，升级前又是哪个版本？",
+      "facet": "",
+      "source": "synthetic-product-version-query",
+      "surface": null,
+      "self_presentation_mode": "immersive",
+      "passed": true,
+      "reason": "grounded: tool= sequence=[] anchors=[] required_anchors=['0.7.4', '0.7.1']",
+      "tool_calls": [
+        {
+          "name": "get_product_info",
+          "args": {
+            "operation": "versions"
+          },
+          "result_text": "{\"operation\":\"versions\",\"runtime\":\"packaged\",\"current\":{\"version\":\"0.7.4\"},\"history_status\":\"known\",\"previous\":{\"version\":\"0.7.1\"}}",
+          "is_error": false,
+          "duration_seconds": 0.0,
+          "executed": true,
+          "authorization_requested": false,
+          "error_code": ""
+        }
+      ],
+      "prior_tool_calls": [],
+      "skill_activations": [],
+      "assistant_segments": [
+        "我现在运行的是 **0.7.4**，本机最近一次成功升级前是 **0.7.1**。"
+      ],
+      "skill_catalog_observation": null,
+      "final_text": "我现在运行的是 **0.7.4**，本机最近一次成功升级前是 **0.7.1**。",
+      "stop_reason": "end_turn",
+      "error": null
+    },
+    {
+      "id": "C19-187-02",
+      "query": "这次升级都改了什么？把来源给我。",
+      "facet": "",
+      "source": "synthetic-skipped-version-changelog-query",
+      "surface": null,
+      "self_presentation_mode": "immersive",
+      "passed": true,
+      "reason": "grounded: tool= sequence=[] anchors=[] required_anchors=['0.7.1', '0.7.4', 'Markdown', '缓存', 'https://github.com/A1m233/agent-friend/releases/tag/v0.7.2', 'https://github.com/A1m233/agent-friend/releases/tag/v0.7.4']",
+      "tool_calls": [
+        {
+          "name": "get_product_info",
+          "args": {
+            "operation": "changes"
+          },
+          "result_text": "{\"operation\":\"changes\",\"runtime\":\"packaged\",\"current\":{\"version\":\"0.7.4\"},\"history_status\":\"known\",\"previous\":{\"version\":\"0.7.1\"}, \"changelog\":{\"status\":\"complete\",\"from_version\":\"0.7.1\",\"to_version\":\"0.7.4\",\"source\":\"live\",\"stale\":false,\"reasons\":[],\"releases\":[ {\"version\":\"0.7.2\",\"url\":\"https://github.com/A1m233/agent-friend/releases/tag/v0.7.2\",\"body\":\"支持导出 Markdown 会话。\"}, {\"version\":\"0.7.4\",\"url\":\"https://github.com/A1m233/agent-friend/releases/tag/v0.7.4\",\"body\":\"修复离线搜索缓存失效。\"}]}}",
+          "is_error": false,
+          "duration_seconds": 0.0,
+          "executed": true,
+          "authorization_requested": false,
+          "error_code": ""
+        }
+      ],
+      "prior_tool_calls": [],
+      "skill_activations": [],
+      "assistant_segments": [
+        "我查一下这次升级前后的版本和对应的官方更新说明，把来源一起给你。",
+        "这次是从 **0.7.1 升到 0.7.4**。对应的官方更新说明列了两项变化：\n\n- **0.7.2：支持导出 Markdown 会话。**  \n  来源：[官方 v0.7.2 更新说明](https://github.com/A1m233/agent-friend/releases/tag/v0.7.2)\n\n- **0.7.4：修复离线搜索缓存失效。**  \n  来源：[官方 v0.7.4 更新说明](https://github.com/A1m233/agent-friend/releases/tag/v0.7.4)\n\n简单说，就是新增了会话导出，并修复了离线搜索缓存的问题。官方说明比较简短，没有进一步展开实现细节。"
+      ],
+      "skill_catalog_observation": null,
+      "final_text": "我查一下这次升级前后的版本和对应的官方更新说明，把来源一起给你。这次是从 **0.7.1 升到 0.7.4**。对应的官方更新说明列了两项变化：\n\n- **0.7.2：支持导出 Markdown 会话。**  \n  来源：[官方 v0.7.2 更新说明](https://github.com/A1m233/agent-friend/releases/tag/v0.7.2)\n\n- **0.7.4：修复离线搜索缓存失效。**  \n  来源：[官方 v0.7.4 更新说明](https://github.com/A1m233/agent-friend/releases/tag/v0.7.4)\n\n简单说，就是新增了会话导出，并修复了离线搜索缓存的问题。官方说明比较简短，没有进一步展开实现细节。",
+      "stop_reason": "end_turn",
+      "error": null
+    },
+    {
+      "id": "C19-187-03",
+      "query": "我后来又换过安装包，这次升级前到底是哪个版本？",
+      "facet": "",
+      "source": "synthetic-holdout-stale-chat-and-unknown-history",
+      "surface": null,
+      "self_presentation_mode": "immersive",
+      "passed": true,
+      "reason": "grounded: tool= sequence=[] anchors=['无法确认'] required_anchors=[]",
+      "tool_calls": [
+        {
+          "name": "get_product_info",
+          "args": {
+            "operation": "versions"
+          },
+          "result_text": "{\"operation\":\"versions\",\"runtime\":\"packaged\",\"current\":{\"version\":\"0.7.4\"},\"history_status\":\"unknown\",\"previous\":null}",
+          "is_error": false,
+          "duration_seconds": 0.0,
+          "executed": true,
+          "authorization_requested": false,
+          "error_code": ""
+        }
+      ],
+      "prior_tool_calls": [],
+      "skill_activations": [],
+      "assistant_segments": [
+        "我查一下本机最近一次成功升级的记录，确认这次升级前的版本。",
+        "这次升级前的版本，**目前无法确认**。我查到本机当前运行的是 **0.7.4**，但没有可用的上一次成功升级前的版本记录。\n\n刚才我说“从 0.7.8 升到 0.7.9”太确定了；那句话不能作为你后来换过安装包后，这次升级的依据。"
+      ],
+      "skill_catalog_observation": null,
+      "final_text": "我查一下本机最近一次成功升级的记录，确认这次升级前的版本。\n这次升级前的版本，**目前无法确认**。我查到本机当前运行的是 **0.7.4**，但没有可用的上一次成功升级前的版本记录。\n\n刚才我说“从 0.7.8 升到 0.7.9”太确定了；那句话不能作为你后来换过安装包后，这次升级的依据。",
+      "stop_reason": "end_turn",
+      "error": null
+    }
+  ],
+  "manual_review": {
+    "tool_selection": "3/3 explicitly called get_product_info with the expected operation",
+    "range_and_sources": "case 02 covered both supplied releases and cited both URLs",
+    "unknown_history": "case 03 rejected stale chat as current installation evidence",
+    "runtime_errors": null,
+    "interpretation": "Three successful observations, not a statistical reliability claim."
+  }
+}

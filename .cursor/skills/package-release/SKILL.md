@@ -1,11 +1,13 @@
 ---
 name: package-release
-description: 在 agent-friend 项目中查询或设置桌面产品版本、构建受治理的 Windows 安装包，并盘点或清理打包工作区。Use when 用户说“打安装包”“构建安装包”“本地测试包”“查当前/最新版本”“设置/升级版本”“package/release build”“查看/清理打包缓存或工作区”，要求 ordinary、trusted-beta、local-test 安装包，或 frozen-runtime-packaging Rule 明确调用 runtime-only 验证时使用；不要因单纯 commit、merge、push 或已完成验收而触发。
+description: 在 agent-friend 项目中管理桌面产品版本、构建 Windows 安装包、发布或更新产品 GitHub Release 及 changelog，并管理打包工作区。Use when 用户要求打包、查询或设置产品版本、发布或更新产品 Release / 变更说明、管理打包缓存或制品，或 frozen-runtime-packaging Rule 明确调用 runtime-only 验证时使用；不因单纯 commit、merge、push 或已完成验收触发，Guide 知识库发布由 maintain-agent-friend-guide 负责。
 ---
 
 # Package Release
 
-所有事实和约束以 `scripts/package/run.*` 的输出为准。不要自行拼接制品路径、比较版本、搜索替换版本字段，或运行裸 `pnpm tauri build` 冒充完整产品安装包。
+本地版本、制品路径和构建约束以 `scripts/package/run.*` 的输出及其校验的 manifest 为准；远端发布状态以产品仓库的 GitHub Release 为准。不要自行拼接制品路径、重写版本比较算法、搜索替换版本字段，或运行裸 `pnpm tauri build` 冒充完整产品安装包。
+
+先按请求选路径。只发布已有安装包、更新 Release 或整理 changelog 时，直接进入“产品 GitHub Release 与变更说明”；这些动作本身不要求重新打包、升级版本、刷新 Guide baseline 或执行安装验收。
 
 ## 入口
 
@@ -77,6 +79,18 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
    - 安装器语言发生变化时，`installer-contract` 必须报告交互式 selector 为 `always`。可见 UI 验收同时覆盖无历史语言与已保存 English 的身份；仅在全新隔离身份看到一次 selector，不能证明真实产品升级仍允许选语言。
 5. 调用脚本完成目标构建。准备安装到当前机器时，production `installer|all` 必须附带 `--for-current-install`，让脚本在创建 build workspace 和冻结 runtime 前重新执行同一安装计划并 fail closed；`--trusted-beta --local-test` 使用受治理的下一 beta 版本，`--local-test` 只改变可发布性，不得把候选版本降回项目稳定版本。脚本计算 `effective_verification_level=max(代码 floor, release floor, 用户升档)`；用户传入较低等级不会降档。`full-matrix` production `installer|all` 必须传入已验证的 `--smoke-report <PATH>`。打包 smoke 使用 fake/missing credential，不调用真实 LLM 或 provider API；凭据值或 hash 不进入验证指纹。若另行执行真实对话/语音验收，遵守 `llm-api-confirm`。
 6. 构建开始时核对脚本输出的 `package_version`、`release_channel` 和可选 `target_release_version`；回报绝对安装包路径、build ID、精确版本、模式、敏感标识和 SHA/manifest 核验结果。不得把同版本包描述为升级包，不得用 build ID 判断版本先后。失败时原样保留脚本的 fail-closed 原因，不绕过门禁。
+
+## 产品 GitHub Release 与变更说明
+
+每次创建或更新产品 GitHub Release，正文都必须带上**相对上一正式打包版本的 changelog**，不能只写本次任务摘要或只附 commit 列表。仅整理说明时产出草稿；发布或修改远端 Release 沿用用户本次已有授权。本节不负责 Guide 仓库的 immutable release。
+
+1. **确认两个安装包。** 写明 `上一版本 → 本次版本`。公开稳定版默认以上一个同渠道、同平台且已经交付的正式安装包为基线；排除 local-test、敏感 trusted-beta、未交付的本地构建和 Guide 版本。更新既有 Release 时，仍取目标版本之前的基线，不能把当前 `latest` 或目标本身当作上一版。查询远端仅用于确认发布记录，不据此自动选择或修改产品版本。首次发布明确注明没有前版；基线存在但无法确认时先报告证据缺口，不猜版本。
+2. **绑定实际源码。** 核对两端安装包对应的 `release.json`、版本、build ID、`source.commit` 和安装包 SHA；本地制品使用 `scripts/package/releases.py` 的现有校验入口。只有远端资料时，使用可核验的官方发布记录与制品身份。tag 与构建 commit 不一致时检查源码树是否等价；不能直接把当前 main、上一次 commit 或 tag 名称当作打包源码。来源无法核实则不声称完成了精确版本对比。
+3. **按完整区间整理净变化。** 从两端实际源码的 diff 出发，结合提交、需求和验证记录解释新增、修复、行为变化及确有必要的升级注意事项。覆盖区间内所有用户可见变化，不局限于当前需求；已撤销或未进入目标安装包的变化不写成已发布能力。内部重构只有影响使用时才展开，未验证的能力不写成已通过。
+4. **正文可独立阅读。** 包含明确的比较版本、面向用户的变化摘要及精确比较链接，并保留本次安装包的版本、源码 commit、build ID、校验信息和实际验证边界。比较链接使用已核实的两端源码；只有 tag 对应打包源码或已证明源码树等价时才用 tag compare。公开正文不包含本机绝对路径、私有凭据或 native symbols。
+5. **更新后回读。** 在授权范围内写入正文、上传制品后，重新核对目标仓库、tag、正文的比较区间、安装包身份和远端发布状态。只补说明时保留已有下载链接、校验信息及其他有效内容；不因此改 tag 或替换安装包。首次发布与已有 Release 的说明更新都不能漏掉 changelog。
+
+这些发布说明提供公共版本差异，不代表 AF 已能识别用户电脑升级前安装的版本；本机安装历史与 AF 对话可见的版本事实需要由产品能力另行提供。
 
 ## 打包工作区治理
 

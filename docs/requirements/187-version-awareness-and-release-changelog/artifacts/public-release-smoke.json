@@ -1,0 +1,45 @@
+{
+  "boundary": "real GitHub read; local artifact manifest identities used as fixtures, not a production installation",
+  "result": {
+    "operation": "changes",
+    "runtime": "packaged",
+    "current": {
+      "version": "0.4.2",
+      "build_id": "20261128T175419Z-e603a18b4dd1-9c886cf7",
+      "source_commit": "e603a18b4dd1c9ce6ddd800a3630f522de622fe7",
+      "profile_id": "production",
+      "distribution": "ordinary",
+      "build_mode": "formal",
+      "dirty": false
+    },
+    "history_status": "known",
+    "previous": {
+      "version": "0.4.1",
+      "build_id": "20261121T181000Z-fe9981a0ec86-9f4286c9",
+      "source_commit": "fe9981a0ec86e2abb4f7e865f12a0cd3262ad942",
+      "profile_id": "production",
+      "distribution": "ordinary",
+      "build_mode": "formal",
+      "dirty": false
+    },
+    "changelog": {
+      "status": "complete",
+      "from_version": "0.4.1",
+      "to_version": "0.4.2",
+      "source": "live",
+      "fetched_at": "2026-11-29T05:33:56.785185+00:00",
+      "stale": false,
+      "reasons": [],
+      "releases": [
+        {
+          "release_id": 461763127,
+          "version": "0.4.2",
+          "url": "https://github.com/A1m233/agent-friend/releases/tag/v0.4.2",
+          "body": "Windows x64 普通正式版 **0.4.2**。安装包不内置 API 凭据，首次使用请配置自己的模型服务。\n\n本次更新：\n\n- 修复沙箱启动超时后修复受阻的链路，补齐准备阶段取消、迟到结果核对和资源收尾；新增修复进度、取消与重新核对入口。结果不明的旧命令不会自动重跑。\n- 优化诊断导出范围和日志管理，提供高级采集选项。\n- 优化会话读取，减少轻量查询的不必要全量加载。\n- 增加普通长期记忆的检查、来源核对和授权维护能力。\n- 改善 Windows 解锁后的桌宠恢复、模型临时故障重试，以及主动陪伴对用户近况和兴趣的关注。\n\n内置使用指南已更新至 [agent-friend-guide r133](https://github.com/A1m233/agent-friend-guide/releases/tag/agent-friend-guide-r133)。\n\n已完成受影响源码检查、正式冻结运行时自检，以及 15 项隔离安装矩阵，覆盖安装、升级、同版本修复、降级拒绝、目录迁移与回滚、进程占用、失败重试和身份校验。验证平台为 Windows 11；Windows 10 和真实沙箱账户/UAC 故障注入尚未执行，确定性恢复回归不替代这些原生验证。\n\n下载附件中的 `agent-friend_0.4.2_windows_x64-setup.exe` 安装；同名 `.sha256` 文件提供完整性校验值。\n\n构建来源：[e603a18b](https://github.com/A1m233/agent-friend/commit/e603a18b4dd1c9ce6ddd800a3630f522de622fe7)。构建编号：`20261128T175419Z-e603a18b4dd1-9c886cf7`。\n\n[完整变更](https://github.com/A1m233/agent-friend/compare/v0.4.1...v0.4.2)\n\n安装包 SHA-256：\n\n```text\n797566835bd2600bee8ce0bfee905cd95fe914ffe9525a2e93a4f57b65c71c76\n```\n",
+          "published_at": "2026-11-28T18:29:20Z",
+          "updated_at": "2026-11-28T18:29:20Z"
+        }
+      ]
+    }
+  }
+}

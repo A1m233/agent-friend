@@ -8,6 +8,7 @@ use std::{
 };
 
 mod measurement;
+pub mod version_history;
 pub use measurement::VerificationMetrics;
 
 pub const ACTIVE_INSTALL_FILE: &str = "active-install.json";
@@ -57,6 +58,9 @@ pub struct ActiveInstallReceipt {
     pub payload_manifest_sha256: String,
     pub activated_at: String,
     pub transaction_id: String,
+    // Optional informational data must not break payload integrity validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_history: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
