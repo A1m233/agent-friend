@@ -33,11 +33,12 @@
 | E-014 | 冻结能力检查是否覆盖新增工具 | scripts/package/capability_smoke/product_info.py 经源码、真实冻结及隔离安装后的 doctor 执行，local_versions/bounded_release_query/cache_restored 全部 true | test-observed / confirmed / active | 网络结果使用离线 fixture；真实公共 HTTP 证据独立见 E-012 |
 | E-015 | 安装状态转换与已有行为是否通过 | artifacts/installer-verification.json：16/16 场景通过；标准 installer-smoke-verify exit 0，源码输入与 candidate build/hash 绑定成功；新增历史场景修复与迁移后均保留前版 | runtime-observed / confirmed / active | Windows 11 / installer-smoke 隔离 profile；旧身份为校验后的 0.0.0 夹具，不是旧公开二进制；未覆盖 production 安装或 Windows 10 |
 | E-016 | 并发依赖变化如何处理 | 首次矩阵入口检测共享 Guide HEAD 前移，在安装 mutation 前拒绝；本任务创建独立 detached r133 checkout，以原 commit 和同一 candidate 完成矩阵与 verifier | runtime-observed / confirmed / active | 未回退共享工作区，未改产品代码或绕过指纹校验；保留独立 checkout 供复验 |
+| E-017 | 最新主干集成是否影响交付 | ccfeb2e3 合入 99c4812b；backend 5181 passed / 6 skipped、lint/typecheck 通过；安装器和新增查询模块相对已验实现 14d528fe 无内容变化，adapter doctor 通过 | test-observed / confirmed / active | 原安装报告绑定原验证候选；未因合并生成新包或追加真实模型调用 |
 
 ## 未决问题
 
 - 真实安装实例上的对话和 Windows 10 尚无证据；本次三个获授权模型案例仅使用合成版本及 Release 结果，不扩大为额外付费调用。
-- 用户最终验收待完成；正式发布前 Guide 仍需补齐当前能力的使用及缓存说明。
+- 用户已在获知证据边界后要求合入并推送；公开 Guide 内容已校验并提交，发布兼容下界仍待确认，产品主干尚未合入和推送。
 
 ## 决策影响
 
@@ -52,4 +53,4 @@
 - `artifacts/eval-cases/c19-product-version.yaml`、`real-model-run-manifest.json` 与 `real-model-results.json`：三例真实模型的固定输入、调用授权、完成状态和脱敏结果；原始报告 SHA 保留用于对账，私有连接信息不入库。
 - `artifacts/public-release-smoke.json`：真实公共 Release 读取结果，明确两端安装身份来自制品夹具。
 - `artifacts/installer-verification.json`：原始 build/smoke 报告 hash、精确候选及安装器 SHA、package input、Guide pin、16 项结果与 verifier 状态。
-- 确定性检查、打包入口、原始报告路径与各 AC 对应证据见 `progress.md`；实现未提交、未合入，验证后只整理文档证据。
+- 确定性检查、打包入口、原始报告路径与各 AC 对应证据见 `progress.md`；实现和主干同步均已形成 feature 提交，后续只整理交付记录。

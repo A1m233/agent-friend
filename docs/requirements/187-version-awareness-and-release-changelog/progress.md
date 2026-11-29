@@ -52,6 +52,9 @@ IN_PROGRESS
 | 2026-11-29 | Windows 11 隔离安装矩阵 16/16 passed；installer-smoke-verify exit 0，报告与 candidate build/hash、当前 package input 匹配 | 新增历史场景 previous=0.0.0 / current=0.4.2，repairPreserved=true、migrationPreserved=true；artifacts/installer-verification.json 记录原报告 hash、场景及验证边界 |
 | 2026-11-29 | 标准入口清理隔离安装和候选构建中间目录；最终工作树无 Guide baseline overlay，git diff --check 通过 | 验证制品和报告保留；独立 r133 checkout 保留供后续证据复验；未改用户 production 安装 |
 | 2026-11-29 | 用户明确要求合入主干并推送，接受本轮验证结果及已说明边界 | 进入 merge-main-and-push 流程，公开 Guide 按规则复核；不因此新打产品安装包 |
+| 2026-11-29 | 已提交 Release changelog 规则 af8e72fe 与产品实现 14d528fe，并以 ccfeb2e3 合入已刷新主干 99c4812b | 仅生成文件 AGENTS.md 冲突，保留双方源规则后通过 adapter sync/doctor 重新生成；产品代码无冲突 |
+| 2026-11-29 | 集成后 backend 完整阶段通过：lint/format、mypy 1021 files、pytest 5181 passed / 6 skipped，exit 0 | 本次 frontend 业务代码与 origin/main 相同，沿用可信主干；Rust、安装行为输入及新增查询代码与已验 14d528fe 内容相同，复用已有验证，不因 Git 合并重新打包。原安装报告仍绑定原候选与原指纹，不声称是新包验证 |
+| 2026-11-29 | 公开 Guide 增补使用方式、历史未知/缓存限制及数据外发边界；validator、verify 和 diff check 通过，形成本地提交 00831b1b790fc4523b7a2a98a2ecca76d4aee117 | 来源锚点 ccfeb2e3；尚未推送或发布。已发布 0.4.2 不具备新能力，首个正式支持版本待用户确认；只用于指南兼容下界，不修改产品版本或构建安装包 |
 
 ## 验证入口与证据定位
 
