@@ -41,9 +41,8 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 
 ## 生命周期
 
-- coding agent 为本次检查启动的 dev runtime，在任务结束且用户没有要求继续观察时，使用 `scripts/dev/run.* stop` 清理，再用 `scripts/dev/run.* status` 确认 lease 已释放、开发端口已空闲。
-- 复用任务开始前已经存在且身份匹配的 runtime 时，默认不在收尾时停止；除非用户明确要求，或当前流程本来就拥有该 runtime 的生命周期。
-- 为方便用户继续手验而保留 runtime 时，在回报中说明它仍在运行、对应 worktree / mode，以及后续停止入口。
+- 任务或验收结束后，默认保留本次启动或复用的 dev runtime，供用户继续操作。收尾时用 `scripts/dev/run.* status` 核对实际状态，并在回报中说明 worktree、分支、模式、已启用的端口和当前平台的停止命令。
+- 仅在用户明确要求停止，或已获授权的工作确需重启或替换本次任务自己启动的实例时，才执行 `scripts/dev/run.* stop`。停止后用 `status` 确认原 lease 已释放。需要继续验收时，启动替代实例并重新核对身份和源码新鲜度。
 
 ## 允许使用 web 的情况
 
