@@ -8,16 +8,35 @@ from pathlib import Path
 if root := os.environ.get("AGENT_FRIEND_DESKTOP_TEST_DOUBLE"):
     from llm_providers import LLMClient, LLMTextDelta, LLMTurnDone, ModelResponse
 
-    def _text(request):
-        users = [message for message in request.messages if message.get("role") == "user"]
-        content = users[-1].get("content", "") if users else ""
-        return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    def _user_inputs(request):
+        inputs = []
+        for message in request.messages:
+            if message.get("role") != "user":
+                continue
+            content = message.get("content", "")
+            if isinstance(content, str) and content.lstrip().startswith(
+                '<agent_friend_environment_context source="host" '
+            ):
+                continue
+            inputs.append(
+                content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            )
+        return inputs
 
     def _stream(self, request):
-        content = _text(request)
-        audit = {"pid": os.getpid(), "model": self.spec.model, "input": content, "at": time.time()}
+        inputs = _user_inputs(request)
+        content = inputs[-1] if inputs else ""
+        audit = {
+            "pid": os.getpid(),
+            "model": self.spec.model,
+            "input": content,
+            "user_inputs": inputs,
+            "at": time.time(),
+        }
         with (Path(root) / "model-double.jsonl").open("a", encoding="utf-8") as out:
             out.write(json.dumps(audit, ensure_ascii=False) + "\n")
+        if "STEERING-STREAM" in content:
+            yield LLMTextDelta(text="正在按原方向处理。")
         deadline = time.monotonic() + (45 if "QUEUE-HOLD" in content else 1)
         while time.monotonic() < deadline and not (Path(root) / "release-model").exists():
             if request.control.cancel_check:

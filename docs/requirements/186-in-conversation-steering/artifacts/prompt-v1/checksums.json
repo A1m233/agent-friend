@@ -1,0 +1,8 @@
+{
+  "source_revision": "ea6f362c0898279df2e7b2b3e195f1d024fe09ad",
+  "sha256": {
+    "baseline.json": "f7fd9179a6b4cfef99ca1543667c2d3b5e707ff719e974c3ea41d95789d7ec02",
+    "candidate.json": "1a07e8f25bbe51ae28ca0014cf53267b71761d3d23599da2c4e2f3dd29d98a8c",
+    "changes.diff": "d595c915210c210493fc8433fde3eee77bd5f61e0c2cf5a1ed8991c0c2f4710e"
+  }
+}

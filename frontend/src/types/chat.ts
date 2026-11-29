@@ -39,6 +39,8 @@ export interface TextBlock {
   itemIndex?: number;
   /** Durable evidence of an interrupted draft, not a completed model item. */
   partial?: boolean;
+  /** Replayed transport deltas cannot extend a text item already sealed in history. */
+  durable?: true;
   contentParts?: AssistantContentPart[];
 }
 
@@ -160,7 +162,7 @@ export type RunRecoveryAction =
 
 export type ContextRecoveryMode = "automatic" | "compact_then_resume";
 
-/** 一条对话消息（user 或一整轮 assistant，assistant 轮可含多块文本/工具）。 */
+/** 一条用户消息或一个助手回复段；每段可以包含多个文本块和工具调用。 */
 export interface ChatMessage {
   requestSource?: { taskId: string; taskName: string; occurrenceId: string };
   messageSource?: { kind: "agent_initiated"; deliveryId: string };
@@ -168,6 +170,16 @@ export interface ChatMessage {
   role: ChatRole;
   /** 产生这条 assistant 消息的 Runtime run；旧历史和 user 消息可缺失。 */
   runId?: string;
+  /** The server groups assistant items into visible segments across a live user input. */
+  assistantSegmentId?: string;
+  segmentClosed?: boolean;
+  replyToUserMessageId?: string;
+  previousEventId?: string | null;
+  /** Only local user messages awaiting an authoritative receipt have a delivery state. */
+  inputDelivery?: "submitting" | "unknown" | "rejected";
+  /** Explicit journal receipt/apply evidence. Legacy user messages have neither. */
+  inputStatus?: "received" | "applied";
+  unprocessedAtEnd?: boolean;
   sourceRunId?: string;
   rootRunId?: string;
   canContinue?: boolean;

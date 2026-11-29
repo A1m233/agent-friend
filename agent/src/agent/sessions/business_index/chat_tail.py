@@ -14,16 +14,40 @@ from ..read_views.journal import HistoryWindow, epoch
 from ..store_types import SourceVersion
 from .pages import recovery_body
 
-_TURN = "kind IN ('user_message','system_trigger')"
+_TURN = "kind IN ('user_message','user_input_received','system_trigger')"
+_INPUT_POSITIONS = (
+    "CREATE TABLE IF NOT EXISTS chat_tail_input_positions "
+    "(pos INTEGER PRIMARY KEY, generation TEXT NOT NULL, message_id TEXT NOT NULL, UNIQUE(generation,message_id))"
+)
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS chat_tail_state (id INTEGER PRIMARY KEY, epoch TEXT, floor INTEGER, read_only INTEGER, generation TEXT)",
     "CREATE TABLE IF NOT EXISTS chat_tail_rows (pos INTEGER PRIMARY KEY, generation TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, recovery TEXT)",
     "CREATE INDEX IF NOT EXISTS chat_tail_order ON chat_tail_rows(generation,pos)",
+    _INPUT_POSITIONS,
     f"CREATE INDEX IF NOT EXISTS chat_tail_turns ON chat_tail_rows(generation,pos) WHERE {_TURN}",
 )
 
 
 def _insert(db: sqlite3.Connection, generation: str, pos: int, event: Event) -> None:
+    if event.type == "input_applied":
+        # Only patch cached receipts. Older pages will discover the marker on
+        # the cold journal path if that input has not been paged in yet.
+        db.execute(_INPUT_POSITIONS)
+        db.executemany(
+            "UPDATE chat_tail_rows SET body=json_set(body,'$.meta.input_status','applied') "
+            "WHERE generation=? AND pos=(SELECT pos FROM chat_tail_input_positions "
+            "WHERE generation=? AND message_id=?)",
+            ((generation, generation, uid) for uid in event.payload.get("message_ids", ())),
+        )
+        return
+    if event.type == "user_input_received" or (
+        event.type == "user_message" and "input_status" in event.meta
+    ):
+        db.execute(_INPUT_POSITIONS)
+        db.execute(
+            "INSERT OR REPLACE INTO chat_tail_input_positions VALUES (?,?,?)",
+            (pos, generation, event.uuid),
+        )
     if event.type not in ROLLOUT_EVENT_TYPES:
         db.execute(
             "INSERT OR REPLACE INTO chat_tail_rows VALUES (?,?,?,?,?)",
@@ -49,6 +73,11 @@ def cache(
     for operator in ("<", ">"):
         db.execute(
             f"DELETE FROM chat_tail_rows WHERE pos IN (SELECT pos FROM chat_tail_rows "
+            f"WHERE generation {operator} ? LIMIT 64)",
+            (generation,),
+        )
+        db.execute(
+            f"DELETE FROM chat_tail_input_positions WHERE pos IN (SELECT pos FROM chat_tail_input_positions "
             f"WHERE generation {operator} ? LIMIT 64)",
             (generation,),
         )
@@ -132,11 +161,23 @@ def read(
     ):
         check_cancel(cancel_check)
         events.append(Event.from_jsonl(row[0]))
+    # A cached display receipt has been normalized to user_message; its marker
+    # still distinguishes it from the first message of the run.
+    execution_start = (
+        "kind='system_trigger' OR (kind IN ('user_message','user_input_received') "
+        "AND COALESCE(json_extract(recovery,'$.meta.input_starts_run'),1)=1)"
+    )
+    latest = db.execute(
+        f"SELECT MAX(pos) FROM chat_tail_rows WHERE generation=? AND ({execution_start})",
+        (generation,),
+    ).fetchone()[0]
+    if latest is None and state["floor"]:
+        return None  # The controller must resolve the run's full recovery range.
     facts = []
     for row in db.execute(
         "SELECT recovery FROM chat_tail_rows WHERE generation=? AND recovery IS NOT NULL AND "
-        f"pos>=(SELECT MAX(pos) FROM chat_tail_rows WHERE generation=? AND {_TURN}) ORDER BY pos",
-        (generation, generation),
+        "pos>=? ORDER BY pos",
+        (generation, latest),
     ):
         check_cancel(cancel_check)
         facts.append(Event.from_jsonl(row[0]))

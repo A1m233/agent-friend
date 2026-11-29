@@ -23,6 +23,7 @@ from agent_bridge.protocols.im.approvals.service import PAGE_PAYLOAD
 from agent_bridge.protocols.im.content import OutboundContent
 from agent_bridge.protocols.im.event import InboundEvent, InboundInteraction
 from agent_bridge.protocols.im.provider import IMProvider, OutboundSendResult
+from agent_bridge.protocols.im.reply_segments import IMReplyTarget
 from agent_bridge.protocols.im.state import IMBindingKey, IMStateStore
 
 from agent import (
@@ -160,6 +161,41 @@ async def card(harness: Harness) -> OutboundContent:
                     await asyncio.sleep(0.01)
                     return message
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding_lost", [False, True])
+async def test_shared_run_proposal_keeps_original_qq_owner_after_desktop_input(
+    tmp_path: Path, binding_lost: bool
+) -> None:
+    h = Harness(tmp_path)
+    binding = h.state.get_binding(h.key)
+    assert binding
+    target = IMReplyTarget(
+        binding,
+        h.provider,
+        h.event,
+        "first-input",
+        ("qq-origin",),
+        (),
+        lambda: h.state.matches_binding(binding),
+        asyncio.get_running_loop(),
+    )
+    h.service.set_reply_target("session", "run", target)
+    proposal = request("command")
+    waiting = asyncio.create_task(
+        asyncio.to_thread(h.broker.request, proposal, timeout_seconds=2, surface="im:qq")
+    )
+    initial_card = await card(h)
+    allow = button(initial_card, "仅本次允许")
+    h.service.set_reply_target("session", "run", None)
+    assert h.broker.pending(session_id="session", run_id="run") == (proposal,)
+    assert not h.broker.surface_available("session", "run", "im:qq")
+    if binding_lost:
+        h.state.set_binding(h.key, "another-session")
+    await h.click(allow)
+    assert (await waiting).approved is (not binding_lost)
+    assert proposal.status == ("cancelled" if binding_lost else "approved")
 
 
 @pytest.mark.asyncio

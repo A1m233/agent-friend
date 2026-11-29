@@ -16,6 +16,14 @@ if TYPE_CHECKING:
     from .stream_events import LLMResponseDiagnostics, LLMUsage
 
 
+class ModelSamplingInterrupted(Exception):
+    """The host replaced this sampling attempt; this is not a provider failure.
+
+    Transports must close their owned request and propagate the same exception.
+    Retry and error-normalization paths must not turn it into a model error.
+    """
+
+
 @dataclass(frozen=True)
 class ProtocolEvidence:
     """Bounded structural metadata; never an event or provider payload."""

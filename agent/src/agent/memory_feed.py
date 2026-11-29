@@ -27,6 +27,8 @@ from .context import resolve_prior_summary
 from .message_references import parse_quoted_text_references, render_memory_user_text
 from .request_context.source import render_request_source
 from .sessions import Event, Session
+from .sessions.events import USER_INPUT_EVENT_TYPES
+from .sessions.steering import starts_execution
 
 __all__ = ["project_post_turn_observation", "project_turn"]
 
@@ -46,11 +48,26 @@ def project_core_action_input(
     """Only new owner utterances, never an autonomous query or external tool text."""
     if any(event.type == "system_trigger" for event in events):
         events = []
+    # The action's evidence is the input the tool's model request could use.
+    # A later receipt can be visible while this tool is waiting for approval.
+    applied = {
+        (event.meta.get("run_id"), uid)
+        for event in events
+        if event.type == "input_applied"
+        for uid in event.payload["message_ids"]
+    }
     return project_turn(
         [
             event
             for event in events
-            if event.type == "user_message" and not event.payload.get("request_source")
+            if (
+                event.type == "user_message"
+                or (
+                    event.type == "user_input_received"
+                    and (event.meta.get("run_id"), event.uuid) in applied
+                )
+            )
+            and not event.payload.get("request_source")
         ],
         session_id=session_id,
         persona_id=persona_id,
@@ -77,7 +94,7 @@ def project_turn(
         只含 user / assistant 文本发言的 fragment。
 
     过滤策略（v1）:
-        - **保留** ``user_message``、``assistant_message``（``partial=False``）的文本。
+        - **保留** 旧用户消息、已接收的真人原话以及完整的助手发言。
         - **丢弃** ``session_meta`` / ``persona_change`` / ``model_change`` /
           ``tool_call_request`` / ``tool_call_result``。
         - ``tool_call_result`` 是最明显的**未来例外**：工具查出的事实可能值得记，
@@ -205,7 +222,7 @@ def project_post_turn_observation(
 
 
 def _project_utterance(event: Event, *, session_id: str) -> Utterance | None:
-    if event.type == "user_message":
+    if event.type in USER_INPUT_EVENT_TYPES:
         content = event.payload.get("content", "")
         references = parse_quoted_text_references(event.payload.get("references", []))
         if isinstance(content, str) and (content.strip() or references):
@@ -241,10 +258,13 @@ def _complete_conversation_turns(
     current: list[Utterance] = []
 
     for ev in events:
-        if ev.type == "user_message":
-            _append_complete_turn(turns, current)
+        if ev.type in USER_INPUT_EVENT_TYPES:
+            if starts_execution(ev):
+                _append_complete_turn(turns, current)
+                current = []
             utterance = _project_utterance(ev, session_id=session_id)
-            current = [utterance] if utterance is not None else []
+            if utterance is not None:
+                current.append(utterance)
         elif ev.type == "assistant_message":
             utterance = _project_utterance(ev, session_id=session_id)
             if current and utterance is not None:

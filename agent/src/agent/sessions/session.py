@@ -335,12 +335,15 @@ class Session:
                 for ev in self.events
                 if ev.type != "turn_rewrite" and ev.type not in ROLLOUT_EVENT_TYPES
             ]
+        from .steering import active_application
+
         return [
-            ev
+            filtered
             for ev in self.events
             if ev.type != "turn_rewrite"
             and ev.type not in ROLLOUT_EVENT_TYPES
             and ev.uuid not in inactive
+            and (filtered := active_application(ev, inactive)) is not None
         ]
 
     @property
@@ -495,7 +498,12 @@ class Session:
         Returns:
             按时间顺序排列的 Message 列表，可直接喂给 :class:`ContextManager`。
         """
-        return self._project_messages(self.active_events, include_model_only=False)
+        from .steering import user_message
+
+        return self._project_messages(
+            [user_message(e) if e.type == "user_input_received" else e for e in self.active_events],
+            include_model_only=False,
+        )
 
     @staticmethod
     def _project_messages(
@@ -731,8 +739,10 @@ class Session:
         return self._normalized_model_messages(include_model_only=False)
 
     def _normalized_model_messages(self, *, include_model_only: bool) -> list[Message]:
+        from .steering import events_at_application
+
         active_events, partial_history_normalized = self._normalize_partial_assistants(
-            self.active_events
+            events_at_application(self.active_events)
         )
         run_ids_with_tool_results = {
             run_id
@@ -831,7 +841,12 @@ class Session:
         normalized: list[Event] = []
         changed = False
         for event in events:
-            if event.type != "assistant_message" or event.payload.get("partial") is not True:
+            if (
+                event.type != "assistant_message"
+                or event.payload.get("partial") is not True
+                or event.payload.get("interruption_reason") == "sampling_preempted"
+                or event.meta.get("interruption_reason") == "sampling_preempted"
+            ):
                 normalized.append(event)
                 continue
             changed = True

@@ -1,36 +1,4 @@
-"""IMRouter(022 起):IM inbound → agent 主链路 → IM outbound 的转发层。
-
-核心职责:
-
-1. **决定挂哪个 session**(策略点 · 扩展点 · :meth:`session_id_for`):
-   本期实装 = ``f"im:{im_type}:{event.chat_id}"`` —— 每个 IM user 一个独立的、
-   永久复用的 session。**未来若切到"IM 跟桌宠共享 session" / "按时间切" /
-   "按主题切"等其他路线**,重写这个 method 即可(subclass override),业务零改动。
-
-2. **跑一轮 Conversation**(:meth:`_run_turn_sync`):
-   走现成的 :meth:`SessionBridge.bind_persistent` 拿 :class:`Conversation`,
-   消费 ``conv.stream`` 同步 generator,聚合 :class:`TextDelta` 文本到 buffer,
-   等 stream 自然结束。工具请求与结果正文不会发到 IM，但会保留
-   工具调用前后的 assistant 段落边界。
-
-3. **同步 generator 跑在线程池**(:meth:`handle_inbound`):
-   ``Conversation.stream`` 是同步 generator(详见 ``agent.Conversation`` 设计),
-   而 QQ adapter 跑在 asyncio loop 上 —— 用 ``asyncio.to_thread`` 把同步 stream
-   跑到线程池,把整轮聚合后的文本回写到 outbound。
-
-4. **错误兜底**(channel 层 fallback):
-   ``Conversation.stream`` 跑挂时通过共享错误映射返回安全、可理解的原因文案；
-   未识别错误和空输出才使用 :data:`FALLBACK_TEXT`。文案不走 persona 渲染
-   (语义不该过 persona 层),也不影响 IM 长连本身。43xxx/11xxx 等 QQ 平台错误码
-   在 adapter 层兜底,Router 不感知。
-
-5. **跨通道"同一个它"是 free 的**(不需要 Router 显式干预):
-   IM session 跟桌宠 session 共享 ``owner_user_id=DEFAULT_OWNER_USER_ID``,
-   每轮结束 ``agent.runtime`` 的 PostTurn hook 自动 ``memory.observe`` ——
-   记忆跨 session 召回,无需 Router 介入。
-
-详见 docs/requirements/022-im-channel-and-qq-adapter/design.md §3.2。
-"""
+"""Accept bound IM inputs and deliver their assistant segments through the originating channel."""
 
 from __future__ import annotations
 
@@ -38,9 +6,9 @@ import asyncio
 import logging
 import threading
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from dataclasses import replace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from agent.attachments import AttachmentError, AttachmentRef
@@ -48,7 +16,8 @@ from agent.attachments.input_policy import AttachmentInputPolicy
 from agent.conversation_events import AssistantImage, AssistantImageStart
 from agent.latency import RunLatencyContext, log_run_latency, monotonic_ms
 from agent.message_references import QuotedTextReference
-from agent.runtime import AgentRuntime, RunOutcome, RunRequest, UserEvent
+from agent.runtime import RunOutcome
+from agent.session_requests import RequestOptions
 from agent.system_prompt import IM_QQ_SURFACE, InteractionSurfaceId
 from llm_providers.catalog import ModelRouteCapabilities
 
@@ -71,10 +40,18 @@ from .delivery.models import TrackedStream
 from .delivery.recovery import recover_reply, send_observed
 from .event import InboundEvent
 from .media import InboundMedia, render_model_media_context, render_user_media_notice
-from .provider import IMOutboundProvider, IMProvider, OutboundSendResult
+from .provider import IMOutboundProvider, OutboundSendResult
 from .qq_references import qq_current_message_aliases
 from .reference_aliases import IMReferenceAliasIndex
+from .reply_segments import (
+    IMReplySegments,
+    IMReplyTarget,
+    ReplySegment,
+    platform_message_keys,
+    user_message_id,
+)
 from .reply_style import Bubble, IMReplyStyle, send_bubbles
+from .state import IMSessionBinding
 from .streaming import (
     IMStreamSession,
     IMTextStreamingProvider,
@@ -84,6 +61,9 @@ from .streaming import (
 )
 
 __all__ = ["FALLBACK_TEXT", "IMRouter"]
+
+if TYPE_CHECKING:
+    from ...session_requests import SessionRequestService
 
 logger = logging.getLogger(__name__)
 
@@ -142,22 +122,23 @@ class IMRouter:
         session_bridge: SessionBridge,
         default_persona: str,
         default_model: str,
-        agent_runtime: AgentRuntime | None = None,
         reference_aliases: IMReferenceAliasIndex | None = None,
         capability_resolver: Callable[[str], ModelRouteCapabilities] = model_capabilities,
         session_files_available: Callable[[], bool] | None = None,
         approvals: IMApprovalService | None = None,
         reply_style: IMReplyStyle | None = None,
+        request_service: SessionRequestService | None = None,
     ) -> None:
         self._capability_resolver = capability_resolver
         self._session_files_available = session_files_available or (lambda: False)
         self._bridge = session_bridge
         self._default_persona = default_persona
         self._default_model = default_model
-        self._agent_runtime = agent_runtime
         self._reference_aliases = reference_aliases
         self._approvals = approvals
         self._reply_style = reply_style
+        self._requests = request_service
+        self._replies = IMReplySegments(self._deliver_segment)
 
     def session_id_for(self, im_type: str, event: InboundEvent) -> str:
         """计算 IM inbound 应该挂在哪个 session 上。**策略扩展点**。
@@ -193,6 +174,147 @@ class IMRouter:
         references: tuple[QuotedTextReference, ...] = (),
         *,
         session_id: str | None = None,
+        source_message_ids: tuple[str, ...] = (),
+        binding: IMSessionBinding | None = None,
+        binding_current: Callable[[], bool] | None = None,
+    ) -> None:
+        if self._requests is None:
+            await self._run_or_deliver(
+                im_type,
+                event,
+                provider_or_send,
+                attachments,
+                media,
+                references,
+                session_id=session_id,
+                source_message_ids=source_message_ids,
+            )
+            return
+        if binding is None or binding.session_id != session_id or binding_current is None:
+            raise ValueError("shared IM input requires a validated session binding")
+        if not isinstance(provider_or_send, IMOutboundProvider) or not binding_current():
+            return
+        source_ids = source_message_ids or (event.message_id,)
+        keys = platform_message_keys(binding, source_ids)
+        if not keys:
+            raise ValueError("QQ message has no platform identity")
+        target = IMReplyTarget(
+            binding,
+            provider_or_send,
+            event,
+            user_message_id(keys[-1]),
+            source_ids,
+            media,
+            binding_current,
+            asyncio.get_running_loop(),
+        )
+        self._replies.register(target)
+        try:
+            receipt = await asyncio.to_thread(
+                self._requests.receive_human,
+                boot=PersistentBootstrap(
+                    thread_id=binding.session_id,
+                    new_user_input=event.content,
+                    default_persona=self._default_persona,
+                    default_model=self._default_model,
+                ),
+                run_id=uuid4().hex,
+                user_event_id=target.message_id,
+                options=RequestOptions(attachments=attachments),
+                references=references,
+                source={
+                    "kind": "im",
+                    "platform": im_type,
+                    "platform_message_keys": list(keys),
+                    "binding_version": binding.updated_at.isoformat(),
+                },
+                surface=_surface_for_im(im_type),
+                interaction_destination_id=target.destination_id,
+                turn_context=render_model_media_context(media),
+                latency_started_ms=monotonic_ms(),
+            )
+        except asyncio.CancelledError:
+            self._replies.discard(target)
+            raise
+        except Exception as exc:
+            # A lost ACK can leave the input committed. Keep its live target if so.
+            try:
+                recorded = await asyncio.to_thread(
+                    self._requests.lookup_human_input, binding.session_id, target.message_id
+                )
+            except Exception:
+                recorded = None
+            if recorded is not None:
+                target.run_id = recorded.run_id
+                return
+            self._replies.discard(target)
+            if binding_current():
+                await send_observed(
+                    provider_or_send.send,
+                    OutboundContent(
+                        chat_scope=event.chat_scope,
+                        chat_id=event.chat_id,
+                        reply_to_message_id=event.message_id,
+                        text=map_exception(exc).message,
+                    ),
+                )
+            raise
+        target.run_id = receipt.run_id
+        self._register_user_alias(
+            provider_or_send,
+            im_type=im_type,
+            event=event,
+            session_id=binding.session_id,
+            user_event_id=receipt.message_id,
+            source_message_ids=source_ids,
+        )
+
+    def on_runtime_event(self, session_id: str, run_id: str, event: Any) -> None:
+        if self._approvals is not None and event.type == "assistant_segment_started":
+            target = self._replies.segment_target(session_id, event)
+            self._approvals.set_reply_target(session_id, run_id, target)
+        self._replies.on_event(session_id, run_id, event)
+
+    async def stop_delivery(self) -> None:
+        await self._replies.stop()
+
+    def on_runtime_terminal(
+        self, session_id: str, run_id: str, outcome: RunOutcome | str, reason: str = ""
+    ) -> None:
+        if self._approvals is not None:
+            self._approvals.finish_shared_run(session_id, run_id)
+        error: Exception | None = None
+        if outcome == RunOutcome.CANCELLED:
+            error = _IMRunCancelled()
+        elif outcome != RunOutcome.COMPLETED:
+            error = RuntimeError(reason or "runtime terminated")
+        self._replies.on_terminal(session_id, run_id, error)
+
+    async def _deliver_segment(self, segment: ReplySegment) -> None:
+        target = segment.target
+        if target.current():
+            await self._run_or_deliver(
+                target.binding.key.im_type,
+                target.event,
+                target.provider,
+                media=target.media,
+                session_id=target.binding.session_id,
+                source_message_ids=target.source_ids,
+                segment=segment,
+            )
+
+    async def _run_or_deliver(
+        self,
+        im_type: str,
+        event: InboundEvent,
+        provider_or_send: IMOutboundProvider | SendCallback,
+        attachments: tuple[AttachmentRef, ...] = (),
+        media: tuple[InboundMedia, ...] = (),
+        references: tuple[QuotedTextReference, ...] = (),
+        *,
+        session_id: str | None = None,
+        source_message_ids: tuple[str, ...] = (),
+        segment: ReplySegment | None = None,
     ) -> None:
         """处理一条 IM inbound:装配 Conversation → 跑一轮 → 回写 outbound。
 
@@ -208,9 +330,18 @@ class IMRouter:
             不该因为单轮挂掉而断开)。
         """
         latency_started_ms = monotonic_ms()
-        send_fn = _send_callback(provider_or_send)
+        send = _send_callback(provider_or_send)
+
+        def current() -> bool:
+            return segment is None or segment.target.current()
+
+        async def send_fn(content: OutboundContent) -> OutboundSendResult | None:
+            if not current():
+                return OutboundSendResult("failed", error_kind="binding_changed")
+            return await send(content)
+
         session_id = session_id or self.session_id_for(im_type, event)
-        user_event_id = uuid4().hex
+        user_event_id = segment.target.message_id if segment is not None else uuid4().hex
         logger.info(
             "IM inbound router start im_type=%s session_id=%s chat_scope=%s chat_id=%s "
             "message_id=%s content_len=%d stripped_content_len=%d attachment_count=%d",
@@ -255,7 +386,7 @@ class IMRouter:
         text_format: OutboundTextFormat = "markdown"
         include_menu = True
         stream_trace = uuid4().hex[:12]
-        run_id = uuid4().hex if self._agent_runtime is not None else None
+        run_id = segment.run_id if segment is not None else None
         run_latency = (
             RunLatencyContext(
                 run_id=run_id,
@@ -332,7 +463,7 @@ class IMRouter:
                 stream_session,
                 stream_trace=stream_trace,
                 progress_sender=send_progress if im_type == "qq" else None,
-                should_stop=stop_delivery.is_set,
+                should_stop=lambda: stop_delivery.is_set() or not current(),
             )
             relay_task = asyncio.create_task(relay.feed_from_queue(delta_queue, _STREAM_END))
             loop = asyncio.get_running_loop()
@@ -371,31 +502,23 @@ class IMRouter:
                         references,
                         on_text_delta,
                         on_compaction_progress,
-                        run_id,
                         model_media_context,
                         surface,
-                        latency_started_ms,
                         origin_destination_id,
                         user_event_id,
                         observe_output,
-                        approval_registered,
                     )
                 except BaseException:
                     if tracked:
                         stop_delivery.set()
                     raise
 
-            approval_route = (
-                self._approvals.run_route(
-                    cast(IMProvider, provider_or_send), event, session_id, run_id
-                )
-                if self._approvals is not None
-                and run_id is not None
-                and hasattr(provider_or_send, "bind_id")
-                else nullcontext(False)
-            )
-            with approval_route as approval_registered:
+            if segment is None:
                 agent_text = await asyncio.to_thread(run_turn)
+            else:
+                agent_text = await _consume_reply_segment(
+                    segment, publish_delta, on_compaction_progress, observe_output
+                )
         except asyncio.CancelledError:
             stop_delivery.set()
             if relay_task is not None:
@@ -413,6 +536,8 @@ class IMRouter:
                 error_type=type(exc).__name__,
             )
             partial_text = await _finish_relay(delta_queue, relay_task, relay)
+            if not current():
+                return
             if tracked and isinstance(stream_session, TrackedStream):
                 cancelled = isinstance(exc, _IMRunCancelled)
                 status_text = "本轮已取消。" if cancelled else fallback_text
@@ -488,22 +613,33 @@ class IMRouter:
             await _finish_relay(delta_queue, relay_task, relay)
             text = reply_prefix + agent_text
 
+        if not current():
+            return
         self._register_user_alias(
             provider_or_send,
             im_type=im_type,
             event=event,
             session_id=session_id,
             user_event_id=user_event_id,
+            source_message_ids=source_message_ids,
         )
-        assistant_event = self._bridge.assistant_event_after(session_id, user_event_id)
-        assistant_sources = tuple(
-            item.uuid for item in self._bridge.assistant_events_after(session_id, user_event_id)
-        )
-
-        image_events = sorted(
-            self._bridge.assistant_events_after(session_id, user_event_id),
-            key=lambda item: item.payload.get("item_index", 0),
-        )
+        if segment is None:
+            assistant_event = self._bridge.assistant_event_after(session_id, user_event_id)
+            image_events = sorted(
+                self._bridge.assistant_events_after(session_id, user_event_id),
+                key=lambda item: item.payload.get("item_index", 0),
+            )
+        else:
+            image_events = [
+                item
+                for uid in segment.text_item_ids
+                if (item := self._bridge.persistent_event(session_id, uid)) is not None
+                and item.type == "assistant_message"
+            ]
+            assistant_event = image_events[-1] if image_events else None
+            if not agent_text and not image_events and segment.interrupted:
+                return
+        assistant_sources = tuple(item.uuid for item in image_events)
         if any("generated_image" in item.payload for item in image_events):
             base = OutboundContent(
                 chat_id=event.chat_id,
@@ -593,7 +729,7 @@ class IMRouter:
                 parts,
                 stream_session,
                 send_fn,
-                should_stop=stop_delivery.is_set,
+                should_stop=lambda: stop_delivery.is_set() or not current(),
                 on_receipt=receipt_record,
                 failed_parts=frozenset(failed_parts),
             )
@@ -607,6 +743,8 @@ class IMRouter:
                 session_id,
                 event.message_id,
             )
+            if segment is not None and segment.interrupted:
+                return
             text = reply_prefix + FALLBACK_TEXT
             text_format = "plain_text"
             include_menu = False
@@ -686,7 +824,12 @@ class IMRouter:
                 logger.info(
                     "IM delivery notice stream_trace=%s outcome=%s", stream_trace, receipt.outcome
                 )
-            elif result.outcome == "delivered" and include_menu and not result.recovery_attempted:
+            elif (
+                result.outcome == "delivered"
+                and include_menu
+                and not result.recovery_attempted
+                and not (segment and segment.interrupted)
+            ):
                 await asyncio.sleep(_STREAM_MENU_DELAY_SECONDS)
                 await send_observed(
                     send_fn,
@@ -731,7 +874,11 @@ class IMRouter:
                 delivery="native_stream",
                 response_chars=_text_len(text),
             )
-            if stream_session.is_completed and include_menu:
+            if (
+                stream_session.is_completed
+                and include_menu
+                and not (segment and segment.interrupted)
+            ):
                 logger.info(
                     "IM stream menu scheduled stream_trace=%s run_id=%s message_id=%s delay_ms=%d",
                     stream_trace,
@@ -824,6 +971,8 @@ class IMRouter:
                     delivery="natural",
                 )
                 return
+            if segment is not None and segment.interrupted:
+                return
             text = reply_prefix + FALLBACK_TEXT
             include_menu = False
 
@@ -863,14 +1012,11 @@ class IMRouter:
         references: tuple[QuotedTextReference, ...] = (),
         on_text_delta: Callable[[str], None] | None = None,
         on_compaction_progress: Callable[[StreamProgressUpdate], None] | None = None,
-        run_id: str | None = None,
         turn_context: str | None = None,
         surface: InteractionSurfaceId | None = None,
-        latency_started_ms: int | None = None,
         interaction_destination_id: str | None = None,
         user_event_id: str | None = None,
         on_output: Callable[[object], None] | None = None,
-        approval_registered: bool = False,
     ) -> str:
         """跑一轮 :class:`Conversation`,聚合所有 :class:`TextDelta` 到完整文本。
 
@@ -887,90 +1033,7 @@ class IMRouter:
         Returns:
             聚合后的完整文本(可能空字符串,如果 LLM 没输出任何 text)。
         """
-        buf: list[str] = []
-        tool_boundary_pending = False
-
-        def consume_event(ev: object) -> None:
-            nonlocal tool_boundary_pending
-            if on_output is not None:
-                on_output(ev)
-
-            if isinstance(ev, ContextCompactionStatus):
-                if on_compaction_progress is not None:
-                    on_compaction_progress(StreamProgressUpdate(phase=ev.phase))
-                return
-            if isinstance(ev, ToolCallResult):
-                tool_boundary_pending = bool(buf)
-                return
-            if isinstance(ev, AssistantMessageMetadata):
-                suffix = _source_suffix(ev.content_parts)
-                if suffix:
-                    buf.append(suffix)
-                    if on_text_delta is not None:
-                        on_text_delta(suffix)
-                return
-            if not isinstance(ev, TextDelta) or not ev.text:
-                return
-
-            if tool_boundary_pending:
-                separator = _missing_tool_boundary(buf, ev.text)
-                if separator:
-                    buf.append(separator)
-                    if on_text_delta is not None:
-                        on_text_delta(separator)
-                tool_boundary_pending = False
-
-            buf.append(ev.text)
-            if on_text_delta is not None:
-                on_text_delta(ev.text)
-
-        if self._agent_runtime is not None:
-            handle = self._agent_runtime.submit(
-                UserEvent(session_id=boot.thread_id, user_input=boot.new_user_input),
-                run_id=run_id,
-                latency_started_ms=latency_started_ms,
-                channel="text",
-                surface=surface,
-                conversation_factory=lambda: self._bridge.bind_persistent(
-                    boot,
-                    post_turn_external=True,
-                ),
-                conversation_runner=lambda conv, request, token: conv.stream(
-                    boot.new_user_input,
-                    attachments=list(attachments),
-                    references=list(references),
-                    user_event_id=user_event_id,
-                    channel=request.channel,
-                    surface=request.surface,
-                    interaction_destination_id=(
-                        str(request.metadata["interaction_destination_id"])
-                        if request.metadata.get("interaction_destination_id")
-                        else None
-                    ),
-                    run_id=request.run_id,
-                    cancel_check=token.raise_if_cancelled,
-                    turn_context=turn_context,
-                ),
-                error_callback=self._persist_run_error,
-                metadata={
-                    "protocol": "im",
-                    "interaction_destination_id": interaction_destination_id,
-                },
-            )
-            if approval_registered and self._approvals is not None and run_id is not None:
-                self._approvals.attach_cancel(boot.thread_id, run_id, handle.cancel)
-            for ev in handle.events():
-                consume_event(ev)
-            terminal = handle.terminal
-            if terminal is None or terminal.outcome is not RunOutcome.COMPLETED:
-                if terminal is not None and terminal.outcome is RunOutcome.CANCELLED:
-                    raise _IMRunCancelled()
-                if terminal is not None and terminal.error is not None:
-                    raise terminal.error
-                raise RuntimeError(
-                    terminal.reason_code if terminal is not None else "runtime terminated"
-                )
-            return "".join(buf)
+        output = _ReplyText(on_text_delta, on_compaction_progress, on_output)
 
         with self._bridge.session_turn(boot.thread_id):
             conv = self._bridge.bind_persistent(boot)
@@ -985,16 +1048,16 @@ class IMRouter:
                     surface=surface,
                     interaction_destination_id=interaction_destination_id,
                 ):
-                    consume_event(ev)
+                    output.consume(ev)
                     # TurnDone:不 break,让 generator 自然 return — 跟 ag_ui/openai encoder 同款约定。
                     # 早 break 会触发 generator close 抛 GeneratorExit,而 Conversation.stream 的
                     # finally 把它误判为业务中断,落一份 partial=True 的 assistant_event;下一轮组装
                     # prompt 时 history 里同条 assistant 文本出现两次 → LLM 自洽地真把回复说两遍。
                     # ToolCallRequest / ToolCallResult:agent 主链路自处理,IM 不感知
             except BaseException as exc:
-                self._persist_run_error(conv, exc, None)
+                self._persist_run_error(conv, exc)
                 raise
-        return "".join(buf)
+        return output.text
 
     def _register_user_alias(
         self,
@@ -1004,6 +1067,7 @@ class IMRouter:
         event: InboundEvent,
         session_id: str,
         user_event_id: str,
+        source_message_ids: tuple[str, ...] = (),
     ) -> None:
         aliases = self._reference_aliases
         bind_id = str(getattr(provider_or_send, "bind_id", "") or "")
@@ -1011,14 +1075,14 @@ class IMRouter:
             return
         try:
             persisted = self._bridge.persistent_event(session_id, user_event_id)
-            if persisted is None or persisted.type != "user_message":
+            if persisted is None or persisted.type not in {"user_message", "user_input_received"}:
                 return
             aliases.put(
                 im_type=im_type,
                 provider_bind_id=bind_id,
                 chat_scope=event.chat_scope,
                 chat_id=event.chat_id,
-                message_aliases=qq_current_message_aliases(event),
+                message_aliases=[*source_message_ids, *qq_current_message_aliases(event)],
                 session_id=session_id,
                 event_uuid=user_event_id,
                 source_role="user",
@@ -1087,18 +1151,16 @@ class IMRouter:
     def _persist_run_error(
         conv: Conversation,
         exc: BaseException,
-        request: RunRequest | None,
     ) -> None:
         """把 IM 终态失败写入共享 session，让桌面端刷新后看到同一结果。"""
         err = map_exception(exc)
-        run_id = getattr(request, "run_id", None)
         try:
             conv.append_run_error_event(
                 code=err.code,
                 message=err.message,
                 recoverable=err.recoverable,
                 source="im",
-                run_id=run_id if isinstance(run_id, str) else None,
+                run_id=None,
                 sanitize_failed_model_call=err.sanitize_failed_model_call,
                 reason=err.reason,
                 recovery_action=err.recovery_action,
@@ -1119,6 +1181,63 @@ def _source_suffix(parts: list[dict[str, Any]]) -> str:
                 else f"{label}（当前无法打开）"
             )
     return "\n\n来源：\n" + "\n".join(dict.fromkeys(sources)) if sources else ""
+
+
+class _ReplyText:
+    def __init__(
+        self,
+        on_text: Callable[[str], None] | None,
+        on_progress: Callable[[StreamProgressUpdate], None] | None,
+        on_output: Callable[[object], None] | None,
+    ) -> None:
+        self.parts: list[str] = []
+        self._on_text = on_text
+        self._on_progress = on_progress
+        self._on_output = on_output
+        self._after_tool = False
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+    def _append(self, text: str) -> None:
+        if text:
+            self.parts.append(text)
+            if self._on_text is not None:
+                self._on_text(text)
+
+    def consume(self, event: object) -> None:
+        if self._on_output is not None:
+            self._on_output(event)
+        if isinstance(event, ContextCompactionStatus):
+            if self._on_progress is not None:
+                self._on_progress(StreamProgressUpdate(phase=event.phase))
+        elif isinstance(event, ToolCallResult):
+            self._after_tool = bool(self.parts)
+        elif isinstance(event, AssistantMessageMetadata):
+            self._append(_source_suffix(event.content_parts))
+        elif isinstance(event, TextDelta) and event.text:
+            if self._after_tool:
+                self._append(_missing_tool_boundary(self.parts, event.text))
+                self._after_tool = False
+            self._append(event.text)
+
+
+async def _consume_reply_segment(
+    segment: ReplySegment,
+    on_text: Callable[[str], None],
+    on_progress: Callable[[StreamProgressUpdate], None] | None,
+    on_output: Callable[[object], None],
+) -> str:
+    output = _ReplyText(on_text, on_progress, on_output)
+    while (event := await segment.events.get()) is not None:
+        item_id = getattr(event, "message_id", None)
+        if isinstance(item_id, str) and item_id:
+            segment.text_item_ids[item_id] = None
+        output.consume(event)
+    if segment.failure is not None:
+        raise segment.failure
+    return output.text
 
 
 def _text_len(value: object) -> int:

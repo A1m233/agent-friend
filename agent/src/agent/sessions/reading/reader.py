@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ..business_index.cancellation import sticky_cancellation
 from ..errors import SessionCorruptError, SessionPersistError
-from ..events import Event
+from ..events import USER_INPUT_EVENT_TYPES, Event
 from ..message_access import MessagePage
 from ..query import CancelCheck, check_cancel
 from ..recall.snapshot import SessionRecallSnapshot
@@ -73,12 +73,22 @@ class SessionReader:
 
     def assistant_turn(self, session_id: str, user_event_id: str) -> tuple[Event, ...]:
         with self.snapshot(session_id) as read:
-            rows = read.events(EventFilter(ids=(user_event_id,), kinds=("user_message",)), limit=1)
+            rows = read.events(
+                EventFilter(ids=(user_event_id,), kinds=USER_INPUT_EVENT_TYPES),
+                limit=1,
+            )
             if not rows:
                 return ()
             position, user = rows[0]
+            if user.type == "user_input_received":
+                return tuple(
+                    read.assistant_replies(user_event_id, str(user.meta.get("run_id", "")))
+                )
             boundary = read.events(
-                EventFilter(kinds=("user_message", "system_trigger"), after=position), limit=1
+                EventFilter(
+                    kinds=("user_message", "user_input_received", "system_trigger"), after=position
+                ),
+                limit=1,
             )
             end = boundary[0][0] if boundary else read.event_count
             run_id = user.meta.get("run_id")
@@ -171,6 +181,17 @@ class SessionReader:
     def event(self, session_id: str, event_id: str, *, active: bool = True) -> Event | None:
         with self.snapshot(session_id) as read:
             return read.event(event_id, active=active)
+
+    def received_input_by_source(self, session_id: str, source_key: str) -> Event | None:
+        with self.snapshot(session_id) as read:
+            return read.received_input_by_source(source_key)
+
+    def unapplied_inputs(
+        self, session_id: str, source_run_id: str, *, after: int = -1, limit: int = 100
+    ) -> tuple[tuple[int, Event], ...]:
+        """Paginate outstanding receipts when the user explicitly resumes an interrupted run."""
+        with self.snapshot(session_id) as read:
+            return read.unapplied_inputs(source_run_id, after=after, limit=limit)
 
     def events_by_id(self, session_id: str, event_ids: tuple[str, ...]) -> dict[str, Event]:
         """Batch known identities in one version, including multi-message quotes."""

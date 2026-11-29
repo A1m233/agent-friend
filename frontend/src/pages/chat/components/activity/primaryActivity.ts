@@ -145,7 +145,8 @@ function messageRunLabel(
     if (presentation.stopPhase === "requesting") return "正在请求停止，等待服务确认…";
     return "正在取消当前任务，任务尚未结束…";
   }
-  if (presentation.phase === "queued") return "任务正在等待处理…";
+  if (presentation.phase === "queued") return presentation.run?.origin === "human_input"
+    ? "正在准备回复…" : "任务正在等待处理…";
   if (presentation.phase === "preparing") return "正在准备这轮对话…";
   if (presentation.phase === "recovering") return "正在恢复这段对话的运行状态…";
   if (presentation.run?.control_scope !== "desktop_text") {

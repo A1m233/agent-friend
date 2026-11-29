@@ -359,7 +359,7 @@ def _project_search_messages(events: Iterable[Event]) -> tuple[_SearchMessage, .
             pending_reminder_card = True
             continue
 
-        if event.type == "user_message":
+        if event.type in {"user_message", "user_input_received"}:
             finish_assistant()
             messages.append(
                 _SearchMessage(

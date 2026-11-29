@@ -190,7 +190,9 @@ def test_auto_review_receives_the_exact_memory_batch(allow: bool) -> None:
     assert result["status"] == ("committed" if allow else "not_committed")
 
 
-def sources(tmp_path: Path) -> tuple[MaintenanceSources, JsonlSessionStore]:
+def sources(
+    tmp_path: Path, *, received: bool = False
+) -> tuple[MaintenanceSources, JsonlSessionStore]:
     store = JsonlSessionStore(tmp_path)
     session = Session.new(
         title="source", persona="default", model="deepseek/deepseek-chat", session_id="source"
@@ -200,12 +202,16 @@ def sources(tmp_path: Path) -> tuple[MaintenanceSources, JsonlSessionStore]:
     store.append_event(
         "source",
         Event(
-            type="user_message",
+            type="user_input_received" if received else "user_message",
             uuid="first",
             ts=now,
             payload={
                 "content": "scheduled input",
-                "request_source": {"kind": "scheduled_task", "task_id": "task"},
+                **(
+                    {}
+                    if received
+                    else {"request_source": {"kind": "scheduled_task", "task_id": "task"}}
+                ),
             },
         ),
     )
@@ -246,6 +252,16 @@ def test_missing_rewritten_and_episode_sources_are_explicit(tmp_path: Path) -> N
         ),
     )
     assert reader.read("fact", "source#first..last")["reason"] == "source_rewritten"
+
+
+def test_sources_can_reopen_original_steering_text_by_receipt_id(tmp_path: Path) -> None:
+    reader, _ = sources(tmp_path, received=True)
+    page = reader.read("fact", "source#first..last")
+    assert [(entry["speaker"], entry["event_id"]) for entry in page["messages"]] == [
+        ("user", "first"),
+        ("assistant", "last"),
+    ]
+    assert page["messages"][0]["request_source"] is None
 
 
 def test_source_cancellation_is_not_missing_evidence(tmp_path: Path) -> None:

@@ -28,7 +28,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 from memory import Memory
 
@@ -81,6 +81,10 @@ from .models import (
     TurnStatus,
 )
 from .scheduler import RunScheduler, RuntimeActivitySnapshot, RuntimeDrainReport
+from .steering import InputTicket, RunInputBuffer, SamplingPreempted
+
+if TYPE_CHECKING:
+    from ..session_requests.user_input import UserInput
 
 __all__ = [
     "PRE_TOOL_PROCEED",
@@ -92,6 +96,7 @@ __all__ = [
     "EventSource",
     "HookKind",
     "HookRegistry",
+    "InputTicket",
     "InteractiveBusyPolicy",
     "ListenerRegistry",
     "PostTurnContext",
@@ -103,6 +108,7 @@ __all__ = [
     "RunEventRecord",
     "RunExecutionResult",
     "RunHandle",
+    "RunInputBuffer",
     "RunOutcome",
     "RunPriority",
     "RunRequest",
@@ -112,6 +118,7 @@ __all__ = [
     "RuntimeDrainReport",
     "RuntimeInstanceIdentity",
     "RuntimeStartReason",
+    "SamplingPreempted",
     "SessionBusyError",
     "Subscriber",
     "SystemTriggerEvent",
@@ -348,6 +355,8 @@ class AgentRuntime:
         interactive_busy_policy: InteractiveBusyPolicy = InteractiveBusyPolicy.QUEUE,
         control_scope: str | None = None,
         input_accepted: bool | None = None,
+        input_buffer: RunInputBuffer | None = None,
+        control_event_callback: Callable[[ConversationEvent], None] | None = None,
         supersede_lower_priority: bool = True,
         replaceable: bool = True,
     ) -> RunHandle:
@@ -377,14 +386,22 @@ class AgentRuntime:
             "interactive_busy_policy": interactive_busy_policy,
             "control_scope": control_scope,
             "input_accepted": input_accepted,
+            "input_buffer": input_buffer,
+            "control_event_callback": control_event_callback,
             "supersede_lower_priority": supersede_lower_priority,
             "replaceable": replaceable,
         }
+        if run_id is None and input_buffer is not None:
+            run_id = input_buffer.run_id
         if run_id is not None:
             kwargs["run_id"] = run_id
         if latency_started_ms is not None:
             kwargs["latency_started_ms"] = latency_started_ms
         return self._scheduler.submit(RunRequest(**kwargs))
+
+    def offer_user_input(self, session_id: str, message: UserInput) -> InputTicket | None:
+        """Return the writer's confirmation ticket, or None to start a successor."""
+        return self._scheduler.offer_user_input(session_id, message)
 
     def list_run_snapshots(
         self,
@@ -735,6 +752,23 @@ class AgentRuntime:
 
         handle.set_terminal_callback(persist_terminal)
         turn_start_idx = len(session.events)
+        if request.input_buffer is not None:
+            turn_start_idx = next(
+                (
+                    i
+                    for i, e in enumerate(session.events)
+                    if e.type == "user_input_received" and e.meta.get("run_id") == request.run_id
+                ),
+                turn_start_idx,
+            )
+
+            def publish_control(cev: ConversationEvent) -> None:
+                handle.emit(cev)
+                self._listeners.fan_out_event(request.event, cev, run_id=request.run_id)
+                if request.control_event_callback:
+                    request.control_event_callback(cev)
+
+            conv.set_control_event_callback(publish_control)
         outcome = RunOutcome.FAILED
         error: BaseException | None = None
         execution_result: RunExecutionResult | None = None
@@ -874,6 +908,8 @@ class AgentRuntime:
                 conv.set_run_latency_context(None)
                 conv.set_run_usage_callback(None)
                 conv.set_input_accepted_callback(None)
+                if request.input_buffer is not None:
+                    conv.set_control_event_callback(None)
                 reset_session_mutation_context(mutation_token)
 
     def _dispatch(self, ev: AgentEvent) -> None:

@@ -116,6 +116,9 @@ class _RunJournal:
 def _serialize_conversation_event(cev: ConversationEvent) -> dict[str, Any]:
     """ConversationEvent dataclass → 可 JSON 化 dict（自带 ``type`` discriminator）。"""
     payload = asdict(cev)
+    for key in ("assistant_segment_id", "reply_to_user_message_id"):
+        if payload.get(key) is None:
+            payload.pop(key, None)
     if payload.get("type") == "text_delta" and payload.get("message_id") is None:
         # Host-generated notifications are not model items. Preserve their
         # legacy wire shape; model-originated text always has an explicit ID.

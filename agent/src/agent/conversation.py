@@ -195,6 +195,7 @@ from .sessions import (
 )
 from .sessions.continuation import continuation_target
 from .sessions.model_context import ModelContextProjection
+from .sessions.steering import events_at_application, restore_user_input, steered_rewrite_prefix
 from .sessions.store import append_session_events
 from .sessions.turn_origin import history_before_rewrite
 from .skills import (
@@ -235,7 +236,10 @@ from .tools.protocol import IMAGE_INPUT_SUPPORTED_ARG
 
 if TYPE_CHECKING:
     from .runtime.inbox import SystemTriggerEvent
+    from .runtime.steering import RunInputBuffer
     from .session_files.service import SessionFileService
+    from .session_requests.user_input import UserInput
+    from .steering.conversation import ConversationInputs
 
     PromptBuilderFactory = Callable[[str], PromptBuilder]
 
@@ -261,6 +265,8 @@ def _is_explicit_run_cancellation(exc: BaseException | None) -> bool:
 def _interruption_reason_code(exc: BaseException | None) -> str | None:
     if exc is None:
         return None
+    if getattr(exc, "reason_code", None) == "sampling_preempted":
+        return "sampling_preempted"
     cancellation = getattr(exc, "cancellation", None)
     cancellation_reason = getattr(cancellation, "reason", None)
     if cancellation_reason is not None:
@@ -560,6 +566,8 @@ class Conversation:
         self._last_context_notes: dict[str, Any] = {}
         self._run_latency_context: RunLatencyContext | None = None
         self._input_accepted_callback: Callable[[], None] | None = None
+        self._control_event_callback: Callable[[ConversationEvent], None] | None = None
+        self._inputs: ConversationInputs | None = None
         self._voice_latency_context: VoiceLatencyContext | None = None
         self._voice_latency_short_reply_hint = ""
         self._voice_latency_llm_overrides: dict[str, Any] = {}
@@ -613,6 +621,11 @@ class Conversation:
     def set_input_accepted_callback(self, callback: Callable[[], None] | None) -> None:
         """Report durable input acceptance independently of run admission."""
         self._input_accepted_callback = callback
+
+    def set_control_event_callback(
+        self, callback: Callable[[ConversationEvent], None] | None
+    ) -> None:
+        self._control_event_callback = callback
 
     def set_runtime_identity(self, runtime_instance_id: str, start_reason: str) -> None:
         """Bind content-free process ownership for durable recovery metadata."""
@@ -832,6 +845,7 @@ class Conversation:
         model_override: ModelRuntimeConfig | None = None,
         request_source: dict[str, Any] | None = None,
         approval_mode_override: SessionApprovalModeState | None = None,
+        input_buffer: RunInputBuffer | None = None,
     ) -> Iterator[ConversationEvent]:
         """流式发送一轮对话，按 :class:`ConversationEvent` discriminated union
         yield 多通道事件（文本增量 / 工具调用请求 / 工具调用结果 / 完成）。
@@ -882,7 +896,14 @@ class Conversation:
             ``KeyboardInterrupt`` 等 :class:`BaseException` 会被 ``finally``
             通过 :func:`sys.exc_info` 识别为中断，按"部分回复"语义落盘。
         """
-        yield from self._stream_session_turn(
+        from .steering.conversation import ConversationInputs
+
+        inputs = (
+            ConversationInputs(self, input_buffer, cancel_check)
+            if input_buffer is not None
+            else None
+        )
+        events = self._stream_session_turn(
             user_input,
             attachments=attachments,
             references=references,
@@ -891,7 +912,7 @@ class Conversation:
             surface=surface,
             interaction_destination_id=interaction_destination_id,
             run_id=run_id,
-            cancel_check=cancel_check,
+            cancel_check=inputs.check if inputs else cancel_check,
             skill_selections=skill_selections,
             skill_turn_snapshot=skill_turn_snapshot,
             turn_context=turn_context,
@@ -899,6 +920,14 @@ class Conversation:
             request_source=request_source,
             approval_mode_override=approval_mode_override,
         )
+        if inputs is None:
+            yield from events
+            return
+        self._inputs = inputs
+        try:
+            yield from inputs.stream(events)
+        finally:
+            self._inputs = None
 
     def _stream_session_turn(
         self,
@@ -921,6 +950,7 @@ class Conversation:
         trigger: SystemTriggerEvent | None = None,
         rewrite_plan: _RewritePlan | None = None,
         resume_task: bool = False,
+        resume_inputs: tuple[UserInput, ...] = (),
         recovery_mode: Literal["automatic", "compact_then_resume"] = "automatic",
     ) -> Iterator[ConversationEvent]:
         """Execute a tool-enabled turn, preserving the source of its initiating event."""
@@ -968,7 +998,11 @@ class Conversation:
                     (
                         event
                         for event in self._session.events
-                        if event.type == "user_message" and event.uuid == user_event_id
+                        if event.uuid == user_event_id
+                        and (
+                            event.type == "user_message"
+                            or (resume_task and event.type == "user_input_received")
+                        )
                     ),
                     None,
                 )
@@ -1106,6 +1140,16 @@ class Conversation:
             self._active_tool_run_state = tool_run_state
             no_progress = ToolProgressTracker(self._tool_run_policy.no_progress_advisory_threshold)
             turn_start_idx = len(self._session.events)
+            if self._inputs is not None:
+                self._inputs.pump()
+                turn_start_idx = next(
+                    (
+                        i
+                        for i, event in enumerate(self._session.events)
+                        if event.uuid == user_event_id and event.type == "user_input_received"
+                    ),
+                    turn_start_idx,
+                )
 
             def prepare_first_turn() -> Generator[ConversationEvent, None, list[dict[str, Any]]]:
                 if trigger is not None and not autonomous:
@@ -1154,6 +1198,17 @@ class Conversation:
                         presentation=trigger.presentation,
                         event_metadata=trigger.event_metadata,
                     )
+                elif self._inputs is not None and not resume_task:
+                    self._append_skill_catalog_state_event()
+                    first = self._inputs.apply(first_only=True)
+                    if not first or first[0].message_id != user_event_id:
+                        raise AgentError("initial human input is missing from its run")
+                    appended_user_id = first[0].message_id
+                    user_event_appended = True
+                    self._append_skill_context_events(appended_user_id)
+                    self._commit_accepted_user_input(prefix_history, appended_user_id)
+                    if self._input_accepted_callback is not None:
+                        self._input_accepted_callback()
                 elif not user_event_appended:
                     if self._input_accepted_callback is not None:
                         self._check_cancel(cancel_check)
@@ -1176,6 +1231,10 @@ class Conversation:
                         self._commit_accepted_user_input(prefix_history, appended_user_id)
                 elif self._input_accepted_callback is not None:
                     self._input_accepted_callback()
+            if resume_inputs:
+                assert self._inputs is not None
+                self._inputs.resume(resume_inputs)
+                self._adopt_steering_inputs(resume_inputs, tool_run_context, cancel_check)
             self._check_cancel(cancel_check)
             if completed_replay_text is not None:
                 if completed_replay_text:
@@ -1346,6 +1405,7 @@ class Conversation:
         source_run_id: str | None = None,
         cancel_check: Callable[[], None] | None = None,
         recovery_mode: Literal["automatic", "compact_then_resume"] = "automatic",
+        input_buffer: RunInputBuffer | None = None,
     ) -> Iterator[ConversationEvent]:
         """Continue the original task using committed history and normal tools."""
         target = continuation_target(
@@ -1354,7 +1414,29 @@ class Conversation:
             current_run_id=run_id,
         )
         user = target.user_event
-        yield from self._stream_session_turn(
+        outstanding: list[UserInput] = []
+        if user.type == "user_input_received" or input_buffer is not None:
+            from .sessions.reading.reader import session_reader
+
+            reader = session_reader(self._store)
+            after = -1
+            while page := reader.unapplied_inputs(
+                self._session.session_id, target.source_run_id, after=after
+            ):
+                outstanding.extend(restore_user_input(event) for _, event in page)
+                after = page[-1][0]
+        from .runtime.steering import RunInputBuffer
+        from .steering.conversation import ConversationInputs
+
+        if outstanding and input_buffer is None:
+            run_id = run_id or str(uuid4())
+            input_buffer = RunInputBuffer(self._session.session_id, run_id)
+        inputs = (
+            ConversationInputs(self, input_buffer, cancel_check)
+            if input_buffer is not None
+            else None
+        )
+        events = self._stream_session_turn(
             str(user.payload.get("content", "")),
             user_event_id=user.uuid,
             attachments=[
@@ -1366,10 +1448,19 @@ class Conversation:
             channel=channel,
             surface=surface,
             run_id=run_id,
-            cancel_check=cancel_check,
+            cancel_check=inputs.check if inputs else cancel_check,
             resume_task=True,
+            resume_inputs=tuple(outstanding),
             recovery_mode=recovery_mode,
         )
+        if inputs is None:
+            yield from events
+            return
+        self._inputs = inputs
+        try:
+            yield from inputs.stream(events)
+        finally:
+            self._inputs = None
 
     def continue_after_external_action(
         self,
@@ -1827,6 +1918,9 @@ class Conversation:
 
     def _run_event_meta(self, base: dict[str, Any] | None = None) -> dict[str, Any]:
         meta = dict(base or {})
+        if self._inputs is not None and self._inputs.segment_id is not None:
+            meta["assistant_segment_id"] = self._inputs.segment_id
+            meta["reply_to_user_message_id"] = self._inputs.reply_to
         if self._run_id_override is not None:
             meta["run_id"] = self._run_id_override
         elif self._run_model_snapshot is not None:
@@ -1880,6 +1974,8 @@ class Conversation:
         return self._normalize_selections((*structured, *inferred))
 
     def _persisted_skill_selections(self, user_event: Event) -> tuple[SkillSelection, ...]:
+        if user_event.type == "user_input_received":
+            return tuple(SkillSelection(**item) for item in user_event.payload.get("skills", ()))
         start = self._session.events.index(user_event) + 1
         selections: list[SkillSelection] = []
         for event in self._session.events[start:]:
@@ -2211,7 +2307,7 @@ class Conversation:
         active_events = self._session.active_events
         target_idx: int | None = None
         for idx in range(len(active_events) - 1, -1, -1):
-            if active_events[idx].type == "user_message":
+            if active_events[idx].type in {"user_message", "user_input_received"}:
                 target_idx = idx
                 break
         if target_idx is None:
@@ -2241,18 +2337,16 @@ class Conversation:
             for item in target.payload.get("attachments", [])
             if isinstance(item, dict)
         ]
-        inactive = [
-            ev.uuid
-            for ev in active_events[target_idx:]
-            if ev.type not in _SESSION_CONTROL_EVENT_TYPES
-        ]
+        prefix, inactive = steered_rewrite_prefix(
+            active_events, target_idx, control_types=_SESSION_CONTROL_EVENT_TYPES
+        )
         return _RewritePlan(
             target_user_uuid=target.uuid,
             target_user_content=content,
             target_user_attachments=attachments,
             target_user_references=references,
             inactive_event_uuids=inactive,
-            prefix_events=list(active_events[:target_idx]),
+            prefix_events=prefix,
         )
 
     def _messages_from_events(self, events: list[Event]) -> list[Message]:
@@ -2269,28 +2363,9 @@ class Conversation:
     ) -> list[QuotedTextReference]:
         """Validate same-session anchors and derive roles from durable events."""
 
-        events_by_uuid = {event.uuid: event for event in events}
-        validated: list[QuotedTextReference] = []
-        for reference in references:
-            if reference.source.kind == "external_message":
-                validated.append(reference)
-                continue
-            anchor_id = reference.source.message_event_uuid or ""
-            if anchor_id not in events_by_uuid:
-                raise AgentError("引用来源不属于当前会话或已经不可访问")
-            source_event = events_by_uuid[anchor_id]
-            if reference.locator.kind == "text_range":
-                block_id = reference.source.text_block_id or ""
-                source_event = events_by_uuid.get(block_id)  # type: ignore[assignment]
-                if source_event is None:
-                    raise AgentError("引用文本块不属于当前会话或已经不可访问")
-            if source_event.type not in {"user_message", "assistant_message"}:
-                raise AgentError("引用只能指向用户或 Agent 的文本消息")
-            derived_role: Literal["user", "assistant"] = (
-                "user" if source_event.type == "user_message" else "assistant"
-            )
-            validated.append(reference.with_source_role(derived_role))
-        return validated
+        from .message_references.validation import validate_reference_sources
+
+        return validate_reference_sources(references, {event.uuid: event for event in events})
 
     def _invalidate_rewrite_memory(self, inactive_event_uuids: list[str]) -> None:
         if self._memory is None or not inactive_event_uuids:
@@ -3311,7 +3386,7 @@ class Conversation:
                 "messages": [m.uuid for m in self._session_model_history.items],
                 "events": [
                     event.uuid
-                    for event in self._session.active_events
+                    for event in events_at_application(self._session.active_events)
                     if event.type
                     in {
                         "user_message",
@@ -3333,7 +3408,7 @@ class Conversation:
             boundary = next(
                 (
                     event
-                    for event in reversed(self._session.active_events)
+                    for event in reversed(events_at_application(self._session.active_events))
                     if event.type in {"user_message", "system_trigger"}
                 ),
                 None,
@@ -4833,7 +4908,9 @@ class Conversation:
             log_run_latency(
                 logger,
                 context,
-                "llm_stream_failed",
+                "llm_stream_preempted"
+                if _interruption_reason_code(exc) == "sampling_preempted"
+                else "llm_stream_failed",
                 call_index=call_index,
                 duration_ms=monotonic_ms() - call_started_ms,
                 error_type=type(exc).__name__,
@@ -5483,7 +5560,7 @@ class Conversation:
             for activation in self._active_skill_turn_snapshot.activations:
                 context.bind_skill(activation)
         source_events = self._session.active_events if events is None else events
-        for event in source_events:
+        for event in events_at_application(source_events):
             if event.type == "user_message":
                 content = event.payload.get("content")
                 if isinstance(content, str):
@@ -5520,11 +5597,7 @@ class Conversation:
             from .approvals.reviewer import ReviewContext, visible_review_transcript
             from .memory_maintenance.service import MaintenanceInvocation
 
-            current_events = (
-                self._session.events[current_turn_start_idx:]
-                if current_turn_start_idx is not None
-                else []
-            )
+            current_events = self._current_tool_user_events(current_turn_start_idx)
             user_event = next(
                 (
                     event
@@ -5720,11 +5793,7 @@ class Conversation:
                 }
             )
         if name in {"manage_companionship", "schedule_next_wake"}:
-            current_events = (
-                self._session.events[current_turn_start_idx:]
-                if current_turn_start_idx is not None
-                else []
-            )
+            current_events = self._current_tool_user_events(current_turn_start_idx)
             invocation_args.update(
                 {
                     "__agent_friend_current_session_id": self._session.session_id,
@@ -5820,6 +5889,69 @@ class Conversation:
             cancel_check=cancel_check,
         )
 
+    def _current_tool_user_events(self, start: int | None) -> list[Event]:
+        if start is None:
+            return []
+        suffix = self._session.events[start:]
+        if not any(e.type == "input_applied" for e in suffix):
+            return [e for e in suffix if e.type == "user_message"]
+        ids = {e.uuid for e in suffix if e.type == "user_message"}
+        ids.update(
+            uid for e in suffix if e.type == "input_applied" for uid in e.payload["message_ids"]
+        )
+        return [e for e in events_at_application(self._session.active_events) if e.uuid in ids]
+
+    def _adopt_steering_inputs(
+        self,
+        messages: tuple[UserInput, ...],
+        context: ToolRunContext,
+        cancel_check: Callable[[], None] | None,
+    ) -> None:
+        for message in messages:
+            context.register_user_text_evidence(
+                message.text, source_event_uuid=message.message_id, persistable_only=False
+            )
+            if message.attachments and self._session_file_inputs is not None:
+                self._session_file_inputs.prepare(message.message_id, cancel_check)
+            extra = _compose_turn_context(message.turn_context, list(message.attachments))
+            if extra:
+                self._session_model_history.append(
+                    [
+                        Message(
+                            role="system",
+                            content=extra,
+                            meta={
+                                "model_only": True,
+                                "synthetic": "turn_context_override",
+                                "prompt_cache_domain": "runtime",
+                            },
+                        )
+                    ]
+                )
+            if self._skill_service is not None:
+                selections = self._resolve_turn_skill_selections(
+                    message.text, message.skills, history_events=self._session.active_events
+                )
+                if not selections:
+                    continue
+                activations = self._skill_service.begin_turn(
+                    selections,
+                    model_window=self._active_llm_client().context_window,
+                    semantic_activation_available=self._skill_read_available(),
+                )
+                for activation in activations.activations:
+                    context.bind_skill(activation)
+                prior_selections = self._active_skill_selections
+                self._active_skill_selections = selections
+                self._active_skill_turn_snapshot = replace(
+                    activations, activations=tuple(context.skill_activations.values())
+                )
+                self._append_skill_context_events(message.message_id)
+                self._session_model_history.append(self._skill_context_messages())
+                self._active_skill_selections = self._normalize_selections(
+                    (*prior_selections, *selections)
+                )
+
     def _run_tool_loop_body(
         self,
         *,
@@ -5841,6 +5973,14 @@ class Conversation:
         turn_idx = 0
         while True:
             self._check_cancel(cancel_check)
+            inputs = self._inputs
+            if inputs is not None:
+                additions = inputs.apply()
+                if additions:
+                    # Use the existing continuation builder with individually checkpointed
+                    # user messages, retaining the same run resources and tool history.
+                    self._adopt_steering_inputs(additions, context, cancel_check)
+                    turn_idx = max(1, turn_idx)
             if turn_idx > 0:
                 dimension = runtime.hard_limit(continuation=True)
                 if dimension is not None:
@@ -5925,7 +6065,7 @@ class Conversation:
                 max_attempts=1,
             )
             turn_done: LLMTurnDone | None = None
-            for event in self._iter_traced_model_stream(
+            sample_events = self._iter_traced_model_stream(
                 openai_messages,
                 tools=tool_specs,
                 call_kind="initial" if turn_idx == 0 else "tool_continuation",
@@ -5933,8 +6073,10 @@ class Conversation:
                 overrides=self._voice_latency_llm_overrides,
                 user_turn=user_turn,
                 cancel_check=cancel_check,
-            ):
-                self._check_cancel(cancel_check)
+            )
+            for event in inputs.sample(sample_events) if inputs else sample_events:
+                if inputs is None:
+                    self._check_cancel(cancel_check)
                 if isinstance(
                     event,
                     (
@@ -5984,6 +6126,10 @@ class Conversation:
                     self._consume_usage(event)
                     turn_done = event
 
+            if inputs is not None and inputs.preempted:
+                frame.current_text_persisted = True
+                turn_idx += 1
+                continue
             tool_calls = self._finalize_tool_calls(current_tc_acc)
 
             completed_assistant_turn = (
@@ -6057,6 +6203,9 @@ class Conversation:
                 )
 
             if not tool_calls:
+                if inputs is not None and not inputs.buffer.try_seal():
+                    turn_idx += 1
+                    continue
                 if self._rollout_recorder is not None:
                     self._rollout_recorder.commit(
                         history=self._session_model_history,
@@ -6182,6 +6331,7 @@ class Conversation:
                         )
                     ),
                     cancel_check=(lambda: self._check_cancel(cancel_check)),
+                    dispatch=self._inputs.dispatch if self._inputs is not None else None,
                     legacy_hook_invoker=legacy_hooks,
                     pre_hook=self._tool_pre_hook,
                     post_hook=self._tool_post_hook,
@@ -6255,7 +6405,9 @@ class Conversation:
         cancel_check: Callable[[], None] | None,
     ) -> Iterator[ConversationEvent]:
         by_event_id = {item.call["event_id"]: item for item in executed}
-        runtime.total_tool_calls += allowed_count
+        runtime.total_tool_calls += allowed_count - sum(
+            item.result.meta.get("error_kind") == "superseded_before_dispatch" for item in executed
+        )
         for tc in tool_calls:
             if not tc.get("bindable", True):
                 self._append_model_output_rejection_event(tc)
@@ -6439,6 +6591,35 @@ class Conversation:
         user_turn: bool,
         cancel_check: Callable[[], None] | None = None,
     ) -> Iterator[ConversationEvent]:
+        inputs = self._inputs
+        while True:
+            self._check_cancel(cancel_check)
+            if inputs is not None:
+                batch = inputs.apply()
+                if batch:
+                    assert self._active_tool_run_context is not None
+                    self._adopt_steering_inputs(batch, self._active_tool_run_context, cancel_check)
+            finished = yield from self._stream_tool_run_finalization(
+                persona_name=persona_name,
+                persona_id=persona_id,
+                model_snapshot=model_snapshot,
+                runtime=runtime,
+                user_turn=user_turn,
+                cancel_check=cancel_check,
+            )
+            if finished:
+                return
+
+    def _stream_tool_run_finalization(
+        self,
+        *,
+        persona_name: str,
+        persona_id: str | None,
+        model_snapshot: str,
+        runtime: ToolRunState,
+        user_turn: bool,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> Generator[ConversationEvent, None, bool]:
         """Finalize once with tools disabled after an explicit resource-policy stop."""
         extra_system = (
             "当前工具执行已经到达运行边界。请只基于已经取得的工具结果直接回复用户，"
@@ -6459,7 +6640,7 @@ class Conversation:
 
         text_buf: list[str] = []
         turn_done: LLMTurnDone | None = None
-        for ev in self._iter_traced_model_stream(
+        sample_events = self._iter_traced_model_stream(
             openai_messages,
             tools=None,
             call_kind="tool_finalization",
@@ -6471,8 +6652,11 @@ class Conversation:
                 cancel_check=cancel_check,
             ),
             cancel_check=cancel_check,
-        ):
-            self._check_cancel(cancel_check)
+        )
+        inputs = self._inputs
+        for ev in inputs.sample(sample_events) if inputs else sample_events:
+            if inputs is None:
+                self._check_cancel(cancel_check)
             if isinstance(
                 ev,
                 (
@@ -6504,6 +6688,9 @@ class Conversation:
                 turn_done = ev
             # 触上限兜底中不再处理 tool_call_delta（tools=None，理论上 LLM 不该返回）
 
+        if inputs is not None and inputs.preempted:
+            return False
+        sealed = inputs is None or inputs.buffer.try_seal()
         assistant_event = self._append_assistant_event(
             "".join(text_buf),
             partial=False,
@@ -6517,8 +6704,12 @@ class Conversation:
             turn_done,
             text="".join(text_buf),
             event=assistant_event,
+            turn_terminal=sealed,
         )
+        if not sealed:
+            return False
         yield self._turn_done(runtime, runtime.stop_reason or "tool_runtime_failed")
+        return True
 
     def _on_interrupt(
         self,
@@ -6658,6 +6849,7 @@ class Conversation:
         text: str,
         event: Event | None,
         timestamp: datetime | None = None,
+        turn_terminal: bool = True,
     ) -> None:
         assistant = (
             turn_done.assistant_turn
@@ -6687,7 +6879,7 @@ class Conversation:
                 model_context=self._session_model_context,
                 cache_epoch=self._cache_epoch,
                 boundary="tool_call_received" if has_tool_calls else "assistant_completed",
-                turn_terminal=not has_tool_calls,
+                turn_terminal=turn_terminal and not has_tool_calls,
             )
 
     @staticmethod

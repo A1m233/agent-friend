@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
 
+from ..business_index.pages import EXECUTION_START
 from ..continuation import ContinuationTarget, continuation_target
 from ..errors import SessionCorruptError
 from ..events import Event
@@ -109,7 +110,7 @@ class SessionRead:
         check_cancel(self._cancel)
         return (
             self._db.execute(
-                "SELECT 1 FROM attachment_refs r JOIN events e ON e.uuid=r.uuid WHERE r.asset_id=? AND e.active=1 AND (e.kind='user_message' OR json_type(e.body,'$.payload.generated_image') IS NOT NULL) LIMIT 1",
+                "SELECT 1 FROM attachment_refs r JOIN events e ON e.uuid=r.uuid WHERE r.asset_id=? AND e.active=1 AND (e.kind IN ('user_message','user_input_received') OR json_type(e.body,'$.payload.generated_image') IS NOT NULL) LIMIT 1",
                 (asset_id,),
             ).fetchone()
             is not None
@@ -179,6 +180,79 @@ class SessionRead:
             result[str(uid)] = int(position)
         return result
 
+    def last_journal_id(self) -> str | None:
+        """Read only the final UUID, even when the last record is a large rollout."""
+        check_cancel(self._cancel)
+        row = self._db.execute(
+            "SELECT uuid FROM journal_positions ORDER BY position DESC LIMIT 1"
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def received_input_by_source(self, source_key: str) -> Event | None:
+        check_cancel(self._cancel)
+        if not self._has_table("input_sources"):
+            return None
+        row = self._db.execute(
+            "SELECT uuid FROM input_sources WHERE source_key=?", (source_key,)
+        ).fetchone()
+        return self.event(row[0], active=False) if row else None
+
+    def applied_checkpoint_id(self, message_id: str) -> str | None:
+        check_cancel(self._cancel)
+        if not self._has_table("applied_inputs"):
+            return None
+        row = self._db.execute(
+            "SELECT a.checkpoint_id FROM applied_inputs a JOIN events e ON e.uuid=a.checkpoint_id WHERE a.message_id=? AND e.active=1 LIMIT 1",
+            (message_id,),
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def assistant_replies(self, message_id: str, run_id: str) -> Iterator[Event]:
+        if not self._has_table("assistant_replies"):
+            return
+        for (body,) in self._db.execute(
+            "SELECT e.body FROM assistant_replies a JOIN events e ON e.uuid=a.uuid "
+            "WHERE a.message_id=? AND e.active=1 ORDER BY a.position",
+            (message_id,),
+        ):
+            check_cancel(self._cancel)
+            self.cost.rows += 1
+            self.cost.body_chars += len(body)
+            event = Event.from_jsonl(body)
+            if event.meta.get("run_id") == run_id and not event.payload.get("partial"):
+                yield event
+
+    def unapplied_inputs(
+        self, source_run_id: str, *, after: int, limit: int
+    ) -> tuple[tuple[int, Event], ...]:
+        if not 1 <= limit <= 1000 or after < -1 or not source_run_id:
+            raise ValueError("invalid outstanding input range")
+        if not self._has_table("applied_inputs"):
+            return ()
+        self.cost.requested_limit += limit
+        rows = []
+        for position, body in self._db.execute(
+            "SELECT e.position,e.body FROM events e "
+            "WHERE e.active=1 AND json_extract(e.body,'$.meta.run_id')=? AND e.position>? "
+            "AND e.kind='user_input_received' AND NOT EXISTS (SELECT 1 FROM applied_inputs a "
+            "JOIN events c ON c.uuid=a.checkpoint_id WHERE a.message_id=e.uuid AND c.active=1) "
+            "ORDER BY e.position LIMIT ?",
+            (source_run_id, after, limit),
+        ):
+            check_cancel(self._cancel)
+            self.cost.rows += 1
+            self.cost.body_chars += len(body)
+            rows.append((int(position), Event.from_jsonl(body)))
+        return tuple(rows)
+
+    def _has_table(self, name: str) -> bool:
+        return (
+            self._db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)
+            ).fetchone()
+            is not None
+        )
+
     def scan(self, selection: EventFilter, *, purpose: str) -> Iterator[tuple[int, Event]]:
         """Stream a declared scope (e.g. full text search), never collect an entire Session."""
         if not purpose or (
@@ -205,20 +279,20 @@ class SessionRead:
         return rows[0][1] if rows else None
 
     def continuation(self, source_run_id: str | None = None) -> ContinuationTarget:
-        boundary = self.events(
-            EventFilter(kinds=("user_message", "system_trigger")), limit=1, reverse=True
-        )
+        boundary = self._db.execute(
+            f"SELECT position,body FROM events WHERE active=1 AND {EXECUTION_START} ORDER BY position DESC LIMIT 1"
+        ).fetchone()
         facts = []
         if boundary:
             for (body,) in self._db.execute(
                 "SELECT recovery FROM events WHERE active=1 AND position>=? AND recovery IS NOT NULL ORDER BY position",
-                (boundary[0][0],),
+                (boundary[0],),
             ):
                 check_cancel(self._cancel)
                 facts.append(Event.from_jsonl(body))
         target = continuation_target(facts, source_run_id)
         assert boundary
-        return replace(target, user_event=boundary[0][1])
+        return replace(target, user_event=Event.from_jsonl(boundary[1]))
 
     def search_events(self) -> Iterator[Event]:
         for (body,) in self._db.execute(

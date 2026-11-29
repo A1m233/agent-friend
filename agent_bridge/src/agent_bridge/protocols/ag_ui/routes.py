@@ -22,7 +22,9 @@ from contextlib import nullcontext, suppress
 from ag_ui.core import RunAgentInput
 from ag_ui.encoder import EventEncoder
 from agent.latency import RunLatencyContext, log_run_latency, monotonic_ms
+from agent.runtime.steering import InputNotConfirmed
 from agent.session_requests.errors import SessionRequestError
+from agent.session_requests.user_input import InputReceipt
 from agent.system_prompt import DESKTOP_CHAT_SURFACE
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
@@ -37,10 +39,32 @@ from ...attachment_inputs import (
     prepare_attachment_input,
 )
 from ...session_bridge import PersistentBootstrap, SessionBridge
-from .decoders import DecodeError, decode_run_agent_input
+from .decoders import DecodedRequest, DecodeError, decode_run_agent_input
 from .encoders import encode_stream
 
 logger = logging.getLogger(__name__)
+
+
+def _bootstrap(runtime: BridgeRuntime, decoded: DecodedRequest) -> PersistentBootstrap:
+    model = decoded.requested_model_config
+    return PersistentBootstrap(
+        thread_id=decoded.thread_id,
+        new_user_input=decoded.new_user_input,
+        default_persona=runtime.default_persona,
+        default_model=model.model_id if model else runtime.default_model,
+        default_reasoning_preset=model.reasoning_preset if model else None,
+        initial_approval_mode=decoded.initial_approval_mode,
+    )
+
+
+def _receipt(receipt: InputReceipt) -> dict[str, object]:
+    return {
+        "sessionId": receipt.session_id,
+        "messageId": receipt.message_id,
+        "ownerRunId": receipt.run_id,
+        "accepted": True,
+        "previousEventId": receipt.previous_event_id,
+    }
 
 
 def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
@@ -54,6 +78,57 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         SessionRequestService(runtime) if runtime.agent_runtime else None
     )
     router = APIRouter()
+
+    @router.post("/ag-ui/input")
+    def receive_input(payload: RunAgentInput) -> dict[str, object]:
+        if request_service is None:
+            raise HTTPException(503, detail="runtime unavailable")
+        try:
+            decoded = decode_run_agent_input(payload)
+            if not decoded.user_message_id.strip():
+                raise DecodeError("user message id 不能为空")
+            receipt = request_service.receive_human(
+                boot=_bootstrap(runtime, decoded),
+                run_id=decoded.run_id,
+                user_event_id=decoded.user_message_id,
+                references=decoded.references,
+                skills=decoded.skills,
+                allow_create=True,
+                latency_started_ms=monotonic_ms(),
+                draft_attachments=tuple(
+                    DraftAttachmentInput(item.draft_id, item.kind)
+                    for item in decoded.draft_attachments
+                ),
+            )
+        except DecodeError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        except SessionRequestError as exc:
+            raise HTTPException(409, detail={"error": exc.kind, "message": exc.message}) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                409, detail={"error": "request_conflict", "message": str(exc)}
+            ) from exc
+        except InputNotConfirmed as exc:
+            raise HTTPException(
+                503, detail={"error": "input_unconfirmed", "message": str(exc)}
+            ) from exc
+        return _receipt(receipt)
+
+    @router.get("/v1/sessions/{session_id}/inputs/{message_id}")
+    def lookup_input(session_id: str, message_id: str) -> dict[str, object]:
+        if request_service is None:
+            raise HTTPException(503, detail="runtime unavailable")
+        try:
+            receipt = request_service.lookup_human_input(session_id, message_id)
+        except InputNotConfirmed as exc:
+            raise HTTPException(
+                503, detail={"error": "input_unconfirmed", "message": str(exc)}
+            ) from exc
+        if receipt is None:
+            raise HTTPException(
+                404, detail={"error": "input_not_found", "message": "尚未确认接收这条消息。"}
+            )
+        return _receipt(receipt)
 
     @router.post("/ag-ui/run", response_model=None)
     async def ag_ui_run(
@@ -72,22 +147,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 "route_decoded",
             )
 
-        boot = PersistentBootstrap(
-            thread_id=decoded.thread_id,
-            new_user_input=decoded.new_user_input,
-            default_persona=runtime.default_persona,
-            default_model=(
-                decoded.requested_model_config.model_id
-                if decoded.requested_model_config is not None
-                else runtime.default_model
-            ),
-            default_reasoning_preset=(
-                decoded.requested_model_config.reasoning_preset
-                if decoded.requested_model_config is not None
-                else None
-            ),
-            initial_approval_mode=decoded.initial_approval_mode,
-        )
+        boot = _bootstrap(runtime, decoded)
 
         attachment_plan: AttachmentInputPlan | None = None
         resolved_attachments: list[AttachmentRef] | None = None

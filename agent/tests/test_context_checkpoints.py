@@ -68,6 +68,29 @@ def test_business_anchor_is_separate_and_invalidated_by_prefix_edit() -> None:
     assert resolve_prior_summary(rewritten, history, scope="business").prior_summary is None
 
 
+def test_compaction_business_prefix_stops_before_an_interleaved_steer() -> None:
+    events, history, record = _fixture()
+    receipt = _event("user_input_received", "steer", {"content": "later"})
+    events.insert(1, receipt)  # a1 completed while the message was already on screen
+    applied = _event("input_applied", "apply", {"message_ids": ["steer"]})
+    history.append(Message(role="user", content="later", uuid=receipt.uuid))
+    assert bind_business_boundary(record, history, events).business_covered_through_uuid == "u1"
+    assert (
+        bind_business_boundary(record, history, [*events, applied]).business_covered_through_uuid
+        == "u1"
+    )
+
+    events.append(applied)
+    covered = bind_business_boundary(replace(record, covered_through_uuid="steer"), history, events)
+    assert covered.business_covered_through_uuid == "a1"
+    checkpoint = _event("compaction", covered.activity_id, asdict(covered))
+    assert resolve_prior_summary([*events, checkpoint], history).status == "valid"
+    assert (
+        resolve_prior_summary([*events[:-1], checkpoint, applied], history).invalid_reason
+        == "business_prefix_mismatch"
+    )
+
+
 def test_materialized_checkpoint_requires_durable_identity_and_tail() -> None:
     events, history, record = _fixture()
     events.append(_event("compaction", record.activity_id, asdict(record)))
@@ -85,6 +108,25 @@ def test_materialized_checkpoint_requires_durable_identity_and_tail() -> None:
         [item, *history],
     ):
         assert resolve_prior_summary(events, invalid, scope="model").prior_summary is None
+
+
+def test_next_compaction_can_cross_steered_receipts_in_a_verified_earlier_summary() -> None:
+    events, history, record = _fixture()
+    events[0] = replace(events[0], type="user_input_received")
+    events.insert(1, _event("input_applied", "apply", {"message_ids": ["u1"]}))
+    record = bind_business_boundary(record, history, events)
+    assert record.business_covered_through_uuid == "a1"
+    events.append(_event("compaction", record.activity_id, asdict(record)))
+    events.append(_event("user_message", "more"))
+    folded = [
+        summary_message(record.summary, record.summary_message_uuid, record.activity_id),
+        *history[3:],
+        Message(role="user", content="more", uuid="more"),
+    ]
+    next_record = replace(record, covered_through_uuid="more", business_covered_through_uuid="")
+    assert (
+        bind_business_boundary(next_record, folded, events).business_covered_through_uuid == "more"
+    )
 
 
 def test_model_prefix_edit_is_rejected_even_if_all_three_boundaries_remain() -> None:

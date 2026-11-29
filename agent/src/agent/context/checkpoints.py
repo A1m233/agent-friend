@@ -58,13 +58,31 @@ def compaction_payload(record: CompactionRecord) -> dict[str, object]:
     return payload
 
 
-def _restore_task_anchor(comp: Event, events: list[Event]) -> Message | None:
+def _applied_receipts(events: list[Event], *, before: Event | None = None) -> set[str]:
+    applied: set[str] = set()
+    for event in events:
+        if event is before:
+            break
+        if event.type == "input_applied":
+            applied.update(event.payload["message_ids"])
+    return applied
+
+
+def _restore_task_anchor(comp: Event, events: list[Event], applied: set[str]) -> Message | None:
     payload = comp.payload
     if payload.get("task_anchor_version") != TASK_ANCHOR_VERSION:
         return None
     source_uuid = payload.get("source_user_event_uuid")
     source = next(
-        (event for event in events if event.uuid == source_uuid and event.type == "user_message"),
+        (
+            event
+            for event in events
+            if event.uuid == source_uuid
+            and (
+                event.type == "user_message"
+                or (event.type == "user_input_received" and event.uuid in applied)
+            )
+        ),
         None,
     )
     anchor_uuid = payload.get("task_anchor_uuid")
@@ -114,12 +132,28 @@ def bind_business_boundary(
     )
     if cut is None:
         return record
-    eligible = {
-        event.uuid: index
-        for index, event in enumerate(events)
-        if event.type in {"user_message", "assistant_message", "tool_call_result"}
-    }
-    candidates = [eligible[item.uuid] for item in history[: cut + 1] if item.uuid in eligible]
+    prefix = history[: cut + 1]
+    covered_ids = {item.uuid for item in prefix}
+    applied = _applied_receipts(events)
+    folded_end = -1
+    if applied and any(message.meta.get("synthetic") == "context_summary" for message in prefix):
+        prior = resolve_prior_summary(events, history, scope="model")
+        if prior.status == "materialized" and prior.prior_summary is not None:
+            covered = prior.prior_summary.business_covered_through_uuid
+            folded_end = next((index for index, ev in enumerate(events) if ev.uuid == covered), -1)
+    eligible = {}
+    for index, event in enumerate(events):
+        if event.type == "user_input_received":
+            # A receipt can precede an older tool's result in the journal,
+            # although the model reads that result before the new user input.
+            if event.uuid not in applied or (index > folded_end and event.uuid not in covered_ids):
+                break
+            eligible[event.uuid] = index
+        elif event.type in {"user_message", "assistant_message", "tool_call_result"}:
+            eligible[event.uuid] = index
+    candidates = [eligible[item.uuid] for item in prefix if item.uuid in eligible]
+    if folded_end >= 0:
+        candidates.append(folded_end)
     if not candidates:
         return record
     index = max(candidates)
@@ -138,16 +172,22 @@ def _invalid(reason: str) -> PriorSummaryResolution:
     return PriorSummaryResolution(None, "invalid", reason)
 
 
-def _business_boundary(comp: Event, events: list[Event]) -> str:
+def _business_boundary(comp: Event, events: list[Event], applied: set[str]) -> str:
     covered = comp.payload.get("business_covered_through_uuid")
     if not isinstance(covered, str) or not covered:
         return ""
     index = next((index for index, event in enumerate(events) if event.uuid == covered), None)
     if index is None or events[index].type not in {
         "user_message",
+        "user_input_received",
         "assistant_message",
         "tool_call_result",
     }:
+        return ""
+    if any(
+        event.type == "user_input_received" and event.uuid not in applied
+        for event in events[: index + 1]
+    ):
         return ""
     digest = checkpoint_prefix_digest(event.uuid for event in events[: index + 1])
     return covered if digest == comp.payload.get("business_prefix_sha256") else ""
@@ -180,7 +220,8 @@ def resolve_prior_summary(
     business_covered = ""
     message_uuid = ""
     materialized = False
-    task_anchor = _restore_task_anchor(comp, events) if version == 4 else None
+    applied = _applied_receipts(events, before=comp) if version >= 3 else set()
+    task_anchor = _restore_task_anchor(comp, events, applied) if version == 4 else None
     if version == 4 and task_anchor is None:
         return _invalid("task_anchor_source_mismatch")
     indices = {message.uuid: index for index, message in enumerate(messages)}
@@ -189,7 +230,7 @@ def resolve_prior_summary(
     if version >= 3:
         if comp.payload.get("scope") != "model":
             return _invalid("invalid_checkpoint_scope")
-        business_covered = _business_boundary(comp, events)
+        business_covered = _business_boundary(comp, events, applied)
         if comp.payload.get("business_covered_through_uuid") and not business_covered:
             return _invalid("business_prefix_mismatch")
         if scope == "business":

@@ -29,7 +29,7 @@ class SessionRecallSnapshot:
 
 
 def conversation_event(event: Event) -> Event | None:
-    if event.type not in {"user_message", "assistant_message"}:
+    if event.type not in {"user_message", "user_input_received", "assistant_message"}:
         return None
     if event.type == "assistant_message" and event.payload.get("partial"):
         return None
@@ -38,7 +38,7 @@ def conversation_event(event: Event) -> Event | None:
         return None
     persona = event.meta.get("persona_id")
     return Event(
-        type=event.type,
+        type="user_message" if event.type == "user_input_received" else event.type,
         uuid=event.uuid,
         ts=event.ts,
         payload={"content": content},
@@ -68,7 +68,7 @@ class RecallBuilder:
             return
         self.positions[event.uuid] = position
         self.inactive.update(inactive_uuids(event))
-        if event.type in {"user_message", "assistant_message"}:
+        if event.type in {"user_message", "user_input_received", "assistant_message"}:
             self.updated_at = event.ts
         lean = conversation_event(event)
         if lean is not None:

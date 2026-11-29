@@ -421,6 +421,19 @@ function MessageContent({
             role: "user",
           }}
         />
+        {(message.inputDelivery === "unknown" || message.inputDelivery === "rejected") && (
+          <div className="flex items-center gap-2 text-xs text-muted" role="status">
+            <span>{message.inputDelivery === "unknown" ? "尚未确认是否送达" : "消息未发送"}</span>
+            <Button size="sm" variant="link" onClick={() => void useConversationStore.getState().retryInput(message.id)}>重试</Button>
+            {message.inputDelivery === "rejected" && (
+              <Button size="sm" variant="link" onClick={() => {
+                if (useConversationStore.getState().restoreInputDraft(message.id)) onFocusComposer?.();
+                else toast.info("当前草稿仍在编辑，请先保留或清空后再取回。");
+              }}>取回草稿</Button>
+            )}
+          </div>
+        )}
+        {message.unprocessedAtEnd && <span className="text-xs text-muted">这次执行结束前未处理这条消息</span>}
       </div>
     );
   }
@@ -480,7 +493,7 @@ function MessageContent({
               role="assistant"
               text={b.text}
               quoteSource={{
-                messageEventUuid: message.id,
+                messageEventUuid: b.mid,
                 textBlockId: b.mid,
                 role: "assistant",
               }}
@@ -532,8 +545,8 @@ function MessageContent({
       {!!message.attachments?.length && (
         <TextBubble role="assistant" text="" attachments={message.attachments} />
       )}
-      <RunExecutionDisclosure key={message.runId ?? message.id} message={message} enabled={hasProcess}
-        collapse={disclosurePolicy.collapse} disclosureId={message.runId ?? message.id}
+      <RunExecutionDisclosure key={message.id} message={message} enabled={hasProcess}
+        collapse={disclosurePolicy.collapse} disclosureId={message.assistantSegmentId ?? message.runId ?? message.id}
         revealTarget={revealTarget} onDisclosureChange={onToolDisclosureChange}>
         {rendered}
       </RunExecutionDisclosure>
@@ -1417,6 +1430,7 @@ export function MessageTimeline({
             const editDisabled = streaming || historyLoading;
             const canEdit =
               m.role === "user" &&
+              !m.inputDelivery &&
               m.id === lastUserMessageId &&
               Boolean(onBeginEditLatestUserMessage) &&
               !editDisabled &&

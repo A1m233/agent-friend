@@ -38,6 +38,7 @@ from .errors import (
     LLMProviderError,
     LLMStreamInterruptedAfterOutputError,
     LLMTransientProviderError,
+    ModelSamplingInterrupted,
 )
 from .image_output import LLMImageResult, LLMImageStart
 from .kimi_transport import (
@@ -520,7 +521,7 @@ class LLMClient:
                     diagnostics=failed_diagnostics,
                     control=request.control,
                     total_elapsed_ms=round((time.perf_counter() - started) * 1000),
-                    status="failed",
+                    status="interrupted" if isinstance(exc, ModelSamplingInterrupted) else "failed",
                     error_type=type(exc).__name__,
                 )
                 emit_prompt_cache_observation(observation)
@@ -711,7 +712,7 @@ class LLMClient:
                     ),
                     control=control,
                     total_elapsed_ms=round((time.perf_counter() - started) * 1000),
-                    status="failed",
+                    status="interrupted" if isinstance(exc, ModelSamplingInterrupted) else "failed",
                     error_type=type(exc).__name__,
                 )
                 emit_prompt_cache_observation(observation)
@@ -971,6 +972,8 @@ class LLMClient:
                 transcript_item_domains=prepared_item_domains,
                 timeout_policy=policy,
             )
+        except ModelSamplingInterrupted:
+            raise
         except BaseException as e:
             if cancel_check is not None:
                 try:
@@ -1192,6 +1195,8 @@ class LLMClient:
                     timeout_policy=policy,
                     **contributor_options,
                 )
+        except ModelSamplingInterrupted:
+            raise
         except BaseException as e:
             if cancel_check is not None:
                 cancel_check()
@@ -1455,6 +1460,8 @@ class LLMClient:
                         yield LLMActivity(
                             kind="reasoning" if reasoning or detail_chunks else "processing"
                         )
+        except ModelSamplingInterrupted:
+            raise
         except BaseException as e:
             if cancel_check is not None:
                 cancel_check()

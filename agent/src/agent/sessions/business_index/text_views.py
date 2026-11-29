@@ -18,6 +18,7 @@ DDL = (
 def insert(db: sqlite3.Connection, event: Event) -> None:
     if event.type not in {
         "user_message",
+        "user_input_received",
         "assistant_message",
         "system_trigger",
         "todo_reminder",
@@ -28,6 +29,7 @@ def insert(db: sqlite3.Connection, event: Event) -> None:
     payload = event.payload
     fields = {
         "user_message": ("content", "attachments"),
+        "user_input_received": ("content", "attachments"),
         "assistant_message": ("content",),
         "system_trigger": ("output_visibility", "presentation", "source_kind"),
         "todo_reminder": ("presentation",),

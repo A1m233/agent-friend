@@ -439,9 +439,10 @@ def test_same_input_does_not_get_a_second_automatic_summary_budget() -> None:
     assert len(model.requests) == count
 
 
-@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize(("scheduled", "steered"), [(False, False), (True, False), (False, True)])
 def test_v4_materialized_checkpoint_preserves_anchor_and_rejects_source_drift(
     scheduled: bool,
+    steered: bool,
 ) -> None:
     model = SummaryModel()
     history = _task(groups=2)
@@ -453,7 +454,7 @@ def test_v4_materialized_checkpoint_preserves_anchor_and_rejects_source_drift(
     assert result.new_compaction is not None
     events = [
         Event(
-            type="user_message",
+            type="user_input_received" if steered else "user_message",
             uuid="user",
             ts=datetime.now(UTC),
             payload={
@@ -472,6 +473,14 @@ def test_v4_materialized_checkpoint_preserves_anchor_and_rejects_source_drift(
             if message.role == "tool"
         ],
     ]
+    if steered:
+        applied = Event(
+            type="input_applied",
+            uuid="applied",
+            ts=datetime.now(UTC),
+            payload={"message_ids": ["user"]},
+        )
+        events.insert(1, applied)
     record = bind_business_boundary(result.new_compaction, history, events)
     checkpoint = Event(
         type="compaction",
@@ -485,6 +494,12 @@ def test_v4_materialized_checkpoint_preserves_anchor_and_rejects_source_drift(
     assert resolution.status == "materialized"
     assert resolution.prior_summary is not None
     assert resolution.prior_summary.task_anchor is not None
+    if steered:
+        late_apply = [events[0], *events[2:], events[1]]
+        assert (
+            resolve_prior_summary(late_apply, restored, scope="model").invalid_reason
+            == "task_anchor_source_mismatch"
+        )
     if scheduled:
         assert (
             "agent_friend_request_source"
