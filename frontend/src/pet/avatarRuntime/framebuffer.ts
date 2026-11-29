@@ -5,6 +5,11 @@ export interface VisibleRegionSample {
   centroid: { x: number; y: number };
 }
 
+export interface AdaptiveVisibleRegionSample extends VisibleRegionSample {
+  /** False when pixels still touch a scan edge (canvas clipping or pass budget exhausted). */
+  complete: boolean;
+}
+
 export interface AdaptiveVisibleRegionOptions {
   threshold?: number;
   paddingRatio?: number;
@@ -168,12 +173,13 @@ function expandRegionWithinCanvas(
  * Spine attachment AABBs can omit rendered pixels (for example Amiya's ears), so the first
  * pass adds a guard band on every side. If visible pixels still touch a scan edge, that edge
  * expands again until the content is enclosed or the pass limit/canvas edge is reached.
+ * A stable clipped sample is still incomplete and must not be used for model normalization.
  */
 export function findAdaptiveVisibleRegionFromApp(
   app: unknown,
   initialRegion: PixelRegion,
   options: AdaptiveVisibleRegionOptions = {},
-): VisibleRegionSample | null {
+): AdaptiveVisibleRegionSample | null {
   const threshold = options.threshold ?? 30;
   const paddingRatio = options.paddingRatio ?? 1;
   const minPaddingPx = options.minPaddingPx ?? 16;
@@ -205,7 +211,7 @@ export function findAdaptiveVisibleRegionFromApp(
         bounds.y + bounds.h >= scanRegion.y + scanRegion.h - edgeTolerancePx,
     };
     if (!touches.left && !touches.top && !touches.right && !touches.bottom) {
-      return latest;
+      return { ...latest, complete: true };
     }
 
     const expanded = expandRegionWithinCanvas(
@@ -221,10 +227,10 @@ export function findAdaptiveVisibleRegionFromApp(
       expanded.w === scanRegion.w &&
       expanded.h === scanRegion.h
     ) {
-      return latest;
+      return { ...latest, complete: false };
     }
     scanRegion = expanded;
   }
 
-  return latest;
+  return latest ? { ...latest, complete: false } : null;
 }
