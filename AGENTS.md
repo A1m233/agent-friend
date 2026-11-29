@@ -32,7 +32,7 @@
 
 <!-- codex-rule-loading:start -->
 <!-- codex-adapter-format: 2 -->
-<!-- codex-adapter-source-sha256: 24a1a60167ab578f5e34025580cc1f8be8ac9537f2b7bbcaa0583e2f0ecfcefd -->
+<!-- codex-adapter-source-sha256: 001ecd681f20f5f0449ba0d56cb457b712baae75e1978c5ca043f17b98928d38 -->
 ## Codex Rule Loading
 
 This section is generated from Cursor rule frontmatter. Cursor loads some rules automatically; Codex only sees AGENTS.md, so the adapter maps Cursor rule semantics into explicit Codex instructions.
@@ -601,7 +601,7 @@ Before starting work that matches a trigger below, read the rule file and apply 
 | `inspect-agent-friend-diagnostics` | Safely inspect and interpret agent-friend local diagnostic ZIP bundles. Use in the agent-friend… |
 | `maintain-af-memory` | 在用户要求检查、整理或纠正 agent-friend（AF）的普通 Semantic 记忆时，核对来源，判断记忆质量，给出调整方案并核验实际写入。不负责 Episodic 或 Core 的维… |
 | `maintain-agent-friend-guide` | 检查 agent-friend 产品变更是否需要更新公开用户知识，维护并发布 agent-friend-guide immutable release，或为新桌面安装包刷新离线 builti… |
-| `package-release` | 在 agent-friend 项目中查询或设置桌面产品版本、构建受治理的 Windows 安装包，并盘点或清理打包工作区。Use when 用户说“打安装包”“构建安装包”“本地测试包”“查… |
+| `package-release` | 在 agent-friend 项目中管理桌面产品版本、构建 Windows 安装包、发布或更新产品 GitHub Release 及 changelog，并管理打包工作区。Use when… |
 | `showcase-update` | 按用户意图检查、生成或同步、预览、提交或发布 agent-friend 的公开 showcase。当用户要求验证现有 showcase、更新 sanitized snapshot、运行或发布… |
 | `tdesign-chat-style` | 在 agent-friend 前端调整 TDesign Chat 对话组件具体视觉样式的标准流程。Use when 用户想修改对话页里的 TDesign Chat / ChatMessage… |
 | `volcengine-docs-fetch` | Fetch and summarize Volcengine documentation pages reliably. Use when the user gives a volcengi… |
