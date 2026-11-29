@@ -156,10 +156,17 @@ class SessionBridge:
     def persistent_event(self, session_id: str, event_uuid: str) -> Event | None:
         """Read one active durable event for IM alias registration."""
 
-        try:
-            return session_reader(self._runtime.persistent_store).event(session_id, event_uuid)
-        except SessionNotFoundError:
-            return None
+        # A reply segment can finish while the shared run keeps appending on
+        # another surface. Retry the read, never the delivery, on that conflict.
+        for attempt in range(3):
+            try:
+                return session_reader(self._runtime.persistent_store).event(session_id, event_uuid)
+            except SessionNotFoundError:
+                return None
+            except ValueError as error:
+                if str(error) != "history_changed" or attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
 
     def assistant_event_after(self, session_id: str, user_event_uuid: str) -> Event | None:
         """Return the last complete assistant event in the accepted user turn."""
