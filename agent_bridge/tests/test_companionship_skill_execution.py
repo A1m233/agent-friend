@@ -44,7 +44,11 @@ class SkillModel(CompanionModel):
             name, args = (
                 "exec_command",
                 {
-                    "argv": [sys.executable, "scripts/run.py", "fake:buffered"],
+                    "argv": [
+                        str(Path(sys.executable).resolve(strict=True)),
+                        "scripts/run.py",
+                        "fake:buffered",
+                    ],
                     "skill": {"entry": "scripts/run.py"},
                     "reason": "执行本轮已加载的隔离测试脚本",
                 },

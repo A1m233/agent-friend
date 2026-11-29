@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -12,10 +13,16 @@ from pathlib import Path
 from typing import Any
 
 
+def _library(name: str) -> Any:
+    if sys.platform != "win32":
+        raise OSError("Windows native libraries require Windows")
+    return ctypes.WinDLL(name, use_last_error=True)
+
+
 def uptime_ms() -> int | None:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return None
-    function = ctypes.WinDLL("kernel32", use_last_error=True).GetTickCount64
+    function = _library("kernel32").GetTickCount64
     function.restype = ctypes.c_uint64
     return int(function())
 
@@ -28,6 +35,8 @@ def _api(library: Any, name: str, args: list[Any], result: Any) -> Any:
 
 def _check(value: Any) -> Any:
     if not value:
+        if sys.platform != "win32":
+            raise OSError("Windows API checks require Windows")
         raise ctypes.WinError(ctypes.get_last_error())
     return value
 
@@ -52,8 +61,10 @@ def protect_directory(directory: Path) -> None:
 
 
 def _windows_directory(directory: Path) -> None:
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    if sys.platform != "win32":
+        raise OSError("Windows directory protection requires Windows")
+    kernel = _library("kernel32")
+    security = _library("advapi32")
     pointer = ctypes.c_void_p
     local_free = _api(kernel, "LocalFree", [pointer], pointer)
     close = _api(kernel, "CloseHandle", [wintypes.HANDLE], wintypes.BOOL)
@@ -190,10 +201,10 @@ def _windows_directory(directory: Path) -> None:
 @contextmanager
 def maintenance_mutex() -> Iterator[None]:
     """Machine-wide identity maintenance; no guessing based on another PID."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         yield
         return
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel = _library("kernel32")
     create = _api(
         kernel, "CreateMutexW", [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR], wintypes.HANDLE
     )
