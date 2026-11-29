@@ -605,6 +605,7 @@ fn read_preview_stream(
 }
 
 fn capture_presented_desktop() -> Result<CapturedImage, String> {
+    let timer = std::time::Instant::now();
     let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
@@ -707,8 +708,26 @@ fn capture_presented_desktop() -> Result<CapturedImage, String> {
         ReleaseDC(None, screen_dc);
     }
     let rgba = capture_result?;
+    let captured_ms = timer.elapsed().as_millis();
     let pixel_metrics = metrics_from_rgba(&rgba);
+    let measured_ms = timer.elapsed().as_millis();
     let bytes = encode_rgba_png(width as u32, height as u32, &rgba)?;
+    let encoded_ms = timer.elapsed().as_millis();
+    log::info!(
+        "desktop evidence capture: size={}x{} capture_ms={} metrics_ms={} png_ms={} total_ms={}",
+        width,
+        height,
+        captured_ms,
+        measured_ms - captured_ms,
+        encoded_ms - measured_ms,
+        encoded_ms
+    );
+    #[cfg(test)]
+    eprintln!(
+        "desktop evidence timing: capture={captured_ms}ms metrics={}ms png={}ms total={encoded_ms}ms",
+        measured_ms - captured_ms,
+        encoded_ms - measured_ms
+    );
     Ok(CapturedImage {
         bytes,
         started_unix_ms,
@@ -827,6 +846,26 @@ fn unix_time_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "captures the live Windows desktop in memory; run only for explicit diagnostics"]
+    fn measure_desktop_capture_latency() {
+        use windows::Win32::UI::HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        for _ in 0..3 {
+            let image = capture_presented_desktop().expect("desktop capture");
+            eprintln!(
+                "captured {}x{}, {} encoded bytes",
+                image.width,
+                image.height,
+                image.bytes.len()
+            );
+        }
+        unsafe { SetThreadDpiAwarenessContext(previous) };
+    }
 
     fn image_with_metrics(
         transparent_ratio: f64,

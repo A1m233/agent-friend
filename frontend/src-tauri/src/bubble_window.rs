@@ -785,7 +785,7 @@ fn emit_test_envelope(app: &AppHandle, text: String, source_kind: &str) -> Resul
     )
     .map_err(|e| e.to_string())
 }
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn build_test_envelope(text: &str, source_kind: &str, seq: u64) -> serde_json::Value {
     serde_json::json!({"kind":"agent_turn", "session_id":"dev-test", "seq":seq, "source_kind":source_kind, "events":[{"type":"text_delta", "text":text}]})
 }
