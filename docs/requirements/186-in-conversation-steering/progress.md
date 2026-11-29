@@ -46,7 +46,6 @@ COMPLETED。2026-11-29 用户在收到验证结果和未实测边界后明确要
 | 2026-11-29 | 完成 Windows 受影响阶段检查。 | backend、frontend 和 Rust 均通过，桌面夹具格式整理后的 lint 复跑通过。检查命令、跳过项和警告记录见 [证据索引](evidence-index.md#完整检查)。冻结 runtime 为 standard，本次未构建安装包。 |
 | 2026-11-29 | 在本工作树真实 Tauri 窗口完成桌面产品内验证。 | [桌面报告](artifacts/desktop-verification.json)记录了运行身份、源码摘要、发送、停止、重载、分页和 Bridge 重启结果。用户尚未确认验收。 |
 | 2026-11-29 | 收起隔离模型验证实例，在当前 feature 工作树用 `.\scripts\dev\run.ps1` 恢复日常 Tauri 开发实例，按用户要求保留运行。 | `configMode=desktop`，lease PID 41268，Bridge PID 37744，启动时间 13:46:54。CDP 9222、Vite 1420、Bridge 18800、voice 18900 已监听。后续可在本工作树运行 `.\scripts\dev\run.ps1 stop` 停止。 |
-
 | 2026-11-29 | 用户确认合入主干并推送远端，进入公开 Guide 检查与 Git 交付。 | 沿用已通过检查，不重启或停止现有 dev；实际 Guide 和 Git 结果在后续交付记录中补充。 |
 | 2026-11-29 | 公开使用指南完成同步并发布 [r134](https://github.com/A1m233/agent-friend-guide/releases/tag/agent-friend-guide-r134)。 | 产品实现提交 `e9d50ba844d5c847324536014457e0b33a16f46c`；Guide 提交 `161a7362b5ad986f65bee2a4e6989357c3e5956d` 已推送。系统 Skill 校验、结构审计和项目 verify 通过，Guide 专项 32 项通过、1 项跳过。GitHub 确认 immutable=true，ZIP 和 manifest 摘要与本地一致。 |
 | 2026-11-29 | Guide 按发送与停止按钮区分旧界面和插话界面，兼容范围沿用 `[0.4.2, 0.5.0)`。 | 该范围表示指南覆盖两种已核实的界面，不表示正式 0.4.2 安装包已有插话能力。未改变产品版本，未同步 builtin，未构建安装包。后续仅增加交付记录，重新核对无用户能力变化，沿用上述 Guide 和产品验证证据。 |
