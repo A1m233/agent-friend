@@ -683,6 +683,17 @@ export function Spine38AvatarSurface({
           const visibleRegion = screenBounds
             ? findAdaptiveVisibleRegionFromApp(currentApp, screenBounds)
             : null;
+          if (visibleRegion && !visibleRegion.complete) {
+            // Repeated edge-clipped frames can be stable but are not the whole model.
+            // Keep the geometry fit and retry after the pet/viewport moves; clipping is
+            // not a missing framebuffer and must not exhaust the null-frame fallback.
+            visibleBoundsStabilityRef.current = discardPendingSpineVisibleBoundsSample(
+              visibleBoundsStabilityRef.current,
+            );
+            nullScanCount = 0;
+            syncBounds();
+            return;
+          }
           let scanned = visibleRegion?.bounds ?? null;
           let visibleCentroid = visibleRegion?.centroid ?? null;
           if (scanned) {
