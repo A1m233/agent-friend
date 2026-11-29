@@ -27,12 +27,13 @@ from ..errors import SessionCorruptError
 from ..events import ALLOWED_EVENT_TYPES, ROLLOUT_EVENT_TYPES, Event
 from ..query import CancelCheck, check_cancel
 from ..session import Session
+from ..steering import starts_execution, user_message
 from ..store_types import SourceVersion
 from .display import display_event
 
 _TYPE = re.compile(rb'^\s*\{\s*"type"\s*:\s*"([a-z_]+)"')
 _CONFIG = {"model_change", "model_config_change", "persona_change", "channel_change"}
-_TURNS = {"user_message", "system_trigger"}
+_TURNS = {"user_message", "user_input_received", "system_trigger"}
 
 
 def _record_starts(skip: frozenset[str]) -> re.Pattern[bytes]:
@@ -190,6 +191,7 @@ def read_window(
     retained: list[tuple[int, Event]] = []
     inactive: set[str] = set()
     latest: list[Event] = []
+    applied: set[str] = set()
     latest_complete = False
     turns = 0
     has_older = False
@@ -215,10 +217,19 @@ def read_window(
                     continue
                 if event.uuid in inactive:
                     continue
-                event = display_event(event)
+                if event.type == "input_applied":
+                    applied.update(
+                        uid for uid in event.payload.get("message_ids", ()) if isinstance(uid, str)
+                    )
+                    continue
+                if event.type == "user_input_received":
+                    event = user_message(event, applied=event.uuid in applied)
+                    applied.discard(event.uuid)
+                else:
+                    event = display_event(event)
                 if not latest_complete:
                     latest.append(event)
-                    latest_complete = event.type in _TURNS
+                    latest_complete = starts_execution(event)
                 if start >= boundary:
                     if start == boundary and event.type in _TURNS:
                         boundary_seen = True
@@ -235,8 +246,10 @@ def read_window(
                     turns += 1
                     if turns > turn_limit:
                         has_older = True
-                        break
-                retained.append((start, event))
+                if has_older and latest_complete:
+                    break
+                if not has_older:
+                    retained.append((start, event))
             if not boundary_seen:
                 raise ValueError("history cursor must point to a complete turn boundary")
             if not found_anchor:

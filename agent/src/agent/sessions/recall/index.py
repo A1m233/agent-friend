@@ -280,7 +280,7 @@ class RecallIndex:
                 for uuid in inactive_uuids(event):
                     db.execute("INSERT OR IGNORE INTO inactive VALUES (?)", (uuid,))
                     db.execute("DELETE FROM utterances WHERE uuid=?", (uuid,))
-                if event.type in {"user_message", "assistant_message"}:
+                if event.type in {"user_message", "user_input_received", "assistant_message"}:
                     updated = event.ts.isoformat()
                 lean = conversation_event(event)
                 if (

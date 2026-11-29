@@ -21,6 +21,7 @@ from ..query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot, check
 from ..read_views.display import display_event
 from ..read_views.journal import HistoryWindow
 from ..session import Session
+from ..steering import platform_message_keys
 from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion
 from . import build, chat_tail, text_views
 from .pages import page, recovery_body
@@ -32,6 +33,13 @@ def dump(value: object) -> str:
 
 _SCHEMA = 5
 _CHAT_BODIES = "CREATE TABLE IF NOT EXISTS chat_bodies (uuid TEXT PRIMARY KEY, body TEXT NOT NULL)"
+# Only the new steering records populate these tables. Existing indexes can
+# gain them without rescanning legacy journals.
+_STEERING_TABLES = (
+    "CREATE TABLE IF NOT EXISTS input_sources (source_key TEXT PRIMARY KEY, uuid TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS applied_inputs (message_id TEXT NOT NULL, checkpoint_id TEXT NOT NULL, PRIMARY KEY(message_id,checkpoint_id))",
+    "CREATE TABLE IF NOT EXISTS assistant_replies (message_id TEXT NOT NULL, position INTEGER NOT NULL, uuid TEXT NOT NULL, PRIMARY KEY(message_id,position))",
+)
 _DDL = (
     "CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, "
     "count INTEGER NOT NULL, diagnostics TEXT NOT NULL, epoch TEXT NOT NULL, metadata TEXT NOT NULL)",
@@ -162,6 +170,8 @@ class BusinessIndex:
                                 db.execute(statement)
                             db.execute(f"PRAGMA user_version={_SCHEMA}")
                         db.execute(_CHAT_BODIES)
+                        for ddl in _STEERING_TABLES:
+                            db.execute(ddl)
                         yield db
                         check_cancel(cancel_check)
             except sqlite3.Error as exc:
@@ -372,6 +382,9 @@ class BusinessIndex:
                 "asset_refs",
                 "text_views",
                 "journal_positions",
+                "input_sources",
+                "applied_inputs",
+                "assistant_replies",
             ):
                 db.execute(f"DELETE FROM {table}")
             inactive = {
@@ -431,6 +444,22 @@ class BusinessIndex:
             (event.uuid, display_event(event).to_jsonl()),
         )
         text_views.insert(db, event)
+        if event.type == "user_input_received":
+            db.executemany(
+                "INSERT INTO input_sources VALUES (?,?)",
+                ((key, event.uuid) for key in platform_message_keys(event)),
+            )
+        elif event.type == "input_applied":
+            db.executemany(
+                "INSERT INTO applied_inputs VALUES (?,?)",
+                ((uid, event.uuid) for uid in event.payload["message_ids"]),
+            )
+        elif event.type == "assistant_message" and (
+            owner := event.meta.get("reply_to_user_message_id")
+        ):
+            db.execute(
+                "INSERT INTO assistant_replies VALUES (?,?,?)", (owner, position, event.uuid)
+            )
         for key in ("attachments", "images"):
             for ref in event.payload.get(key, []) or []:
                 if isinstance(ref, dict) and isinstance(ref.get("asset_id"), str):
@@ -438,7 +467,7 @@ class BusinessIndex:
                         "INSERT OR IGNORE INTO asset_refs VALUES (?,?)",
                         (ref["asset_id"], event.uuid),
                     )
-        if event.type in {"user_message", "assistant_message"}:
+        if event.type in {"user_message", "user_input_received", "assistant_message"}:
             for ordinal, ref in enumerate(event.payload.get("attachments", []) or []):
                 file_ref = "file-" + sha256(f"{event.uuid}:{ordinal}".encode()).hexdigest()
                 asset_id = ref.get("asset_id") if isinstance(ref, dict) else None

@@ -81,6 +81,9 @@ def rebuild(
         "asset_refs",
         "text_views",
         "journal_positions",
+        "input_sources",
+        "applied_inputs",
+        "assistant_replies",
     ):
         db.execute(f"DELETE FROM {table}")
     for position, event in enumerate(events):

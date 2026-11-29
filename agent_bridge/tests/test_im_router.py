@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,8 +25,13 @@ from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
-from agent.conversation_events import AssistantImage, AssistantImageStart
-from agent.runtime import AgentRuntime, RunOutcome
+from agent.conversation_events import (
+    AssistantImage,
+    AssistantImageStart,
+    AssistantSegmentStarted,
+    InputReceived,
+)
+from agent.session_requests.user_input import InputReceipt
 from agent.system_prompt import IM_QQ_SURFACE
 from agent_bridge.protocols.im.adapters.qq import QQAdapter
 from agent_bridge.protocols.im.adapters.qq_streaming import QQC2CStreamSession
@@ -183,6 +189,85 @@ def _make_conv(events: list[Any] | Exception) -> MagicMock:
     return conv
 
 
+@pytest.mark.asyncio
+async def test_shared_inbound_routes_only_segments_owned_by_qq(
+    session_bridge: MagicMock, tmp_path: Path
+) -> None:
+    from agent_bridge.protocols.im.reply_segments import platform_message_keys
+    from agent_bridge.protocols.im.state import IMBindingKey, IMStateStore
+
+    provider = StubBoundProvider()
+    state = IMStateStore(tmp_path / "state.json")
+    binding = state.set_binding(IMBindingKey("qq", provider.bind_id, "c2c", "OPENID-USER-A"), "s")
+    service = MagicMock()
+    router = IMRouter(session_bridge, "persona", "model", request_service=service)
+    entries: list[str] = []
+    session_bridge.persistent_event.return_value = None
+
+    def receive(**kwargs: Any) -> InputReceipt:
+        uid = kwargs["user_event_id"]
+        entries.append(uid)
+        router.on_runtime_event(
+            "s", "r", InputReceived(uid, "r", None, kwargs["boot"].new_user_input)
+        )
+        return InputReceipt("s", "r", uid, None)
+
+    def output(owner: str, sid: str, surface: str, text: str) -> None:
+        router.on_runtime_event(
+            "s",
+            "r",
+            AssistantSegmentStarted(
+                sid,
+                "r",
+                owner,
+                surface,
+                "qq|BOUND-ACCOUNT|c2c|OPENID-USER-A|s" if surface == "im:qq" else None,
+            ),
+        )
+        router.on_runtime_event(
+            "s",
+            "r",
+            TextDelta(
+                text,
+                message_id=f"item-{sid}",
+                assistant_segment_id=sid,
+                reply_to_user_message_id=owner,
+            ),
+        )
+
+    service.receive_human.side_effect = receive
+    output("desktop-initial", "segment-0", "desktop_chat", "desktop private")
+    for index in range(3):
+        event = _make_event(message_id=f"qq-{index}")
+        await router.handle_inbound(
+            "qq",
+            event,
+            provider,
+            session_id="s",
+            binding=binding,
+            binding_current=lambda: state.matches_binding(binding),
+            source_message_ids=(("photo", event.message_id) if index == 0 else (event.message_id,)),
+        )
+        if index != 1:  # Consecutive user corrections need no empty fallback reply.
+            output(entries[-1], f"segment-{index + 1}", "im:qq", f"answer-{index}")
+    router.on_runtime_event("s", "r", InputReceived("desktop-new", "r", None, "switch here"))
+    output("desktop-new", "segment-4", "desktop_chat", "desktop only")
+    router.on_runtime_terminal("s", "r", "completed")
+    async with asyncio.timeout(2):
+        while len(provider.sent) < 2:
+            await asyncio.sleep(0.001)
+    assert [(x.reply_to_message_id, x.text) for x in provider.sent] == [
+        ("qq-0", "answer-0"),
+        ("qq-2", "answer-2"),
+    ]
+    assert service.receive_human.call_args_list[0].kwargs["source"][
+        "platform_message_keys"
+    ] == list(platform_message_keys(binding, ("photo", "qq-0")))
+    assert len(set(entries)) == 3
+    session_bridge.bind_persistent.assert_not_called()
+    session_bridge.assistant_events_after.assert_not_called()
+
+
 # ---------- session_id_for ----------
 
 
@@ -248,47 +333,6 @@ def test_session_id_for_different_chat_id_different(router: IMRouter) -> None:
 def test_session_id_for_different_im_type_different(router: IMRouter) -> None:
     ev = _make_event(chat_id="OPENID-X")
     assert router.session_id_for("qq", ev) != router.session_id_for("feishu", ev)
-
-
-def test_runtime_conversation_factory_delegates_post_turn_observe(
-    session_bridge: MagicMock,
-) -> None:
-    """AgentRuntime 调度的 IM Conversation 必须关闭内部 observe，避免同轮双写。"""
-    conv = _make_conv([TurnDone()])
-    session_bridge.bind_persistent.return_value = conv
-    runtime = MagicMock()
-    handle = MagicMock()
-    handle.events.return_value = iter([TurnDone()])
-    handle.terminal = SimpleNamespace(
-        outcome=RunOutcome.COMPLETED,
-        error=None,
-        reason_code="",
-    )
-
-    def submit(_event: object, **kwargs: Any) -> MagicMock:
-        kwargs["conversation_factory"]()
-        return handle
-
-    runtime.submit.side_effect = submit
-    runtime_router = IMRouter(
-        session_bridge=session_bridge,
-        default_persona="default-persona",
-        default_model="default-model",
-        agent_runtime=cast(AgentRuntime, runtime),
-    )
-    boot = PersistentBootstrap(
-        thread_id="im:qq:OPENID-A",
-        new_user_input="hello",
-        default_persona="default-persona",
-        default_model="default-model",
-    )
-
-    runtime_router._run_turn_sync(boot)
-
-    session_bridge.bind_persistent.assert_called_once_with(
-        boot,
-        post_turn_external=True,
-    )
 
 
 # ---------- handle_inbound 调用 bind_persistent ----------

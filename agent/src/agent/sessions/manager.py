@@ -600,6 +600,83 @@ class SessionManager:
             if lease is not None:
                 lease.release()
 
+    def append_received_input(self, session_id: str, event: Event) -> Event:
+        """Called by the session owner, or under the caller's idle mutation reservation."""
+        if event.type != "user_input_received" or not event.meta.get("request_fingerprint"):
+            raise ValueError("expected a fingerprinted human input")
+        return self._append_input_fact(session_id, event)
+
+    def append_applied_inputs(self, session_id: str, event: Event) -> Event:
+        """Persist a model-bound batch only after all of its inputs have been received."""
+        if event.type != "input_applied":
+            raise ValueError("expected an input application checkpoint")
+        return self._append_input_fact(session_id, event)
+
+    def _append_input_fact(self, session_id: str, event: Event) -> Event:
+        from .steering import platform_message_keys
+
+        state = self._runtime_states.get(session_id)
+        lease = self._preparation.acquire_for_mutation(session_id) if state is None else None
+        try:
+            if state is not None:
+                validate = getattr(state.writer_lease, "validate", None)
+                if callable(validate):
+                    validate()
+            with self.reader.snapshot(session_id) as read:
+                existing = read.event(event.uuid, active=False)
+                if existing is not None:
+                    if (
+                        existing.type == event.type
+                        and existing.payload == event.payload
+                        and (
+                            event.type == "input_applied"
+                            or all(
+                                existing.meta.get(key) == event.meta.get(key)
+                                for key in ("request_fingerprint", "input_source", "input_route")
+                            )
+                        )
+                    ):
+                        return existing
+                    raise AgentError("input_identity_conflict")
+                if event.type == "user_input_received":
+                    if any(
+                        read.received_input_by_source(key) for key in platform_message_keys(event)
+                    ):
+                        raise AgentError("input_source_conflict")
+                    run_id = event.meta["run_id"]
+                    prior = read.latest("user_message", "user_input_received", run_id=run_id)
+                    event = dataclasses.replace(
+                        event,
+                        meta={
+                            **event.meta,
+                            "previous_event_id": read.last_journal_id(),
+                            "input_starts_run": prior is None,
+                        },
+                    )
+                else:
+                    ids = event.payload["message_ids"]
+                    started = read.latest("run_started", run_id=event.meta["run_id"])
+                    allowed = {event.meta["run_id"]}
+                    if started is not None and isinstance(
+                        source_run_id := started.payload.get("source_run_id"), str
+                    ):
+                        allowed.add(source_run_id)
+                    for uid in ids:
+                        receipt = read.event(uid)
+                        if receipt is None or receipt.type != "user_input_received":
+                            raise AgentError("input_receipt_missing")
+                        if receipt.meta.get("run_id") not in allowed:
+                            raise AgentError("input_run_mismatch")
+                        if read.applied_checkpoint_id(uid) is not None:
+                            raise AgentError("input_already_applied")
+            self._store.append_event(session_id, event)
+            if state is not None:
+                state.rollout_recorder.session.append(event)
+            return event
+        finally:
+            if lease is not None:
+                lease.release()
+
     def append_delivered_message(
         self,
         session_id: str,

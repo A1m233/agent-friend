@@ -369,7 +369,17 @@ describe("sessionSync", () => {
     vi.spyOn(useCommandRuntimeStore.getState(), "refresh").mockResolvedValue();
     vi.spyOn(useFilesystemApprovalsStore.getState(), "refresh").mockResolvedValue();
 
+    // A different surface can start this session while it has never been opened here.
+    useConversationStore.setState({ currentSessionId: "another" });
+    handleRunEventForSync({
+      kind: "run_event", session_id: "s1", run_id: running.run_id, seq: 1, run_event_seq: 1,
+      presentation: "conversation", runtime_instance_id: "bridge-1", source_kind: null,
+      events: [{ type: "text_delta", text: "仍在" }],
+    });
+    await vi.advanceTimersByTimeAsync(33);
+    useConversationStore.setState({ currentSessionId: "s1" });
     await reattachSessionRuntimeForSync("s1");
+    expect(runsApi.events).toHaveBeenCalledWith(running.run_id, 0);
     await vi.advanceTimersByTimeAsync(33);
     expect(useConversationStore.getState().messages.at(-1)).toMatchObject({
       id: "proactive:run-resident",

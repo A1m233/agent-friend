@@ -75,8 +75,22 @@ export function isActiveRunMessage(
   activeRunId: string | null | undefined,
 ): boolean {
   return Boolean(
-    activeRunId && message.role === "assistant" && message.runId === activeRunId,
+    activeRunId && message.role === "assistant" && message.runId === activeRunId && !message.segmentClosed,
   );
+}
+
+/** A stop or error can precede the first output for an accepted follow-up. */
+export function addMissingTerminalSegment(messages: ChatMessage[], runId: string, outcome: string | null): ChatMessage[] {
+  if (outcome !== "failed" && outcome !== "cancelled" && outcome !== "interrupted") return messages;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const row = messages[index];
+    if (row.runId !== runId || row.inputDelivery) continue;
+    if (row.role === "assistant") return messages;
+    const terminal: ChatMessage = { id: `run:${runId}:after:${row.id}`, runId, role: "assistant",
+      replyToUserMessageId: row.id, createdAt: row.createdAt, status: "streaming", blocks: [] };
+    return [...messages.slice(0, index + 1), terminal, ...messages.slice(index + 1)];
+  }
+  return messages;
 }
 
 export function activeRunActivityMessageId(

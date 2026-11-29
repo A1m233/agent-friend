@@ -22,6 +22,7 @@ from llm_providers import ProviderAssistantTurn
 from ..attachments import AttachmentRef
 from ..messages import Message
 from .session import Session
+from .steering import events_at_application
 
 HistoryRelation = Literal["baseline", "append", "rewrite", "unchanged"]
 
@@ -54,7 +55,9 @@ def model_relevant_event_uuids(session: Session) -> tuple[str, ...]:
     """Return business/model facts while excluding rollout bookkeeping itself."""
 
     return tuple(
-        event.uuid for event in session.active_events if event.type in _MODEL_RELEVANT_EVENT_TYPES
+        event.uuid
+        for event in events_at_application(session.active_events)
+        if event.type in _MODEL_RELEVANT_EVENT_TYPES
     )
 
 
@@ -134,7 +137,9 @@ class SessionModelHistory:
         """
 
         current_events = [
-            event for event in session.active_events if event.type in _MODEL_RELEVANT_EVENT_TYPES
+            event
+            for event in events_at_application(session.active_events)
+            if event.type in _MODEL_RELEVANT_EVENT_TYPES
         ]
         current = tuple(event.uuid for event in current_events)
         if current == self.active_event_uuids:

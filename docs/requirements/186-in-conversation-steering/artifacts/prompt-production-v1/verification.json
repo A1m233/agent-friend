@@ -1,0 +1,95 @@
+{
+  "source": {
+    "head": "ea6f362c0898279df2e7b2b3e195f1d024fe09ad",
+    "source_sha256": {
+      "agent/src/agent/conversation.py": "7e6635a04aeeb801042891675a2c7c5755d2f7f5cbcbc3f1c89ec6b72d406efe",
+      "agent/src/agent/conversation_events.py": "d46e5e365ca86c8d84118a3191208d704ed6ffe81cfe5517335c335f1d13f727",
+      "agent/src/agent/steering/conversation.py": "28207dac69285b5f1bdd5decb2eb6a3373a0a36725bc3b6342ff39ba39b7db51",
+      "agent/src/agent/runtime/steering.py": "49dab061268dc6a639faca47aa193ac7995071115d52ef6a68d6e9350cb58642",
+      "agent/src/agent/session_requests/user_input.py": "7df8068cb62456d0d070669935daa041813312854a784842639c0c5d2be552a2",
+      "agent/src/agent/sessions/model_history.py": "2153cab9d2f82b29e966ae88cb7fd86e74310199b2e877b21adfae0932f7ab8a",
+      "agent/src/agent/sessions/session.py": "a1f82bbc3bf83dbb23ae616aec69b10904960e2db3c4afbec19b95c4bd3763d8",
+      "agent/src/agent/sessions/steering.py": "1aa6261a09f0fb9ebb8e31199294b9e280721bb1cc88517ee10a3951fa9e7211",
+      "agent/src/agent/tool_runtime/executor.py": "5d998e145721b97492b454d4a454edcb639bf230aea1e1435b9b77daf5747011",
+      "agent/src/agent/approvals/broker.py": "08c86a1e017b8e2b1272e132e8b716bd8107e75543fab531a3cea5a969a907ce",
+      "llm_providers/src/llm_providers/errors.py": "78d0cbf047cee0370dd17788d0bd3cd5e9e9a10672eb5a40c79c476dd078c31c"
+    }
+  },
+  "actual_sha256": "1a07e8f25bbe51ae28ca0014cf53267b71761d3d23599da2c4e2f3dd29d98a8c",
+  "expected_sha256": "1a07e8f25bbe51ae28ca0014cf53267b71761d3d23599da2c4e2f3dd29d98a8c",
+  "matches_candidate": true,
+  "cases": {
+    "sample": {
+      "model_requests": 2,
+      "tool_executions": 0,
+      "followup_receipts": 1,
+      "confirmed_while_tool_pending": false,
+      "applied_batches": [
+        [
+          "30000000-0000-4000-8000-000000000186"
+        ],
+        [
+          "20000000-0000-4000-8000-000000000001"
+        ]
+      ]
+    },
+    "tool": {
+      "model_requests": 2,
+      "tool_executions": 1,
+      "followup_receipts": 3,
+      "confirmed_while_tool_pending": true,
+      "applied_batches": [
+        [
+          "30000000-0000-4000-8000-000000000186"
+        ],
+        [
+          "20000000-0000-4000-8000-000000000001",
+          "20000000-0000-4000-8000-000000000002",
+          "20000000-0000-4000-8000-000000000003"
+        ]
+      ]
+    },
+    "approval": {
+      "model_requests": 2,
+      "tool_executions": 1,
+      "followup_receipts": 1,
+      "confirmed_while_tool_pending": true,
+      "applied_batches": [
+        [
+          "30000000-0000-4000-8000-000000000186"
+        ],
+        [
+          "20000000-0000-4000-8000-000000000001"
+        ]
+      ]
+    },
+    "qq": {
+      "model_requests": 2,
+      "tool_executions": 1,
+      "followup_receipts": 1,
+      "confirmed_while_tool_pending": true,
+      "applied_batches": [
+        [
+          "30000000-0000-4000-8000-000000000186"
+        ],
+        [
+          "20000000-0000-4000-8000-000000000001"
+        ]
+      ]
+    },
+    "before_dispatch": {
+      "model_requests": 2,
+      "tool_executions": 0,
+      "followup_receipts": 1,
+      "confirmed_while_tool_pending": false,
+      "applied_batches": [
+        [
+          "30000000-0000-4000-8000-000000000186"
+        ],
+        [
+          "20000000-0000-4000-8000-000000000001"
+        ]
+      ]
+    }
+  }
+}

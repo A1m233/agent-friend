@@ -58,6 +58,12 @@ class ExecutionPreparation:
         with self._lock:
             self._discard(sid)
 
+    def acquire_for_mutation(self, sid: str) -> SessionWriterLease:
+        """Hand the foreground writer a lease without loading an execution session."""
+        with self._lock:
+            self._discard(sid)
+            return self._acquire(sid)
+
     def status(self, sid: str) -> str:
         with self._lock:
             entry = self._entries.get(sid)

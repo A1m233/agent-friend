@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from agent.approvals import ApprovalBroker, ApprovalModeConflictError
@@ -19,6 +20,9 @@ from ..provider import IMProvider, OutboundSendResult
 from ..state import IMBindingKey, IMSessionBinding, IMStateStore
 from .rendering import RISK_TEXT, approval_text, bounded, markdown_literal, mode_label
 from .tokens import TOKEN_PREFIX, Action, ActionKind, ApprovalTokens
+
+if TYPE_CHECKING:
+    from ..reply_segments import IMReplyTarget
 
 logger = logging.getLogger(__name__)
 PAGE_PAYLOAD = "af:approval:menu:v1"
@@ -54,7 +58,8 @@ class IMApprovalService:
         self._providers: dict[tuple[str, str], IMProvider] = {}
         self._routes: dict[tuple[str, str], _Route] = {}
         self._tasks: set[asyncio.Task[None]] = set()
-        self._announced: dict[str, tuple[str, str]] = {}
+        self._announced: dict[str, _Route] = {}
+        self._shared_routes: set[tuple[str, str]] = set()
         self._local_decisions: set[str] = set()
         broker.add_listener(self._on_approval)
         state.add_binding_listener(self._binding_changed)
@@ -75,6 +80,7 @@ class IMApprovalService:
                 del self._providers[key]
             routes = [r for r in self._routes.values() if r.provider is provider]
         self._tokens.invalidate(lambda action: action.provider is provider)
+        self._cancel_owned_proposals(lambda route: route.provider is provider)
         for route in routes:
             self._close_route(route, cancel=True)
 
@@ -84,10 +90,56 @@ class IMApprovalService:
 
     def _binding_changed(self, key: IMBindingKey) -> None:
         self._tokens.invalidate(lambda action: action.binding.key == key)
+        self._cancel_owned_proposals(lambda route: route.binding.key == key)
         with self._lock:
             routes = [r for r in self._routes.values() if r.binding.key == key]
         for route in routes:
             self._close_route(route, cancel=True)
+
+    def _cancel_owned_proposals(self, matches: Callable[[_Route], bool]) -> None:
+        with self._lock:
+            proposals = [
+                (request_id, route)
+                for request_id, route in self._announced.items()
+                if matches(route)
+            ]
+        for request_id, route in proposals:
+            self.broker.cancel_request(route.binding.session_id, route.run_id, request_id)
+
+    def set_reply_target(self, session_id: str, run_id: str, target: IMReplyTarget | None) -> None:
+        """Choose the route for future proposals. Pending proposals keep their own route."""
+        key = (session_id, run_id)
+        provider = cast(IMProvider, target.provider) if target is not None else None
+        valid = (
+            target is not None
+            and provider is not None
+            and target.current()
+            and provider.type == "qq"
+            and self._active(provider)
+            and target.event.chat_scope == "c2c"
+            and target.event.user_id == target.event.chat_id == provider.bind_id
+            and target.binding.session_id == session_id
+        )
+        if not valid or target is None or provider is None:
+            self.finish_shared_run(session_id, run_id)
+            return
+        with self._state.binding_guard(target.binding) as matches, self._lock:
+            if matches and self._active(provider):
+                if key not in self._shared_routes:
+                    self.broker.register_surface_run(session_id, run_id, "im:qq")
+                    self._shared_routes.add(key)
+                self._routes[key] = _Route(
+                    target.binding, provider, run_id, target.event.message_id, target.loop
+                )
+
+    def finish_shared_run(self, session_id: str, run_id: str) -> None:
+        key = (session_id, run_id)
+        with self._lock:
+            if key not in self._shared_routes:
+                return
+            self._shared_routes.remove(key)
+            self._routes.pop(key, None)
+            self.broker.unregister_surface_run(session_id, run_id, cancel_pending=False)
 
     @contextmanager
     def run_route(
@@ -135,6 +187,9 @@ class IMApprovalService:
         with self._lock:
             if self._routes.get((session_id, route.run_id)) is not route:
                 return
+            if (session_id, route.run_id) in self._shared_routes:
+                self.finish_shared_run(session_id, route.run_id)
+                return
             del self._routes[(session_id, route.run_id)]
         if cancel and route.cancel is not None:
             route.cancel()
@@ -142,9 +197,9 @@ class IMApprovalService:
         self._tokens.invalidate(lambda action: action.run_id == route.run_id)
         with self._lock:
             self._announced = {
-                request_id: key
-                for request_id, key in self._announced.items()
-                if key != (session_id, route.run_id)
+                request_id: owner
+                for request_id, owner in self._announced.items()
+                if owner is not route
             }
 
     def mode_summary(self, session_id: str) -> str:
@@ -220,8 +275,13 @@ class IMApprovalService:
     def _decide(self, action: Action) -> str:
         session_id = action.binding.session_id
         with self._lock:
-            route = self._routes.get((session_id, action.run_id))
-        if route is None or route.provider is not action.provider:
+            route = self._announced.get(action.request_id)
+        if (
+            route is None
+            or route.provider is not action.provider
+            or route.binding != action.binding
+            or route.run_id != action.run_id
+        ):
             return _STALE
         pending = next(
             (
@@ -366,11 +426,12 @@ class IMApprovalService:
         if snapshot.get("status") != "pending":
             self._tokens.invalidate(lambda action: action.request_id == request_id)
         with self._lock:
-            route = self._routes.get(key)
-            if route is not None and snapshot.get("status") == "pending":
-                self._announced[request_id] = key
-            elif self._announced.pop(request_id, None) is None:
-                return
+            if snapshot.get("status") == "pending":
+                route = self._announced.get(request_id) or self._routes.get(key)
+                if route is not None:
+                    self._announced[request_id] = route
+            else:
+                route = self._announced.pop(request_id, None)
         if route is None:
             return
         logger.info(

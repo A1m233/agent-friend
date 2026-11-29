@@ -68,7 +68,9 @@ class QQReferenceResolver:
         source_event = source_events[0] if source_events else None
         if source_event is not None:
             source_role: Literal["user", "assistant"] = (
-                "user" if source_event.type == "user_message" else "assistant"
+                "user"
+                if source_event.type in {"user_message", "user_input_received"}
+                else "assistant"
             )
             source_text = "\n\n".join(
                 str(item.payload.get("content", "")) for item in source_events
@@ -126,7 +128,7 @@ class QQReferenceResolver:
         active = {
             event.uuid: event
             for event in events.values()
-            if event.type in {"user_message", "assistant_message"}
+            if event.type in {"user_message", "user_input_received", "assistant_message"}
         }
         if any(identity not in active for identity in identities):
             return []

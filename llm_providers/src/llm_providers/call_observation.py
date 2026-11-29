@@ -12,7 +12,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from .errors import LLMError, LLMNetworkError, LLMTransientProviderError
+from .errors import LLMError, LLMNetworkError, LLMTransientProviderError, ModelSamplingInterrupted
 from .stream_events import LLMTurnDone
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,9 @@ class CallObservation:
         evidence = error.error_evidence if isinstance(error, LLMError) else None
         if error is not None:
             name = type(error).__name__.lower()
-            if "deadline" in name or type(error) is TimeoutError:
+            if isinstance(error, ModelSamplingInterrupted):
+                reason = "interrupted"
+            elif "deadline" in name or type(error) is TimeoutError:
                 reason = "deadline"
             elif "cancel" in name or isinstance(error, GeneratorExit):
                 reason = "cancelled"

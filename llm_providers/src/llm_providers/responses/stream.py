@@ -20,6 +20,7 @@ from ..errors import (
     LLMIncompleteResponseError,
     LLMOutputBudgetExhaustedError,
     LLMProviderError,
+    ModelSamplingInterrupted,
 )
 from ..image_output import LLMImageStart, decode_image_result
 from ..reasoning import build_provider_reasoning_state
@@ -883,6 +884,8 @@ def stream_responses(
             diagnostics, response_id=state.response_id, response_model=state.response_model
         )
         yield state.finish(diagnostics)
+    except ModelSamplingInterrupted:
+        raise
     except BaseException as error:
         if cancel_check:
             cancel_check()

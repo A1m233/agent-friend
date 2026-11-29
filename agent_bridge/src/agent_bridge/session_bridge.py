@@ -256,8 +256,6 @@ class SessionBridge:
             llm_providers.LLMAuthError: 工厂构造 :class:`LanguageModel` 失败。
         """
         mgr = self._runtime.persistent_session_manager
-        created = False
-
         if cancel_check is not None:
             cancel_check()
         try:
@@ -269,31 +267,32 @@ class SessionBridge:
         except SessionNotFoundError:
             if cancel_check is not None:
                 cancel_check()
-            persona_info = self._runtime.catalog.find_by_name(boot.default_persona)
-            session = mgr.create(
-                persona=persona_info.name,
-                model=boot.default_model,
-                reasoning_preset=boot.default_reasoning_preset,
-                persona_id=persona_info.id,
-                session_id=boot.thread_id,
-            )
-            created = True
-
-        if created and boot.initial_approval_mode in ("session_auto", "auto_review"):
-            broker = self._runtime.approval_broker
-            if broker is None:
-                raise RuntimeError("initial session approval mode is unavailable")
-            broker.set_session_mode(
-                boot.thread_id,
-                mode=boot.initial_approval_mode,
-                expected_version=0,
-            )
+            session = self.create_persistent(boot)
 
         if cancel_check is not None:
             return mgr.start_conversation(
                 session, post_turn_external=post_turn_external, cancel_check=cancel_check
             )
         return mgr.start_conversation(session, post_turn_external=post_turn_external)
+
+    def create_persistent(self, boot: PersistentBootstrap) -> Session:
+        """Initialize an absent conversation journal independently of model preparation."""
+        persona = self._runtime.catalog.find_by_name(boot.default_persona)
+        session = self._runtime.persistent_session_manager.create(
+            persona=persona.name,
+            persona_id=persona.id,
+            model=boot.default_model,
+            reasoning_preset=boot.default_reasoning_preset,
+            session_id=boot.thread_id,
+        )
+        if boot.initial_approval_mode in ("session_auto", "auto_review"):
+            broker = self._runtime.approval_broker
+            if broker is None:
+                raise RuntimeError("initial session approval mode is unavailable")
+            broker.set_session_mode(
+                boot.thread_id, mode=boot.initial_approval_mode, expected_version=0
+            )
+        return session
 
     @staticmethod
     def _append_history_message_in_memory(session: Session, msg: Message) -> None:

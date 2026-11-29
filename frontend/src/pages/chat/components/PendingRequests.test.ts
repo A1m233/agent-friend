@@ -23,7 +23,7 @@ it("does not show another session's waiting requests while the next snapshot is 
           run_id: "old-run",
           status: "queued",
           input_accepted: false,
-          input: { text: "Old session input" },
+          input: { text: "Old session input", source: { kind: "scheduled_task", task_id: "t", task_name: "Task" } },
         },
       ],
     })
@@ -52,13 +52,14 @@ it("does not show another session's waiting requests while the next snapshot is 
 it("removes a request as soon as execution starts, even before input acceptance", async () => {
   vi.useFakeTimers();
   const request = (run_id: string, status: string, input_accepted = false) => ({
-    run_id, status, input_accepted, input: { text: run_id },
+    run_id, status, input_accepted, input: { text: run_id, source: { kind: "scheduled_task", task_id: "t", task_name: "Task" } },
   });
   let requests = [
     request("first-waiting", "queued"),
     request("second-waiting", "queued"),
     request("already-preparing", "running"),
     request("finished", "terminal"),
+    { ...request("manual-followup", "queued"), input: { text: "真人插话", source: { kind: "desktop", task_id: "", task_name: "" } } },
   ];
   mocks.get.mockReset().mockImplementation(async () => ({ requests }));
   const container = document.createElement("div");
@@ -70,6 +71,7 @@ it("removes a request as soon as execution starts, even before input acceptance"
     expect(container.textContent).toContain("first-waiting");
     expect(container.textContent).not.toContain("already-preparing");
     expect(container.textContent).not.toContain("finished");
+    expect(container.textContent).not.toContain("真人插话");
 
     requests = [request("first-waiting", "running"), request("second-waiting", "queued")];
     await act(async () => vi.advanceTimersByTimeAsync(1000));

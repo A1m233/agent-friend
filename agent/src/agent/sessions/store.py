@@ -585,7 +585,7 @@ class JsonlSessionStore:
             if clean_boundary and summary_entry is not None and summary_entry[0] == before:
                 summary = summary_entry[1]
                 for event in events:
-                    if event.type in {"user_message", "assistant_message"}:
+                    if event.type in {"user_message", "user_input_received", "assistant_message"}:
                         summary = replace(summary, updated_at=event.ts)
                     config = self._event_model_config(event)
                     if config is not None:
@@ -598,7 +598,7 @@ class JsonlSessionStore:
             if clean_boundary and activity_entry is not None and activity_entry[0] == before:
                 activity = activity_entry[1]
                 for event in events:
-                    if event.type in {"user_message", "assistant_message"}:
+                    if event.type in {"user_message", "user_input_received", "assistant_message"}:
                         activity = replace(activity, updated_at=event.ts)
                 if self._source_version(path) == after:
                     self._activity_cache[path] = (after, activity)

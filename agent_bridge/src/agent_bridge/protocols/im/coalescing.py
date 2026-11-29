@@ -59,6 +59,7 @@ class _PendingInbound:
     provider: object
     binding_key: IMBindingKey
     session_id: str
+    binding_version: str
     event: InboundEvent
     source_message_ids: tuple[str, ...]
     token: str
@@ -116,6 +117,7 @@ class QQAttachmentTextCoalescer:
         provider: object,
         binding_key: IMBindingKey,
         session_id: str,
+        binding_version: str = "",
         event: InboundEvent,
         on_timeout: TimeoutCallback,
     ) -> CoalescingDecision:
@@ -126,7 +128,9 @@ class QQAttachmentTextCoalescer:
 
         pending = self._pending.get(binding_key)
         dropped: tuple[str, ...] = ()
-        if pending is not None and not self._same_owner(pending, provider, session_id):
+        if pending is not None and not self._same_owner(
+            pending, provider, session_id, binding_version
+        ):
             removed = self._remove_pending(binding_key, pending.token)
             if removed is not None:
                 dropped = removed.source_message_ids
@@ -144,6 +148,7 @@ class QQAttachmentTextCoalescer:
                     provider=provider,
                     binding_key=binding_key,
                     session_id=session_id,
+                    binding_version=binding_version,
                     event=event,
                     on_timeout=on_timeout,
                     now=now,
@@ -168,6 +173,7 @@ class QQAttachmentTextCoalescer:
                     provider=provider,
                     binding_key=binding_key,
                     session_id=session_id,
+                    binding_version=binding_version,
                     event=event,
                     on_timeout=on_timeout,
                     now=now,
@@ -230,6 +236,7 @@ class QQAttachmentTextCoalescer:
         provider: object,
         binding_key: IMBindingKey,
         session_id: str,
+        binding_version: str = "",
         token: str,
     ) -> CoalescingDecision:
         """Release the current pending event if ``token`` still owns it."""
@@ -237,7 +244,7 @@ class QQAttachmentTextCoalescer:
         pending = self._pending.get(binding_key)
         if pending is None or pending.token != token:
             return CoalescingDecision()
-        if not self._same_owner(pending, provider, session_id):
+        if not self._same_owner(pending, provider, session_id, binding_version):
             removed = self._remove_pending(binding_key, token)
             return CoalescingDecision(
                 dropped_message_ids=removed.source_message_ids if removed is not None else ()
@@ -282,6 +289,7 @@ class QQAttachmentTextCoalescer:
         provider: object,
         binding_key: IMBindingKey,
         session_id: str,
+        binding_version: str = "",
         event: InboundEvent,
         on_timeout: TimeoutCallback,
         now: float,
@@ -292,6 +300,7 @@ class QQAttachmentTextCoalescer:
             provider=provider,
             binding_key=binding_key,
             session_id=session_id,
+            binding_version=binding_version,
             event=event,
             source_message_ids=_message_ids(event),
             token=token,
@@ -360,8 +369,14 @@ class QQAttachmentTextCoalescer:
         return pending
 
     @staticmethod
-    def _same_owner(pending: _PendingInbound, provider: object, session_id: str) -> bool:
-        return pending.provider is provider and pending.session_id == session_id
+    def _same_owner(
+        pending: _PendingInbound, provider: object, session_id: str, binding_version: str
+    ) -> bool:
+        return (
+            pending.provider is provider
+            and pending.session_id == session_id
+            and pending.binding_version == binding_version
+        )
 
     def _is_expired(self, pending: _PendingInbound, now: float) -> bool:
         idle_elapsed = max(0.0, now - pending.last_updated_at)

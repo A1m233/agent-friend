@@ -87,11 +87,15 @@ class ApprovalBroker:
                 raise ValueError("duplicate approval surface registration")
             self._run_surfaces[key] = surface
 
-    def unregister_surface_run(self, session_id: str, run_id: str) -> None:
+    def unregister_surface_run(
+        self, session_id: str, run_id: str, *, cancel_pending: bool = True
+    ) -> None:
+        """Withdraw the route for new proposals. Existing proposals can outlive a segment."""
         with self._session_lock(session_id):
             with self._lock:
                 self._run_surfaces.pop((session_id, run_id), None)
-            self.cancel_run(session_id, run_id)
+            if cancel_pending:
+                self._cancel_session_requests(session_id, lambda item: item.run_id == run_id)
 
     def surface_available(self, session_id: str, run_id: str, surface: str) -> bool:
         if self.mode_state(session_id, run_id).mode in {"auto_review", "full_access"}:
@@ -477,6 +481,12 @@ class ApprovalBroker:
                 self._run_surfaces.pop((session_id, run_id), None)
             self._cancel_session_requests(session_id, lambda item: item.run_id == run_id)
 
+    def cancel_request(self, session_id: str, run_id: str, request_id: str) -> bool:
+        """Retire only this pending proposal when its owning interaction goes away."""
+        return self._cancel_session_requests(
+            session_id, lambda item: item.run_id == run_id and item.request_id == request_id
+        )
+
     def deny_session(self, session_id: str) -> None:
         """Compatibility entrypoint; new cancellation paths should use cancel_run."""
 
@@ -486,7 +496,7 @@ class ApprovalBroker:
         self,
         session_id: str,
         predicate: Callable[[Any], bool],
-    ) -> None:
+    ) -> bool:
         lock = self._session_lock(session_id)
         with lock, self._lock:
             requests = [
@@ -504,6 +514,7 @@ class ApprovalBroker:
             listeners = tuple(self._listeners)
         for request in requests:
             self._notify(listeners, request)
+        return bool(requests)
 
     def _set_mode_locked(
         self,

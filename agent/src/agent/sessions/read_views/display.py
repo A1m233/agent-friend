@@ -4,6 +4,7 @@ from dataclasses import replace
 from typing import Any
 
 from ..events import Event
+from ..steering import user_message
 
 
 def public_reasoning_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -22,6 +23,8 @@ def public_reasoning_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def display_event(event: Event) -> Event:
+    if event.type == "user_input_received":
+        return user_message(event)
     meta = event.meta
     if "context_usage" in meta:
         meta = {key: value for key, value in meta.items() if key != "context_usage"}

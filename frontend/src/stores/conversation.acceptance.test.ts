@@ -1,12 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { EventType, type BaseEvent } from "@ag-ui/core";
 import type { RunSnapshot } from "@/types/run";
 
-vi.mock("@/utils/tauri", () => ({ isTauri: () => false }));
+const { isTauriMock } = vi.hoisted(() => ({ isTauriMock: vi.fn(() => false) }));
+vi.mock("@/utils/tauri", () => ({ isTauri: isTauriMock }));
 vi.mock("@/lib/persistence/chatUi", () => ({ setLastChatSessionId: vi.fn(async () => undefined) }));
 vi.mock("@/services", () => ({
-  StreamAdmissionError: class extends Error {},
-  runAgentStream: vi.fn(), continueToolResultStream: vi.fn(), editResendLatestStream: vi.fn(),
+  chatInputsApi: { submit: vi.fn(), get: vi.fn() },
   modelsApi: { validate: vi.fn() },
   runsApi: { get: vi.fn(), list: vi.fn(async () => ({ runs: [] })), cancel: vi.fn() },
   sessionsApi: {
@@ -14,154 +13,200 @@ vi.mock("@/services", () => ({
   },
 }));
 
-import { runAgentStream, runsApi } from "@/services";
+import { chatInputsApi, runsApi } from "@/services";
 import { resetConversationCoordinatorsForTests, useConversationStore } from "./conversation";
 import { HOME_DRAFT_KEY, useDraftStore } from "./drafts";
 import { emptySnapshotFence } from "./snapshotFence";
-import { isSessionBusy, sessionRunPresentation } from "./runPresentation";
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
+const submit = vi.mocked(chatInputsApi.submit);
+const lookup = vi.mocked(chatInputsApi.get);
+type Request = Parameters<typeof chatInputsApi.submit>[0];
+type Receipt = Awaited<ReturnType<typeof chatInputsApi.submit>>;
+
+function receipt(input: Request, ownerRunId = input.runId, previousEventId: string | null = null): Receipt {
+  return { sessionId: input.threadId, messageId: input.messageId, ownerRunId, previousEventId, accepted: true };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
 }
-const event = (fields: Record<string, unknown>) => fields as unknown as BaseEvent;
 
 beforeEach(() => {
   vi.clearAllMocks();
   resetConversationCoordinatorsForTests();
+  isTauriMock.mockReturnValue(true);
+  submit.mockReset().mockImplementation(async (input) => receipt(input));
+  lookup.mockReset();
+  vi.mocked(runsApi.get).mockReset().mockImplementation(async (runId) => ({
+    ...terminal(runId, useConversationStore.getState().currentSessionId!, true),
+    status: "running", outcome: null, version: 1, finished_at: null,
+  }));
   useDraftStore.setState({ workspaces: {}, submissions: {} });
   useConversationStore.setState({
     currentSessionId: null, currentModel: "test", currentReasoningPreset: "none",
     approvalMode: "per_request", approvalModeVersion: 0, approvalModeChanging: false,
     messages: [], sessionViews: {}, historyLoading: false, historyLoadSeq: 0, syncRefreshSeq: 0,
-    modelSwitching: false, modelSwitchTarget: null, editingMessage: null,
+    modelSwitching: false, modelSwitchTarget: null, editingMessage: null, pendingEditRuns: {},
     runtimeInstanceId: null, runSnapshots: {}, runFence: emptySnapshotFence(),
     stopRequestsByRun: {}, runCalibrationPhase: "ready", unreadRunOutcomeBySession: {},
   });
-  vi.mocked(runsApi.get).mockReset().mockImplementation(async (id) => useConversationStore.getState().runSnapshots[id]);
 });
 
-function submitDraft(text = "original draft") {
-  useDraftStore.getState().setText(HOME_DRAFT_KEY, text);
+function sendDraft(text: string) {
+  const key = useConversationStore.getState().currentSessionId ?? HOME_DRAFT_KEY;
+  useDraftStore.getState().setText(key, text);
   const result = useConversationStore.getState().send(text);
-  if (!result.accepted) throw new Error("Expected local admission");
-  useDraftStore.getState().claimHome(result.sessionId);
-  useDraftStore.getState().beginSubmission(result.sessionId, result.sessionId, result.runId);
+  if (!result.accepted) throw new Error(`Local send rejected: ${result.reason}`);
+  if (key === HOME_DRAFT_KEY) useDraftStore.getState().claimHome(result.sessionId);
+  useDraftStore.getState().beginSubmission(result.sessionId, result.sessionId, result.messageId);
   return result;
 }
 
-function snapshot(runId: string, accepted: boolean | null, status: RunSnapshot["status"], version = 2): RunSnapshot {
+function userMessages() {
+  return useConversationStore.getState().messages.filter((message) => message.role === "user");
+}
+
+function terminal(runId: string, sessionId: string, inputAccepted: boolean | null): RunSnapshot {
   return {
-    ...useConversationStore.getState().runSnapshots[runId],
-    runtime_instance_id: "runtime-a", input_accepted: accepted, status, version,
-    outcome: status === "terminal" ? "cancelled" : null,
-    finished_at: status === "terminal" ? "2026-09-06T00:00:00Z" : null,
+    run_id: runId, session_id: sessionId, runtime_instance_id: "runtime-a",
+    channel: "text", control_scope: "desktop_text", origin: "session_request", version: 3,
+    status: "terminal", outcome: "cancelled", reason_code: "explicit_request", input_accepted: inputAccepted,
+    created_at: "2026-11-29T00:00:00Z", started_at: "2026-11-29T00:00:01Z",
+    finished_at: "2026-11-29T00:00:02Z",
   };
 }
 
-describe("durable input acceptance", () => {
-  it("restores an unaccepted terminal into its own draft without overwriting newer input", async () => {
-    const gate = deferred();
-    vi.mocked(runAgentStream).mockImplementation(async function* (input) {
-      yield event({ type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId,
-        runtimeInstanceId: "runtime-a", inputAccepted: false });
-      await gate.promise;
-    });
-    const send = submitDraft();
-    useDraftStore.getState().setText(send.sessionId, "new draft");
-    useConversationStore.getState().applyRunSnapshot(snapshot(send.runId, false, "running", 1));
-    expect(sessionRunPresentation(useConversationStore.getState(), send.sessionId).phase).toBe("preparing");
-    useConversationStore.getState().applyRunSnapshot(snapshot(send.runId, false, "terminal"));
-    expect(useDraftStore.getState().workspaces[send.sessionId].text).toBe("original draft\nnew draft");
-    expect(useDraftStore.getState().submissions[send.runId]).toBeUndefined();
-    expect(useConversationStore.getState().messages.some((message) => message.role === "user")).toBe(false);
-    expect(isSessionBusy(useConversationStore.getState(), send.sessionId)).toBe(false);
-    gate.resolve(); await send.completion;
-    expect(useDraftStore.getState().workspaces[send.sessionId].text).toBe("original draft\nnew draft");
+describe("durable user input receipts", () => {
+  it("shows three inputs immediately and settles each by message ID even when they share one run", async () => {
+    const gate = deferred<Receipt>();
+    const owner = "server-owner";
+    submit
+      .mockImplementationOnce(() => gate.promise)
+      .mockImplementation(async (input) => receipt(input, owner));
+
+    const first = sendDraft("第一条");
+    const second = sendDraft("第二条");
+    const third = sendDraft("第三条");
+    expect(userMessages().map((message) => message.id)).toEqual([first.messageId, second.messageId, third.messageId]);
+    expect(userMessages().map((message) => message.blocks[0])).toMatchObject([
+      { text: "第一条" }, { text: "第二条" }, { text: "第三条" },
+    ]);
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(Object.keys(useDraftStore.getState().submissions)).toHaveLength(3);
+
+    gate.resolve(receipt(submit.mock.calls[0]![0], owner));
+    await Promise.all([first.completion, second.completion, third.completion]);
+    expect(submit.mock.calls.map(([input]) => input.messageId)).toEqual([first.messageId, second.messageId, third.messageId]);
+    expect(userMessages().map((message) => message.id)).toEqual([first.messageId, second.messageId, third.messageId]);
+    expect(useDraftStore.getState().submissions).toEqual({});
+    expect(useConversationStore.getState().runSnapshots[owner]).toBeDefined();
   });
 
-  it("durable acceptance settles the submission once and a later cancel never restores it", async () => {
-    const gate = deferred();
-    vi.mocked(runAgentStream).mockImplementation(async function* () {
-      yield event({ type: EventType.RUN_STARTED }); await gate.promise;
-    });
-    const send = submitDraft();
-    useConversationStore.getState().applyRunSnapshot(snapshot(send.runId, true, "running"));
-    expect(useDraftStore.getState().submissions[send.runId]).toBeUndefined();
-    useConversationStore.getState().applyRunSnapshot(snapshot(send.runId, true, "terminal", 3));
-    expect(useDraftStore.getState().workspaces[send.sessionId]).toBeUndefined();
-    expect(useConversationStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(1);
-    gate.resolve(); await send.completion;
+  it("matches a durable push received before the HTTP acknowledgement to the optimistic message", async () => {
+    const gate = deferred<Receipt>();
+    submit.mockReturnValueOnce(gate.promise);
+    const sent = sendDraft("补充一条");
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+    const owner = sent.runId;
+    useConversationStore.getState().applyRunEvents(sent.sessionId, owner, [{
+      type: "input_received", run_id: owner, message_id: sent.messageId,
+      previous_event_id: null, text: "补充一条", attachments: [], references: [],
+    }]);
+    gate.resolve(receipt(submit.mock.calls[0]![0], owner));
+    await expect(sent.completion).resolves.toBe("completed");
+    expect(userMessages().map((message) => message.id)).toEqual([sent.messageId]);
+    expect(useDraftStore.getState().submissions[sent.messageId]).toBeUndefined();
   });
 
-  it("legacy null acceptance is not interpreted as rejected input", async () => {
-    const gate = deferred();
-    vi.mocked(runAgentStream).mockImplementation(async function* () {
-      yield event({ type: EventType.RUN_STARTED }); await gate.promise;
-    });
-    const send = submitDraft();
-    useConversationStore.getState().applyRunSnapshot(snapshot(send.runId, null, "terminal"));
-    expect(useDraftStore.getState().workspaces[send.sessionId]).toBeUndefined();
-    expect(useConversationStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(1);
-    gate.resolve(); await send.completion;
+  it("recovers a lost ACK by querying the same message even after the execution stops", async () => {
+    const gate = deferred<Receipt>();
+    submit.mockRejectedValueOnce(new Error("connection reset"));
+    lookup.mockReturnValueOnce(gate.promise);
+    const sent = sendDraft("原始输入");
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledWith(sent.sessionId, sent.messageId));
+    useConversationStore.getState().applyRunSnapshot(terminal(sent.runId, sent.sessionId, false));
+    expect(useDraftStore.getState().submissions[sent.messageId]?.text).toBe("原始输入");
+    gate.resolve(receipt(submit.mock.calls[0]![0]));
+    await expect(sent.completion).resolves.toBe("completed");
+    expect(userMessages().map((message) => message.id)).toEqual([sent.messageId]);
+    expect(useDraftStore.getState().submissions[sent.messageId]).toBeUndefined();
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
-  it("authoritative accepted input survives a rejected run outcome", async () => {
-    const gate = deferred();
-    vi.mocked(runAgentStream).mockImplementation(async function* () {
-      yield event({ type: EventType.RUN_STARTED }); await gate.promise;
-    });
-    const send = submitDraft();
-    useConversationStore.getState().applyRunSnapshot({
-      ...snapshot(send.runId, true, "terminal"), outcome: "rejected",
-    });
-    gate.resolve();
-    await expect(send.completion).resolves.toBe("failed");
-    expect(useDraftStore.getState().workspaces[send.sessionId]).toBeUndefined();
-    expect(useConversationStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(1);
+  it("keeps an unknown input recoverable alongside the next draft when the bridge is offline", async () => {
+    submit.mockRejectedValue(new Error("offline"));
+    lookup.mockRejectedValue(new Error("offline"));
+    const sent = sendDraft("不能丢的输入");
+    useDraftStore.getState().setText(sent.sessionId, "正在编写");
+    await expect(sent.completion).resolves.toBe("failed");
+    expect(userMessages()).toEqual([expect.objectContaining({
+      id: sent.messageId, inputDelivery: "unknown", blocks: [expect.objectContaining({ text: "不能丢的输入" })],
+    })]);
+    expect(useDraftStore.getState().workspaces[sent.sessionId]?.text).toBe("正在编写");
   });
 
-  it("transport completion cannot discard a submission while registration remains unknown", async () => {
-    vi.mocked(runAgentStream).mockImplementation(() => { throw new Error("offline"); });
-    vi.mocked(runsApi.get).mockRejectedValueOnce({ code: "network" });
-    const send = submitDraft();
-    await send.completion;
-    expect(useDraftStore.getState().submissions[send.runId]?.text).toBe("original draft");
-    await useConversationStore.getState().calibrateRuns();
-    expect(useConversationStore.getState().runSnapshots[send.runId]).toBeDefined();
-    useConversationStore.getState().applyRunSnapshot(snapshot(send.runId, false, "terminal"));
-    expect(useDraftStore.getState().workspaces[send.sessionId]?.text).toBe("original draft");
+  it("keeps a rejected message distinct from the draft typed after sending", async () => {
+    submit.mockRejectedValueOnce({ status: 422, code: "attachment_invalid", friendly: "附件需要重新选择。" });
+    const sent = sendDraft("失败的输入");
+    useDraftStore.getState().setText(sent.sessionId, "新的草稿");
+    await expect(sent.completion).resolves.toBe("rejected");
+    expect(userMessages()).toEqual([expect.objectContaining({
+      id: sent.messageId, inputDelivery: "rejected", blocks: [expect.objectContaining({ text: "失败的输入" })],
+    })]);
+    expect(useDraftStore.getState().workspaces[sent.sessionId]?.text).toBe("新的草稿");
+    expect(useConversationStore.getState().restoreInputDraft(sent.messageId)).toBe(false);
+    useDraftStore.getState().setText(sent.sessionId, "");
+    expect(useConversationStore.getState().restoreInputDraft(sent.messageId)).toBe(true);
+    expect(useDraftStore.getState().workspaces[sent.sessionId]?.text).toBe("失败的输入");
+    expect(userMessages()).toHaveLength(0);
   });
 
-  it("an identified RUN_ERROR can restore pending input even when the terminal pull fails", async () => {
-    vi.mocked(runAgentStream).mockImplementation(async function* (input) {
-      yield event({ type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId,
-        runtimeInstanceId: "runtime-a", inputAccepted: false });
-      yield event({ type: EventType.RUN_ERROR, threadId: input.threadId, runId: input.runId,
-        runtimeInstanceId: "runtime-a", inputAccepted: false, code: "attachment_invalid", message: "附件需要重新选择。" });
-    });
-    vi.mocked(runsApi.get).mockRejectedValueOnce({ code: "network" });
-    const send = submitDraft();
-    await send.completion;
-    expect(useDraftStore.getState().workspaces[send.sessionId]?.text).toBe("original draft");
-    expect(useConversationStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(0);
-    expect(useConversationStore.getState().messages.at(-1)?.error).toBe("附件需要重新选择。");
+  it("reuses the original ID and payload when a previously unknown input has no receipt", async () => {
+    submit.mockRejectedValueOnce(new Error("connection reset"));
+    lookup.mockRejectedValueOnce(new Error("bridge unreachable"));
+    const sent = sendDraft("使用原身份重试");
+    await expect(sent.completion).resolves.toBe("failed");
+    const original = submit.mock.calls[0]![0];
+    lookup.mockRejectedValueOnce({ status: 404 });
+    await expect(useConversationStore.getState().retryInput(sent.messageId)).resolves.toBe("completed");
+    expect(lookup.mock.calls).toEqual([
+      [sent.sessionId, sent.messageId], [sent.sessionId, sent.messageId],
+    ]);
+    expect(submit.mock.calls.map(([input]) => input)).toEqual([original, original]);
+    expect(userMessages()).toEqual([expect.objectContaining({ id: sent.messageId, inputDelivery: undefined })]);
+    expect(useDraftStore.getState().submissions[sent.messageId]).toBeUndefined();
   });
 
-  it("a snapshot for another session or runtime cannot settle this submission", async () => {
-    const gate = deferred();
-    vi.mocked(runAgentStream).mockImplementation(async function* () {
-      yield event({ type: EventType.RUN_STARTED }); await gate.promise;
+  it("stops the owning execution after a follow-up gets a different candidate run ID", async () => {
+    const first = sendDraft("原任务");
+    await first.completion;
+    submit.mockImplementationOnce(async (input) => receipt(input, first.runId, first.messageId));
+    const next = sendDraft("补充要求");
+    await next.completion;
+    expect(next.runId).not.toBe(first.runId);
+    vi.mocked(runsApi.cancel).mockResolvedValueOnce({
+      result: "accepted", run: terminal(first.runId, first.sessionId, true),
     });
+    await expect(useConversationStore.getState().stop()).resolves.toBe("accepted");
+    expect(vi.mocked(runsApi.cancel).mock.calls[0]?.slice(0, 2)).toEqual([first.sessionId, first.runId]);
+    expect(userMessages().map((message) => message.id)).toEqual([first.messageId, next.messageId]);
+  });
+
+  it.each([true, false, null])("a run snapshot with input_accepted=%s does not decide an individual message", async (firstInputAccepted) => {
+    const gate = deferred<Receipt>();
+    submit.mockReturnValueOnce(gate.promise);
+    const sent = sendDraft("等待这条输入的回执");
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
     useConversationStore.getState().observeRuntimeIdentity("runtime-a");
-    const send = submitDraft();
-    const terminal = snapshot(send.runId, false, "terminal");
-    useConversationStore.getState().applyRunSnapshot({ ...terminal, session_id: "other" });
-    useConversationStore.getState().applyRunSnapshot({ ...terminal, runtime_instance_id: "runtime-b" });
-    expect(useDraftStore.getState().submissions[send.runId]).toBeDefined();
-    expect(useConversationStore.getState().runSnapshots[send.runId].status).toBe("queued");
-    useConversationStore.getState().applyRunSnapshot(terminal);
-    gate.resolve(); await send.completion;
+    const snapshot = terminal(sent.runId, sent.sessionId, firstInputAccepted);
+    useConversationStore.getState().applyRunSnapshot({ ...snapshot, session_id: "another-session" });
+    useConversationStore.getState().applyRunSnapshot({ ...snapshot, runtime_instance_id: "old-instance" });
+    useConversationStore.getState().applyRunSnapshot(snapshot);
+    expect(useDraftStore.getState().submissions[sent.messageId]?.text).toBe("等待这条输入的回执");
+    gate.resolve(receipt(submit.mock.calls[0]![0]));
+    await expect(sent.completion).resolves.toBe("completed");
+    expect(useDraftStore.getState().submissions[sent.messageId]).toBeUndefined();
   });
 });

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import count
+from typing import TYPE_CHECKING
 
 from ..latency import RunLatencyContext, log_run_latency, monotonic_ms
 from .cancellation import CancelReason, RunCancelled
@@ -29,6 +30,10 @@ from .models import (
     RunStatus,
     TurnStatus,
 )
+from .steering import InputTicket
+
+if TYPE_CHECKING:
+    from ..session_requests.user_input import UserInput
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +115,11 @@ class RunScheduler:
             self._dispatcher.start()
 
     def submit(self, request: RunRequest) -> RunHandle:
+        if request.input_buffer is not None and (
+            request.session_id != request.input_buffer.session_id
+            or request.run_id != request.input_buffer.run_id
+        ):
+            raise ValueError("input buffer belongs to a different run")
         handle = RunHandle(
             request,
             primary_consumer=not bool(request.metadata.get("detached", False)),
@@ -174,6 +184,23 @@ class RunScheduler:
             handle.publish_initial()
             self._condition.notify_all()
         return handle
+
+    def offer_user_input(self, session_id: str, message: UserInput) -> InputTicket | None:
+        """Offer to the session's human execution, including a registered successor."""
+        with self._condition:
+            if not self._accepting:
+                return None
+            active = self._active.get(session_id)
+            candidates = ([active] if active else []) + [
+                entry[2] for entry in sorted(self._mailboxes.get(session_id, ()))
+            ]
+            for run_id in candidates:
+                request = self._requests.get(run_id)
+                if request is not None and request.input_buffer is not None:
+                    ticket = request.input_buffer.offer(message)
+                    if ticket is not None:
+                        return ticket
+            return None
 
     def cancel_run(
         self,

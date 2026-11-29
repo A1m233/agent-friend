@@ -43,7 +43,7 @@ export interface DraftWorkspace {
 
 interface DraftSubmission {
   runtimeConfig?: ModelRuntimeConfig;
-  runId: string;
+  submissionId: string;
   sessionId: string;
   sourceKey: string;
   text: string;
@@ -74,8 +74,8 @@ interface DraftState {
   clearReferences: (key: string) => void;
   setValidation: (key: string, validation: DraftValidationState) => void;
   claimHome: (sessionId: string) => void;
-  beginSubmission: (key: string, sessionId: string, runId: string) => void;
-  finishSubmission: (runId: string, restore: boolean) => void;
+  beginSubmission: (key: string, sessionId: string, submissionId: string, keepConfig?: boolean) => void;
+  finishSubmission: (submissionId: string, restore: boolean) => void;
   discard: (key: string) => void;
 }
 
@@ -252,18 +252,21 @@ export const useDraftStore = create<DraftState>((set, get) => ({
     });
   },
 
-  beginSubmission(key, sessionId, runId) {
+  beginSubmission(key, sessionId, submissionId, keepConfig = false) {
     set((state) => {
       const current = workspace(state, key);
       const workspaces = { ...state.workspaces };
       delete workspaces[key];
+      if (keepConfig && current.runtimeConfig) {
+        workspaces[key] = changed(EMPTY_DRAFT_WORKSPACE, { runtimeConfig: current.runtimeConfig });
+      }
       return {
         workspaces,
         submissions: {
           ...state.submissions,
-          [runId]: {
+          [submissionId]: {
             runtimeConfig: current.runtimeConfig,
-            runId,
+            submissionId,
             sessionId,
             sourceKey: key,
             text: current.text,
@@ -275,12 +278,12 @@ export const useDraftStore = create<DraftState>((set, get) => ({
     });
   },
 
-  finishSubmission(runId, restore) {
+  finishSubmission(submissionId, restore) {
     set((state) => {
-      const submission = state.submissions[runId];
+      const submission = state.submissions[submissionId];
       if (!submission) return state;
       const submissions = { ...state.submissions };
-      delete submissions[runId];
+      delete submissions[submissionId];
       if (!restore) return { submissions };
       const targetKey = submission.sessionId;
       const current = workspace(state, targetKey);

@@ -13,7 +13,7 @@ from .events import ROLLOUT_EVENT_TYPES
 from .query import CancelCheck, check_cancel
 
 CHUNK_BYTES = 64 * 1024
-TURN_TYPES = {"user_message", "system_trigger"}
+TURN_TYPES = {"user_message", "user_input_received", "system_trigger"}
 SUMMARY_TYPES = ROLLOUT_EVENT_TYPES | {"model_context", "skill_catalog_state"}
 
 
@@ -60,6 +60,23 @@ def _reverse_lines(
 
 def _project(event: dict[str, Any]) -> dict[str, Any]:
     kind = event.get("type")
+    if kind == "user_input_received":
+        # Include the human exchange without internal channel destinations,
+        # platform aliases, or trusted host-only context.
+        payload, meta = event.get("payload", {}), event.get("meta", {})
+        event = {
+            **event,
+            "payload": {
+                key: payload[key]
+                for key in ("content", "attachments", "references")
+                if key in payload
+            },
+            "meta": {
+                key: meta[key]
+                for key in ("run_id", "input_starts_run", "previous_event_id")
+                if key in meta
+            },
+        }
     if kind in SUMMARY_TYPES or kind == "provider_reasoning_state":
         # Rollout snapshots can embed the entire older conversation or private reasoning.
         event = {key: event[key] for key in ("type", "uuid", "ts") if key in event} | {

@@ -22,6 +22,7 @@ from .inbox import AgentEvent
 if TYPE_CHECKING:
     from ..conversation import Conversation
     from ..conversation_events import ConversationEvent, TurnDone
+    from .steering import RunInputBuffer
 
 
 class RunPriority(IntEnum):
@@ -132,6 +133,8 @@ class RunRequest:
     input_accepted: bool | None = None
     latency_started_ms: int = field(default_factory=monotonic_ms)
     scheduler_submitted_ms: int = field(default_factory=monotonic_ms)
+    input_buffer: RunInputBuffer | None = None
+    control_event_callback: Callable[[ConversationEvent], None] | None = None
 
     @property
     def session_id(self) -> str:
@@ -252,7 +255,10 @@ class RunHandle:
         return True
 
     def cancel(self, reason: CancelReason = CancelReason.EXPLICIT_REQUEST) -> bool:
-        return self.token.cancel(reason)
+        accepted = self.token.cancel(reason)
+        if accepted and self.request.input_buffer is not None:
+            self.request.input_buffer.close(str(reason))
+        return accepted
 
     def mark_input_accepted(self) -> None:
         """Publish only after the user event has been durably appended."""
@@ -295,6 +301,15 @@ class RunHandle:
             if self._status is RunStatus.TERMINAL or self._finishing:
                 return False
             self._finishing = True
+            inputs = self.request.input_buffer
+            if inputs is not None:
+                if outcome is RunOutcome.COMPLETED and not inputs.try_seal():
+                    # The worker must reconcile inputs before publishing TurnDone.
+                    # Fail visibly if an execution adapter violates that contract.
+                    outcome = RunOutcome.FAILED
+                    turn_status = TurnStatus.FAILED
+                    reason_code = "unconsumed_user_input"
+                inputs.close(reason_code or outcome.value)
             usage = self._retained_usage
             terminal = RunTerminal(
                 outcome=outcome,
@@ -410,7 +425,12 @@ class RunHandle:
             finished_at=terminal.finished_at if terminal is not None else None,
             version=self._version,
             runtime_instance_id=self.request.runtime_instance_id,
-            input_accepted=self._input_accepted,
+            input_accepted=(
+                True
+                if self.request.input_buffer is not None
+                and self.request.input_buffer.first_confirmed
+                else self._input_accepted
+            ),
             source_run_id=self.request.metadata.get("source_run_id"),
             root_run_id=self.request.metadata.get("root_run_id"),
             source_kind=getattr(self.request.event, "source_kind", None),

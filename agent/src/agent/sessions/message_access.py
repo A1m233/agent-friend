@@ -9,6 +9,7 @@ from typing import Any
 
 from .events import Event
 from .query import CancelCheck, check_cancel
+from .read_views.display import display_event
 from .store_types import SourceVersion
 
 
@@ -25,7 +26,7 @@ class MessagePage:
 
 # Business messages only: never mistake a synthetic user input or a hidden
 # system turn for fresh human activity. Filtering happens before LIMIT/counts.
-_VISIBLE = """e.active=1 AND e.kind IN ('user_message','assistant_message')
+_VISIBLE = """e.active=1 AND e.kind IN ('user_message','user_input_received','assistant_message')
 AND v.partial=0
 AND NOT (e.kind='user_message' AND v.request_source=1)
 AND NOT EXISTS (
@@ -77,7 +78,7 @@ def read_message_page(
             f"SELECT e.kind, COUNT(*) AS n FROM {_FROM} WHERE {where} GROUP BY e.kind",
             (lower, end),
         ):
-            counts["user" if row["kind"] == "user_message" else "assistant"] = row["n"]
+            counts["assistant" if row["kind"] == "assistant_message" else "user"] += row["n"]
         counts["proactive"] = db.execute(
             f"SELECT COUNT(*) FROM {_FROM} WHERE {where} AND e.kind='assistant_message' "
             "AND v.proactive=1",
@@ -91,7 +92,7 @@ def read_message_page(
     selected = rows[:limit]
     if not forward:
         selected.reverse()
-    messages = tuple((r["position"], Event.from_jsonl(r["body"])) for r in selected)
+    messages = tuple((r["position"], display_event(Event.from_jsonl(r["body"]))) for r in selected)
     check_cancel(cancel_check)
     return MessagePage(
         str(metadata["session_id"]),
@@ -110,7 +111,7 @@ def message_payload(position: int, event: Event, *, max_chars: int = 4000) -> di
     return {
         "message_id": event.uuid,
         "position": position,
-        "speaker": "user" if event.type == "user_message" else "assistant",
+        "speaker": "assistant" if event.type == "assistant_message" else "user",
         "occurred_at": event.ts.isoformat(),
         "text": text[:max_chars],
         "content_truncated": len(text) > max_chars,

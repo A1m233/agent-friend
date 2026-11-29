@@ -28,8 +28,51 @@ from typing import Any, Literal
 from .attachments import AttachmentRef
 
 
+@dataclass(frozen=True, kw_only=True)
+class ConversationEventContext:
+    """Stable display ownership, independent of model item and tool call IDs."""
+
+    assistant_segment_id: str | None = None
+    reply_to_user_message_id: str | None = None
+
+
 @dataclass(frozen=True)
-class TextDelta:
+class InputReceived:
+    """A user input has been durably recorded, not necessarily sampled yet."""
+
+    message_id: str
+    run_id: str
+    previous_event_id: str | None
+    text: str
+    attachments: tuple[AttachmentRef, ...] = ()
+    references: tuple[dict[str, Any], ...] = ()
+    source: dict[str, Any] = field(default_factory=dict)
+    type: Literal["input_received"] = "input_received"
+
+
+@dataclass(frozen=True)
+class InputApplied:
+    """Inputs included at a committed model-history boundary, not a final answer."""
+
+    run_id: str
+    message_ids: tuple[str, ...]
+    type: Literal["input_applied"] = "input_applied"
+
+
+@dataclass(frozen=True)
+class AssistantSegmentStarted:
+    """A new visible reply segment with a fixed input and delivery owner."""
+
+    assistant_segment_id: str
+    run_id: str
+    reply_to_user_message_id: str
+    surface: str | None = None
+    interaction_destination_id: str | None = None
+    type: Literal["assistant_segment_started"] = "assistant_segment_started"
+
+
+@dataclass(frozen=True)
+class TextDelta(ConversationEventContext):
     """assistant 文本增量。
 
     Attributes:
@@ -44,7 +87,7 @@ class TextDelta:
 
 
 @dataclass(frozen=True)
-class AssistantMessageStart:
+class AssistantMessageStart(ConversationEventContext):
     message_id: str
     phase: Literal["commentary", "final_answer", "unknown"]
     item_index: int = 0
@@ -52,7 +95,7 @@ class AssistantMessageStart:
 
 
 @dataclass(frozen=True)
-class AssistantMessageReset:
+class AssistantMessageReset(ConversationEventContext):
     """Retract only uncommitted items from a failed model response attempt."""
 
     message_ids: tuple[str, ...]
@@ -60,13 +103,13 @@ class AssistantMessageReset:
 
 
 @dataclass(frozen=True)
-class AssistantMessageEnd:
+class AssistantMessageEnd(ConversationEventContext):
     message_id: str
     type: Literal["assistant_message_end"] = "assistant_message_end"
 
 
 @dataclass(frozen=True)
-class AssistantMessagePhase:
+class AssistantMessagePhase(ConversationEventContext):
     """Metadata correction for an existing message, never another text delivery."""
 
     message_id: str
@@ -75,21 +118,21 @@ class AssistantMessagePhase:
 
 
 @dataclass(frozen=True)
-class AssistantMessageMetadata:
+class AssistantMessageMetadata(ConversationEventContext):
     message_id: str
     content_parts: list[dict[str, Any]]
     type: Literal["assistant_message_metadata"] = "assistant_message_metadata"
 
 
 @dataclass(frozen=True)
-class AssistantImageStart:
+class AssistantImageStart(ConversationEventContext):
     message_id: str
     item_index: int
     type: Literal["assistant_image_start"] = "assistant_image_start"
 
 
 @dataclass(frozen=True)
-class AssistantImage:
+class AssistantImage(ConversationEventContext):
     message_id: str
     item_index: int
     images: tuple[AttachmentRef, ...] = ()
@@ -98,7 +141,7 @@ class AssistantImage:
 
 
 @dataclass(frozen=True)
-class AssistantPhaseStatus:
+class AssistantPhaseStatus(ConversationEventContext):
     run_id: str
     mode: Literal["native", "legacy"]
     validation: Literal["pending", "valid", "missing_final", "conflict"] = "pending"
@@ -106,7 +149,7 @@ class AssistantPhaseStatus:
 
 
 @dataclass(frozen=True)
-class ToolCallRequest:
+class ToolCallRequest(ConversationEventContext):
     """assistant 决定调用某工具。
 
     在 LLM 流式响应里 ``tool_calls`` delta 已累积出完整 tool_call 后由
@@ -134,7 +177,7 @@ class ToolCallRequest:
 
 
 @dataclass(frozen=True)
-class ToolCallResult:
+class ToolCallResult(ConversationEventContext):
     """工具执行完毕。
 
     与前面同 ``tool_call_id`` 的 :class:`ToolCallRequest` 配对。
@@ -163,7 +206,7 @@ class ToolCallResult:
 
 
 @dataclass(frozen=True)
-class ModelResponseStatus:
+class ModelResponseStatus(ConversationEventContext):
     """当前模型请求的瞬态进度；只供实时 UI，不持久化到 session。"""
 
     phase: Literal["waiting", "reasoning", "processing", "retrying"] = "waiting"
@@ -174,7 +217,7 @@ class ModelResponseStatus:
 
 
 @dataclass(frozen=True)
-class ContextCompactionStatus:
+class ContextCompactionStatus(ConversationEventContext):
     """上下文压缩活动的实时生命周期；完成事实由 compaction session event 持久化。"""
 
     activity_id: str = ""
@@ -183,7 +226,7 @@ class ContextCompactionStatus:
 
 
 @dataclass(frozen=True)
-class SkillActivationStatus:
+class SkillActivationStatus(ConversationEventContext):
     """调用方为当前用户轮预选 Skill 后产生的瞬态加载状态。
 
     模型自主激活走正常的 ``skill_read`` 工具事件；这个事件只补齐调用方预选
@@ -203,7 +246,7 @@ class SkillActivationStatus:
 
 
 @dataclass(frozen=True)
-class TurnDone:
+class TurnDone(ConversationEventContext):
     """本轮对话的显式终态。
 
     Attributes:
@@ -226,7 +269,10 @@ class TurnDone:
 
 
 ConversationEvent = (
-    TextDelta
+    InputReceived
+    | InputApplied
+    | AssistantSegmentStarted
+    | TextDelta
     | AssistantImageStart
     | AssistantImage
     | AssistantMessageStart

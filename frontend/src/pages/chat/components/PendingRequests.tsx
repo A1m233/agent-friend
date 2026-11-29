@@ -11,7 +11,7 @@ interface Receipt {
   input_accepted: boolean;
   input: {
     text: string;
-    source?: { task_id: string; task_name: string } | null;
+    source?: { kind: string; task_id: string; task_name: string } | null;
     options?: { attachments?: { display_name: string }[] };
   };
 }
@@ -39,7 +39,8 @@ export function PendingRequests({ sessionId }: { sessionId: string | null }) {
           setSnapshot({
             sessionId: sessionId!,
             items: result.requests.filter(
-              (item) => item.status === "queued" && !item.input_accepted,
+              (item) => item.input.source?.kind === "scheduled_task"
+                && item.status === "queued" && !item.input_accepted,
             ),
           });
       } catch {

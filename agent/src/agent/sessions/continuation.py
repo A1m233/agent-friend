@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from ..errors import AgentError
 from .events import Event
+from .steering import starts_execution
 
 
 @dataclass(frozen=True)
@@ -24,14 +25,10 @@ def continuation_target(
 ) -> ContinuationTarget:
     """Select only the current task's latest stopped attempt, never a stale error."""
     boundary = next(
-        (
-            i
-            for i in range(len(events) - 1, -1, -1)
-            if events[i].type in {"user_message", "system_trigger"}
-        ),
+        (i for i in range(len(events) - 1, -1, -1) if starts_execution(events[i])),
         None,
     )
-    if boundary is None or events[boundary].type != "user_message":
+    if boundary is None or events[boundary].type not in {"user_message", "user_input_received"}:
         raise AgentError("当前会话没有可继续的用户任务")
     user = events[boundary]
     tail = list(events[boundary:])

@@ -38,9 +38,11 @@ class ReviewContext:
 
 def visible_review_transcript(events: list[Any]) -> list[dict[str, Any]]:
     """Keep provenance, omit hidden reasoning, bound public evidence without inventing consent."""
+    from ..sessions.steering import events_at_application
+
     output: list[dict[str, Any]] = []
     used = 0
-    for event in reversed(events):
+    for event in reversed(events_at_application(events)):
         if event.type not in {
             "user_message",
             "assistant_message",
