@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { PetRect } from "@/pages/pet/petDisplayProfile";
 import { isTauri } from "@/utils/tauri";
 import { actionBarMetrics, actionBarMinimumMetrics, readAccessorySpacing } from "./actionBarMetrics";
-import { computeAccessoryLayout, petCssToPhysical, selectAccessoryWorkArea, type AccessorySide } from "./geometry";
+import { computeAccessoryLayout, petCssToPhysical, selectAccessoryDisplay, type AccessorySide } from "./geometry";
 import { BUBBLE_MEASUREMENT_EVENT, type AccessoryContext, type AccessoryLayoutSession, type BubbleMeasurement } from "./protocol";
 
 export function mergeBubbleMeasurement(previous: BubbleMeasurement | null, next: BubbleMeasurement): BubbleMeasurement {
@@ -57,29 +57,32 @@ export function usePetAccessoryLayout(input: {
     return () => { cancelled = true; };
   }, [owner, topologyGeneration, dpr, fallbackViewport.w, fallbackViewport.h]);
 
-  const workArea = useMemo(() => anchor
-    ? context ? selectAccessoryWorkArea(anchor, context, dpr) : isTauri() ? null : fallbackViewport
+  const display = useMemo(() => anchor
+    ? context ? selectAccessoryDisplay(anchor, context, dpr) : isTauri() ? null : { workArea: fallbackViewport, scale: 1 }
     : null, [anchor, context, dpr, fallbackViewport]);
+  const workArea = display?.workArea;
+  const scale = display?.scale ?? 1;
   // Edge hysteresis belongs to one coordinate space and display generation.
   const workAreaKey = workArea ? JSON.stringify([
     workArea.x, workArea.y, workArea.w, workArea.h,
-    dpr, context?.generation, context?.origin.x, context?.origin.y,
+    dpr, scale, context?.generation, context?.origin.x, context?.origin.y,
   ]) : null;
 
   const layout = useMemo(() => {
     if (!anchor || !workArea) return null;
-    return computeAccessoryLayout({
-      anchor, workArea, sizes: actionBarMetrics(buttonCount, spacing),
-      minimumSizes: actionBarMinimumMetrics(buttonCount, spacing),
+    const result = computeAccessoryLayout({
+      anchor, workArea, sizes: actionBarMetrics(buttonCount, spacing * scale),
+      minimumSizes: actionBarMinimumMetrics(buttonCount, spacing * scale),
       bubble: measurement?.showRequested
         ? { w: measurement.desiredWidthPhysical / dpr, h: measurement.desiredHeightPhysical / dpr }
         : null,
       // Native MIN_W / MIN_H are bubble logical pixels, not overlay logical pixels.
       minimumBubbleSize: { w: 240 * (measurement?.scaleFactor ?? dpr) / dpr, h: 64 * (measurement?.scaleFactor ?? dpr) / dpr },
-      gap: spacing * 2,
+      gap: spacing * scale * 2,
       previousSide: previousLayout.current?.workAreaKey === workAreaKey ? previousLayout.current.side : null,
     });
-  }, [anchor, workArea, workAreaKey, dpr, buttonCount, spacing, measurement]);
+    return result ? { ...result, actionBar: { ...result.actionBar, scale } } : null;
+  }, [anchor, workArea, workAreaKey, dpr, scale, buttonCount, spacing, measurement]);
 
   useEffect(() => {
     previousLayout.current = layout && workAreaKey ? { workAreaKey, side: layout.side } : null;

@@ -1,11 +1,35 @@
 import { describe, expect, it } from "vitest";
-import { computeAccessoryLayout, petCssToPhysical, physicalToPetCss, selectAccessoryWorkArea, type AccessoryLayout, type AccessorySide } from "./geometry";
+import { computeAccessoryLayout, petCssToPhysical, physicalToPetCss, selectAccessoryDisplay, selectAccessoryWorkArea, type AccessoryLayout, type AccessorySide } from "./geometry";
 import { actionBarButtonCount, actionBarMetrics, actionBarMinimumMetrics, actionBarPageCapacity } from "./actionBarMetrics";
 import type { PetRect } from "@/pages/pet/petDisplayProfile";
 
 const viewport = { x: 0, y: 0, w: 1920, h: 1040 };
 const sizes = actionBarMetrics(12, 4);
 const bubble = { w: 360, h: 240 };
+
+describe("accessory monitor scale", () => {
+  const context = { generation: 1, origin: { x: -1440, y: 0 }, monitors: [
+    { x: -1440, y: 0, width: 1440, height: 2560, scaleMilli: 1500, workArea: { x: -1440, y: 0, width: 1440, height: 2500 } },
+    { x: 0, y: 0, width: 2560, height: 1440, scaleMilli: 1250, workArea: { x: 0, y: 0, width: 2560, height: 1390 } },
+  ] };
+  it.each([1, 1.25, 1.5, 1.75, 2])("selects UI scale independently of overlay DPR %s", (dpr) => {
+    for (const monitor of context.monitors) {
+      const anchor = physicalToPetCss({ x: monitor.x + 600, y: 600, width: 100, height: 100 }, context.origin, dpr);
+      const display = selectAccessoryDisplay(anchor, context, dpr)!;
+      expect(display.scale * dpr).toBeCloseTo(monitor.scaleMilli / 1000);
+      expect(petCssToPhysical(display.workArea, context.origin, dpr)).toEqual(monitor.workArea);
+      const menu = actionBarMetrics(9, 4 * display.scale);
+      expect(menu.horizontal.w * dpr).toBeCloseTo(300 * monitor.scaleMilli / 1000);
+      expect(menu.vertical.h * dpr).toBeCloseTo(296 * monitor.scaleMilli / 1000);
+      expect(actionBarPageCapacity(9, menu.horizontal.w, false, 4 * display.scale)).toBe(6);
+    }
+  });
+  it("falls back safely for invalid monitor scale and rejects invalid overlay DPR", () => {
+    const invalid = { ...context, monitors: [{ ...context.monitors[0], scaleMilli: 0 }] };
+    expect(selectAccessoryDisplay({ x: 400, y: 400, w: 50, h: 50 }, invalid, 1.5)?.scale).toBe(1);
+    expect(selectAccessoryDisplay({ x: 400, y: 400, w: 50, h: 50 }, context, 0)).toBeNull();
+  });
+});
 function calculate(anchor: PetRect, options: Partial<Omit<Parameters<typeof computeAccessoryLayout>[0], "anchor">> = {}) {
   return computeAccessoryLayout({ anchor, workArea: viewport, sizes, minimumSizes: actionBarMinimumMetrics(12, 4), bubble, minimumBubbleSize: { w: 240, h: 64 }, gap: 8, ...options });
 }

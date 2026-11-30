@@ -111,6 +111,7 @@ interface BtnDef {
 /** Radix couples flip and shift; this page keeps its side and shifts only across it. */
 function OutwardTooltipButton({
   boundary,
+  scale = 1,
   icon,
   tooltip,
   tooltipSide = "top",
@@ -120,11 +121,11 @@ function OutwardTooltipButton({
   size = "icon-sm",
   variant = "ghost",
   ...props
-}: ComponentProps<typeof TooltipButton> & { boundary: PetRect | null }) {
+}: ComponentProps<typeof TooltipButton> & { boundary: PetRect | null; scale?: number }) {
   const [trigger, setTrigger] = useState<HTMLButtonElement | null>(null);
   const [content, setContent] = useState<HTMLDivElement | null>(null);
   const [position, setPosition] = useState({ alignOffset: 0, sideOffset: 0, scroll: false });
-  const spacing = readAccessorySpacing();
+  const spacing = readAccessorySpacing() * scale;
   const horizontal = tooltipSide === "top" || tooltipSide === "bottom";
   const maxWidth = boundary ? Math.min(boundary.w, 64 * spacing) : undefined;
   const maxHeight = boundary?.h;
@@ -190,11 +191,16 @@ function OutwardTooltipButton({
         alignOffset: position.alignOffset,
         sideOffset: position.sideOffset,
         style: {
+          // Portals do not inherit the menu's transform. Scale their tokens in
+          // overlay CSS space, leaving Radix positioning/animation untouched.
+          "--spacing": `${spacing}px`,
+          fontSize: `calc(var(--font-size-xs) * ${scale})`,
+          borderRadius: `calc(var(--radius-md) * ${scale})`,
           maxWidth,
           maxHeight,
           // Keep the arrow visible normally; exceptionally small areas scroll text.
           overflowY: position.scroll ? "auto" : undefined,
-        },
+        } as CSSProperties,
       }}
     />
   );
@@ -270,12 +276,13 @@ export function ActionBar({
   const [strip, setStrip] = useState<HTMLDivElement | null>(null);
   const tooltipFor = useActionBarTooltip(strip);
   const layout = accessoryLayout?.actionBar ?? null;
+  const scale = layout?.scale ?? 1;
   const isVertical = layout?.orientation === "vertical";
   const pageSize = actionBarPageCapacity(
     buttons.length,
     (isVertical ? layout?.height : layout?.width) ?? 0,
     isVertical,
-    readAccessorySpacing(),
+    readAccessorySpacing() * scale,
   );
   const { currentPage, canScrollPrev, canScrollNext, scrollByPage } = useActionBarPaging(
     strip, isVertical, pageSize, buttons.length, rootRef,
@@ -305,8 +312,10 @@ export function ActionBar({
     position: "fixed",
     left,
     top,
-    width: layoutWidth,
-    height: layoutHeight,
+    width: layoutWidth / scale,
+    height: layoutHeight / scale,
+    transform: `scale(${scale})`,
+    transformOrigin: "top left",
   };
   const computedCenterX = actionBarCenterX;
   const tooltipContentProps = {
@@ -342,6 +351,7 @@ export function ActionBar({
       tooltip={button.tooltip}
       tooltipSide={tooltipSide}
       boundary={tooltipBoundary}
+      scale={scale}
       tooltipContentProps={tooltipContentProps}
       onClick={button.onClick}
       aria-label={button.tooltip}
@@ -377,6 +387,7 @@ export function ActionBar({
           aria-label={isPrev ? "上一页" : "下一页"}
           tooltipSide={tooltipSide}
           boundary={tooltipBoundary}
+          scale={scale}
           tooltipDelayMs={500}
           tooltipContentProps={tooltipContentProps}
           className="rounded-full"

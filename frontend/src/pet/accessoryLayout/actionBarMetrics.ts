@@ -32,7 +32,8 @@ export function actionBarPageCapacity(buttonCount: number, extent: number, verti
   const unpaged = padding + buttonCount * 8 * spacing + Math.max(0, buttonCount - 1) * spacing;
   if (buttonCount <= ACTION_BAR_PAGE_SIZE && unpaged <= extent) return ACTION_BAR_PAGE_SIZE;
   const available = extent - padding - 18 * spacing;
-  return Math.max(1, Math.min(ACTION_BAR_PAGE_SIZE, Math.floor((available + spacing) / (9 * spacing))));
+  // Mixed-DPI compensation can produce 5.999999999999999 for six full slots.
+  return Math.max(1, Math.min(ACTION_BAR_PAGE_SIZE, Math.floor((available + spacing) / (9 * spacing) + 1e-9)));
 }
 
 export function readAccessorySpacing(): number {

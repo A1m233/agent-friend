@@ -17,17 +17,23 @@ def main():
     mode.add_argument("--replay", action="store_true")
     mode.add_argument("--inspect-dev", action="store_true")
     mode.add_argument("--calibration-replay", action="store_true")
+    mode.add_argument("--menu-replay", action="store_true")
     parser.add_argument("--settings", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--desktop", action="store_true")
     args = parser.parse_args()
-    if args.inspect_dev or args.calibration_replay:
+    if args.inspect_dev or args.calibration_replay or args.menu_replay:
+        scenario = "inspect"
+        if args.calibration_replay:
+            scenario = "calibration"
+        elif args.menu_replay:
+            scenario = "menu"
         return subprocess.run(
             [
                 "node",
                 str(Path(__file__).with_name("desktop.mjs")),
                 str(args.output.resolve()),
-                "calibration" if args.calibration_replay else "inspect",
+                scenario,
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,

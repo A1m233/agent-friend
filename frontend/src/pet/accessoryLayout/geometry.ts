@@ -5,6 +5,8 @@ import type { AccessoryContext, PhysicalRect } from "./protocol";
 export type AccessorySide = "top" | "right" | "bottom" | "left";
 export interface Size { w: number; h: number }
 export interface ActionBarLayout {
+  /** Local UI pixels -> the one shared overlay CSS coordinate space. */
+  scale?: number;
   orientation: "horizontal" | "vertical";
   left: number;
   top: number;
@@ -40,8 +42,8 @@ export function petCssToPhysical(rect: PetRect, origin: { x: number; y: number }
   };
 }
 
-/** Select by full monitor bounds, then return its work area in the single overlay CSS space. */
-export function selectAccessoryWorkArea(anchor: PetRect, context: AccessoryContext, dpr: number): PetRect | null {
+/** Select by full monitor bounds; express its work area and UI scale in overlay CSS pixels. */
+export function selectAccessoryDisplay(anchor: PetRect, context: AccessoryContext, dpr: number): { workArea: PetRect; scale: number } | null {
   if (!isFiniteRect(anchor) || !Number.isFinite(dpr) || dpr <= 0) return null;
   const center = { x: anchor.x + anchor.w / 2, y: anchor.y + anchor.h / 2 };
   const candidates = context.monitors.map((monitor) => {
@@ -52,7 +54,13 @@ export function selectAccessoryWorkArea(anchor: PetRect, context: AccessoryConte
   const selected = candidates[0]?.monitor;
   if (!selected) return null;
   const workArea = physicalToPetCss(selected.workArea, context.origin, dpr);
-  return isFiniteRect(workArea) ? workArea : null;
+  const scale = Number.isFinite(selected.scaleMilli) && selected.scaleMilli > 0
+    ? selected.scaleMilli / 1000 / dpr : 1;
+  return isFiniteRect(workArea) ? { workArea, scale } : null;
+}
+
+export function selectAccessoryWorkArea(anchor: PetRect, context: AccessoryContext, dpr: number): PetRect | null {
+  return selectAccessoryDisplay(anchor, context, dpr)?.workArea ?? null;
 }
 
 export function computeAccessoryLayout(input: {
