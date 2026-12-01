@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "productVersion": "0.4.4",
+  "platform": "windows-x64",
+  "host": "Windows 11 build 26200",
+  "distribution": "ordinary",
+  "releaseChannel": "stable",
+  "buildMode": "formal",
+  "buildId": "20261201T171816Z-1616178a4399-472642f5",
+  "manifestCreatedAt": "2026-12-02T01:47:10.736588+08:00",
+  "sourceCommit": "1616178a4399ac7d11b974bafc37a403c0492e02",
+  "dirty": false,
+  "sourceTreeSha256": "c51883622593d44c2a423eafd71ddd7eb4eb6268d287f0643eb491e306244072",
+  "guide": {
+    "releaseTag": "agent-friend-guide-r135",
+    "commit": "00831b1b790fc4523b7a2a98a2ecca76d4aee117",
+    "snapshotSha256": "d36b251cec218e6245e6dc26dd7ceeec2bd08fcaebc259126e700e70b40092ea",
+    "lifecycle": "committed"
+  },
+  "installer": {
+    "name": "agent-friend_0.4.4_windows_x64-setup.exe",
+    "sizeBytes": 420941195,
+    "sha256": "7c0134022d87da8a0781874687fc3df1e8b61771c0b49baccfac046ac9c3d37b",
+    "releaseManifestSha256": "69019ad38b57c5206c01f57a52827b95677a638490b5cbaba464b4ea07dc158f",
+    "nativeSymbolsVerification": "passed"
+  },
+  "formalFrozenDoctor": {
+    "windowsRepairProbe": "passed",
+    "bootObservations": "same",
+    "unknownNotReplayed": true
+  },
+  "installerVerification": {
+    "scope": "windows-installer-shared-behavior-v1",
+    "packageInputSha256": "b708c11421110c2512bce4e3b76a6f912bbb908f4df5815877b3850fb2ee9ffe",
+    "inputFileCount": 1708,
+    "profile": "installer-smoke",
+    "candidateBuildId": "20261201T160952Z-1616178a4399-4ffcf895",
+    "candidateInstallerSha256": "8a27e5198deaeb367d76aa717ae3899ad34f77851835bf7ad2999f60f45dc9ad",
+    "reportFilename": "smoke-20261201T160952Z-1616178a4399-4ffcf895.json",
+    "reportSha256": "2bb3219d3fcac962ceab1846be137b02ecab085466f41bf5cacc8de6f2f9e4d9",
+    "independentReportVerification": "passed",
+    "passedScenarios": [
+      "collision_preflight",
+      "fresh_install",
+      "preinstall_launch_failure_diagnostics",
+      "interrupted_install_retry",
+      "legacy_fixed_layout_upgrade",
+      "silent_success_exit_code",
+      "same_version_repair",
+      "version_history_upgrade_repair_migration",
+      "newer_installed_version_rejected_without_mutation",
+      "install_root_drift_rejected_without_move_intent",
+      "overlong_migration_target_rolls_back",
+      "explicit_program_root_migration",
+      "running_shell_upgrade",
+      "owned_orphan_runtime_upgrade",
+      "unconfirmed_file_lock_failure_and_retry",
+      "identity_mismatch_rejected"
+    ],
+    "versionHistoryBaselineKind": "verified-old-identity-fixture",
+    "versionHistoryFixtureVersion": "0.0.0",
+    "manualScenariosNotRun": ["interactive_chinese_english_selector"],
+    "productionUpgradeExecuted": false
+  },
+  "githubPublication": {
+    "status": "published",
+    "url": "https://github.com/A1m233/agent-friend/releases/tag/v0.4.4",
+    "publishedAtUtc": "2026-12-01T18:21:01Z",
+    "tag": "v0.4.4",
+    "tagCommit": "1616178a4399ac7d11b974bafc37a403c0492e02",
+    "latestTagAtVerification": "v0.4.4",
+    "draft": false,
+    "prerelease": false,
+    "immutable": false,
+    "releaseNotesReadbackMatches": true,
+    "uploadedAssets": [
+      {
+        "name": "agent-friend_0.4.4_windows_x64-setup.exe",
+        "sizeBytes": 420941195,
+        "sha256": "7c0134022d87da8a0781874687fc3df1e8b61771c0b49baccfac046ac9c3d37b"
+      },
+      {
+        "name": "agent-friend_0.4.4_windows_x64-setup.exe.sha256",
+        "sizeBytes": 108,
+        "sha256": "ce3754e0beca9a625a9d35454bb6a34a5977f3a5fa435085915b70a75eb003a7"
+      }
+    ]
+  },
+  "remainingVerification": [
+    "In-place upgrade of the exact 0.4.3 installation with its original sandbox failure records and user data",
+    "Recovery and independent new task on the affected user's machine",
+    "Physical Windows restart, S4 resume and Fast Startup",
+    "Real UAC, alternate Windows accounts and Windows 10",
+    "Native macOS process exit path"
+  ]
+}

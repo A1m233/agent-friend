@@ -2,7 +2,7 @@
 
 ## 用途与范围
 
-本索引服务 [已确认需求](./requirement.md)，区分用户运行时事实、隔离反事实、源码解释与待确认设计。只归档脱敏摘要和无用户数据的复现材料，不把原始诊断 ZIP、会话、命令、账户路径或凭据放入仓库。最近对账：2026-12-01。
+本索引服务 [已确认需求](./requirement.md)，区分用户运行时事实、隔离反事实、源码解释与待确认设计。只归档脱敏摘要和无用户数据的复现材料，不把原始诊断 ZIP、会话、命令、账户路径或凭据放入仓库。最近对账为 2026-12-02。
 
 ## 当前综合判断
 
@@ -10,7 +10,7 @@
 
 隔离验证另确认三类恢复缺口：启动器明确未创建却保留未知守卫；退出时丢失未提交／已关闭资源事实；准备完成回执和父子完成关系跨重启丢失。它们不是已证实在该用户电脑上逐项发生的事实。Windows 1223 的最初触发原因仍未知。
 
-当前需求基线为 `b511b6cef82c4d0dff06e1d638d9ac240edbb801`，与历史调查源码 `aa6e1ad6b4df956eef21a907d80f7eaa4cbca9cb` 分开记录。方案与实现已获用户授权；当前候选为需求 188 分支的工作区变更，最终验证进度见 [progress.md](./progress.md)。
+需求基线为 `b511b6cef82c4d0dff06e1d638d9ac240edbb801`，历史故障调查基于 0.4.3 的 `aa6e1ad6b4df956eef21a907d80f7eaa4cbca9cb`。早期验证使用工作区变更，见 E-012 至 E-015。0.4.4 正式制品来自干净提交 `1616178a4399ac7d11b974bafc37a403c0492e02`；同输入隔离矩阵和正式包实测分别见 E-016、E-017。用户故障机升级结果待核实。[实现进度](./progress.md)
 
 ## 证据账本
 
@@ -31,6 +31,9 @@
 | E-013 | 2026-12-01 | 新诊断与旧包兼容、无启动副作用或原始身份泄漏 | deterministic contract；188 overlay revision 26 | HTTP 导出、合成 ZIP、解析器共 74 passed；实际用户 revision 25 包仍读到首次失败，未补造新 bootProof。诊断只读既有比较缓存 | active |
 | E-014 | 2026-12-01 | 启动观测实现可执行，迁移与保护规则有确定性覆盖 | host-observed + deterministic；188 overlay | 真实同机跨进程 DPAPI/CIM 读取及 journal/boot/准备生命周期专项 33 passed；Windows 周期真实变化仍未执行，不等同于重启资格验收 | active |
 | E-015 | 2026-12-01 | 新能力在真实冻结 runtime 内可用 | frozen-runtime-supported；build `20261201T153349Z-b511b6cef82c-f2d4fb08` | doctor、Bridge/voice 通过；实际 boot 同周期观测、Windows 修复探针、只读拒写、独立命令和后代清理通过。ordinary/local-test 0.4.2，未生成/安装安装包，未执行真实 UAC 或内核周期转换 | active |
+| E-016 | 2026-12-02 | 0.4.4 的 Windows 隔离安装行为已验证 | installer-smoke；候选 `20261201T160952Z-1616178a4399-4ffcf895` | 16 项自动场景全部通过，独立报告校验通过。升级使用已验证旧身份夹具，交互式语言选择器未人工观察，未安装到生产环境 | active |
+| E-017 | 2026-12-02 | 0.4.4 普通稳定安装包与正式冻结沙箱自检已验证 | formal build；`1616178a`，见脱敏摘要 | 已校验安装器、发行清单和原生符号；沙箱执行探针通过，两次启动观测一致，未知业务未重放。正式制品与 E-016 的安装验证输入摘要相同。用户故障机保留数据升级及实际内核周期变化仍待验 | active |
+| E-018 | 2026-12-02 | GitHub 已发布 E-017 的正式安装器和校验文件 | GitHub Releases API、远端 Git 标签与本地资产摘要 | `v0.4.4` 指向正式构建提交。发布时 latest 为该版本，两项资产均为 uploaded，大小及 SHA-256 与本地一致，发布说明已回读核对。[正式发布页](https://github.com/A1m233/agent-friend/releases/tag/v0.4.4) | active |
 
 ## 采集覆盖与隐私
 
@@ -50,6 +53,7 @@
 | E-010 | 本地标准 package runner 的 0.4.3 制品及报告 | 本索引保留 build／commit 绑定 | 制品并非本需求候选，不复用为修改后通过证据 |
 | E-012 | 新旧源码在同一测试与 fixture 上的 JUnit | [integration-comparison.json](./artifacts/integration-comparison.json) 与正式回归测试 | 摘要记录测试/fixture/私有原始报告 hash；原始报告含临时环境路径，不进入仓库；候选后续变化按进度记录复验 |
 | E-015 | 标准 build-storage 的持久 runtime 验证报告与 doctor stdout | [frozen-runtime-verification.json](./artifacts/frozen-runtime-verification.json) | 记录 build/source tree/runtime inventory/原报告 SHA 与 Guide pin；原报告本机保留，临时 runtime 按标准流程回收 |
+| E-016/E-017/E-018 | 正式安装器、`release.json`、正式 doctor 输出、隔离矩阵报告及 GitHub 发布元数据 | [release-0.4.4-verification.json](./artifacts/release-0.4.4-verification.json) | 分别记录正式包和隔离候选的 build ID、安装器 SHA-256，共享输入指纹及矩阵报告摘要。公开资产为安装器和校验文件。原始报告和原生符号由维护者保管 |
 
 归档脚本历史执行于干净 `aa6e1ad6`；它保留对该 commit 和 Windows 的断言。文件复制到新需求仅是归档，不是已在新基线上重跑，也不是正式开发者脚本入口。后续实现应把必要场景固化进标准测试入口。
 
@@ -79,3 +83,4 @@ E-011 的官方契约来源（2026-12-01 查阅）：[进程遥测 BootId](https
 |---|---|---|
 | 2026-12-01 | 用户确认范围、历史构建、源码差异、归档及新主干 | requirement CONFIRMED；当前仅需求／证据文档，设计与代码尚未落地；原 0.4.3 修复分支保留 |
 | 2026-12-01 | 用户确认方案并授权实现、故障对照与新旧诊断契约 | design CONFIRMED；progress IN_PROGRESS，E-012—014 新增实现验证，原生及安装态缺口保留 |
+| 2026-12-02 | 0.4.4 发布构建、冻结自检、隔离安装矩阵与 GitHub 发布 | E-016—E-018 已核对，IN_PROGRESS。精确旧版故障安装、用户故障机和目标平台验收仍开放 |
