@@ -6,11 +6,14 @@ inheritable inside Codex home; protected ACLs, other ACEs and owners are preserv
 
 from __future__ import annotations
 
-import base64
 import os
 import stat
 import tempfile
 from pathlib import Path
+
+from .elevation import elevated_command as elevated_command
+from .elevation import elevation_outcome as elevation_outcome
+from .elevation import sanitize_elevation_result as sanitize_elevation_result
 
 
 def home_directories(home: Path, managed_root: Path | None) -> tuple[Path, ...]:
@@ -47,27 +50,6 @@ def prepare_home(directories: tuple[Path, ...]) -> None:
             pass
     except FileNotFoundError:
         pass
-
-
-def elevated_command(script: str, system_root: str) -> list[str]:
-    """Run a bounded script through the same visible UAC boundary as setup."""
-    powershell = Path(system_root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    parent = (
-        "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
-        f"$p=Start-Process -FilePath {literal(str(powershell))} "
-        "-ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',"
-        f"'{encoded}') -Verb RunAs -Wait -PassThru -WindowStyle Hidden;"
-        "[Console]::Out.WriteLine('AF_ELEVATED_WAIT_COMPLETED');exit $p.ExitCode"
-    )
-    return [
-        str(powershell),
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        base64.b64encode(parent.encode("utf-16-le")).decode("ascii"),
-    ]
 
 
 def literal(value: str) -> str:

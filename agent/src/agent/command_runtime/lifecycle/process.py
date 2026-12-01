@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Mapping
 from ctypes import wintypes
+from dataclasses import dataclass
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -109,6 +110,13 @@ class _ProcessInfo(ctypes.Structure):
     ]
 
 
+@dataclass
+class ProcessCreationEvidence:
+    """Live observation, only for the caller of this specific CreateProcessW."""
+
+    not_created: bool = True
+
+
 class OwnedWindowsProcess:
     """Popen's small binary-pipe interface, with a non-breakaway Job owner.
 
@@ -117,7 +125,12 @@ class OwnedWindowsProcess:
     """
 
     def __init__(
-        self, command: list[str], *, env: Mapping[str, str], cwd: str | None = None
+        self,
+        command: list[str],
+        *,
+        env: Mapping[str, str],
+        cwd: str | None = None,
+        creation: ProcessCreationEvidence | None = None,
     ) -> None:
         self.command = command
         self._service_handles: dict[int, int] = {}
@@ -233,20 +246,25 @@ class OwnedWindowsProcess:
                 + "\0"
             )
             command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
-            _check(
-                create(
-                    command[0],
-                    command_line,
-                    None,
-                    None,
-                    True,
-                    0x08000000 | 0x00080000 | 0x400,
-                    environment,
-                    cwd,
-                    ctypes.byref(startup),
-                    ctypes.byref(information),
-                )
+            # Between this point and observing the kernel result, allow no
+            # claim that the child could not have dispatched external work.
+            if creation is not None:
+                creation.not_created = False
+            created = create(
+                command[0],
+                command_line,
+                None,
+                None,
+                True,
+                0x08000000 | 0x00080000 | 0x400,
+                environment,
+                cwd,
+                ctypes.byref(startup),
+                ctypes.byref(information),
             )
+            if not created and creation is not None:
+                creation.not_created = True
+            _check(created)
             self.handle, self.pid = information.process, information.pid
             self._close_handle(information.thread)
             self.stdin = os.fdopen(input_write, "wb", buffering=0)

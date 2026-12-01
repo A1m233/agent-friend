@@ -1,0 +1,81 @@
+# 188 · Windows 沙箱失败后的恢复 — 证据索引
+
+## 用途与范围
+
+本索引服务 [已确认需求](./requirement.md)，区分用户运行时事实、隔离反事实、源码解释与待确认设计。只归档脱敏摘要和无用户数据的复现材料，不把原始诊断 ZIP、会话、命令、账户路径或凭据放入仓库。最近对账：2026-12-01。
+
+## 当前综合判断
+
+0.4.3 用户现场中，自检于 2026-12-01 00:38（UTC+08）成功；02:26 的目录准备收到包装后的辅助程序启动失败，随后六次手动修复被两条未确认资源记录拦截。对同构建原始回包运行错误识别器，完整回包漏判、仅去掉固定外层包装则识别，支持持续阻塞的具体机制。
+
+隔离验证另确认三类恢复缺口：启动器明确未创建却保留未知守卫；退出时丢失未提交／已关闭资源事实；准备完成回执和父子完成关系跨重启丢失。它们不是已证实在该用户电脑上逐项发生的事实。Windows 1223 的最初触发原因仍未知。
+
+当前需求基线为 `b511b6cef82c4d0dff06e1d638d9ac240edbb801`，与历史调查源码 `aa6e1ad6b4df956eef21a907d80f7eaa4cbca9cb` 分开记录。方案与实现已获用户授权；当前候选为需求 188 分支的工作区变更，最终验证进度见 [progress.md](./progress.md)。
+
+## 证据账本
+
+| ID | 日期 | 主张 | 类型与版本锚点 | 观察、局限与置信度 | 状态 |
+|---|---|---|---|---|---|
+| E-001 | 2026-12-01 | 现场确在 0.4.3 通过自检后再次失败 | runtime-supported；`aa6e1ad6`，build `20261130T153326Z-aa6e1ad6b4df-3bcf62aa` | application、shell、Bridge 身份一致；00:38 修复成功，02:26 visibility/native 1223，六次后续修复约 3–5 ms 即受阻；confirmed。未复刻全部用户系统环境 | active |
+| E-002 | 2026-12-01 | 固定包装使已知拒绝漏判 | runtime/code/reproduction-supported；`aa6e1ad6` 的 `runtime.py:_known_setup_rejection` 与原始回包 | 只改变外层 `fs sandbox helper failed with status exit code: 1: `：原文 False，去掉包装 True；未知消息仍 False。业务未启动不单独证明全部提权资源结束；confirmed | active |
+| E-003 | 2026-12-01 | 已结束的文件操作错误同样可能阻塞 | code/reproduction-supported；固定后端 0.147.0 的隔离 RPC 与 `aa6e1ad6` 真实准备入口 | 不存在目标的 `-32004` 原始回包，即时及迟到都留 preparation_unconfirmed；源码显示对应同步助手结束后转发业务错误。仅覆盖该请求，不外推独立提权操作；confirmed | active |
+| E-004 | 2026-12-01 | 启动器未创建仍留下提权阻塞 | reproduction-supported；`aa6e1ad6` 的 `_run_elevated_helper` 和 `run_windows_helper` | 创建前取消、真实 WinError 2 均没有启动器或 UAC，下一次核对仍 blocked；两条独立调查交叉确认。未执行真实账户修改；confirmed | active |
+| E-005 | 2026-12-01 | 退出把可确定的资源状态丢成未知 | reproduction-supported；`aa6e1ad6`，Windows、真实 AF 类／Job、假 RPC 业务 | 未提交且无子项，或已收到启动 ACK 且 Job 资源全部关闭，退出重开后仍阻塞。业务结果未知应独立保留；confirmed。详见归档 | active |
+| E-006 | 2026-12-01 | 完成回执和父子证据跨重启丢失 | controlled-comparison；同 E-005 | 同一迟到成功回执：直接退出后 2 条阻塞，先核对再退出后 0 条；合成可达中断边界下，子记录已 closed，加载覆盖父原因后仍阻塞；confirmed。后一个场景是持久化边界模拟 | active |
+| E-007 | 2026-12-01 | 仅依据 uptime 下降不能识别全部重启 | code/reproduction-supported；生命周期存储；模拟旧 10000 ms、新 60000／1000 ms | 前者保留未知，后者认定重启；证明当前观察能力的局限，不证明用户当天发生的重启路径；confirmed 范围仅为判定规则 | active |
+| E-008 | 2026-12-01 | 并发协调器不是已证实的持续阻塞根因 | controlled-comparison；`aa6e1ad6` | 取消、deadline、维护锁占用、前任异常退出条件解除后，新请求重新核对可成功；已有准备／恢复专项 37 passed。未据此宣称全部原生边界通过 | retained |
+| E-009 | 2026-12-01 | 取消文案存在本地化识别缺口 | code/host-observed；Windows FormatMessageW(1223, zh-CN) 与当前识别器 | 标准中文“操作已被用户取消。”未匹配，英文匹配；尚无真实提权 PowerShell 回包将其绑定到本次事故；分类函数局限 confirmed，事故归因 unconfirmed | active |
+| E-010 | 2026-11-30—12-01 | 自检修复已有独立验证成果 | code/runtime-supported；`8c3d63d9`，0.4.3 `aa6e1ad6` | 真实 CMD／ACL 正反场景、实际沙箱和正式冻结探针通过；安装矩阵 16 项通过。只证明对应输入与场景，不能替代本需求故障链验收 | retained |
+| E-011 | 2026-12-01 | 本机可只读取得两种独立的启动相关观测 | host-observed + 官方字段契约；Windows 11 build 26200、两个普通进程 | 当前进程遥测 BootId 与 WMI 的 System/PID4 固定 CreationDate 在两次读取中一致；直接 OpenProcess(4) 被拒绝，psutil 对 PID4 返回零值，估算 boot_time 不能用作证明。只验证同周期可读取，未执行真实重启、S4、快速启动或跨机迁移；候选证明组合尚待方案确认 | active |
+| E-012 | 2026-12-01 | 已固化的故障与保护对照在候选中通过 | controlled-comparison；同测试和 fixture，旧 `aa6e1ad6` 对比 188 overlay | 最终 15 项旧版 11 failed / 4 passed，候选 15 passed；包括超时异常传播与权威回包插序、无效 ACK 和矛盾帧。真实 Windows pipe/Job/journal，系统沙箱和提权是 fixture。原始 JUnit 计数与 SHA 已独立核对；见比较摘要 | active |
+| E-013 | 2026-12-01 | 新诊断与旧包兼容、无启动副作用或原始身份泄漏 | deterministic contract；188 overlay revision 26 | HTTP 导出、合成 ZIP、解析器共 74 passed；实际用户 revision 25 包仍读到首次失败，未补造新 bootProof。诊断只读既有比较缓存 | active |
+| E-014 | 2026-12-01 | 启动观测实现可执行，迁移与保护规则有确定性覆盖 | host-observed + deterministic；188 overlay | 真实同机跨进程 DPAPI/CIM 读取及 journal/boot/准备生命周期专项 33 passed；Windows 周期真实变化仍未执行，不等同于重启资格验收 | active |
+| E-015 | 2026-12-01 | 新能力在真实冻结 runtime 内可用 | frozen-runtime-supported；build `20261201T153349Z-b511b6cef82c-f2d4fb08` | doctor、Bridge/voice 通过；实际 boot 同周期观测、Windows 修复探针、只读拒写、独立命令和后代清理通过。ordinary/local-test 0.4.2，未生成/安装安装包，未执行真实 UAC 或内核周期转换 | active |
+
+## 采集覆盖与隐私
+
+- 原始诊断包：`agent-friend-diagnostics-20261201-024954.zip`；SHA-256 `3af7ade0f7dc4799e0ad793d99b7f0845bddce2ba39383c926cd9639a40cff98`。归用户私有保管，本仓库不包含该文件。
+- ZIP 共 213 项，CRC、安全文件名检查通过；formatVersion 1、schemaRevision 25，无未识别 capability。所选两段会话在请求范围内完整，provider 私有推理正文已移除，无 payload 泄漏。
+- 导出结果 partial：执行环境快照请求失败、某历史崩溃转储生成失败；另有历史进程退出观察缺口。日志采用 recent 范围，健康事件及事故列表有保留淘汰。完整日志或原始 native 首因不在本次证据中。
+- 本次两条新事故及相关操作回包／生命周期可关联，足以支持 E-001/E-002；上述覆盖缺口限制 1223 起因判断。
+- 归档复现只使用临时 journal、假 RPC fixture 和 Windows Job；不创建真实沙箱账户、不触发 UAC、不请求模型、不修改 production 安装或用户状态。
+
+## Artifact 映射
+
+| 证据 | 原始产物 | 归档 | 完整性与访问边界 |
+|---|---|---|---|
+| E-001/E-002 | 私有诊断 ZIP 与限定字段查询 | 仅本索引脱敏结论 | ZIP hash 如上；原始内容不公开 |
+| E-005/E-006/E-007 | 本机临时调查的 `replay.py`、`result.txt` | [baseline-lifecycle-replay.zip](./artifacts/baseline-lifecycle-replay.zip) | [MANIFEST.sha256](./artifacts/MANIFEST.sha256) 记录归档与成员 hash；无原始用户材料 |
+| E-003/E-004/E-008/E-009 | 诊断期间的终端隔离验证 | 无完整终端原始产物归档 | 保留源码、输入类别和观察边界；不伪称具备完整运行包，实施时补正式回归 |
+| E-010 | 本地标准 package runner 的 0.4.3 制品及报告 | 本索引保留 build／commit 绑定 | 制品并非本需求候选，不复用为修改后通过证据 |
+| E-012 | 新旧源码在同一测试与 fixture 上的 JUnit | [integration-comparison.json](./artifacts/integration-comparison.json) 与正式回归测试 | 摘要记录测试/fixture/私有原始报告 hash；原始报告含临时环境路径，不进入仓库；候选后续变化按进度记录复验 |
+| E-015 | 标准 build-storage 的持久 runtime 验证报告与 doctor stdout | [frozen-runtime-verification.json](./artifacts/frozen-runtime-verification.json) | 记录 build/source tree/runtime inventory/原报告 SHA 与 Guide pin；原报告本机保留，临时 runtime 按标准流程回收 |
+
+归档脚本历史执行于干净 `aa6e1ad6`；它保留对该 commit 和 Windows 的断言。文件复制到新需求仅是归档，不是已在新基线上重跑，也不是正式开发者脚本入口。后续实现应把必要场景固化进标准测试入口。
+
+E-011 的官方契约来源（2026-12-01 查阅）：[进程遥测 BootId](https://learn.microsoft.com/en-us/windows/win32/devnotes/process_telemetry_id_information_type) 将其定义为加载器启动尝试序列，不能单独证明旧内核资源结束；[Win32_Process.CreationDate](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process) 是固定的进程开始时间；[Windows 启动模式](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/distinguishing-fast-startup-from-wake-from-hibernation) 区分内核初始化和休眠恢复。机器范围 [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 用于已确认方案中的观察点本机绑定，实现观测见 E-014。原生内部进程表只用于只读交叉检查，不把未公开的结构布局当作正式兼容保证。
+
+## 未决问题
+
+| 问题 | 下一项区分性工作 | 影响 |
+|---|---|---|
+| Windows 为什么最初返回 1223，用户状态文件为何变化 | 获取与原生身份维护过程绑定的首个失败证据；不从最终码归责 | 独立调查，不阻塞修复已证实的 AF 持续阻塞机制 |
+| 旧记录缺少新资源／启动身份时怎样安全恢复 | 已实施严格 v1 迁移和持久观察点，仍需安装态同机原地升级及真实周期变化验证 | 单测充分／不足证据已覆盖，不能无条件清记录 |
+| 实际 UAC、不同账户及 Windows 10 行为 | 在具备隔离条件的目标环境验证；缺少环境明确待验 | 不把历史延期自动变成本需求豁免 |
+| 两项启动观测在完整重启、S4 与快速启动下的组合行为 | 先固定同机绑定、失败保护和合成反例，再在可用隔离环境执行真实周期转换 | 同周期读取已观测；完整周期原生验证仍待完成 |
+
+## 决策影响
+
+| 决定 | 依赖证据 | 当前状态 | 重新打开条件 |
+|---|---|---|---|
+| 聚焦四类恢复缺口及旧版兼容 | E-001—E-007 | 需求／方案已确认，实现已获授权 | 证据要求改变权限／资源所有权边界 |
+| 保留未知业务、未知提权保护，不直接清空故障状态 | E-001、E-005、E-006、E-008 | 已确认需求约束 | 获得更强的、归属明确的终态证据 |
+| 承接已验证自检修复，不带入无关版本和 Guide changeset | E-010 | 已承接 `8c3d63d9` | 上游已合入等价修复或新的探针契约变化 |
+| 不把 1223 原生原因认定为已解决 | E-001、E-009 | 持续开放 | 新现场证据证明具体因果 |
+
+## 对账记录
+
+| 日期 | 范围 | 结果 |
+|---|---|---|
+| 2026-12-01 | 用户确认范围、历史构建、源码差异、归档及新主干 | requirement CONFIRMED；当前仅需求／证据文档，设计与代码尚未落地；原 0.4.3 修复分支保留 |
+| 2026-12-01 | 用户确认方案并授权实现、故障对照与新旧诊断契约 | design CONFIRMED；progress IN_PROGRESS，E-012—014 新增实现验证，原生及安装态缺口保留 |

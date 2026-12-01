@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "buildId": "20261201T153349Z-b511b6cef82c-f2d4fb08",
+  "productVersion": "0.4.2",
+  "buildMode": "local-test",
+  "distribution": "ordinary",
+  "sourceCommit": "b511b6cef82c4d0dff06e1d638d9ac240edbb801",
+  "dirty": true,
+  "sourceTreeSha256": "705494ebd963575a6429ee263fca44e7fe769912e8f7e80a05a590c54b7c3616",
+  "runtimeInventorySha256": "6d02f19c3ce04be4d0064c0e5299f1254be8edb59222060e538986e06f009141",
+  "verificationLevel": "package-sensitive",
+  "doctor": "passed",
+  "frozenServices": {"bridge": "passed", "voice": "passed"},
+  "guide": {
+    "commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d",
+    "snapshotSha256": "c18c3cbd777ab99d3b6fe88083a981ef3f71eb8a869d39a6078f5015fd1ca314",
+    "lifecycle": "transient"
+  },
+  "doctorStdoutObserved": {
+    "sandboxRecovery": {"safeContinuation": true, "unknownNotReplayed": true, "bootObservations": "same"},
+    "governedCommandRuntime": {
+      "windowsRepairProbe": true,
+      "sandboxType": "windowsRestrictedToken",
+      "bufferedOutput": "frozen-command-ok",
+      "streamingInput": true,
+      "readOnlyWriteDenied": true,
+      "sessionManagedReadOnly": true,
+      "hostUser": true,
+      "cancelled": true,
+      "childTreeCleaned": true
+    }
+  },
+  "persistentReportSha256": "01ae62b2dc492fe20ce94dbf78154954da5810c69bea23e2d917c9b8eac08f6b",
+  "temporaryRuntimeRemoved": true,
+  "installerBuilt": false,
+  "productionInstalled": false,
+  "limitations": ["same-boot observation only", "no real UAC or cross-account qualification", "no installed upgrade test", "not a distributable installer"]
+}

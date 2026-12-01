@@ -25,10 +25,24 @@ MAX_PENDING_REQUESTS = 64
 
 class ExecServerError(RuntimeError):
     def __init__(
-        self, message: str, *, rpc_error: object = None, request_sent: bool | None = None
+        self,
+        message: str,
+        *,
+        rpc_error: object = None,
+        request_sent: bool | None = None,
+        response: ExecServerResponse | None = None,
     ) -> None:
         super().__init__(message)
-        self.rpc_error = rpc_error
+        self.response = (
+            response
+            if response is not None
+            else (ExecServerResponse(error=rpc_error) if rpc_error is not None else None)
+        )
+        self.rpc_error = (
+            self.response.error
+            if self.response and self.response.from_peer and self.response.valid
+            else None
+        )
         self.request_sent = request_sent
 
 
@@ -37,6 +51,22 @@ class ExecServerResponse:
     result: Any = None
     error: object = None
     from_peer: bool = True
+    valid: bool = True
+
+    @classmethod
+    def from_wire(cls, frame: dict[str, Any]) -> ExecServerResponse:
+        if ("result" in frame) == ("error" in frame):
+            return cls(error="invalid_response_envelope", valid=False)
+        if "error" in frame:
+            error = frame["error"]
+            if (
+                not isinstance(error, dict)
+                or type(error.get("code")) is not int
+                or not isinstance(error.get("message"), str)
+            ):
+                return cls(error="invalid_response_error", valid=False)
+            return cls(error=error)
+        return cls(result=frame["result"])
 
 
 @dataclass
@@ -46,6 +76,7 @@ class ExecServerRequest:
     event: threading.Event = field(default_factory=threading.Event)
     response: ExecServerResponse | None = None
     completed: Callable[[], None] | None = None
+    completion_failed: bool = False
 
 
 class ExecServerClient:
@@ -77,6 +108,7 @@ class ExecServerClient:
         self._closed = threading.Event()
         self._stderr_tail = bytearray()
         self._readers: list[threading.Thread] = []
+        self._completion_local = threading.local()
         self.resources_closed = False
 
     @property
@@ -133,6 +165,8 @@ class ExecServerClient:
         on_submitted: Callable[[ExecServerRequest], None] | None = None,
         check_cancelled: Callable[[], None] | None = None,
     ) -> Any:
+        if getattr(self._completion_local, "active", False):
+            raise ExecServerError("exec_server_completion_reentry", request_sent=False)
         deadline = time.monotonic() + timeout_seconds
 
         def check(sent: bool) -> None:
@@ -180,10 +214,14 @@ class ExecServerClient:
             pending.event.wait(min(remaining, 0.05))
         response = pending.response
         assert response is not None
+        if pending.completion_failed:
+            raise ExecServerError(f"exec_server_completion_observer_failed: {method}")
+        if not response.valid:
+            raise ExecServerError(f"exec_server_invalid_response: {method}", response=response)
         if response.error is not None:
             raise ExecServerError(
                 f"exec_server_rpc_error: {method}: {response.error}",
-                rpc_error=response.error if response.from_peer else None,
+                response=response,
             )
         return response.result
 
@@ -204,25 +242,49 @@ class ExecServerClient:
 
     def _complete(self, request_id: int, response: ExecServerResponse) -> None:
         with self._state_changed:
-            pending = self._pending.pop(request_id, None)
-            if pending is not None:
-                pending.response = response
+            pending = self._pending.get(request_id)
+            if pending is None or pending.response is not None:
+                return
+            pending.response = response
+        try:
+            if pending.completed is not None and response.from_peer and response.valid:
+                self._completion_local.active = True
+                pending.completed()
+        except Exception:
+            pending.completion_failed = True
+            logger.warning("exec-server completion observer failed", exc_info=True)
+        finally:
+            self._completion_local.active = False
+            with self._state_changed:
+                self._pending.pop(request_id, None)
                 pending.event.set()
                 self._state_changed.notify_all()
-        if pending is not None and pending.completed is not None:
-            try:
-                pending.completed()
-            except Exception:
-                logger.warning("exec-server completion observer failed", exc_info=True)
 
     def notify(self, method: str, params: dict[str, Any]) -> None:
+        if getattr(self._completion_local, "active", False):
+            raise ExecServerError("exec_server_completion_reentry", request_sent=False)
         self._write({"method": method, "params": params})
 
     def close(self) -> None:
-        with self._state_lock:
+        if getattr(self._completion_local, "active", False):
+            raise ExecServerError("exec_server_completion_reentry")
+        with self._state_changed:
             process = self._process
-        self._closed.set()
-        self._fail_pending("exec_server_closed")
+            self._closed.set()
+            self._state_changed.notify_all()
+        try:
+            self._close_transport(process)
+        finally:
+            # The read loop drains previously delivered peer frames on shutdown.
+            # Only now turn unmatched requests into a synthetic transport loss.
+            self._fail_pending("exec_server_closed")
+            with self._state_changed:
+                if not self._state_changed.wait_for(lambda: not self._pending, timeout=1):
+                    raise ExecServerError("exec_server_completion_cleanup_unconfirmed")
+
+    def _close_transport(
+        self, process: subprocess.Popen[bytes] | OwnedWindowsProcess | None
+    ) -> None:
         if process is None:
             return
         if process.stdin is not None:
@@ -237,14 +299,14 @@ class ExecServerClient:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=2)
+        if isinstance(process, OwnedWindowsProcess) and not process.stop_and_wait(timeout=5):
+            raise ExecServerError("exec_server_owned_cleanup_unconfirmed")
+        for reader in self._readers:
+            if reader is not threading.current_thread():
+                reader.join(timeout=1)
+        if any(reader.is_alive() for reader in self._readers):
+            raise ExecServerError("exec_server_reader_cleanup_unconfirmed")
         if isinstance(process, OwnedWindowsProcess):
-            if not process.stop_and_wait(timeout=5):
-                raise ExecServerError("exec_server_owned_cleanup_unconfirmed")
-            for reader in self._readers:
-                if reader is not threading.current_thread():
-                    reader.join(timeout=1)
-            if any(reader.is_alive() for reader in self._readers):
-                raise ExecServerError("exec_server_reader_cleanup_unconfirmed")
             self.resources_closed = True
             process.close()
         self._process = None
@@ -268,7 +330,9 @@ class ExecServerClient:
             try:
                 process.stdin.write(encoded + b"\n")
                 process.stdin.flush()
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
+                # A concurrent shutdown may have closed stdin during flush;
+                # bytes might already be on the pipe.
                 self._mark_disconnected(str(exc))
                 raise ExecServerError("exec_server_disconnected") from exc
 
@@ -348,7 +412,7 @@ class ExecServerClient:
         if isinstance(request_id, int) and not isinstance(request_id, bool):
             self._complete(
                 request_id,
-                ExecServerResponse(result=message.get("result"), error=message.get("error")),
+                ExecServerResponse.from_wire(message),
             )
             return
         method = message.get("method")
@@ -372,8 +436,10 @@ class ExecServerClient:
 
     def _fail_pending(self, reason: str) -> None:
         with self._state_changed:
-            for pending in self._pending.values():
+            for request_id, pending in tuple(self._pending.items()):
+                if pending.response is not None:
+                    continue  # Its completion observer owns publication and the result.
+                del self._pending[request_id]
                 pending.response = ExecServerResponse(error=reason, from_peer=False)
                 pending.event.set()
-            self._pending.clear()
             self._state_changed.notify_all()

@@ -244,7 +244,7 @@ def test_uncertain_or_contradictory_outcome_blocks_repair(
                     },
                 )
             response = (
-                {"result": {"sandboxType": "windows"}}
+                {"result": {"sandboxType": "windowsRestrictedToken"}}
                 if outcome == "late_success"
                 else {
                     "error": {

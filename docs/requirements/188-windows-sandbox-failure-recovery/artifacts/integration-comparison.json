@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "platform": "windows",
+  "date": "2026-12-01",
+  "baselineCommit": "aa6e1ad6b4df956eef21a907d80f7eaa4cbca9cb",
+  "candidateBase": "b511b6cef82c4d0dff06e1d638d9ac240edbb801",
+  "candidateState": "feature-188-worktree-overlay",
+  "testPath": "agent/tests/test_sandbox_failure_recovery.py",
+  "testSha256": "b71635b1b769ca46cc000ebc69f005daf82e3397de94f962db12680e56191156",
+  "fixturePath": "agent/tests/fixtures/fake_exec_server.py",
+  "fixtureSha256": "5d9d365f139074f4bbdfd4b15d31da9337e1d499a3db9d7651a294b08cbe1138",
+  "baseline": {"tests": 15, "passed": 4, "failed": 11, "errors": 0, "skipped": 0, "seconds": 16.743},
+  "candidate": {"tests": 15, "passed": 15, "failed": 0, "errors": 0, "skipped": 0, "seconds": 48.181},
+  "privateJunitSha256": {
+    "baseline": "aa25277d0db453f454599d8cc5d232d1861e489aa5a8e12ecf0025da366bf4d4",
+    "candidate": "b4c2b91be8a9c3eb9992bfa9cfecbc86ddd44255215bda1e482f56142ce97512"
+  },
+  "realBoundaries": ["Windows pipes", "owned Job", "durable journal close and reopen"],
+  "fixtureBoundaries": ["exec-server RPC", "OS sandbox provisioning", "sandbox identity"],
+  "limitations": ["not a real UAC or kernel restart test", "not an installed upgrade test", "raw JUnit remains private and is not archived here"]
+}

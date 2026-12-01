@@ -258,6 +258,31 @@ def _command_runtime_error_result(
             error=True,
             executed=False,
         )
+    if exc.code == "command_lifecycle_unavailable" and str(exc) in {
+        "lifecycle_owner_active",
+        "lifecycle_state_unavailable",
+        "lifecycle_write_failed",
+    }:
+        reason = str(exc)
+        guidance = (
+            "另一个应用实例正在使用沙箱记录。请退出那个实例，再重新打开当前应用。"
+            if reason == "lifecycle_owner_active"
+            else "沙箱记录无法安全读写。请检查磁盘和目录权限，或导出诊断包。"
+        )
+        return _result(
+            {
+                "status": "unavailable",
+                "process_status": "not_started",
+                "error": exc.code,
+                "reason": reason,
+                "message": guidance,
+                "retryable": False,
+                "available_actions": ["export_diagnostics"],
+            },
+            error=True,
+            executed=False,
+            diagnostic_meta={"requires_user_action": True, "no_progress_family": exc.code},
+        )
     if exc.code == "process_start_outcome_unknown":
         return _result(
             {
@@ -270,13 +295,27 @@ def _command_runtime_error_result(
             error=True,
         )
     if exc.code == "windows_sandbox_recovery_failed":
+        actions = exc.recovery_actions
+        if "wait_for_tasks" in actions:
+            guidance = "请等待当前任务结束，再到设置的“系统权限”中重新核对。"
+        elif "restart_windows" in actions:
+            guidance = (
+                "已记录本次 Windows 启动状态。请用户保存工作，在 Windows 电源菜单选择"
+                "“重新启动”，再打开 AF，到设置的“系统权限”中重新核对。"
+            )
+        elif "recheck" in actions:
+            guidance = "请到设置的“系统权限”中重新核对，若仍受阻，请导出诊断包。"
+        elif "export_diagnostics" in actions:
+            guidance = "请查看设置的“系统权限”中的阻塞原因并导出诊断包。"
+        else:
+            guidance = "请到设置的“系统权限”中查看本次修复结果。"
         return _result(
             {
                 "status": "failed",
                 "process_status": "not_started",
                 "error": exc.code,
-                "message": "沙箱自动恢复未完成，原命令未启动。请停止重试，"
-                "等待用户检查系统确认或手动修复；必要时导出诊断。",
+                "message": "沙箱自动恢复未完成，原命令未启动。" + guidance,
+                "available_actions": actions,
                 "retryable": False,
             },
             error=True,

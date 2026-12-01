@@ -5,6 +5,8 @@
 # Scheduled inputs verify fixed targets and durable request interruption without model calls.
 # QQ approval smoke uses local transport only; real client acceptance remains separate.
 # Runtime doctor also exercises Windows read-ACL preparation and reuse on a temporary directory.
+# Runtime doctor executes the real sandbox repair probe, including identity and both access modes.
+# On Windows it compares two fresh machine-bound kernel boot observations.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 

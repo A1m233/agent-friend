@@ -93,5 +93,5 @@ def test_duplicate_reply_cannot_replace_recorded_outcome(client: ExecServerClien
     client.notify("fixture/release-rejections", {})
     assert handle.event.wait(1)
     response = handle.response
-    client._dispatch({"id": handle.request_id, "result": {"sandboxType": "windows"}})
+    client._dispatch({"id": handle.request_id, "result": {"sandboxType": "windowsRestrictedToken"}})
     assert handle.response is response

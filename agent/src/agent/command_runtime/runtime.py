@@ -28,7 +28,8 @@ from uuid import uuid4
 
 from ..tool_runtime.control import ToolInvocationCancelled, ToolInvocationControl
 from .diagnostics import CommandDiagnostics, classify_setup_error
-from .exec_server import ExecServerClient, ExecServerError, ExecServerRequest
+from .elevation import sanitize_elevation_result
+from .exec_server import ExecServerClient, ExecServerError, ExecServerRequest, ExecServerResponse
 from .lifecycle.diagnostics import snapshot as lifecycle_diagnostics
 from .lifecycle.helpers import run_windows_helper
 from .lifecycle.store import LifecycleStore, LifecycleUnavailable
@@ -46,9 +47,17 @@ from .recovery import (
     RecoveryUnavailable,
     SandboxRecovery,
 )
+from .rpc_outcomes import classify_reply
 from .sandbox_evidence import SandboxEvidence, error_facts
 from .vendor import probe_setup_helper
-from .windows_home import elevated_command, home_directories, prepare_home, repair_home_script
+from .windows_home import (
+    elevated_command,
+    elevation_outcome,
+    home_directories,
+    prepare_home,
+    repair_home_script,
+)
+from .windows_probe import prepare_probe_command
 from .windows_state import compatible_state, read_state
 
 OUTPUT_TAIL_BYTES = 256 * 1024
@@ -60,10 +69,18 @@ logger = logging.getLogger(__name__)
 
 
 class CommandRuntimeError(RuntimeError):
-    def __init__(self, code: str, message: str, *, safe_to_retry: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        safe_to_retry: bool = False,
+        recovery_actions: tuple[str, ...] = (),
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.safe_to_retry = safe_to_retry
+        self.recovery_actions = recovery_actions
 
 
 def _recover_sandbox_call[RuntimeMethod: Callable[..., Any]](
@@ -84,29 +101,14 @@ def _recover_sandbox_call[RuntimeMethod: Callable[..., Any]](
             raise CommandRuntimeError(
                 "windows_sandbox_recovery_failed",
                 "沙箱自动恢复未完成，当前操作未自动重放。请检查系统权限或导出诊断。",
+                recovery_actions=exc.recovery_actions,
             ) from exc
 
     return cast(RuntimeMethod, wrapped)
 
 
 def _known_setup_rejection(exc: ExecServerError) -> bool:
-    """Only explicit RPC setup rejection proves a command did not start."""
-    error = exc.rpc_error
-    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
-        return False
-    message: str = error["message"]
-    for prefix in ("windows sandbox failed: ", "windows sandbox: "):
-        if message.startswith(prefix):
-            message = message[len(prefix) :]
-            break
-    return message.startswith(
-        (
-            "orchestrator_helper_launch_canceled:",
-            "orchestrator_helper_launch_failed:",
-            "orchestrator_helper_incomplete:",
-            "orchestrator_helper_exit_nonzero:",
-        )
-    )
+    return classify_reply("process/start", exc.response) == "setup_rejected"
 
 
 class _ProcessState:
@@ -204,7 +206,6 @@ def windows_sandbox_setup_command(
         )
     user_domain = _env_value(base_env, "USERDOMAIN")
     real_user = f"{user_domain}\\{username}" if user_domain else username
-    powershell = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     setup_args = ""
     if proxy_port is not None:
         setup_args = (
@@ -241,22 +242,7 @@ def windows_sandbox_setup_command(
         '"`nchild_exception: $detail`n",$utf8);'
         "exit 1}"
     )
-    child_encoded = _encoded_powershell(child_script)
-    parent_script = (
-        "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
-        f"$p=Start-Process -FilePath {_powershell_literal(str(powershell))} "
-        "-ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',"
-        f"'{child_encoded}') -Verb RunAs -Wait -PassThru -WindowStyle Hidden;"
-        "[Console]::Out.WriteLine('AF_ELEVATED_WAIT_COMPLETED');exit $p.ExitCode"
-    )
-    return [
-        str(powershell),
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        _encoded_powershell(parent_script),
-    ]
+    return elevated_command(child_script, system_root)
 
 
 def path_to_file_uri(path: Path) -> str:
@@ -706,8 +692,9 @@ class CommandRuntime:
                     "available_actions": ["export_diagnostics"],
                 }
             ]
-        result = []
+        result: list[dict[str, Any]] = []
         for record in self._lifecycle.blockers(maintenance=True):
+            boot_proof = self._lifecycle.boot_status(record)
             healthy = (
                 record.phase in {"preparing", "starting", "running"}
                 and not record.reconciliation_required
@@ -720,11 +707,19 @@ class CommandRuntime:
                     "version": record.version,
                     "executor_instance_id": record.executor_instance_id,
                     "reason": "active_command" if healthy else record.resource_evidence,
+                    "boot_proof": boot_proof,
                     "available_actions": ["wait_for_tasks", "cancel_command"]
                     if healthy
-                    else ["recheck", "restart_windows", "export_diagnostics"],
+                    else ["recheck", "restart_windows", "export_diagnostics"]
+                    if boot_proof == "same"
+                    else ["recheck", "export_diagnostics"],
                 }
             )
+        if any("restart_windows" not in item["available_actions"] for item in result):
+            for item in result:
+                item["available_actions"] = [
+                    action for action in item["available_actions"] if action != "restart_windows"
+                ]
         return result
 
     def start_sandbox_recovery(self, request_key: str, *, recheck: bool = False) -> dict[str, Any]:
@@ -773,60 +768,21 @@ class CommandRuntime:
 
     def _reconcile_sandbox_operations(self) -> None:
         """Retire only authoritative unstarted rejections, never ambiguous work."""
-        for operation_id, (_, request) in tuple(self._pending_preparations.items()):
-            response = request.response if request.event.is_set() else None
-            if (
-                response is not None
-                and response.from_peer
-                and (
-                    (
-                        isinstance(response.result, dict)
-                        and isinstance(response.result.get("isDirectory"), bool)
-                    )
-                    or _known_setup_rejection(
-                        ExecServerError("late preparation", rpc_error=response.error)
-                    )
-                )
-            ):
-                self._lifecycle.change(
-                    operation_id,
-                    phase="finished",
-                    execution_result="not_started",
-                    resource_state="closed",
-                    resource_evidence="builtin_preparation_finished",
-                    reconciliation_required=False,
-                )
-                self._pending_preparations.pop(operation_id, None)
+        for operation_id, (client, request) in tuple(self._pending_preparations.items()):
+            self._preparation_completed(operation_id, client, request)
         records = self._lifecycle.records(scope="sandbox")
         for parent_record in records:
-            if parent_record.resource_evidence != "preparation_children_pending":
+            if parent_record.resource_evidence != "preparation_children_closed":
                 continue
-            children = [
-                child
-                for child in records
-                if child.parent_operation_id == parent_record.operation_id
-            ]
-            if children and all(
-                child.resource_state in {"closed", "not_created"}
-                and not child.reconciliation_required
-                for child in children
-            ):
-                self._lifecycle.change(
-                    parent_record.operation_id,
-                    resource_state="closed",
-                    resource_evidence="preparation_children_closed",
-                    reconciliation_required=False,
-                    phase="finished",
-                )
-                state = self._processes.get(parent_record.operation_id)
-                if state is not None:
-                    if not state.snapshot.terminal():
-                        self._finish(
-                            state,
-                            "cancelled" if state.termination_reason else "runtime_lost",
-                            "preparation_finished_without_command",
-                        )
-                    self._publish_state(state)
+            state = self._processes.get(parent_record.operation_id)
+            if state is not None:
+                if not state.snapshot.terminal():
+                    self._finish(
+                        state,
+                        "cancelled" if state.termination_reason else "runtime_lost",
+                        "preparation_finished_without_command",
+                    )
+                self._publish_state(state)
         with self._lock:
             states = [
                 self._processes[process_id]
@@ -846,13 +802,7 @@ class CommandRuntime:
                     if start_request is not None and start_request.event.is_set()
                     else None
                 )
-                if (
-                    response is None
-                    or not response.from_peer
-                    or not _known_setup_rejection(
-                        ExecServerError("late reply", rpc_error=response.error)
-                    )
-                ):
+                if classify_reply("process/start", response) != "setup_rejected":
                     continue
             # Atomically check observations and claim finalization, but publish
             # evidence without holding the process condition across callbacks.
@@ -869,6 +819,7 @@ class CommandRuntime:
                 and state.snapshot.output_seq == 0
                 and state.snapshot.exit_code is None
             ):
+                assert response is not None
                 self._record_sandbox_failure(
                     "start", str(response.error), operation=state.snapshot.process_id
                 )
@@ -876,6 +827,8 @@ class CommandRuntime:
                     state.snapshot.process_id,
                     phase="finished",
                     execution_result="not_started",
+                    start_disposition="rejected_before_start",
+                    dispatch_sealed=True,
                     resource_state="not_created",
                     resource_evidence="explicit_start_rejection",
                     reconciliation_required=False,
@@ -888,12 +841,7 @@ class CommandRuntime:
             if record is None or not record.reconciliation_required or state.client is None:
                 continue
             response = state.start_request.response if state.start_request else None
-            acknowledged = (
-                response is not None
-                and response.from_peer
-                and isinstance(response.result, dict)
-                and isinstance(response.result.get("sandboxType"), str)
-            )
+            acknowledged = classify_reply("process/start", response) == "start_acknowledged"
             if acknowledged and state.termination_reason:
                 # A terminate sent while Starting may have returned not-found.
                 # Repeat the stop on the SAME id after the late start, never start again.
@@ -956,9 +904,7 @@ class CommandRuntime:
                 (state := self._processes.get(r.operation_id)) is None
                 or state.start_request is None
                 or (reply := state.start_request.response) is None
-                or not reply.from_peer
-                or not isinstance(reply.result, dict)
-                or not isinstance(reply.result.get("sandboxType"), str)
+                or classify_reply("process/start", reply) != "start_acknowledged"
                 for r in records
             ):
                 continue
@@ -987,12 +933,16 @@ class CommandRuntime:
                     self._publish_state(state)
 
     def _start_completed(self, state: _ProcessState) -> None:
+        # Persist local facts before the RPC waiter wakes. Never perform RPC on
+        # this reader thread; reconciliation below runs on a separate worker.
+        with self._lock:
+            self._persist_start_reply(state)
         record = self._lifecycle.get(state.snapshot.process_id)
-        if (
-            self._closed
-            or record is None
-            or not (record.reconciliation_required or state.termination_reason)
-        ):
+        if self._closed or record is None:
+            return
+        if state.snapshot.terminal():
+            self._publish_state(state)
+        if not (record.reconciliation_required or state.termination_reason):
             return
 
         def settle() -> None:
@@ -1001,6 +951,87 @@ class CommandRuntime:
             self.refresh_sandbox_capability()
 
         threading.Thread(target=settle, daemon=True, name="command-late-start").start()
+
+    def _persist_start_reply(self, state: _ProcessState) -> None:
+        request = state.start_request
+        record = self._lifecycle.get(state.snapshot.process_id)
+        if (
+            request is not None
+            and request.method == "process/start"
+            and record is not None
+            and state.client is not None
+            and record.executor_instance_id == getattr(state.client, "instance_id", "fixture")
+        ):
+            outcome = classify_reply(request.method, request.response)
+            with state.condition:
+                unobserved = (
+                    state.snapshot.output_seq == 0
+                    and state.snapshot.exit_code is None
+                    and not state.root_closed
+                )
+            if outcome == "start_acknowledged":
+                self._lifecycle.change(
+                    record.operation_id, start_disposition="acknowledged", dispatch_sealed=True
+                )
+            elif outcome == "setup_rejected" and unobserved:
+                self._lifecycle.change(
+                    record.operation_id,
+                    phase="finished",
+                    execution_result="not_started",
+                    start_disposition="rejected_before_start",
+                    dispatch_sealed=True,
+                    resource_state="not_created",
+                    resource_evidence="explicit_start_rejection",
+                    reconciliation_required=False,
+                    failure="start_rejected",
+                )
+
+    def _record_start_failure(
+        self, state: _ProcessState, exc: ExecServerError
+    ) -> tuple[bool, bool]:
+        # Serialize a deadline/cancel handler with a simultaneously arriving reply.
+        # The peer fact wins; a caller timeout cannot undo acknowledgement/closure.
+        with self._lock:
+            self._persist_start_reply(state)
+            with state.condition:
+                observed = (
+                    state.snapshot.output_seq > 0
+                    or state.snapshot.exit_code is not None
+                    or state.root_closed
+                )
+            current = self._lifecycle.get(state.snapshot.process_id)
+            assert current is not None
+            acknowledged = current.start_disposition == "acknowledged"
+            rejected = (
+                not observed
+                and not acknowledged
+                and (
+                    current.start_disposition == "rejected_before_start"
+                    or _known_setup_rejection(exc)
+                )
+            )
+            not_started = rejected or (
+                exc.request_sent is False and not observed and not acknowledged
+            )
+            disposition = current.start_disposition
+            if not_started:
+                disposition = "rejected_before_start" if rejected else "not_submitted"
+            self._lifecycle.change(
+                current.operation_id,
+                phase="finished" if not_started else "reconciling",
+                execution_result="not_started" if not_started else "unknown",
+                start_disposition=disposition,
+                dispatch_sealed=True,
+                resource_state="not_created" if not_started else "unverified",
+                resource_evidence="explicit_start_rejection"
+                if rejected
+                else "not_submitted"
+                if not_started
+                else "start_unconfirmed",
+                reconciliation_required=not not_started,
+                failure="start_rejected" if rejected else "start_unconfirmed",
+            )
+            return not_started, rejected
 
     def _observe_executor_resources(self) -> None:
         """An idle owned Job can retire observed roots, never a pending UAC/refresh."""
@@ -1340,39 +1371,61 @@ class CommandRuntime:
             resource_evidence="elevated_helper_pending",
             reconciliation_required=True,
         )
+
+        def not_created() -> None:
+            self._lifecycle.change(
+                operation,
+                phase="finished",
+                dispatch_sealed=True,
+                resource_state="not_created",
+                resource_evidence="elevated_launcher_not_created",
+                reconciliation_required=False,
+            )
+
         try:
             completed = run_windows_helper(
                 command,
                 env=self._windows_setup_env(),
                 timeout=timeout_seconds,
                 check_cancelled=self._recovery.checkpoint,
+                on_not_created=not_created,
             )
         except BaseException:
-            self._lifecycle.change(
-                operation,
-                phase="finished",
-                failure="elevated_helper_unconfirmed",
-                resource_evidence="elevated_helper_unconfirmed",
-            )
+            record = self._lifecycle.get(operation)
+            if record is not None and record.resource_state != "not_created":
+                self._lifecycle.change(
+                    operation,
+                    phase="finished",
+                    dispatch_sealed=True,
+                    failure="elevated_helper_unconfirmed",
+                    resource_evidence="elevated_helper_unconfirmed",
+                )
             raise
-        confirmed = (
-            b"AF_ELEVATED_WAIT_COMPLETED" in completed.stdout
-            or _windows_setup_was_cancelled(
-                _windows_setup_process_detail(completed.stdout, completed.stderr)
-            )
-        )
+        outcome = elevation_outcome(completed)
+        confirmed = outcome != "unknown"
         self._lifecycle.change(
             operation,
             phase="finished",
-            resource_state="closed" if confirmed else "unverified",
-            resource_evidence="elevated_wait_completed"
+            dispatch_sealed=True,
+            resource_state="not_created"
+            if outcome == "not_created"
+            else "closed"
+            if confirmed
+            else "unverified",
+            resource_evidence="elevated_launcher_not_created"
+            if outcome == "not_created"
+            else "elevated_wait_completed"
             if confirmed
             else "elevated_helper_unconfirmed",
             reconciliation_required=not confirmed,
             exit_code=completed.returncode,
             failure=None if confirmed else "elevated_helper_unconfirmed",
         )
-        return completed
+        if outcome == "not_created":
+            raise CommandRuntimeError(
+                "windows_sandbox_setup_cancelled", "Windows 未启动提权助手；可以重新尝试修复。"
+            )
+        return sanitize_elevation_result(completed)
 
     def _probe_windows_sandbox(self) -> None:
         if self._read_windows_sandbox_state()[0] != "ready":
@@ -1396,6 +1449,7 @@ class CommandRuntime:
                 prefix="sandbox-probe-", dir=self._execution_root
             ) as tmp:
                 workdir = Path(tmp)
+                argv = prepare_probe_command(workdir, Path(system_root), writable=writable)
                 # Exercise the same filesystem-helper boundary as a default read-only
                 # command, before accepting process execution as proof of recovery.
                 probe_sandbox = sandbox_context(
@@ -1409,19 +1463,7 @@ class CommandRuntime:
                         check_cancelled=self._recovery.checkpoint,
                     )
                 process = self.start_process(
-                    argv=(
-                        str(Path(system_root) / "System32" / "cmd.exe"),
-                        "/D",
-                        "/C",
-                        "echo proof>af-probe-write.txt 2>nul & "
-                        + (
-                            "if not exist af-probe-write.txt exit /b 29 & "
-                            if writable
-                            else "if exist af-probe-write.txt exit /b 30 & "
-                        )
-                        + "echo agent-friend-sandbox-ready & "
-                        + f'"{Path(system_root) / "System32" / "whoami.exe"}"',
-                    ),
+                    argv=argv,
                     workdir=workdir,
                     env=self._windows_setup_env(),
                     mode="buffered",
@@ -1649,6 +1691,8 @@ class CommandRuntime:
 
     def check_process_cancelled(self, process_id: str) -> None:
         with self._lock:
+            if self._closed:
+                raise CommandRuntimeError("command_runtime_closed", "command runtime is closed")
             state = self._processes.get(process_id)
         if state is not None:
             with state.condition:
@@ -1685,7 +1729,16 @@ class CommandRuntime:
         with self._lock:
             state = self._processes.get(process_id)
         record = self._lifecycle.get(process_id)
-        if state is not None and record is not None and record.resource_state == "not_created":
+        if record is not None and record.start_disposition in {
+            "not_submitted",
+            "rejected_before_start",
+        }:
+            record = self._lifecycle.change(
+                process_id,
+                dispatch_sealed=True,
+                stop_reason="cancelled" if cancelled else record.stop_reason,
+            )
+        if state is not None and record is not None and record.execution_result == "not_started":
             children = [
                 child
                 for child in self._lifecycle.records()
@@ -1698,6 +1751,7 @@ class CommandRuntime:
                     resource_state="unverified",
                     resource_evidence="preparation_children_pending",
                     reconciliation_required=True,
+                    dispatch_sealed=True,
                     phase="stopping" if cancelled else "finished",
                 )
                 with state.condition:
@@ -1728,6 +1782,7 @@ class CommandRuntime:
 
         def prepare() -> None:
             check_cancelled()
+            self.check_process_cancelled(process_id)
             parent = self._lifecycle.get(process_id)
             operation_id = f"prepare_{uuid4().hex}"
             self._lifecycle.begin(
@@ -1764,7 +1819,14 @@ class CommandRuntime:
                 resource_evidence="owned_helper_closed",
             )
 
-        self._recovery.run(prepare)
+        try:
+            self._recovery.run(prepare)
+        except RecoveryUnavailable as exc:
+            raise CommandRuntimeError(
+                "windows_sandbox_recovery_failed",
+                "沙箱自动恢复未完成，当前操作未自动重放。请检查系统权限或导出诊断。",
+                recovery_actions=exc.recovery_actions,
+            ) from exc
 
     @_recover_sandbox_call
     def start_process(
@@ -1847,11 +1909,14 @@ class CommandRuntime:
                     run_id=run_id,
                     tool_call_id=tool_call_id,
                 )
-            elif (
-                previous.execution_result != "not_started"
-                or previous.resource_state != "not_created"
-            ):
-                raise LifecycleUnavailable("operation_already_submitted")
+            else:
+                if previous.dispatch_sealed:
+                    previous = self._lifecycle.reopen_unstarted(process_id)
+                if (
+                    previous.execution_result != "not_started"
+                    or previous.resource_state != "not_created"
+                ):
+                    raise LifecycleUnavailable("operation_already_submitted")
             self._lifecycle.change(
                 process_id,
                 phase="starting",
@@ -1898,16 +1963,20 @@ class CommandRuntime:
         evidence = self._sandbox_evidence.begin("start") if os.name == "nt" else None
 
         def submitted(request: ExecServerRequest) -> None:
-            with state.condition:
-                state.start_request = request
-                state.snapshot.execution_result = "unknown"
-                request.completed = lambda: self._start_completed(state)
-            self._lifecycle.change(
-                process_id,
-                execution_result="unknown",
-                resource_state="unverified",
-                resource_evidence="start_submitted",
-            )
+            with self._lock:
+                if self._closed:
+                    raise ExecServerError("command_runtime_closed", request_sent=False)
+                self._lifecycle.change(
+                    process_id,
+                    execution_result="unknown",
+                    start_disposition="may_have_started",
+                    resource_state="unverified",
+                    resource_evidence="start_submitted",
+                )
+                with state.condition:
+                    state.start_request = request
+                    state.snapshot.execution_result = "unknown"
+                    request.completed = lambda: self._start_completed(state)
 
         def check_start() -> None:
             self._recovery.checkpoint()
@@ -1924,27 +1993,7 @@ class CommandRuntime:
                 check_cancelled=check_start,
             )
         except ExecServerError as exc:
-            with state.condition:
-                observed = (
-                    state.snapshot.output_seq > 0
-                    or state.snapshot.exit_code is not None
-                    or state.snapshot.terminal()
-                )
-            rejected = _known_setup_rejection(exc) and not observed
-            not_started = rejected or (exc.request_sent is False and not observed)
-            self._lifecycle.change(
-                process_id,
-                phase="finished" if not_started else "reconciling",
-                execution_result="not_started" if not_started else "unknown",
-                resource_state="not_created" if not_started else "unverified",
-                resource_evidence="explicit_start_rejection"
-                if rejected
-                else "not_submitted"
-                if not_started
-                else "start_unconfirmed",
-                reconciliation_required=not not_started,
-                failure="start_rejected" if rejected else "start_unconfirmed",
-            )
+            not_started, rejected = self._record_start_failure(state, exc)
             with self._lock:
                 self._network_grants.discard(process_id)
                 if not_started:
@@ -1970,8 +2019,16 @@ class CommandRuntime:
                 safe_to_retry=rejected,
             ) from exc
         sandbox_type = response.get("sandboxType") if isinstance(response, dict) else None
-        if sandbox is not None and (
-            not isinstance(sandbox_type, str) or sandbox_type.lower() == "none"
+        acknowledged = (
+            classify_reply("process/start", ExecServerResponse(result=response))
+            == "start_acknowledged"
+        )
+        if not acknowledged or (
+            sandbox is not None
+            and (
+                sandbox_type == "none"
+                or (os.name == "nt" and sandbox_type != "windowsRestrictedToken")
+            )
         ):
             with self._lock:
                 self._network_grants.discard(process_id)
@@ -1997,6 +2054,8 @@ class CommandRuntime:
             self._lifecycle.change(
                 process_id,
                 phase="running",
+                start_disposition="acknowledged",
+                dispatch_sealed=True,
                 execution_result="unknown",
                 resource_state="active",
                 resource_evidence="start_acknowledged",
@@ -2043,6 +2102,9 @@ class CommandRuntime:
         if not matched:
             return
         check_cancelled()
+        with self._lock:
+            if self._closed:
+                raise CommandRuntimeError("command_runtime_closed", "command runtime is closed")
         preparation_id = f"prepare_{uuid4().hex}"
         parent = self._lifecycle.get(operation_id)
         self._lifecycle.begin(
@@ -2055,19 +2117,28 @@ class CommandRuntime:
             phase="preparing",
         )
         client = self._ensure_client()
+        handle: ExecServerRequest | None = None
 
         def submitted(request: ExecServerRequest) -> None:
-            self._lifecycle.change(
-                preparation_id,
-                resource_state="unverified",
-                resource_evidence="preparation_submitted",
-                executor_instance_id=client.instance_id,
-            )
-            self._pending_preparations[preparation_id] = (client, request)
+            nonlocal handle
+            with self._lock:
+                if self._closed:
+                    raise ExecServerError("command_runtime_closed", request_sent=False)
+                self._lifecycle.change(
+                    preparation_id,
+                    resource_state="unverified",
+                    resource_evidence="preparation_submitted",
+                    executor_instance_id=client.instance_id,
+                )
+                self._pending_preparations[preparation_id] = (client, request)
+                handle = request
+                request.completed = lambda: self._preparation_completed(
+                    preparation_id, client, request
+                )
 
         evidence = self._sandbox_evidence.begin("visibility") if os.name == "nt" else None
         try:
-            client.request(
+            result = client.request(
                 "fs/getMetadata",
                 {"path": target_uri, "sandbox": prepared},
                 timeout_seconds=60,
@@ -2075,7 +2146,10 @@ class CommandRuntime:
                 check_cancelled=check_cancelled,
             )
         except ExecServerError as exc:
-            finished = exc.request_sent is False or _known_setup_rejection(exc)
+            outcome = classify_reply("fs/getMetadata", handle.response if handle else None)
+            if outcome == "unknown":
+                outcome = classify_reply("fs/getMetadata", exc.response)
+            finished = exc.request_sent is False or outcome != "unknown"
             self._lifecycle.change(
                 preparation_id,
                 phase="finished",
@@ -2086,7 +2160,8 @@ class CommandRuntime:
             )
             if finished:
                 self._pending_preparations.pop(preparation_id, None)
-            self._record_sandbox_failure("visibility", str(exc), operation=operation_id)
+            if outcome != "metadata_not_found":
+                self._record_sandbox_failure("visibility", str(exc), operation=operation_id)
             if evidence is not None:
                 self._sandbox_evidence.finish(evidence, str(exc))
             if isinstance(exc.__cause__, ToolInvocationCancelled):
@@ -2094,8 +2169,20 @@ class CommandRuntime:
             raise CommandRuntimeError(
                 "sandbox_visibility_unavailable",
                 f"failed to prepare product-owned read-only workdir {target_uri}: {exc}",
-                safe_to_retry=_known_setup_rejection(exc),
+                safe_to_retry=outcome == "setup_rejected",
             ) from exc
+        if not isinstance(result, dict) or type(result.get("isDirectory")) is not bool:
+            self._lifecycle.change(
+                preparation_id,
+                phase="finished",
+                resource_state="unverified",
+                resource_evidence="preparation_unconfirmed",
+                reconciliation_required=True,
+                failure="preparation_failed",
+            )
+            raise CommandRuntimeError(
+                "sandbox_visibility_unavailable", "invalid workdir metadata response"
+            )
         self._lifecycle.change(
             preparation_id,
             phase="finished",
@@ -2105,8 +2192,50 @@ class CommandRuntime:
         )
         self._pending_preparations.pop(preparation_id, None)
         check_cancelled()
+        if not result["isDirectory"]:
+            raise CommandRuntimeError(
+                "sandbox_visibility_unavailable", "workdir is not a directory"
+            )
         if evidence is not None:
             self._sandbox_evidence.finish(evidence)
+
+    def _preparation_completed(
+        self, operation_id: str, client: ExecServerClient, request: ExecServerRequest
+    ) -> None:
+        """Commit only the original request's terminal preparation facts."""
+        with self._lock:
+            binding = self._pending_preparations.get(operation_id)
+            record = self._lifecycle.get(operation_id)
+            if (
+                binding is None
+                or binding[0] is not client
+                or binding[1] is not request
+                or record is None
+                or record.executor_instance_id != client.instance_id
+                or request.method != "fs/getMetadata"
+            ):
+                return
+            outcome = classify_reply(request.method, request.response)
+            if outcome not in {
+                "metadata_directory",
+                "metadata_not_directory",
+                "metadata_not_found",
+                "setup_rejected",
+            }:
+                return
+            self._lifecycle.change(
+                operation_id,
+                phase="finished",
+                resource_state="closed",
+                resource_evidence="preparation_rejected"
+                if outcome == "setup_rejected"
+                else "builtin_preparation_finished",
+                reconciliation_required=False,
+                failure="preparation_failed"
+                if outcome in {"setup_rejected", "metadata_not_found"}
+                else None,
+            )
+            self._pending_preparations.pop(operation_id, None)
 
     def wait(
         self,
@@ -2290,7 +2419,16 @@ class CommandRuntime:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
+            for record in self._lifecycle.records():
+                if (
+                    record.runtime_instance_id == self._runtime_instance_id
+                    and record.kind == "command"
+                ):
+                    with suppress(LifecycleUnavailable):
+                        self._lifecycle.change(record.operation_id, dispatch_sealed=True)
             observer = self._resource_observer
         self._resource_changed.set()
         if observer is not None and observer is not threading.current_thread():
@@ -2302,9 +2440,9 @@ class CommandRuntime:
             clients = tuple(self._clients.values())
             self._client = None
             self._host_client = None
-        for state in states:
-            if not state.snapshot.terminal():
-                self._finish(state, "runtime_lost", "runtime_closed")
+        for operation_id, (client, request) in tuple(self._pending_preparations.items()):
+            with suppress(LifecycleUnavailable):
+                self._preparation_completed(operation_id, client, request)
         for client in clients:
             try:
                 client.close()
@@ -2317,7 +2455,11 @@ class CommandRuntime:
                     # substitute an empty outer Job for its missing completion.
                     if (
                         record.executor_instance_id == client.instance_id
-                        and record.execution_result == "exited"
+                        and record.kind == "command"
+                        and (
+                            record.execution_result == "exited"
+                            or record.start_disposition == "acknowledged"
+                        )
                     ):
                         with suppress(LifecycleUnavailable):
                             self._lifecycle.change(
@@ -2326,6 +2468,11 @@ class CommandRuntime:
                                 resource_evidence="owned_scope_closed",
                                 reconciliation_required=False,
                             )
+        for state in states:
+            if not state.snapshot.terminal():
+                self._finish(state, "runtime_lost", "runtime_closed")
+            else:
+                self._publish_state(state)
         self._diagnostics.flush()
         self._lifecycle.close()
 
@@ -2563,6 +2710,18 @@ class CommandRuntime:
         confirmed_not_started: bool = False,
     ) -> bool:
         record = self._lifecycle.get(state.snapshot.process_id)
+        if record is not None and (
+            confirmed_not_started
+            or record.start_disposition in {"not_submitted", "rejected_before_start"}
+        ):
+            record = self._lifecycle.change(
+                record.operation_id,
+                dispatch_sealed=True,
+                start_disposition="rejected_before_start"
+                if record.start_disposition == "rejected_before_start"
+                else "not_submitted",
+            )
+            confirmed_not_started = record.resource_state in {"not_created", "closed"}
         closed = record is not None and record.resource_state == "closed"
         if (
             status in {"cancelled", "timed_out"}
@@ -2597,15 +2756,15 @@ class CommandRuntime:
                 else record.execution_result
                 if record is not None
                 else "unknown",
-                resource_state="not_created"
-                if confirmed_not_started
-                else "closed"
+                resource_state="closed"
                 if closed
-                else "unverified",
-                resource_evidence="not_submitted"
+                else "not_created"
                 if confirmed_not_started
-                else record.resource_evidence
+                else "unverified",
+                resource_evidence=record.resource_evidence
                 if closed and record is not None
+                else "not_submitted"
+                if confirmed_not_started
                 else "root_closed"
                 if status == "exited"
                 else "closure_unconfirmed",
@@ -2625,12 +2784,13 @@ class CommandRuntime:
                 self._lifecycle.change(
                     state.snapshot.process_id,
                     phase=final.phase,
+                    dispatch_sealed=True,
                     execution_result=final.execution_result,
                     exit_code=state.snapshot.exit_code,
                     resource_state=final.resource_state,
                     resource_evidence=final.resource_evidence,
                     reconciliation_required=False
-                    if confirmed_not_started
+                    if confirmed_not_started or closed
                     else record.reconciliation_required or status == "runtime_lost",
                 )
         except LifecycleUnavailable:
