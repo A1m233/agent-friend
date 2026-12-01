@@ -34,7 +34,8 @@ function Probe({ generation = 3, petAnchor = anchor, dpr = 2, buttonCount = 6, i
   isDragging?: boolean;
 }) {
   const layout = usePetAccessoryLayout({ anchor: petAnchor, fallbackViewport: viewport, dpr, topologyGeneration: generation, buttonCount, isDragging });
-  return createElement("output", { "data-side": layout?.side, "data-orientation": layout?.actionBar.orientation }, layout?.actionBar.top);
+  return createElement("output", { "data-side": layout?.side, "data-orientation": layout?.actionBar.orientation,
+    "data-width": layout?.actionBar.width, "data-height": layout?.actionBar.height }, layout?.actionBar.top);
 }
 
 describe("pet layout coordinator", () => {
@@ -52,6 +53,38 @@ describe("pet layout coordinator", () => {
   });
   afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); });
 
+  it("keeps menu physical size on the same monitor when the overlay DPR changes", async () => {
+    for (const dpr of [1.25, 1.5, 2, 1.25]) {
+      // Same physical anchor on a 125% monitor, expressed in overlay CSS pixels.
+      const petAnchor = { x: 1200 / dpr, y: 800 / dpr, w: 100 / dpr, h: 100 / dpr };
+      await act(async () => root.render(createElement(Probe, { dpr, petAnchor, buttonCount: 9 })));
+      const output = document.querySelector("output")!;
+      expect(Number(output.dataset.width) * dpr).toBeCloseTo(375);
+      expect(Number(output.dataset.height) * dpr).toBeCloseTo(55);
+    }
+  });
+
+  it("updates menu size when the anchor crosses monitors or the monitor scale changes", async () => {
+    let activeContext: AccessoryContext = { generation: 1, origin: { x: -1440, y: 0 }, monitors: [
+      { x: -1440, y: 0, width: 1440, height: 2560, scaleMilli: 1500, workArea: { x: -1440, y: 0, width: 1440, height: 2500 } },
+      { x: 0, y: 0, width: 2560, height: 1440, scaleMilli: 1250, workArea: { x: 0, y: 0, width: 2560, height: 1390 } },
+    ] };
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "begin_pet_accessory_layout") return { owner: 9, context: activeContext, measurement: { ...measurement, showRequested: false } };
+      if (command === "get_pet_accessory_context") return activeContext;
+      return {};
+    });
+    const renderAt = async (physicalX: number) => {
+      await act(async () => root.render(createElement(Probe, { generation: activeContext.generation,
+        petAnchor: { x: (physicalX + 1440) / 1.5, y: 400, w: 50, h: 80 }, dpr: 1.5, buttonCount: 9 })));
+      return Number(document.querySelector("output")!.dataset.width) * 1.5;
+    };
+    expect(await renderAt(-800)).toBeCloseTo(450);
+    expect(await renderAt(1000)).toBeCloseTo(375);
+    activeContext = { ...activeContext, generation: 2, monitors: activeContext.monitors.map(m => ({ ...m, scaleMilli: 1750 })) };
+    expect(await renderAt(1000)).toBeCloseTo(525);
+  });
+
   it("converts bubble and pet dimensions through their respective WebView scales", async () => {
     await act(async () => root.render(createElement(Probe)));
     const requests = invokeMock.mock.calls.filter(([cmd]) => cmd === "apply_pet_accessory_layout");
@@ -60,8 +93,8 @@ describe("pet layout coordinator", () => {
     expect(request.generation).toBe(3);
     expect(request.bubble.width).toBe(450);
     expect(request.bubble.x).toBe(-325);
-    // Pet CSS y=400: 44px bar, 48px tooltip lane and three 8px gaps precede the bubble.
-    expect(request.bubble.y + request.bubble.height).toBe(568);
+    // Physical anchor y=800; UI follows the 125% monitor, not the 200% overlay.
+    expect(request.bubble.y + request.bubble.height).toBe(800 - (44 + 48 + 3 * 8) * 1.25);
   });
 
   it("ignores delayed older content measurements and does not repeatedly apply equal snapshots", async () => {

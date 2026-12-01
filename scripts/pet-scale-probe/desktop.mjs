@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const [output, scenario = "inspect"] = process.argv.slice(2);
-if (!output || !["inspect", "calibration"].includes(scenario)) throw Error("Expected NEW_OUTPUT_DIR [inspect|calibration]");
+if (!output || !["inspect", "calibration", "menu"].includes(scenario)) throw Error("Expected NEW_OUTPUT_DIR [inspect|calibration|menu]");
 await mkdir(output, { recursive: false });
 const targets = await fetch("http://127.0.0.1:9222/json/list", {
   signal: AbortSignal.timeout(10000),
@@ -69,8 +69,22 @@ try {
       anchor:window.__AGENT_FRIEND_ANCHOR_DIAGNOSTICS__,canvas:canvas?{width:canvas.width,height:canvas.height}:null,refs};
   })()`);
   await writeFile(resolve(output, "inspect.json"), JSON.stringify({identity,sample},null,2));
+  const menu = await evaluate(`(async () => {
+    const rect = element => { const r=element?.getBoundingClientRect(); return r?{x:r.x,y:r.y,w:r.width,h:r.height}:null; };
+    const bar=document.querySelector('[data-anchor-diagnostics="actionbar"]');
+    const context=await window.__TAURI_INTERNALS__.invoke('get_pet_accessory_context');
+    return {at:new Date().toISOString(),dpr:devicePixelRatio,context,
+      anchor:window.__AGENT_FRIEND_ANCHOR_DIAGNOSTICS__?.actionBarAnchor,
+      bar:rect(bar),buttons:bar?[...bar.querySelectorAll('button')].map(b=>({label:b.getAttribute('aria-label'),rect:rect(b)})):[],
+      tooltip:rect(document.querySelector('[data-slot="tooltip-content"]'))};
+  })()`);
+  await writeFile(resolve(output, "menu.json"), JSON.stringify(menu,null,2));
   const screenshot = await send("Page.captureScreenshot", { format: "png" });
   await writeFile(resolve(output,"pet-webview.png"),Buffer.from(screenshot.data,"base64"));
+  if (scenario === "menu") {
+    const { replayMenu } = await import("./menu.mjs");
+    await replayMenu({ evaluate, send, output });
+  }
   if (scenario === "calibration") {
     const replay = await evaluate(`(async () => {
       const canvas=document.querySelector('canvas'), host=canvas?.parentElement;
