@@ -1,0 +1,98 @@
+"""Probe AF's packaged provider across two sequential, independent processes.
+
+From the repo root run .venv/Scripts/python.exe -B -X utf8 probe_process_restart.py
+<verified-payload-root> <results.json>. Only a disposable data root and JSON result
+are written. No LLM, network calls, or changes to user sessions are involved.
+"""
+
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def milliseconds(start, end):
+    return round((end - start) / 1_000_000, 3)
+
+
+def run_provider(payload_root, data_root, round_id, parent_start):
+    from agent.execution_environment import PythonEnvironmentProvider
+
+    evidence = {"phases": {}, "sessions": []}
+
+    class Observe(logging.Handler):
+        def emit(self, record):
+            line = record.getMessage()
+            counts = re.search(r"verified_files=(\d+) reused_files=(\d+)", line)
+            if counts:
+                evidence["fullHashes"], evidence["reused"] = map(int, counts.groups())
+            timing = re.search(r"phase=(\w+) duration_ms=([\d.]+)", line)
+            if timing and timing[1] in ("payload_validation", "base_probe", "package_manager_probe"):
+                evidence["phases"][timing[1]] = float(timing[2])
+
+    logger = logging.getLogger("agent.execution_environment.python")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(Observe())
+    clock = time.perf_counter_ns
+    provider_start = clock()
+    provider = PythonEnvironmentProvider.from_runtime(data_root=data_root, environment_root=payload_root)
+    health = provider.prepare_global()
+    global_ready = clock()
+    assert health.status.value == "ready" and health.error_code is None, health.error_code
+    evidence.update(status=health.status.value, globalMs=milliseconds(provider_start, global_ready),
+                    parentLaunchToGlobalReadyMs=milliseconds(parent_start, global_ready))
+    for key in ("existing", f"new{round_id}"):
+        start = clock()
+        session = provider.prepare_session(key, health)
+        assert session.revision == 0 and session.writable_roots == ()
+        cmd = provider.resolve_command(session, ("python", "-B", "-c", "import json; print(42)"))
+        assert cmd is not None
+        resolved = clock()
+        process = subprocess.Popen(cmd.argv, env=cmd.environment, stdout=subprocess.PIPE)
+        spawned = clock()
+        output, _ = process.communicate(timeout=10)
+        done = clock()
+        assert process.returncode == 0 and output.strip() == b"42"
+        evidence["sessions"].append({
+            "key": key, "revision": session.revision, "writableRoots": [],
+            "prepareResolveMs": milliseconds(start, resolved), "popenMs": milliseconds(resolved, spawned),
+            "subprocessTotalMs": milliseconds(resolved, done),
+            "parentLaunchToPopenMs": milliseconds(parent_start, spawned),
+            "parentLaunchToExitMs": milliseconds(parent_start, done), "stdout": "42", "exitCode": 0,
+        })
+    packages = provider.resolve_command(session, ("python", "-B", "-c", "import pypdf,docx,openpyxl;print('ok')"))
+    assert subprocess.check_output(packages.argv, env=packages.environment, text=True).strip() == "ok"
+    evidence.update(preinstalledPackages="pypdf, docx, openpyxl", processId=os.getpid())
+    print(json.dumps(evidence))
+
+
+def main():
+    if len(sys.argv) == 6:
+        run_provider(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
+        return
+    payload, result_file = map(Path, sys.argv[1:3])
+    result = {"platform": sys.platform, "pythonHostVersion": sys.version.split()[0],
+              "payloadRootId": payload.name, "observations": []}
+    with tempfile.TemporaryDirectory(prefix="af189-process-restart-") as data_root:
+        for index in range(2):
+            start = time.perf_counter_ns()
+            execution = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", __file__, "child", str(payload), data_root, str(index), str(start)],
+                capture_output=True, check=True, text=True, timeout=180,
+            )
+            result["observations"].append(json.loads(execution.stdout))
+    first, second = result["observations"]
+    assert first["processId"] != second["processId"]
+    assert first["fullHashes"] > 0 and first["reused"] == 0
+    assert second["fullHashes"] == 0 and second["reused"] == first["fullHashes"]
+    result_file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

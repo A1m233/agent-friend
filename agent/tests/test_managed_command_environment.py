@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
@@ -29,6 +30,7 @@ from agent.command_runtime.tools import (
 from agent.execution_environment import (
     EnvironmentStatus,
     ExecutionEnvironmentManager,
+    ManagedEnvironmentError,
     PreparedProviderEnvironment,
     ProviderHealth,
     ProviderIdentity,
@@ -42,12 +44,22 @@ from agent.skills.models import (
     SkillTurnSnapshot,
 )
 from agent.tool_runtime import ToolRunContext
+from agent.tool_runtime.control import (
+    TOOL_INVOCATION_CONTROL_ARG,
+    ToolInvocationCancelled,
+    ToolInvocationControl,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_exec_server.py"
 
 
 class _ManagedProvider:
     name = "test-python"
+
+    @contextmanager
+    def hold_session(self, session_key: str) -> Iterator[None]:
+        yield
+
     identity = ProviderIdentity(
         provider="python",
         runtime_version="3.12.test",
@@ -89,6 +101,16 @@ class _ManagedProvider:
     def matches_command(self, argv: tuple[str, ...]) -> bool:
         return bool(argv) and Path(argv[0]).name.casefold() in {"python", "pip"}
 
+    def needs_writable_session(
+        self, environment: PreparedProviderEnvironment, argv: tuple[str, ...]
+    ) -> bool:
+        return False
+
+    def prepare_writable_session(
+        self, environment: PreparedProviderEnvironment
+    ) -> PreparedProviderEnvironment:
+        return environment
+
     def resolve_command(
         self,
         environment: PreparedProviderEnvironment,
@@ -96,6 +118,11 @@ class _ManagedProvider:
     ) -> ResolvedManagedCommand | None:
         if not self.matches_command(argv):
             return None
+        if environment.status is EnvironmentStatus.UNAVAILABLE:
+            raise ManagedEnvironmentError(
+                environment.error_code or "managed_environment_unavailable",
+                environment.message,
+            )
         package = Path(argv[0]).name.casefold() == "pip"
         return ResolvedManagedCommand(
             provider=environment,
@@ -152,7 +179,6 @@ def runtime(tmp_path: Path) -> Iterator[CommandRuntime]:
 def environment_manager(tmp_path: Path) -> Iterator[ExecutionEnvironmentManager]:
     manager = ExecutionEnvironmentManager((_ManagedProvider(tmp_path / "managed"),))
     manager.start()
-    manager.prepare_before_turn("session-a")
     yield manager
     manager.close()
 
@@ -179,6 +205,187 @@ def _wait_for_request(broker: ApprovalBroker) -> PendingCommandApproval:
             return cast(PendingCommandApproval, requests[0])
         threading.Event().wait(0.01)
     raise AssertionError("approval request was not published")
+
+
+class _WaitingProvider(_ManagedProvider):
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.prepared = threading.Event()
+        self.prepare_calls = 0
+
+    def prepare_session(
+        self, session_key: str, health: ProviderHealth
+    ) -> PreparedProviderEnvironment:
+        self.prepare_calls += 1
+        self.started.set()
+        assert self.release.wait(5)
+        result = super().prepare_session(session_key, health)
+        self.prepared.set()
+        return result
+
+
+class _WaitingPromotionProvider(_WaitingProvider):
+    def prepare_session(
+        self, session_key: str, health: ProviderHealth
+    ) -> PreparedProviderEnvironment:
+        return dataclasses.replace(
+            _ManagedProvider.prepare_session(self, session_key, health),
+            revision=0,
+            writable_roots=(),
+        )
+
+    def needs_writable_session(
+        self, environment: PreparedProviderEnvironment, argv: tuple[str, ...]
+    ) -> bool:
+        return bool(argv) and argv[0] == "pip" and not environment.writable_roots
+
+    def prepare_writable_session(
+        self, environment: PreparedProviderEnvironment
+    ) -> PreparedProviderEnvironment:
+        self.prepare_calls += 1
+        self.started.set()
+        assert self.release.wait(5)
+        result = _ManagedProvider.prepare_session(
+            self, environment.session_key, self.collect_health()
+        )
+        self.prepared.set()
+        return result
+
+
+def _waiting_command(provider: _WaitingProvider) -> dict[str, object]:
+    if isinstance(provider, _WaitingPromotionProvider):
+        return _args(
+            ["pip", "install", "fake:buffered"],
+            access={"filesystem": "read_write", "network": "enabled"},
+        )
+    return _args(["python", "-c", "fake:buffered"])
+
+
+@pytest.mark.parametrize("provider_type", [_WaitingProvider, _WaitingPromotionProvider])
+def test_environment_timeout_then_same_run_starts_once(
+    runtime: CommandRuntime, tmp_path: Path, provider_type: type[_WaitingProvider]
+) -> None:
+    provider = provider_type(tmp_path / "managed")
+    manager = ExecutionEnvironmentManager((provider,), prepare_timeout_seconds=0.02)
+    broker = ApprovalBroker()
+    tool = ExecCommandTool(
+        runtime,
+        broker,
+        execution_environment_manager=manager,
+        session_workspaces_root=tmp_path / "workspaces",
+    )
+    results = []
+    worker: threading.Thread | None = None
+    try:
+        failed = json.loads(tool.invoke(_waiting_command(provider)).text)
+        assert failed["error"] == "managed_environment_prepare_timeout"
+        assert failed["executed"] is False
+        assert failed["process_status"] == "not_started"
+        assert not broker.pending(kind="command")
+        assert not runtime.snapshots()
+
+        provider.release.set()
+        assert provider.prepared.wait(2)
+        worker = threading.Thread(
+            target=lambda: results.append(tool.invoke(_waiting_command(provider)))
+        )
+        worker.start()
+        request = _wait_for_request(broker)
+        assert broker.decide(request.request_id, CommandApprovalDecision(allow=True))
+        worker.join(3)
+        assert not worker.is_alive()
+        assert json.loads(results[0].text)["status"] == "exited"
+        assert len(runtime.snapshots()) == 1
+        assert provider.prepare_calls == 1
+    finally:
+        provider.release.set()
+        if worker is not None:
+            worker.join(3)
+        manager.close()
+
+
+@pytest.mark.parametrize("provider_type", [_WaitingProvider, _WaitingPromotionProvider])
+def test_cancel_while_resolving_environment_does_not_cancel_shared_prepare(
+    runtime: CommandRuntime, tmp_path: Path, provider_type: type[_WaitingProvider]
+) -> None:
+    provider = provider_type(tmp_path / "managed")
+    manager = ExecutionEnvironmentManager((provider,), prepare_timeout_seconds=5)
+    broker = ApprovalBroker()
+    tool = ExecCommandTool(
+        runtime,
+        broker,
+        execution_environment_manager=manager,
+        session_workspaces_root=tmp_path / "workspaces",
+    )
+    control = ToolInvocationControl()
+    args = _waiting_command(provider)
+    args[TOOL_INVOCATION_CONTROL_ARG] = control
+    stopped = threading.Event()
+    errors: list[Exception] = []
+
+    def invoke() -> None:
+        try:
+            tool.invoke(args)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            stopped.set()
+
+    worker = threading.Thread(target=invoke)
+    try:
+        worker.start()
+        assert provider.started.wait(2)
+        control.cancel("test cancellation")
+        assert stopped.wait(1)
+        assert len(errors) == 1 and isinstance(errors[0], ToolInvocationCancelled)
+        assert not provider.prepared.is_set()
+        assert not broker.pending(kind="command")
+        assert not runtime.snapshots()
+        provider.release.set()
+        recovered = manager.snapshot_for_tool("session-a", "run-b", timeout_seconds=2)
+        assert recovered.provider(provider.name).status is EnvironmentStatus.READY  # type: ignore[union-attr]
+        assert (
+            manager.resolve_command(
+                recovered, tuple(cast(list[str], args["argv"])), timeout_seconds=2
+            )
+            is not None
+        )
+        assert provider.prepare_calls == 1
+    finally:
+        provider.release.set()
+        worker.join(3)
+        manager.close()
+
+
+def test_process_environment_is_kept_after_run_until_resources_are_closed(
+    runtime: CommandRuntime, environment_manager: ExecutionEnvironmentManager, tmp_path: Path
+) -> None:
+    broker = ApprovalBroker()
+    tool = ExecCommandTool(
+        runtime,
+        broker,
+        execution_environment_manager=environment_manager,
+        session_workspaces_root=tmp_path / "workspaces",
+    )
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(tool.invoke(_args(["python", "-c", "fake:buffered"])))
+    )
+    worker.start()
+    request = _wait_for_request(broker)
+    assert broker.decide(request.request_id, CommandApprovalDecision(allow=True))
+    worker.join(3)
+    assert not worker.is_alive()
+    (snapshot,) = runtime.snapshots()
+    assert snapshot.terminal()
+    environment_manager.release_run("session-a", "run-a")
+    if snapshot.resource_state not in {"closed", "not_created"}:
+        with pytest.raises(RuntimeError):
+            environment_manager.delete_session("session-a")
+    tool._release_finished_environment(dataclasses.replace(snapshot, resource_state="closed"))
+    environment_manager.delete_session("session-a")
 
 
 def _skill_turn(package: Path) -> SkillTurnSnapshot:

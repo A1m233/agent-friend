@@ -29,6 +29,7 @@ from .models import (
     ProviderIdentity,
     ResolvedManagedCommand,
 )
+from .validation import verify_files
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,7 @@ class PythonEnvironmentProvider:
         self._global_health: ProviderHealth | None = None
         self._session_cache: dict[str, PreparedProviderEnvironment] = {}
         self._session_cache_lock = threading.RLock()
+        self._session_holds: dict[str, int] = {}
         self._last_gc_status = "not-run"
         self._shared_cache_root = self._layout["shared_cache"] / f"uv-{self.identity.identity[:24]}"
 
@@ -159,6 +161,13 @@ class PythonEnvironmentProvider:
         provider_root = root.resolve() / PROVIDER_NAME
         manifest_path = provider_root / "identity.json"
         try:
+            if (
+                provider_root.is_symlink()
+                or provider_root.is_junction()
+                or manifest_path.is_symlink()
+                or manifest_path.is_junction()
+            ):
+                raise ValueError("redirected managed Python payload")
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ManagedEnvironmentError(
@@ -195,8 +204,10 @@ class PythonEnvironmentProvider:
         started = time.monotonic()
         try:
             self._data_root.mkdir(parents=True, exist_ok=True)
-            self._validate_packaged_manifest()
-            python_probe = self._run_python_probe(self._base_executable, expect_venv=False)
+            with _phase("payload_validation"):
+                self._validate_packaged_manifest()
+            with _phase("base_probe"):
+                python_probe = self._run_python_probe(self._base_executable, expect_venv=False)
             actual_version = str(python_probe["version"])
             if actual_version != self.identity.runtime_version:
                 raise ManagedEnvironmentError(
@@ -216,7 +227,8 @@ class PythonEnvironmentProvider:
                 error_code = "managed_package_runtime_unavailable"
                 message = "source runtime 未找到受管 uv；Python 脚本仍可运行。"
             else:
-                self._run_uv_probe()
+                with _phase("package_manager_probe"):
+                    self._run_uv_probe()
             for path in self._layout.values():
                 path.mkdir(parents=True, exist_ok=True)
             self._shared_cache_root.mkdir(parents=True, exist_ok=True)
@@ -236,30 +248,44 @@ class PythonEnvironmentProvider:
                 prepare_duration_seconds=time.monotonic() - started,
             )
         self._global_health = health
-        if health.status is not EnvironmentStatus.UNAVAILABLE:
-            try:
-                self.gc(active_session_keys=frozenset())
-            except OSError:
-                health = dataclasses.replace(
-                    health,
-                    status=EnvironmentStatus.DEGRADED,
-                    error_code="managed_environment_gc_failed",
-                    message="受管执行环境启动清理失败；现有解释器仍可使用。",
-                )
-                self._global_health = health
         return health
+
+    @contextlib.contextmanager
+    def hold_session(self, session_key: str) -> Iterator[None]:
+        """Pin the overlay and shared cache while preparing or using this session."""
+        with self._session_cache_lock:
+            self._session_holds[session_key] = self._session_holds.get(session_key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._session_cache_lock:
+                remaining = self._session_holds[session_key] - 1
+                if remaining:
+                    self._session_holds[session_key] = remaining
+                else:
+                    self._session_holds.pop(session_key)
 
     def prepare_session(
         self,
         session_key: str,
         health: ProviderHealth,
     ) -> PreparedProviderEnvironment:
+        with self.hold_session(session_key), _phase("session_prepare"):
+            return self._prepare_session(session_key, health)
+
+    def _prepare_session(
+        self,
+        session_key: str,
+        health: ProviderHealth,
+        *,
+        require_overlay: bool = False,
+    ) -> PreparedProviderEnvironment:
         started = time.monotonic()
         if health.status is EnvironmentStatus.UNAVAILABLE:
             return self._unavailable_environment(session_key, health)
         with self._session_cache_lock:
             cached = self._session_cache.get(session_key)
-        if cached is not None:
+        if cached is not None and (cached.writable_roots or not require_overlay):
             return dataclasses.replace(
                 cached,
                 prepare_duration_seconds=time.monotonic() - started,
@@ -267,9 +293,33 @@ class PythonEnvironmentProvider:
         session_root = self._session_environment_root(session_key)
         lock_path = self._layout["locks"] / f"{session_key}-{self.identity.identity[:16]}.lock"
         with _exclusive_file_lock(lock_path):
+            if (
+                not require_overlay
+                and self._packaged_manifest.get("baselineInBase") is True
+                and not filesystem_path(session_root).exists()
+                and not (session_root.parent / "rebuild-packages.lock").exists()
+            ):
+                # No private dependencies yet. The packaged interpreter already has the
+                # product libraries. Grant it read access only; allocate on first write.
+                return PreparedProviderEnvironment(
+                    identity=self.identity,
+                    status=health.status,
+                    session_key=session_key,
+                    revision=0,
+                    executable_aliases=dict.fromkeys(_PYTHON_ALIASES, self._base_executable),
+                    environment=self._base_environment(),
+                    read_only_roots=self._runtime_read_roots(),
+                    shared_cache_root=self._shared_cache_root,
+                    error_code=health.error_code,
+                    prepare_duration_seconds=time.monotonic() - started,
+                )
             valid = self._load_valid_session_environment(session_key, session_root)
             if valid is not None:
-                return valid
+                with self._session_cache_lock:
+                    self._session_cache[session_key] = valid
+                return dataclasses.replace(
+                    valid, prepare_duration_seconds=time.monotonic() - started
+                )
             staging = self._layout["staging"] / (
                 f"{session_key}-{self.identity.identity[:16]}-{uuid4().hex}"
             )
@@ -460,6 +510,36 @@ class PythonEnvironmentProvider:
             or _package_arguments(argv) is not None
         )
 
+    def needs_writable_session(
+        self, environment: PreparedProviderEnvironment, argv: tuple[str, ...]
+    ) -> bool:
+        if (
+            environment.status is EnvironmentStatus.UNAVAILABLE
+            or environment.writable_roots
+            or self._packaged_manifest.get("baselineInBase") is not True
+            or not self.matches_command(argv)
+        ):
+            return False
+        args = _package_arguments(argv)
+        if not args or args[0].casefold() not in _MUTATING_PACKAGE_ACTIONS:
+            return False
+        _validate_package_arguments(args)
+        return True
+
+    def prepare_writable_session(
+        self, environment: PreparedProviderEnvironment
+    ) -> PreparedProviderEnvironment:
+        with self.hold_session(environment.session_key), _phase("private_overlay"):
+            private = self._prepare_session(
+                environment.session_key, self.collect_health(), require_overlay=True
+            )
+            if private.status is EnvironmentStatus.UNAVAILABLE or not private.writable_roots:
+                raise ManagedEnvironmentError(
+                    private.error_code or "managed_environment_unavailable",
+                    private.message or "受管 Python 当前不可用。",
+                )
+            return private
+
     def record_command_success(
         self,
         command: ResolvedManagedCommand,
@@ -517,10 +597,18 @@ class PythonEnvironmentProvider:
 
     def release_session(self, session_key: str) -> None:
         with self._session_cache_lock:
+            if session_key in self._session_holds:
+                raise RuntimeError("session 仍有 active execution environment")
             self._session_cache.pop(session_key, None)
-        root = self._layout["sessions"] / f"session-{session_key}"
-        if root.exists():
-            remove_tree(root)
+            root = self._layout["sessions"] / f"session-{session_key}"
+            retired = self._detach(root) if root.exists() else None
+        if retired is not None:
+            self._discard_environment(retired)
+
+    def _detach(self, path: Path) -> Path:
+        retired = self._layout["staging"] / f"retired-{uuid4().hex}"
+        os.replace(filesystem_path(path), filesystem_path(retired))
+        return retired
 
     def collect_health(self) -> ProviderHealth:
         return self._global_health or ProviderHealth(
@@ -573,6 +661,10 @@ class PythonEnvironmentProvider:
         }
 
     def gc(self, *, active_session_keys: frozenset[str]) -> dict[str, int]:
+        with _phase("maintenance"):
+            return self._gc(active_session_keys)
+
+    def _gc(self, active_session_keys: frozenset[str]) -> dict[str, int]:
         try:
             staging_removed = self._cleanup_staging()
             cache_bytes = _tree_usage(self._shared_cache_root)[1]
@@ -582,10 +674,14 @@ class PythonEnvironmentProvider:
                 and cache_bytes > self._shared_cache_high_bytes
                 and self._shared_cache_target_bytes < cache_bytes
             ):
-                remove_tree(self._shared_cache_root)
-                self._shared_cache_root.mkdir(parents=True, exist_ok=True)
-                cache_pruned = cache_bytes
-                cache_bytes = 0
+                with self._session_cache_lock:
+                    retired = None if self._session_holds else self._detach(self._shared_cache_root)
+                    if retired is not None:
+                        self._shared_cache_root.mkdir(parents=True, exist_ok=True)
+                if retired is not None:
+                    self._discard_environment(retired)
+                    cache_pruned = cache_bytes
+                    cache_bytes = 0
 
             sessions_root = self._layout["sessions"]
             candidates: list[tuple[float, str, Path, int]] = []
@@ -597,23 +693,36 @@ class PythonEnvironmentProvider:
                         continue
                     size = _tree_usage(candidate)[1]
                     inactive_bytes += size
-                    candidates.append((candidate.stat().st_mtime, key, candidate, size))
+                    try:
+                        mtime = candidate.stat().st_mtime
+                    except FileNotFoundError:
+                        continue  # Explicit deletion can race the maintenance scan.
+                    candidates.append((mtime, key, candidate, size))
             overlays_removed = 0
             for _modified, key, candidate, size in sorted(candidates):
                 if inactive_bytes <= self._inactive_overlays_high_bytes:
                     break
-                desired_lock = _latest_packages_lock(candidate)
-                lock_bytes = (
-                    desired_lock.read_bytes()
-                    if desired_lock is not None and desired_lock.stat().st_size <= 1024 * 1024
-                    else None
-                )
-                remove_tree(candidate)
-                candidate.mkdir(parents=True)
-                if lock_bytes is not None:
-                    (candidate / "rebuild-packages.lock").write_bytes(lock_bytes)
                 with self._session_cache_lock:
+                    if key in self._session_holds or not candidate.exists():
+                        continue
+                    desired_lock = _latest_packages_lock(candidate)
+                    lock_bytes = (
+                        desired_lock.read_bytes()
+                        if desired_lock is not None and desired_lock.stat().st_size <= 1024 * 1024
+                        else None
+                    )
+                    retired = self._detach(candidate)
+                    try:
+                        candidate.mkdir()
+                        if lock_bytes is not None:
+                            (candidate / "rebuild-packages.lock").write_bytes(lock_bytes)
+                    except OSError:
+                        if candidate.exists():
+                            self._discard_environment(candidate)
+                        os.replace(filesystem_path(retired), filesystem_path(candidate))
+                        raise
                     self._session_cache.pop(key, None)
+                self._discard_environment(retired)
                 inactive_bytes -= size
                 overlays_removed += 1
             self._last_gc_status = "complete"
@@ -648,6 +757,8 @@ class PythonEnvironmentProvider:
         action = package_args[0].casefold()
         user_args = _validate_package_arguments(package_args)
         if action in _MUTATING_PACKAGE_ACTIONS:
+            if not environment.writable_roots:
+                environment = self.prepare_writable_session(environment)
             session_root = self._session_environment_root(environment.session_key)
             file_count, byte_count = _tree_usage(session_root)
             try:
@@ -827,14 +938,7 @@ class PythonEnvironmentProvider:
             revision=int(manifest["revision"]),
             executable_aliases=aliases,
             environment=self._session_environment(venv_root),
-            read_only_roots=tuple(
-                root
-                for root in (
-                    self._base_root,
-                    self._uv_executable.parent if self._uv_executable else None,
-                )
-                if root is not None
-            ),
+            read_only_roots=self._runtime_read_roots(),
             writable_roots=(root,),
             shared_cache_root=self._shared_cache_root,
             error_code=(
@@ -853,6 +957,11 @@ class PythonEnvironmentProvider:
             / f"session-{session_key}"
             / f"python-{self.identity.identity[:24]}"
         )
+
+    def _runtime_read_roots(self) -> tuple[Path, ...]:
+        if self._uv_executable is None:
+            return (self._base_root,)
+        return self._base_root, self._uv_executable.parent
 
     def _unavailable_environment(
         self,
@@ -887,20 +996,13 @@ class PythonEnvironmentProvider:
                 "managed_environment_unavailable",
                 "受管 Python identity 未声明文件清单。",
             )
-        provider_root = self._base_root.parent
-        for entry in files:
-            if not isinstance(entry, dict):
-                raise ManagedEnvironmentError(
-                    "managed_environment_unavailable", "受管 Python 文件清单无效。"
-                )
-            relative = _required_manifest_string(entry, "path")
-            expected = _required_manifest_string(entry, "sha256")
-            target = _safe_manifest_path(provider_root, relative)
-            if not target.is_file() or _sha256_file(target) != expected:
-                raise ManagedEnvironmentError(
-                    "managed_environment_unavailable",
-                    "受管 Python payload 缺失或完整性校验失败。",
-                )
+        hashed, reused = verify_files(
+            self._base_root.parent,
+            self._packaged_manifest,
+            self.identity.identity,
+            self._data_root / "validation",
+        )
+        logger.info("managed_python_payload verified_files=%d reused_files=%d", hashed, reused)
         current_platform = "windows" if os.name == "nt" else sys.platform
         if self.identity.platform.casefold() != current_platform.casefold():
             raise ManagedEnvironmentError(
@@ -1044,10 +1146,14 @@ class PythonEnvironmentProvider:
                 native = filesystem_path(candidate)
                 if native.stat().st_mtime >= cutoff:
                     continue
-                if native.is_dir():
-                    remove_tree(candidate)
+                with self._session_cache_lock:
+                    if any(candidate.name.startswith(f"{key}-") for key in self._session_holds):
+                        continue
+                    retired = self._detach(candidate)
+                if filesystem_path(retired).is_dir():
+                    remove_tree(retired)
                 else:
-                    native.unlink()
+                    filesystem_path(retired).unlink()
                 removed += 1
             except OSError:
                 continue
@@ -1151,6 +1257,17 @@ class PythonEnvironmentProvider:
             if version.strip().casefold() not in cache_parts:
                 return False
         return True
+
+
+@contextlib.contextmanager
+def _phase(name: str) -> Iterator[None]:
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        logger.info(
+            "managed_python phase=%s duration_ms=%.3f", name, (time.monotonic() - started) * 1000
+        )
 
 
 def _package_arguments(argv: tuple[str, ...]) -> tuple[str, ...] | None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import zipfile
 from pathlib import Path
 from types import ModuleType
@@ -88,14 +89,68 @@ def test_managed_python_identity_detects_payload_tampering(tmp_path: Path) -> No
     (root / "bin" / "uv.exe").write_bytes(b"uv")
     (root / "licenses" / "LICENSE-CPYTHON.txt").write_text("license", encoding="utf-8")
     lock = managed_python.load_lock()
+    lock["baseline_requirements"] = ["example==1.0"]
+    lock["baseline_wheels"] = [{"filename": "example-1.0-py3-none-any.whl"}]
+    metadata = root / "base/Lib/site-packages/example-1.0.dist-info/METADATA"
     (root / "vendor-lock.json").write_text(
         json.dumps(lock, ensure_ascii=False),
         encoding="utf-8",
     )
     managed_python._write_identity(root, lock)
+    assert not managed_python._verify_prepared(root, lock, run_smoke=False)
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text("Name: example\nVersion: 1.0\n", encoding="utf-8")
+    managed_python._write_identity(root, lock)
     assert managed_python._verify_prepared(root, lock, run_smoke=False)
+    manifest_path = root / "identity.json"
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    assert manifest.pop("baselineInBase") is True
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not managed_python._verify_prepared(root, lock, run_smoke=False)
+    managed_python._write_identity(root, lock)
     (root / "base" / "python.exe").write_bytes(b"tampered")
     assert not managed_python._verify_prepared(root, lock, run_smoke=False)
+
+
+def test_packaged_baseline_installs_only_locked_wheels_and_drops_build_specific_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = {"baseline_requirements": ["example==1.0"]}
+    site = tmp_path / "base" / "Lib" / "site-packages"
+    metadata = site / "example-1.0.dist-info"
+    module = site / "example.py"
+
+    def install(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        assert Path(argv[0]) == tmp_path / "bin" / "uv.exe"
+        assert Path(argv[argv.index("--python") + 1]) == tmp_path / "base" / "python.exe"
+        assert Path(argv[argv.index("--target") + 1]) == site
+        assert Path(argv[argv.index("--find-links") + 1]) == tmp_path / "baseline-wheels"
+        assert {"--offline", "--no-index", "--no-build", "--no-python-downloads"} <= set(argv)
+        assert argv[-1] == "example==1.0"
+        metadata.mkdir(parents=True)
+        (site / "bin").mkdir()
+        (site / "bin" / "example.exe").write_bytes(str(tmp_path).encode())
+        (metadata / "uv_cache.json").write_text('{"timestamp":123}', encoding="utf-8")
+        module.write_text("version = 1\n", encoding="utf-8")
+        (metadata / "RECORD").write_text(
+            "example.py,sha256=example,12\n"
+            "bin/example.exe,sha256=wrapper,500\n"
+            "example-1.0.dist-info/uv_cache.json,sha256=timestamp,20\n"
+            "example-1.0.dist-info/RECORD,,\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(managed_python, "_run", install)
+    managed_python._install_base_baseline(tmp_path, lock)
+    assert module.is_file()
+    assert not (site / "bin").exists()
+    assert not (metadata / "uv_cache.json").exists()
+    assert (metadata / "RECORD").read_text(encoding="utf-8").splitlines() == [
+        "example.py,sha256=example,12",
+        "example-1.0.dist-info/RECORD,,",
+    ]
 
 
 def test_managed_python_prepared_payload_excludes_regenerable_bytecode(

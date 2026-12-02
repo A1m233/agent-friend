@@ -1,0 +1,304 @@
+{
+  "buildId": "20261202T164803Z-f134a8a2e595-2232dad4",
+  "sha256": "2900eff0ecd79d8b414603cdb25e3c1e069005962bec81f6e12175b680991885",
+  "profile": "installer-smoke",
+  "webviewBridge": "http://127.0.0.1:28800",
+  "fakePort": 61782,
+  "webviewCDPPort": 61783,
+  "firstInstallWarmBeforeRestart": {
+    "schemaVersion": 1,
+    "status": "ready",
+    "providers": [
+      {
+        "provider": "python",
+        "status": "ready",
+        "runtimeVersion": "3.12.14",
+        "identity": "b5595dc5be6dc5be",
+        "platform": "windows",
+        "architecture": "x86_64",
+        "errorCode": null,
+        "prepareDurationBucket": "5s_to_30s",
+        "sessionOverlays": {
+          "activeCount": 0,
+          "inactiveCount": 0,
+          "totalBytesBucket": "zero"
+        },
+        "sharedCache": {
+          "bytesBucket": "zero"
+        },
+        "lastGc": {
+          "status": "complete"
+        },
+        "runtimePayload": {
+          "declared": true,
+          "validated": true
+        }
+      }
+    ]
+  },
+  "sandbox": {
+    "state": "setup_required",
+    "ready": false
+  },
+  "cases": [
+    {
+      "case": "SEED",
+      "runId": "bb3918df-3f12-4e13-bcb4-7a9e453bf7fb",
+      "sessionId": "3614242b-af71-4534-ba81-922b226a47b0",
+      "pid": 50376,
+      "launchMs": 1796232542422,
+      "editorReadyMs": 1796232554605,
+      "filledMs": 1796232554630,
+      "sendEnabledMs": 1796232554639,
+      "sendMs": 1796232554640,
+      "inputAcceptedMs": 1796232554885,
+      "modelRequestMs": 1796232556169,
+      "modelDecision": "text",
+      "approvalObservedMs": null,
+      "approvalActionMs": null,
+      "approvalAction": null,
+      "pythonEnvironment": null,
+      "toolReturnedToModelMs": null,
+      "process": null,
+      "terminalObservedMs": 1796232556378,
+      "visibleReplyMs": 1796232556397,
+      "persistentReply": true,
+      "sendToModelMs": 1529,
+      "sendToVisibleMs": 1757
+    },
+    {
+      "case": "OLD_CHAT",
+      "runId": "3efd111f-fe74-444e-90ea-35e85abd8a14",
+      "sessionId": "3614242b-af71-4534-ba81-922b226a47b0",
+      "pid": 52548,
+      "launchMs": 1796232562159,
+      "editorReadyMs": 1796232572287,
+      "filledMs": 1796232572312,
+      "sendEnabledMs": 1796232572325,
+      "sendMs": 1796232572326,
+      "inputAcceptedMs": 1796232572422,
+      "modelRequestMs": 1796232573644,
+      "modelDecision": "text",
+      "approvalObservedMs": null,
+      "approvalActionMs": null,
+      "approvalAction": null,
+      "pythonEnvironment": null,
+      "toolReturnedToModelMs": null,
+      "process": null,
+      "terminalObservedMs": 1796232573813,
+      "visibleReplyMs": 1796232573832,
+      "persistentReply": true,
+      "sendToModelMs": 1318,
+      "sendToVisibleMs": 1506
+    },
+    {
+      "case": "NEW_CHAT",
+      "runId": "0701c2fd-f5d9-4786-9185-9fdc6c4178dd",
+      "sessionId": "619f085d-4232-49c0-aa6b-7b9ad4ec69c3",
+      "pid": 52548,
+      "launchMs": 1796232562159,
+      "editorReadyMs": 1796232574014,
+      "filledMs": 1796232574034,
+      "sendEnabledMs": 1796232574044,
+      "sendMs": 1796232574045,
+      "inputAcceptedMs": 1796232574181,
+      "modelRequestMs": 1796232575321,
+      "modelDecision": "text",
+      "approvalObservedMs": null,
+      "approvalActionMs": null,
+      "approvalAction": null,
+      "pythonEnvironment": null,
+      "toolReturnedToModelMs": null,
+      "process": null,
+      "terminalObservedMs": 1796232575540,
+      "visibleReplyMs": 1796232575551,
+      "persistentReply": true,
+      "sendToModelMs": 1276,
+      "sendToVisibleMs": 1506
+    },
+    {
+      "case": "BACK",
+      "runId": "7bc711f4-5568-462a-a57f-8dffb33237a1",
+      "sessionId": "3614242b-af71-4534-ba81-922b226a47b0",
+      "pid": 52548,
+      "launchMs": 1796232562159,
+      "editorReadyMs": 1796232575728,
+      "filledMs": 1796232575745,
+      "sendEnabledMs": 1796232575754,
+      "sendMs": 1796232575755,
+      "inputAcceptedMs": 1796232575867,
+      "modelRequestMs": 1796232576846,
+      "modelDecision": "text",
+      "approvalObservedMs": null,
+      "approvalActionMs": null,
+      "approvalAction": null,
+      "pythonEnvironment": null,
+      "toolReturnedToModelMs": null,
+      "process": null,
+      "terminalObservedMs": 1796232577117,
+      "visibleReplyMs": 1796232577129,
+      "persistentReply": true,
+      "sendToModelMs": 1091,
+      "sendToVisibleMs": 1374
+    },
+    {
+      "case": "OLD_PY",
+      "runId": "287d6b0a-0561-421e-8d35-b286f05adc3b",
+      "sessionId": "3614242b-af71-4534-ba81-922b226a47b0",
+      "pid": 52548,
+      "launchMs": 1796232562159,
+      "editorReadyMs": 1796232575728,
+      "filledMs": 1796232577233,
+      "sendEnabledMs": 1796232577240,
+      "sendMs": 1796232577240,
+      "inputAcceptedMs": 1796232577328,
+      "modelRequestMs": 1796232578321,
+      "modelDecision": "call",
+      "approvalObservedMs": 1796232579433,
+      "approvalActionMs": 1796232579640,
+      "approvalAction": "decline_because_setup_required",
+      "pythonEnvironment": {
+        "provider": "python",
+        "runtime_version": "3.12.14",
+        "identity": "b5595dc5be6dc5be",
+        "platform": "windows",
+        "architecture": "x86_64",
+        "status": "ready",
+        "environment_revision": 0,
+        "error_code": null,
+        "prepare_duration_bucket": "lt_100ms",
+        "package_operation": false
+      },
+      "toolReturnedToModelMs": 1796232580607,
+      "process": {
+        "result": "not_started"
+      },
+      "terminalObservedMs": 1796232580868,
+      "visibleReplyMs": 1796232580888,
+      "persistentReply": true,
+      "sendToModelMs": 1081,
+      "sendToVisibleMs": 3648
+    },
+    {
+      "case": "NEW_PY",
+      "runId": "38d09fe6-f658-4794-9f24-a7fbb739b1d4",
+      "sessionId": "619f085d-4232-49c0-aa6b-7b9ad4ec69c3",
+      "pid": 52548,
+      "launchMs": 1796232562159,
+      "editorReadyMs": 1796232581026,
+      "filledMs": 1796232581060,
+      "sendEnabledMs": 1796232581069,
+      "sendMs": 1796232581070,
+      "inputAcceptedMs": 1796232581160,
+      "modelRequestMs": 1796232582042,
+      "modelDecision": "call",
+      "approvalObservedMs": 1796232582273,
+      "approvalActionMs": 1796232582352,
+      "approvalAction": "decline_because_setup_required",
+      "pythonEnvironment": {
+        "provider": "python",
+        "runtime_version": "3.12.14",
+        "identity": "b5595dc5be6dc5be",
+        "platform": "windows",
+        "architecture": "x86_64",
+        "status": "ready",
+        "environment_revision": 0,
+        "error_code": null,
+        "prepare_duration_bucket": "lt_100ms",
+        "package_operation": false
+      },
+      "toolReturnedToModelMs": 1796232583353,
+      "process": {
+        "result": "not_started"
+      },
+      "terminalObservedMs": 1796232583581,
+      "visibleReplyMs": 1796232583593,
+      "persistentReply": true,
+      "sendToModelMs": 972,
+      "sendToVisibleMs": 2523
+    }
+  ],
+  "phaseEvidence": [
+    {
+      "at": "2026-12-03T01:29:18.772",
+      "measurement": "managed_python_payload verified_files=6904 reused_files=0"
+    },
+    {
+      "at": "2026-12-03T01:29:18.772",
+      "measurement": "managed_python phase=payload_validation duration_ms=6656.000"
+    },
+    {
+      "at": "2026-12-03T01:29:19.066",
+      "measurement": "managed_python phase=base_probe duration_ms=297.000"
+    },
+    {
+      "at": "2026-12-03T01:29:20.194",
+      "measurement": "managed_python phase=package_manager_probe duration_ms=1125.000"
+    },
+    {
+      "at": "2026-12-03T01:29:20.197",
+      "measurement": "managed_python phase=maintenance duration_ms=0.000"
+    },
+    {
+      "at": "2026-12-03T01:29:20.197",
+      "measurement": "execution_environment phase=maintenance provider=python elapsed_ms=0.0"
+    },
+    {
+      "at": "2026-12-03T01:29:32.301",
+      "measurement": "managed_python_payload verified_files=0 reused_files=6904"
+    },
+    {
+      "at": "2026-12-03T01:29:32.301",
+      "measurement": "managed_python phase=payload_validation duration_ms=1953.000"
+    },
+    {
+      "at": "2026-12-03T01:29:32.568",
+      "measurement": "managed_python phase=base_probe duration_ms=266.000"
+    },
+    {
+      "at": "2026-12-03T01:29:32.595",
+      "measurement": "managed_python phase=package_manager_probe duration_ms=31.000"
+    },
+    {
+      "at": "2026-12-03T01:29:32.597",
+      "measurement": "managed_python phase=maintenance duration_ms=0.000"
+    },
+    {
+      "at": "2026-12-03T01:29:32.597",
+      "measurement": "execution_environment phase=maintenance provider=python elapsed_ms=0.0"
+    },
+    {
+      "at": "2026-12-03T01:29:38.484",
+      "measurement": "execution_environment phase=session_queue elapsed_ms=0.0"
+    },
+    {
+      "at": "2026-12-03T01:29:38.486",
+      "measurement": "managed_python phase=session_prepare duration_ms=0.000"
+    },
+    {
+      "at": "2026-12-03T01:29:38.486",
+      "measurement": "execution_environment phase=tool_wait outcome=complete elapsed_ms=0.0"
+    },
+    {
+      "at": "2026-12-03T01:29:42.171",
+      "measurement": "execution_environment phase=session_queue elapsed_ms=0.0"
+    },
+    {
+      "at": "2026-12-03T01:29:42.173",
+      "measurement": "managed_python phase=session_prepare duration_ms=0.000"
+    },
+    {
+      "at": "2026-12-03T01:29:42.173",
+      "measurement": "execution_environment phase=tool_wait outcome=complete elapsed_ms=0.0"
+    }
+  ],
+  "freshPids": [
+    50376,
+    52548
+  ],
+  "cleanup": "completed",
+  "limits": [
+    "local deterministic model; event observations include polling and rendering overhead",
+    "UI observing availability starts at WebView attachment; process startup time and actual send time are reported separately"
+  ]
+}

@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "provider": "python",
+  "baseline_layout": "installed-in-base-v1",
   "runtime_version": "3.12.14",
   "platform": "windows",
   "architecture": "x86_64",

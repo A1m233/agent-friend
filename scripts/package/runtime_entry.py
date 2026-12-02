@@ -807,6 +807,11 @@ def _smoke_command_runtime() -> dict[str, Any]:
         COMMAND_SURFACE_ARG,
         COMMAND_TOOL_CALL_ID_ARG,
     )
+    from agent.execution_environment import (
+        EnvironmentStatus,
+        ExecutionEnvironmentManager,
+        PythonEnvironmentProvider,
+    )
     from agent.skills.models import (
         ActivatedSkill,
         RenderedSkillCatalog,
@@ -825,6 +830,10 @@ def _smoke_command_runtime() -> dict[str, Any]:
     execution_root_value = os.environ.get("AGENT_FRIEND_COMMAND_RUNTIME_EXECUTION_ROOT", "").strip()
     if not execution_root_value:
         raise RuntimeError("packaged command runtime execution root was not injected")
+    environment_root = os.environ.get("AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT", "").strip()
+    if not environment_root:
+        raise RuntimeError("packaged command runtime Python environment was not injected")
+    base_root = Path(environment_root).resolve() / "python" / "base"
     executable = verify_codex_executable(Path(executable_value))
     from agent.command_runtime.vendor import probe_setup_helper
 
@@ -833,6 +842,9 @@ def _smoke_command_runtime() -> dict[str, Any]:
         raise RuntimeError(f"packaged sandbox helper cannot load: {helper_probe}")
     with tempfile.TemporaryDirectory(prefix="agent-friend-command-smoke-") as temp_dir:
         root = Path(temp_dir).resolve()
+        provider = PythonEnvironmentProvider.from_runtime(
+            data_root=root / "environment-data", environment_root=Path(environment_root)
+        )
         runtime = CommandRuntime(
             executable,
             codex_home=Path(codex_home_value),
@@ -864,6 +876,7 @@ def _smoke_command_runtime() -> dict[str, Any]:
             additional_roots=(),
             network_enabled=False,
         )
+        manager = ExecutionEnvironmentManager([provider])
         try:
             process = runtime.start_process(
                 argv=(
@@ -993,19 +1006,34 @@ def _smoke_command_runtime() -> dict[str, Any]:
             if denied_finished.exit_code == 0 or denied_path.exists():
                 raise RuntimeError("packaged read-only sandbox allowed a write")
 
+            # Warm global validation separately, leaving the command's own session untouched.
+            warm = manager.snapshot_for_tool("doctor-warmup", "warmup", timeout_seconds=300)
+            manager.release_run("doctor-warmup", "warmup")
+            warm_python = warm.provider("python")
+            if warm_python is None or warm_python.status is not EnvironmentStatus.READY:
+                raise RuntimeError(f"managed Python warmup failed: {warm.public_summary()}")
             default_context = ToolRunContext.create("")
             default_broker = ApprovalBroker()
             default_tool = ExecCommandTool(
                 runtime,
                 default_broker,
                 session_workspaces_root=root / "session-workspaces",
+                execution_environment_manager=manager,
             )
             default_results: list[Any] = []
             default_thread = threading.Thread(
                 target=lambda: default_results.append(
                     default_tool.invoke(
                         {
-                            "cmd": "echo frozen-session-cwd-ok>session-cwd.txt",
+                            "argv": [
+                                "python",
+                                "-I",
+                                "-B",
+                                "-c",
+                                "import sys, pypdf; from pathlib import Path; "
+                                "Path('session-cwd.txt').write_text('frozen-session-cwd-ok'); "
+                                "print(sys.executable)",
+                            ],
                             "access": {"filesystem": "read_write"},
                             "reason": "verify the frozen session-managed command directory",
                             COMMAND_SESSION_ID_ARG: "doctor-default-cwd",
@@ -1032,6 +1060,13 @@ def _smoke_command_runtime() -> dict[str, Any]:
                 default_request = default_pending[0]
                 if default_request.details.cwd_source != "session_managed":
                     raise RuntimeError("packaged command did not select the session-managed cwd")
+                managed = default_request.details.managed_command
+                if (
+                    managed is None
+                    or base_root not in managed.read_only_roots
+                    or managed.writable_roots
+                ):
+                    raise RuntimeError("packaged Python command did not select the read-only base")
                 if not default_broker.decide(
                     default_request.request_id,
                     CommandApprovalDecision(allow=True),
@@ -1048,6 +1083,10 @@ def _smoke_command_runtime() -> dict[str, Any]:
                 if (
                     default_payload.get("status") != "exited"
                     or default_payload.get("exit_code") != 0
+                    or default_payload.get("sandbox_type") in {None, "none"}
+                    or default_payload.get("execution_environment", {}).get("environment_revision")
+                    != 0
+                    or Path(default_payload.get("stdout", "").strip()) != base_root / "python.exe"
                     or not default_marker.is_file()
                 ):
                     raise RuntimeError(
@@ -1286,6 +1325,8 @@ def _smoke_command_runtime() -> dict[str, Any]:
                 "streaming_input": True,
                 "read_only_write_denied": True,
                 "session_managed_cwd": True,
+                "managed_python_sandboxed": True,
+                "managed_python_revision": 0,
                 "session_managed_read_only": True,
                 "skill_snapshot_fingerprint": skill_fingerprint,
                 "skill_tool_path": True,
@@ -1294,6 +1335,7 @@ def _smoke_command_runtime() -> dict[str, Any]:
                 "child_tree_cleaned": True,
             }
         finally:
+            manager.close()
             runtime.close()
 
 
@@ -1690,12 +1732,15 @@ def _doctor() -> int:
 
 def _smoke_managed_execution_environment() -> dict[str, Any]:
     from agent.execution_environment import EnvironmentStatus, PythonEnvironmentProvider
+    from agent.execution_environment.validation import verify_files
 
     configured_root = os.environ.get("AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT", "").strip()
     if not configured_root:
         return {"status": "not-configured", "source_mode": True}
     with tempfile.TemporaryDirectory(prefix="agent-friend-managed-environment-doctor-") as value:
         temporary = Path(value)
+        data_root = temporary / "data"
+        payload_root = Path(configured_root).resolve() / "python"
         from agent.execution_environment.windows_read_access import prepare_read_access
 
         acl_probe = temporary / "acl-probe"
@@ -1703,7 +1748,7 @@ def _smoke_managed_execution_environment() -> dict[str, Any]:
         prepare_read_access([acl_probe])
         prepare_read_access([acl_probe])
         provider = PythonEnvironmentProvider.from_runtime(
-            data_root=temporary / "data",
+            data_root=data_root,
             environment_root=Path(configured_root),
         )
         health = provider.prepare_global()
@@ -1714,7 +1759,10 @@ def _smoke_managed_execution_environment() -> dict[str, Any]:
             raise RuntimeError(
                 environment.error_code or "managed environment session prepare failed"
             )
-        script = temporary / "data" / "doctor-script.py"
+        base_python = payload_root / "base" / "python.exe"
+        if environment.executable_aliases["python"] != base_python or environment.writable_roots:
+            raise RuntimeError("new managed Python session did not use the read-only base")
+        script = data_root / "doctor-script.py"
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(
             "import csv,json,sqlite3,ssl,tarfile,zipfile\n"
@@ -1737,6 +1785,13 @@ def _smoke_managed_execution_environment() -> dict[str, Any]:
         if json.loads(script_result.stdout) != {"managed": True}:
             raise RuntimeError("managed Python standard library smoke returned unexpected output")
 
+        native_details = _smoke_pdf_native_tools(
+            Path(configured_root), base_python, environment.environment, temporary
+        )
+        from capability_smoke.office import run_office_smoke
+
+        office_details = run_office_smoke(base_python, environment.environment, temporary)
+
         wheel = temporary / "managed_fixture-1.0-py3-none-any.whl"
         _write_doctor_wheel(wheel)
         package = provider.resolve_command(
@@ -1755,15 +1810,18 @@ def _smoke_managed_execution_environment() -> dict[str, Any]:
             text=True,
             encoding="utf-8",
         )
-        import_result = subprocess.run(
+        writable_environment = provider.record_command_success(package)
+        if writable_environment.executable_aliases["python"] == base_python:
+            raise RuntimeError("managed package installation did not select a session environment")
+        subprocess.run(
             [
-                str(environment.executable_aliases["python"]),
+                str(writable_environment.executable_aliases["python"]),
                 "-I",
                 "-B",
                 "-c",
                 "import managed_fixture",
             ],
-            env=environment.environment,
+            env=writable_environment.environment,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=True,
@@ -1771,25 +1829,42 @@ def _smoke_managed_execution_environment() -> dict[str, Any]:
             text=True,
             encoding="utf-8",
         )
-        if import_result.returncode != 0:
-            raise RuntimeError("managed local wheel import failed")
-        native_details = _smoke_pdf_native_tools(
-            Path(configured_root),
-            environment.executable_aliases["python"],
-            environment.environment,
-            temporary,
+        independent = provider.prepare_session("doctor-independent", health)
+        independent_python = independent.executable_aliases["python"]
+        if independent_python != base_python:
+            raise RuntimeError("independent managed Python session did not reuse the base")
+        subprocess.run(
+            [
+                str(independent_python),
+                "-I",
+                "-B",
+                "-c",
+                "from importlib.util import find_spec; assert find_spec('managed_fixture') is None",
+            ],
+            env=independent.environment,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=15,
         )
-        from capability_smoke.office import run_office_smoke
-
-        office_details = run_office_smoke(
-            environment.executable_aliases["python"], environment.environment, temporary
+        manifest = json.loads((payload_root / "identity.json").read_text(encoding="utf-8"))
+        hashed, reused = verify_files(
+            payload_root, manifest, provider.identity.identity, data_root / "validation"
         )
+        if hashed or reused != len(manifest["files"]):
+            raise RuntimeError(
+                f"managed Python receipt did not cover the unchanged payload "
+                f"(hashed={hashed}, reused={reused}, files={len(manifest['files'])})"
+            )
         return {
             "status": environment.status.value,
             "runtime_version": environment.identity.runtime_version,
             "identity": environment.identity.identity[:16],
             "environment_revision": environment.revision,
             "local_wheel": True,
+            "read_only_baseline": True,
+            "private_wheel_isolated": True,
+            "validation_receipt": {"hashed": hashed, "reused": reused},
             "pdf_native_tools": native_details,
             "office_files": office_details,
             "windows_read_access": os.name == "nt",

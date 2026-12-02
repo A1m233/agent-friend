@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
 import sys
+from ctypes import wintypes
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,14 +16,122 @@ from agent.execution_environment.windows_read_access import prepare_read_access
 if sys.platform != "win32":
     pytest.skip("Windows ACL provisioning", allow_module_level=True)
 
+_TRUSTEE = "S-1-5-32-545"
+_SID = bytes.fromhex("01 02 00 00 00 00 00 05 20 00 00 00 21 02 00 00")
+_GRANT = f"(A;OICI;FRFX;;;{_TRUSTEE})"
+
+
+def _descriptor(aces: str) -> bytes:
+    convert = ctypes.WinDLL(
+        "advapi32", use_last_error=True
+    ).ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    convert.restype = wintypes.BOOL
+    pointer = ctypes.c_void_p()
+    size = wintypes.DWORD()
+    assert convert("D:" + aces, 1, ctypes.byref(pointer), ctypes.byref(size))
+    try:
+        return ctypes.string_at(pointer, size.value)
+    finally:
+        free = ctypes.WinDLL("kernel32").LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        free(pointer)
+
 
 @pytest.fixture(autouse=True)
 def reset_preparation_cache() -> None:
     windows_read_access._prepared.clear()
 
 
-def test_read_access_cache_checks_identity_acl_and_expiry(
+@pytest.fixture
+def ungranted_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = _descriptor("")
+    monkeypatch.setattr(windows_read_access, "_read_dacl", lambda _: empty)
+    monkeypatch.setattr(windows_read_access, "_sandbox_group_sid", lambda: _SID)
+
+
+@pytest.mark.parametrize("flags", ["OICI", "OICIID"])
+def test_existing_inheritable_rx_in_a_new_process_skips_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: str
+) -> None:
+    descriptor = _descriptor(f"(A;{flags};FRFX;;;{_TRUSTEE})")
+    monkeypatch.setattr(windows_read_access, "_sandbox_group_sid", lambda: _SID)
+    monkeypatch.setattr(windows_read_access, "_read_dacl", lambda _: descriptor)
+    run = Mock()
+    monkeypatch.setattr(helpers, "run_windows_helper", run)
+    for _ in range(2):
+        windows_read_access._prepared.clear()
+        prepare_read_access([tmp_path])
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "aces",
+    [
+        "",
+        f"(A;OICI;FR;;;{_TRUSTEE})",
+        f"(A;OICI;FX;;;{_TRUSTEE})",
+        f"(A;OI;FRFX;;;{_TRUSTEE})",
+        f"(A;CI;FRFX;;;{_TRUSTEE})",
+        f"(A;OICIIO;FRFX;;;{_TRUSTEE})",
+        f"(A;OICINP;FRFX;;;{_TRUSTEE})",
+        "(A;OICI;FRFX;;;S-1-5-32-544)",
+        _GRANT + "(D;OICI;FR;;;WD)",
+    ],
+    ids=[
+        "absent",
+        "read-only",
+        "execute-only",
+        "files-only",
+        "directories-only",
+        "inherit-only",
+        "no-propagate",
+        "different-trustee",
+        "conflicting-deny",
+    ],
+)
+def test_incomplete_or_uncertain_grant_is_reapplied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aces: str
+) -> None:
+    descriptor = _descriptor(aces)
+    monkeypatch.setattr(windows_read_access, "_sandbox_group_sid", lambda: _SID)
+    monkeypatch.setattr(windows_read_access, "_read_dacl", lambda _: descriptor)
+    run = Mock()
+    monkeypatch.setattr(helpers, "run_windows_helper", run)
+    prepare_read_access([tmp_path])
+    run.assert_called_once()
+
+
+def test_preparation_rechecks_current_dacl_and_current_local_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current_dacl = [_descriptor(_GRANT)]
+    sandbox_sid: list[bytes | None] = [_SID]
+    monkeypatch.setattr(windows_read_access, "_sandbox_group_sid", lambda: sandbox_sid[0])
+    monkeypatch.setattr(windows_read_access, "_read_dacl", lambda _: current_dacl[0])
+    run = Mock()
+    monkeypatch.setattr(helpers, "run_windows_helper", run)
+    prepare_read_access([tmp_path])
+    current_dacl[0] = _descriptor("")
+    prepare_read_access([tmp_path])
+    assert run.call_count == 1
+    sandbox_sid[0] = _SID[:-1] + b"\x01"
+    prepare_read_access([tmp_path])
+    assert run.call_count == 2
+    sandbox_sid[0] = None
+    prepare_read_access([tmp_path])
+    assert run.call_count == 3
+    assert not windows_read_access._prepared
+
+
+def test_read_access_cache_checks_identity_acl_and_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ungranted_root: None
 ) -> None:
     clock = [0.0]
     acl = [b"original"]
@@ -50,7 +160,7 @@ def test_read_access_cache_checks_identity_acl_and_expiry(
 
 
 def test_failed_or_replaced_grant_is_never_cached(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ungranted_root: None
 ) -> None:
     run = Mock(
         side_effect=[
@@ -75,7 +185,7 @@ def test_failed_or_replaced_grant_is_never_cached(
 
 
 def test_read_access_prepares_concurrent_requests_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ungranted_root: None
 ) -> None:
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -103,7 +213,7 @@ def test_dacl_read_is_stable_and_does_not_grant_permissions(
 
 
 def test_read_access_waits_for_rx_grant_without_resetting_permissions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ungranted_root: None
 ) -> None:
     first = tmp_path / "python"
     second = tmp_path / "native"
@@ -126,7 +236,7 @@ def test_read_access_waits_for_rx_grant_without_resetting_permissions(
 
 
 def test_read_access_failure_stops_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ungranted_root: None
 ) -> None:
     run = Mock(side_effect=subprocess.CalledProcessError(5, ["icacls"]))
     monkeypatch.setattr(helpers, "run_windows_helper", run)

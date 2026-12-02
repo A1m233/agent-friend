@@ -326,8 +326,6 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
-        if runtime.execution_environment_manager is not None:
-            runtime.execution_environment_manager.schedule_session(session.session_id)
         return {
             "session_id": session.session_id,
             "persona": session.current_persona,
