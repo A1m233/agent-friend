@@ -101,7 +101,10 @@ export function useActionBarPaging(strip: HTMLDivElement | null, vertical: boole
 
   function scrollByPage(direction: -1 | 1) {
     if (!strip) return;
-    strip.scrollBy(vertical ? { top: direction * strip.clientHeight } : { left: direction * strip.clientWidth });
+    strip.scrollBy({
+      ...(vertical ? { top: direction * strip.clientHeight } : { left: direction * strip.clientWidth }),
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+    });
   }
 
   return { ...state, scrollByPage };
