@@ -45,6 +45,28 @@ beforeEach(async () => {
 });
 afterEach(async () => { await act(async () => root.unmount()); vi.unstubAllGlobals(); });
 
+it.each([false, true])("animates page buttons and follows reduced-motion changes (vertical=%s)", async (orientation) => {
+  vertical = orientation;
+  let reducedMotion = false;
+  const matchMedia = vi.fn(() => ({ matches: reducedMotion }));
+  vi.stubGlobal("matchMedia", matchMedia);
+  strip.scrollBy = vi.fn();
+  await render();
+  const axis = vertical ? "top" : "left";
+
+  state.scrollByPage(1);
+  expect(strip.scrollBy).toHaveBeenLastCalledWith({ [axis]: 100, behavior: "smooth" });
+  state.scrollByPage(-1);
+  expect(strip.scrollBy).toHaveBeenLastCalledWith({ [axis]: -100, behavior: "smooth" });
+
+  reducedMotion = true;
+  state.scrollByPage(1);
+  expect(strip.scrollBy).toHaveBeenLastCalledWith({ [axis]: 100, behavior: "instant" });
+  state.scrollByPage(-1);
+  expect(strip.scrollBy).toHaveBeenLastCalledWith({ [axis]: -100, behavior: "instant" });
+  expect(matchMedia).toHaveBeenCalledWith("(prefers-reduced-motion: reduce)");
+});
+
 it.each([false, true])("moves by wheel distance along the visible axis (vertical=%s)", async (orientation) => {
   vertical = orientation;
   await render();
