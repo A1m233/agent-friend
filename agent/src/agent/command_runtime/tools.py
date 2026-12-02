@@ -685,6 +685,17 @@ class ExecCommandTool:
         self._execution_environment_manager = execution_environment_manager
         self._tool_execution_evidence_store = tool_execution_evidence_store
         self._image_output = image_output
+        if execution_environment_manager is not None:
+            runtime.add_evidence_listener(self._release_finished_environment)
+
+    def _release_finished_environment(self, snapshot: CommandProcessSnapshot) -> None:
+        manager = self._execution_environment_manager
+        if (
+            manager is not None
+            and snapshot.terminal()
+            and snapshot.resource_state in {"closed", "not_created"}
+        ):
+            manager.release_process(snapshot.process_id)
 
     def invoke(self, args: dict[str, Any]) -> ToolResult:
         if "execution" in args:
@@ -903,6 +914,9 @@ class ExecCommandTool:
             else None
         )
         early_cancel_token: str | None = None
+        environment_manager = (
+            self._execution_environment_manager if details.managed_command is not None else None
+        )
 
         def stop_preparing(reason: str) -> None:
             self._runtime.request_process_stop(
@@ -910,6 +924,8 @@ class ExecCommandTool:
             )
 
         try:
+            if environment_manager is not None:
+                environment_manager.retain_process(session_id, process_id)
             self._runtime.register_preparing_process(
                 process_id=process_id,
                 session_id=session_id,
@@ -1004,12 +1020,18 @@ class ExecCommandTool:
                 context.register_command_handle(uncertain_id, terminate_uncertain)
             else:
                 self._runtime.finish_unstarted_process(process_id, cancelled=False)
+                if environment_manager is not None:
+                    environment_manager.release_process(process_id)
             return _command_runtime_error_result(exc, fallback_status="failed")
         except ManagedEnvironmentError as exc:
             self._runtime.finish_unstarted_process(process_id, cancelled=False)
+            if environment_manager is not None:
+                environment_manager.release_process(process_id)
             return _managed_environment_error_result(exc)
         except ToolInvocationCancelled:
             self._runtime.finish_unstarted_process(process_id, cancelled=True)
+            if environment_manager is not None:
+                environment_manager.release_process(process_id)
             raise
         finally:
             if early_cancel_token is not None:
@@ -1285,6 +1307,14 @@ class ExecCommandTool:
         Path,
         tuple[tuple[Path, tuple[int, int, int]], ...],
     ]:
+        invocation_control = args.get(TOOL_INVOCATION_CONTROL_ARG)
+        check_cancelled = (
+            invocation_control.check_cancelled
+            if isinstance(invocation_control, ToolInvocationControl)
+            else None
+        )
+        if check_cancelled is not None:
+            check_cancelled()
         cmd = args.get("cmd")
         raw_argv = args.get("argv")
         if (cmd is None) == (raw_argv is None):
@@ -1467,6 +1497,7 @@ class ExecCommandTool:
                 execution=execution,
                 session_id=session_id,
                 run_id=run_id,
+                check_cancelled=check_cancelled,
             )
             argv = managed.argv if managed is not None else self._structured_argv(launch_argv)
             if execution == "sandboxed" and Path(argv[0]).name.casefold() in {
@@ -1498,6 +1529,7 @@ class ExecCommandTool:
                     execution=execution,
                     session_id=session_id,
                     run_id=run_id,
+                    check_cancelled=check_cancelled,
                 )
                 if direct_managed_argv is not None
                 else None
@@ -1614,6 +1646,7 @@ class ExecCommandTool:
         execution: object,
         session_id: str,
         run_id: str,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> ResolvedManagedCommand | None:
         manager = self._execution_environment_manager
         if manager is None or not manager.matches_command(argv):
@@ -1623,8 +1656,8 @@ class ExecCommandTool:
                 "managed_environment_requires_sandbox",
                 "产品管理的执行环境只能通过 sandboxed 命令运行；显式绝对宿主程序不受此限制。",
             )
-        snapshot = manager.snapshot_for_tool(session_id, run_id)
-        return manager.resolve_command(snapshot, argv)
+        snapshot = manager.snapshot_for_tool(session_id, run_id, check_cancelled=check_cancelled)
+        return manager.resolve_command(snapshot, argv, check_cancelled=check_cancelled)
 
     def _direct_managed_shell_argv(self, cmd: str) -> tuple[str, ...] | None:
         manager = self._execution_environment_manager

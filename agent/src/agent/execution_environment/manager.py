@@ -5,13 +5,17 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
-from collections.abc import Iterable
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+import time
+from collections.abc import Callable, Iterable
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager, ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
 from .models import (
     EnvironmentStatus,
+    ManagedEnvironmentError,
     PreparedExecutionEnvironmentSnapshot,
     PreparedProviderEnvironment,
     ProviderHealth,
@@ -44,6 +48,14 @@ class EnvironmentProvider(Protocol):
 
     def matches_command(self, argv: tuple[str, ...]) -> bool: ...
 
+    def needs_writable_session(
+        self, environment: PreparedProviderEnvironment, argv: tuple[str, ...]
+    ) -> bool: ...
+
+    def prepare_writable_session(
+        self, environment: PreparedProviderEnvironment
+    ) -> PreparedProviderEnvironment: ...
+
     def record_command_success(
         self,
         command: ResolvedManagedCommand,
@@ -61,11 +73,24 @@ class EnvironmentProvider(Protocol):
         output: str,
     ) -> tuple[str, str] | None: ...
 
+    def hold_session(self, session_key: str) -> AbstractContextManager[None]: ...
+
     def release_session(self, session_key: str) -> None: ...
 
     def collect_health(self) -> ProviderHealth: ...
 
     def gc(self, *, active_session_keys: frozenset[str]) -> dict[str, int]: ...
+
+
+@dataclass
+class _SessionUse:
+    """Only active runs and outstanding preparation retain an environment lease."""
+
+    future: Future[PreparedExecutionEnvironmentSnapshot]
+    guards: ExitStack
+    runs: dict[str, PreparedExecutionEnvironmentSnapshot | None]
+    latest: PreparedExecutionEnvironmentSnapshot | None = None
+    writable: dict[str, Future[PreparedProviderEnvironment]] = field(default_factory=dict)
 
 
 class ExecutionEnvironmentManager:
@@ -90,9 +115,12 @@ class ExecutionEnvironmentManager:
         )
         self._lock = threading.RLock()
         self._global_futures: dict[str, Future[ProviderHealth]] = {}
-        self._session_futures: dict[str, Future[PreparedExecutionEnvironmentSnapshot]] = {}
-        self._run_snapshots: dict[tuple[str, str], PreparedExecutionEnvironmentSnapshot] = {}
-        self._pending_turn_snapshots: dict[str, PreparedExecutionEnvironmentSnapshot] = {}
+        self._maintenance = ThreadPoolExecutor(max_workers=1, thread_name_prefix="environment-gc")
+        self._maintenance_future: Future[None] | None = None
+        self._gc_lock = threading.Lock()
+        self._sessions: dict[str, _SessionUse] = {}
+        self._processes: dict[str, tuple[str, ExitStack]] = {}
+        self._deleting: set[str] = set()
         self._closed = False
 
     @property
@@ -100,129 +128,173 @@ class ExecutionEnvironmentManager:
         return tuple(self._providers)
 
     def start(self) -> None:
-        """在应用启动时异步预热所有共享 provider base。"""
+        """Warm the shared bases and schedule one independent maintenance pass."""
         with self._lock:
             self._ensure_open()
+            if self._maintenance_future is not None:
+                return
             for name, provider in self._providers.items():
-                if name not in self._global_futures:
-                    self._global_futures[name] = self._executor.submit(
-                        self._prepare_global, provider
-                    )
-
-    def schedule_session(
-        self,
-        session_id: str,
-    ) -> Future[PreparedExecutionEnvironmentSnapshot]:
-        """幂等启动 session overlay prepare，不保存原始 session id。"""
-        session_key = session_key_for(session_id)
-        with self._lock:
-            self._ensure_open()
-            self.start()
-            future = self._session_futures.get(session_key)
-            if future is None or (future.done() and self._snapshot_retryable(future)):
-                future = self._executor.submit(self._prepare_session, session_key)
-                self._session_futures[session_key] = future
-            return future
-
-    def snapshot_before_run(
-        self,
-        session_id: str,
-        run_id: str,
-        *,
-        timeout_seconds: float | None = None,
-    ) -> PreparedExecutionEnvironmentSnapshot:
-        """等待既有 future 并把结果固定给本次 run；失败不阻断普通聊天。"""
-        session_key = session_key_for(session_id)
-        run_key = (session_key, run_id)
-        with self._lock:
-            existing = self._run_snapshots.get(run_key)
-            pending = self._pending_turn_snapshots.pop(session_key, None)
-        if existing is not None:
-            return existing
-        if pending is not None:
-            with self._lock:
-                return self._run_snapshots.setdefault(run_key, pending)
-        future = self.schedule_session(session_id)
-        try:
-            snapshot = future.result(
-                timeout=(
-                    self._prepare_timeout_seconds if timeout_seconds is None else timeout_seconds
-                )
-            )
-        except TimeoutError:
-            snapshot = self._unavailable_snapshot(
-                session_key,
-                code="managed_environment_prepare_timeout",
-                message="受管执行环境未能在首轮准备时限内完成。",
-            )
-        except Exception:
-            logger.warning("session execution environment prepare failed", exc_info=True)
-            snapshot = self._unavailable_snapshot(
-                session_key,
-                code="managed_environment_prepare_failed",
-                message="受管执行环境准备失败。",
-            )
-        with self._lock:
-            return self._run_snapshots.setdefault(run_key, snapshot)
-
-    def prepare_before_turn(
-        self,
-        session_id: str,
-        *,
-        timeout_seconds: float | None = None,
-    ) -> PreparedExecutionEnvironmentSnapshot:
-        """在 pre-turn 阶段完成准备，供随后首次 tool call 绑定 run id。"""
-        session_key = session_key_for(session_id)
-        future = self.schedule_session(session_id)
-        try:
-            snapshot = future.result(
-                timeout=(
-                    self._prepare_timeout_seconds if timeout_seconds is None else timeout_seconds
-                )
-            )
-        except TimeoutError:
-            snapshot = self._unavailable_snapshot(
-                session_key,
-                code="managed_environment_prepare_timeout",
-                message="受管执行环境未能在首轮准备时限内完成。",
-            )
-        except Exception:
-            logger.warning("pre-turn execution environment prepare failed", exc_info=True)
-            snapshot = self._unavailable_snapshot(
-                session_key,
-                code="managed_environment_prepare_failed",
-                message="受管执行环境准备失败。",
-            )
-        with self._lock:
-            self._pending_turn_snapshots[session_key] = snapshot
-        return snapshot
+                self._global_futures[name] = self._executor.submit(self._prepare_global, provider)
+            self._maintenance_future = self._maintenance.submit(self._startup_gc)
 
     def snapshot_for_tool(
         self,
         session_id: str,
         run_id: str,
+        *,
+        check_cancelled: Callable[[], None] | None = None,
+        timeout_seconds: float | None = None,
     ) -> PreparedExecutionEnvironmentSnapshot:
-        """读取 pre-turn 已固定的 run snapshot；测试/旧入口作有界兜底。"""
+        """Acquire the session on demand. A waiter's deadline does not end shared preparation."""
+        started = time.monotonic()
+        timeout = self._prepare_timeout_seconds if timeout_seconds is None else timeout_seconds
+        deadline = started + max(0.0, timeout)
+        if check_cancelled is not None:
+            check_cancelled()
         session_key = session_key_for(session_id)
         with self._lock:
-            snapshot = self._run_snapshots.get((session_key, run_id))
-        if snapshot is not None:
-            return snapshot
-        return self.snapshot_before_run(session_id, run_id)
+            self.start()
+            if session_key in self._deleting:
+                raise ManagedEnvironmentError(
+                    "managed_environment_unavailable", "受管执行环境准备失败。"
+                )
+            use = self._sessions.get(session_key)
+            if use is None:
+                # Keep the disk environment pinned across both asynchronous preparation and use.
+                with ExitStack() as guards:
+                    for provider in self._providers.values():
+                        guards.enter_context(provider.hold_session(session_key))
+                    future = self._executor.submit(self._prepare_session, session_key, started)
+                    use = _SessionUse(future, guards.pop_all(), {run_id: None})
+                self._sessions[session_key] = use
+                future.add_done_callback(lambda _: self._release_if_idle(session_key, use))
+            else:
+                snapshot = use.runs.setdefault(run_id, None)
+                if snapshot is not None:
+                    return snapshot
+
+        def check_waiter() -> None:
+            if check_cancelled is not None:
+                check_cancelled()
+            with self._lock:
+                self._check_run(session_key, run_id, use)
+
+        if not _wait_for_prepare(use.future, deadline, check_waiter):
+            logger.info(
+                "execution_environment phase=tool_wait outcome=timeout elapsed_ms=%.1f",
+                (time.monotonic() - started) * 1000,
+            )
+            return self._unavailable_snapshot(
+                session_key,
+                code="managed_environment_prepare_timeout",
+                message="受管执行环境未能在首轮准备时限内完成。",
+            )
+        with self._lock:
+            self._check_run(session_key, run_id, use)
+            bound = use.runs[run_id]
+            if bound is None:
+                bound = use.latest or use.future.result()
+                use.runs[run_id] = bound
+        logger.info(
+            "execution_environment phase=tool_wait outcome=complete elapsed_ms=%.1f",
+            (time.monotonic() - started) * 1000,
+        )
+        return bound
+
+    def _check_run(self, session_key: str, run_id: str, use: _SessionUse) -> None:
+        if self._closed or self._sessions.get(session_key) is not use or run_id not in use.runs:
+            raise ManagedEnvironmentError("managed_environment_unavailable", "受管执行环境不可用。")
+
+    def _release_if_idle(self, session_key: str, use: _SessionUse) -> None:
+        # Also runs when an abandoned prepare finishes after the last waiter has left.
+        with self._lock:
+            if (
+                self._sessions.get(session_key) is use
+                and not use.runs
+                and use.future.done()
+                and all(future.done() for future in use.writable.values())
+            ):
+                self._sessions.pop(session_key)
+                use.guards.close()
 
     def resolve_command(
         self,
         snapshot: PreparedExecutionEnvironmentSnapshot,
         argv: tuple[str, ...],
+        *,
+        check_cancelled: Callable[[], None] | None = None,
+        timeout_seconds: float | None = None,
     ) -> ResolvedManagedCommand | None:
+        if check_cancelled is not None:
+            check_cancelled()
         for name, provider in self._providers.items():
             environment = snapshot.provider(name)
             if environment is None:
                 continue
+            if (
+                environment.status is not EnvironmentStatus.UNAVAILABLE
+                and provider.needs_writable_session(environment, argv)
+            ):
+                environment = self._writable_environment(
+                    provider, environment, check_cancelled, timeout_seconds
+                )
             resolved = provider.resolve_command(environment, argv)
             if resolved is not None:
                 return resolved
         return None
+
+    def _writable_environment(
+        self,
+        provider: EnvironmentProvider,
+        environment: PreparedProviderEnvironment,
+        check_cancelled: Callable[[], None] | None,
+        timeout_seconds: float | None,
+    ) -> PreparedProviderEnvironment:
+        started = time.monotonic()
+        budget = self._prepare_timeout_seconds if timeout_seconds is None else timeout_seconds
+        key = environment.session_key
+        with self._lock:
+            use = self._sessions.get(key)
+            if self._closed or use is None or not use.runs:
+                raise ManagedEnvironmentError(
+                    "managed_environment_unavailable", "受管执行环境不可用。"
+                )
+            latest = use.latest.provider(provider.name) if use.latest else None
+            if latest is not None and latest.writable_roots:
+                return latest
+            future = use.writable.get(provider.name)
+            if future is None:
+                future = self._executor.submit(provider.prepare_writable_session, environment)
+                use.writable[provider.name] = future
+                future.add_done_callback(lambda _: self._release_if_idle(key, use))
+
+        def check_waiter() -> None:
+            if check_cancelled is not None:
+                check_cancelled()
+            with self._lock:
+                if self._closed or self._sessions.get(key) is not use or not use.runs:
+                    raise ManagedEnvironmentError(
+                        "managed_environment_unavailable", "受管执行环境不可用。"
+                    )
+
+        ready = _wait_for_prepare(future, started + max(0.0, budget), check_waiter)
+        logger.info(
+            "execution_environment phase=writable_wait outcome=%s elapsed_ms=%.1f",
+            "complete" if ready else "timeout",
+            (time.monotonic() - started) * 1000,
+        )
+        if not ready:
+            raise ManagedEnvironmentError(
+                "managed_environment_prepare_timeout", "受管执行环境未能在首轮准备时限内完成。"
+            )
+        try:
+            return future.result()
+        except ManagedEnvironmentError:
+            raise
+        except Exception as exc:
+            raise ManagedEnvironmentError(
+                "managed_environment_prepare_failed", "受管执行环境准备失败。"
+            ) from exc
 
     def matches_command(self, argv: tuple[str, ...]) -> bool:
         return any(provider.matches_command(argv) for provider in self._providers.values())
@@ -245,31 +317,65 @@ class ExecutionEnvironmentManager:
             raise RuntimeError("managed command provider is no longer registered")
         updated = provider.record_command_success(command)
         session_key = session_key_for(session_id)
-        run_key = (session_key, run_id)
         with self._lock:
-            snapshot = self._run_snapshots.get(run_key)
-            if snapshot is not None:
+            use = self._sessions.get(session_key)
+            if use is not None and (snapshot := use.runs.get(run_id)) is not None:
                 providers = dict(snapshot.providers)
                 providers[provider.name] = updated
-                self._run_snapshots[run_key] = PreparedExecutionEnvironmentSnapshot(
+                use.latest = PreparedExecutionEnvironmentSnapshot(
                     session_key=session_key,
                     providers=providers,
                 )
+                use.runs[run_id] = use.latest
         return updated
 
     def release_run(self, session_id: str, run_id: str) -> None:
+        session_key = session_key_for(session_id)
         with self._lock:
-            self._run_snapshots.pop((session_key_for(session_id), run_id), None)
+            use = self._sessions.get(session_key)
+            if use is not None:
+                use.runs.pop(run_id, None)
+                self._release_if_idle(session_key, use)
+
+    def retain_process(self, session_id: str, process_id: str) -> None:
+        """Keep an approved process's environment live beyond its originating run."""
+        session_key = session_key_for(session_id)
+        with self._lock:
+            self._ensure_open()
+            if session_key not in self._sessions:
+                raise ManagedEnvironmentError(
+                    "managed_environment_unavailable", "受管执行环境不可用。"
+                )
+            if process_id in self._processes:
+                raise RuntimeError("command process already has an environment lease")
+            with ExitStack() as guards:
+                for provider in self._providers.values():
+                    guards.enter_context(provider.hold_session(session_key))
+                self._processes[process_id] = (session_key, guards.pop_all())
+
+    def release_process(self, process_id: str) -> None:
+        with self._lock:
+            held = self._processes.pop(process_id, None)
+            if held is not None:
+                held[1].close()
+
+    def _active_session_keys(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._sessions) | {key for key, _hold in self._processes.values()}
 
     def delete_session(self, session_id: str) -> None:
         session_key = session_key_for(session_id)
         with self._lock:
-            if any(key == session_key for key, _run_id in self._run_snapshots):
-                raise RuntimeError("session 仍有 active execution environment snapshot")
-            self._session_futures.pop(session_key, None)
-            self._pending_turn_snapshots.pop(session_key, None)
-        for provider in self._providers.values():
-            provider.release_session(session_key)
+            self._ensure_open()
+            if session_key in self._active_session_keys() or session_key in self._deleting:
+                raise RuntimeError("session 仍有 active execution environment")
+            self._deleting.add(session_key)
+        try:
+            for provider in self._providers.values():
+                provider.release_session(session_key)
+        finally:
+            with self._lock:
+                self._deleting.discard(session_key)
 
     def collect_health(self) -> dict[str, ProviderHealth]:
         result: dict[str, ProviderHealth] = {}
@@ -286,8 +392,7 @@ class ExecutionEnvironmentManager:
         return result
 
     def collect_diagnostics(self) -> dict[str, object]:
-        with self._lock:
-            active = frozenset(key for key, _run_id in self._run_snapshots)
+        active = self._active_session_keys()
         providers = [
             provider.collect_diagnostics(active_session_keys=active)
             for provider in self._providers.values()
@@ -321,19 +426,49 @@ class ExecutionEnvironmentManager:
         )
         return provider.classify_failure(command, output) if provider is not None else None
 
+    def _startup_gc(self) -> None:
+        try:
+            for name, provider in self._providers.items():
+                health = self._global_futures[name].result()
+                with self._lock:
+                    if self._closed:
+                        return
+                if health.status is not EnvironmentStatus.UNAVAILABLE:
+                    self._collect_garbage(provider)
+        except CancelledError:
+            return
+        except Exception:
+            logger.warning("execution environment startup maintenance failed", exc_info=True)
+
+    def _collect_garbage(self, provider: EnvironmentProvider) -> dict[str, int]:
+        with self._gc_lock:
+            with self._lock:
+                active = self._active_session_keys() | self._deleting
+            started = time.monotonic()
+            try:
+                return provider.gc(active_session_keys=active)
+            finally:
+                logger.info(
+                    "execution_environment phase=maintenance provider=%s elapsed_ms=%.1f",
+                    provider.name,
+                    (time.monotonic() - started) * 1000,
+                )
+
     def gc(self) -> dict[str, dict[str, int]]:
-        with self._lock:
-            active = frozenset(key for key, _run_id in self._run_snapshots)
-        return {
-            name: provider.gc(active_session_keys=active)
-            for name, provider in self._providers.items()
-        }
+        return {p.name: self._collect_garbage(p) for p in self._providers.values()}
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            for session_key, use in list(self._sessions.items()):
+                use.runs.clear()
+                self._release_if_idle(session_key, use)
+            for _, guards in self._processes.values():
+                guards.close()
+            self._processes.clear()
+        self._maintenance.shutdown(wait=False, cancel_futures=True)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _prepare_global(self, provider: EnvironmentProvider) -> ProviderHealth:
@@ -348,11 +483,19 @@ class ExecutionEnvironmentManager:
                 message=str(exc),
             )
 
-    def _prepare_session(self, session_key: str) -> PreparedExecutionEnvironmentSnapshot:
+    def _prepare_session(
+        self,
+        session_key: str,
+        scheduled_at: float,
+    ) -> PreparedExecutionEnvironmentSnapshot:
+        logger.info(
+            "execution_environment phase=session_queue elapsed_ms=%.1f",
+            (time.monotonic() - scheduled_at) * 1000,
+        )
         providers: dict[str, PreparedProviderEnvironment] = {}
         for name, provider in self._providers.items():
             future = self._global_futures[name]
-            health = future.result(timeout=self._prepare_timeout_seconds)
+            health = future.result()
             if health.status is EnvironmentStatus.UNAVAILABLE:
                 providers[name] = PreparedProviderEnvironment(
                     identity=health.identity,
@@ -399,22 +542,23 @@ class ExecutionEnvironmentManager:
             },
         )
 
-    @staticmethod
-    def _snapshot_retryable(
-        future: Future[PreparedExecutionEnvironmentSnapshot],
-    ) -> bool:
-        try:
-            snapshot = future.result()
-        except Exception:
-            return True
-        return all(
-            provider.status is EnvironmentStatus.UNAVAILABLE
-            for provider in snapshot.providers.values()
-        )
-
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("execution environment manager 已关闭")
+
+
+def _wait_for_prepare[T](
+    future: Future[T], deadline: float, check_waiter: Callable[[], None]
+) -> bool:
+    """Bound only this caller's wait and leave the shared preparation running."""
+    while True:
+        check_waiter()
+        if future.done():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        wait((future,), timeout=min(remaining, 0.05))
 
 
 def session_key_for(session_id: str) -> str:

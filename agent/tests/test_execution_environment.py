@@ -9,6 +9,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,6 +27,7 @@ from agent.execution_environment import (
     ResolvedManagedCommand,
     session_key_for,
 )
+from agent.tool_runtime.control import ToolInvocationCancelled
 
 
 class _FakeProvider:
@@ -35,8 +40,17 @@ class _FakeProvider:
         architecture="test",
     )
 
-    def __init__(self, *, delay: float = 0.0) -> None:
-        self.delay = delay
+    def __init__(self) -> None:
+        self.global_gate, self.gc_gate, self.session_gate = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        for gate in (self.global_gate, self.gc_gate, self.session_gate):
+            gate.set()
+        self.gc_started, self.session_started = threading.Event(), threading.Event()
+        self.unpinned = threading.Event()
+        self._holds: dict[str, int] = {}
         self.global_calls = 0
         self.session_calls = 0
         self.released: list[str] = []
@@ -45,6 +59,7 @@ class _FakeProvider:
     def prepare_global(self) -> ProviderHealth:
         with self._lock:
             self.global_calls += 1
+        assert self.global_gate.wait(5)
         return ProviderHealth(self.identity, EnvironmentStatus.READY)
 
     def prepare_session(
@@ -53,8 +68,8 @@ class _FakeProvider:
         assert health.status is EnvironmentStatus.READY
         with self._lock:
             self.session_calls += 1
-        if self.delay:
-            time.sleep(self.delay)
+        self.session_started.set()
+        assert self.session_gate.wait(5)
         return PreparedProviderEnvironment(
             identity=self.identity,
             status=EnvironmentStatus.READY,
@@ -72,10 +87,38 @@ class _FakeProvider:
     def matches_command(self, argv: tuple[str, ...]) -> bool:
         return False
 
+    def needs_writable_session(
+        self, environment: PreparedProviderEnvironment, argv: tuple[str, ...]
+    ) -> bool:
+        return False
+
+    def prepare_writable_session(
+        self, environment: PreparedProviderEnvironment
+    ) -> PreparedProviderEnvironment:
+        raise AssertionError("unexpected writable environment request")
+
     def record_command_success(
         self, command: ResolvedManagedCommand
     ) -> PreparedProviderEnvironment:
         return command.provider
+
+    @property
+    def held(self) -> set[str]:
+        with self._lock:
+            return set(self._holds)
+
+    @contextmanager
+    def hold_session(self, session_key: str) -> Iterator[None]:
+        with self._lock:
+            self._holds[session_key] = self._holds.get(session_key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._holds[session_key] -= 1
+                if not self._holds[session_key]:
+                    del self._holds[session_key]
+                    self.unpinned.set()
 
     def release_session(self, session_key: str) -> None:
         self.released.append(session_key)
@@ -92,61 +135,122 @@ class _FakeProvider:
         return None
 
     def gc(self, *, active_session_keys: frozenset[str]) -> dict[str, int]:
+        self.gc_started.set()
+        assert self.gc_gate.wait(5)
         return {"active": len(active_session_keys)}
 
 
-def test_manager_prepares_global_and_session_once_under_concurrency() -> None:
-    provider = _FakeProvider(delay=0.05)
+def test_manager_shares_preparation_across_concurrent_runs() -> None:
+    provider = _FakeProvider()
+    provider.session_gate.clear()
     manager = ExecutionEnvironmentManager([provider])
     try:
-        manager.start()
-        futures = [manager.schedule_session("session-secret") for _ in range(8)]
-        snapshots = [future.result(timeout=2) for future in futures]
-        assert provider.global_calls == 1
-        assert provider.session_calls == 1
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [
+                pool.submit(manager.snapshot_for_tool, "session-secret", str(i)) for i in range(4)
+            ]
+            assert provider.session_started.wait(2)
+            provider.session_gate.set()
+            snapshots = [future.result(timeout=2) for future in futures]
+        assert provider.global_calls == provider.session_calls == 1
         assert len({id(snapshot) for snapshot in snapshots}) == 1
-        assert snapshots[0].session_key == session_key_for("session-secret")
-        assert "session-secret" not in snapshots[0].session_key
+        key = session_key_for("session-secret")
+        assert snapshots[0].session_key == key
+        assert provider.held == {key}
+        for i in range(4):
+            manager.release_run("session-secret", str(i))
+        assert not provider.held
     finally:
+        provider.session_gate.set()
         manager.close()
 
 
-def test_manager_fixes_timeout_snapshot_for_current_run_only() -> None:
-    provider = _FakeProvider(delay=0.1)
+def test_manager_timeout_recovers_in_same_run_after_global_preparation() -> None:
+    provider = _FakeProvider()
+    provider.global_gate.clear()
     manager = ExecutionEnvironmentManager([provider], prepare_timeout_seconds=0.01)
     try:
-        first = manager.snapshot_before_run("session", "run-1")
-        assert first.provider("fake").status is EnvironmentStatus.UNAVAILABLE  # type: ignore[union-attr]
-        time.sleep(0.15)
-        assert manager.snapshot_for_tool("session", "run-1") is first
-        second = manager.snapshot_before_run("session", "run-2", timeout_seconds=1)
-        assert second.provider("fake").status is EnvironmentStatus.READY  # type: ignore[union-attr]
+        first = manager.snapshot_for_tool("session", "run")
+        assert first.providers["fake"].error_code == "managed_environment_prepare_timeout"
+        assert provider.session_calls == 0
+        provider.global_gate.set()
+        ready = manager.snapshot_for_tool("session", "run", timeout_seconds=2)
+        assert ready.providers["fake"].status is EnvironmentStatus.READY
+        assert ready.providers["fake"].identity == first.providers["fake"].identity
+        assert manager.snapshot_for_tool("session", "run") is ready
+        assert provider.session_calls == provider.global_calls == 1
     finally:
+        provider.global_gate.set()
         manager.close()
 
 
-def test_manager_pre_turn_snapshot_is_reused_without_tool_time_prepare() -> None:
+def test_cancelled_waiter_leaves_shared_prepare_and_other_run_alive() -> None:
     provider = _FakeProvider()
+    provider.session_gate.clear()
     manager = ExecutionEnvironmentManager([provider])
+    cancel = threading.Event()
+
+    def check_cancelled() -> None:
+        if cancel.is_set():
+            raise ToolInvocationCancelled("cancelled")
+
     try:
-        prepared = manager.prepare_before_turn("session")
-        bound = manager.snapshot_for_tool("session", "run")
-        assert bound is prepared
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cancelled = pool.submit(
+                manager.snapshot_for_tool, "session", "cancelled", check_cancelled=check_cancelled
+            )
+            assert provider.session_started.wait(2)
+            other = pool.submit(manager.snapshot_for_tool, "session", "other")
+            cancel.set()
+            with pytest.raises(ToolInvocationCancelled):
+                cancelled.result(timeout=2)
+            manager.release_run("session", "cancelled")
+            assert provider.held == {session_key_for("session")}
+            provider.session_gate.set()
+            assert other.result(timeout=2).providers["fake"].status is EnvironmentStatus.READY
         assert provider.session_calls == 1
+        manager.release_run("session", "other")
+        assert not provider.held
     finally:
+        provider.session_gate.set()
         manager.close()
 
 
-def test_manager_refuses_session_delete_while_run_snapshot_is_active() -> None:
+def test_slow_startup_maintenance_does_not_hold_up_first_python() -> None:
+    provider = _FakeProvider()
+    provider.gc_gate.clear()
+    manager = ExecutionEnvironmentManager([provider], max_workers=1)
+    try:
+        manager.start()
+        assert provider.gc_started.wait(2)
+        assert provider.session_calls == 0
+        first = manager.snapshot_for_tool("new-session", "new-run", timeout_seconds=2)
+        assert first.providers["fake"].status is EnvironmentStatus.READY
+        assert not provider.gc_gate.is_set()
+    finally:
+        provider.gc_gate.set()
+        manager.close()
+
+
+def test_manager_refuses_session_delete_while_run_or_process_is_active() -> None:
     provider = _FakeProvider()
     manager = ExecutionEnvironmentManager([provider])
     try:
-        manager.snapshot_before_run("session", "run")
+        manager.snapshot_for_tool("session", "run")
         with pytest.raises(RuntimeError, match="active"):
             manager.delete_session("session")
+        manager.retain_process("session", "process")
         manager.release_run("session", "run")
+        assert provider.held == {session_key_for("session")}
+        with pytest.raises(RuntimeError, match="active"):
+            manager.delete_session("session")
+        manager.release_process("process")
+        manager.release_process("process")
         manager.delete_session("session")
         assert provider.released == [session_key_for("session")]
+        # A later run cannot reuse a future that pointed at the now-removed environment.
+        manager.snapshot_for_tool("session", "next")
+        assert provider.session_calls == 2
     finally:
         manager.close()
 
@@ -155,12 +259,121 @@ def test_manager_diagnostics_contains_no_session_identity() -> None:
     provider = _FakeProvider()
     manager = ExecutionEnvironmentManager([provider])
     try:
-        manager.prepare_before_turn("private-session-id")
+        manager.snapshot_for_tool("private-session-id", "run")
         summary = manager.collect_diagnostics()
         serialized = json.dumps(summary)
         assert summary["status"] == "ready"
         assert "private-session-id" not in serialized
     finally:
+        manager.close()
+
+
+def test_released_last_run_keeps_unfinished_prepare_pinned() -> None:
+    provider = _FakeProvider()
+    provider.session_gate.clear()
+    manager = ExecutionEnvironmentManager([provider], prepare_timeout_seconds=0.01)
+    try:
+        timed_out = manager.snapshot_for_tool("session", "stopped")
+        assert timed_out.providers["fake"].error_code == "managed_environment_prepare_timeout"
+        manager.release_run("session", "stopped")
+        with pytest.raises(RuntimeError, match="active"):
+            manager.delete_session("session")
+        provider.session_gate.set()
+        assert provider.unpinned.wait(2)
+        manager.delete_session("session")
+        assert provider.released == [session_key_for("session")]
+    finally:
+        provider.session_gate.set()
+        manager.close()
+
+
+def test_completed_preparation_failure_is_stable_within_the_run() -> None:
+    class BrokenProvider(_FakeProvider):
+        def prepare_session(
+            self, session_key: str, health: ProviderHealth
+        ) -> PreparedProviderEnvironment:
+            self.session_calls += 1
+            raise ManagedEnvironmentError("managed_environment_unavailable", "校验失败")
+
+    provider = BrokenProvider()
+    manager = ExecutionEnvironmentManager([provider])
+    try:
+        failed = manager.snapshot_for_tool("session", "run")
+        assert failed.providers["fake"].error_code == "managed_environment_unavailable"
+        assert manager.snapshot_for_tool("session", "run") is failed
+        assert provider.session_calls == 1
+    finally:
+        manager.close()
+
+
+def test_package_preparation_is_shared_bounded_and_cancellable(tmp_path: Path) -> None:
+    class Packages(_FakeProvider):
+        writes = 0
+        resolved = 0
+
+        def needs_writable_session(
+            self, environment: PreparedProviderEnvironment, argv: tuple[str, ...]
+        ) -> bool:
+            return argv == ("pip", "install", "fixture") and not environment.writable_roots
+
+        def prepare_writable_session(
+            self, environment: PreparedProviderEnvironment
+        ) -> PreparedProviderEnvironment:
+            self.writes += 1
+            creating.set()
+            assert publish.wait(5)
+            return replace(environment, writable_roots=(tmp_path,))
+
+        def resolve_command(
+            self, environment: PreparedProviderEnvironment, argv: tuple[str, ...]
+        ) -> ResolvedManagedCommand:
+            self.resolved += 1
+            return ResolvedManagedCommand(
+                environment, argv, argv, {}, (), environment.writable_roots
+            )
+
+        def record_command_success(
+            self, command: ResolvedManagedCommand
+        ) -> PreparedProviderEnvironment:
+            return replace(command.provider, revision=command.provider.revision + 1)
+
+    provider = Packages()
+    creating, publish, cancel = threading.Event(), threading.Event(), threading.Event()
+    manager = ExecutionEnvironmentManager([provider])
+
+    def check_cancelled() -> None:
+        if cancel.is_set():
+            raise ToolInvocationCancelled("cancelled")
+
+    argv = ("pip", "install", "fixture")
+    try:
+        snapshot = manager.snapshot_for_tool("session", "run")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(
+                manager.resolve_command, snapshot, argv, check_cancelled=check_cancelled
+            )
+            assert creating.wait(2)
+            with pytest.raises(ManagedEnvironmentError) as error:
+                manager.resolve_command(snapshot, argv, timeout_seconds=0.01)
+            assert error.value.code == "managed_environment_prepare_timeout"
+            cancel.set()
+            with pytest.raises(ToolInvocationCancelled):
+                waiting.result(timeout=2)
+            assert provider.resolved == 0
+            assert provider.held == {snapshot.session_key}
+            publish.set()
+        command = manager.resolve_command(snapshot, argv)
+        assert command is not None and command.writable_roots == (tmp_path,)
+        assert manager.snapshot_for_tool("session", "run") is snapshot
+        updated = manager.record_command_success("session", "run", command)
+        next_snapshot = manager.snapshot_for_tool("session", "run")
+        assert next_snapshot.providers["fake"] == updated
+        assert manager.snapshot_for_tool("session", "other").providers["fake"] == updated
+        assert updated.identity == snapshot.providers["fake"].identity
+        assert updated.revision == snapshot.providers["fake"].revision + 1
+        assert provider.writes == provider.resolved == 1
+    finally:
+        publish.set()
         manager.close()
 
 

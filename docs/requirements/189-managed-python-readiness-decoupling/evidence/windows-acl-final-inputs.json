@@ -1,0 +1,13 @@
+{
+  "scope": "final-governed.jsonl",
+  "acl_source_sha256": "B3C89747146A313BAEB4432A1F3AD0C15230A84E28E4EF85D5926CFAABF1CBDD",
+  "acl_last_write_utc": "2026-12-02T16:30:43.0914055Z",
+  "final_run_script_created_utc": "2026-12-02T16:34:06.3129629Z",
+  "script_sha256": "DD70CB3FCA4840720F0929843D9B16B7CE593D2A8F3C389C4B615CE40B77EE24",
+  "child_script_sha256": "27B5C18E32C652262C555D1472133FA71DC367B374248527F9B68E3D133FC56B",
+  "validator_sha256": "EF5B1BB53CEE0FBF3D441463F7BEF4718569E1994030D0A5F36D691BD1E28B29",
+  "governed_smoke_sha256": "22E2E8A02F7FFDEEA60C20D6A6576B3867076B7AEC6D65E44E028B34C608EBD3",
+  "payload_identity": "b5595dc5be6dc5bed9145fa49249e74391a04fc4bae215ea3c9b538c0e401c8d",
+  "results_sha256": "CB95A47CA5CE5A919C62DC0E30CCA87900AE42882FC6B6A36663EEB31A05A224",
+  "first_governed_attempt": "after-governed.jsonl ended after post-grant-warm. The smoke raised RuntimeError(\"packaged default-cwd command did not request approval\") at the 10s fixture deadline; its stack reported no command result. No source or deadline change before the successful repeat. Root cause unverified."
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -24,6 +25,8 @@ def load_lock() -> dict[str, Any]:
         raise RuntimeError("unsupported managed Python vendor lock schema")
     if value.get("platform") != "windows" or value.get("architecture") != "x86_64":
         raise RuntimeError("managed Python lock is not the Windows x64 contract")
+    if value.get("baseline_layout") != "installed-in-base-v1":
+        raise RuntimeError("unsupported managed Python baseline layout")
     return value
 
 
@@ -98,6 +101,7 @@ def prepare(
             cached_wheel = download_root / str(wheel_entry["filename"])
             _download_locked(wheel_entry, cached_wheel, offline=offline)
             shutil.copy2(cached_wheel, wheelhouse / str(wheel_entry["filename"]))
+        _install_base_baseline(staged, lock)
         _write_identity(staged, lock)
         if not _verify_prepared(staged, lock, run_smoke=True):
             raise RuntimeError(
@@ -132,8 +136,7 @@ def verify_prepared(root: Path, *, run_smoke: bool = False) -> Path:
     return root / "base" / "python.exe"
 
 
-def _write_identity(root: Path, lock: dict[str, Any]) -> None:
-    files = _file_inventory(root, exclude={"identity.json"})
+def _base_identity(lock: dict[str, Any], files: list[dict[str, object]]) -> str:
     identity_input = {
         "provider": lock["provider"],
         "runtimeVersion": lock["runtime_version"],
@@ -141,19 +144,25 @@ def _write_identity(root: Path, lock: dict[str, Any]) -> None:
         "architecture": lock["architecture"],
         "pythonArchiveSha256": lock["python"]["sha256"],
         "uvArchiveSha256": lock["uv"]["sha256"],
+        "baselineInBase": True,
         "files": files,
     }
-    identity = _sha256_bytes(_canonical_json_bytes(identity_input))
+    return _sha256_bytes(_canonical_json_bytes(identity_input))
+
+
+def _write_identity(root: Path, lock: dict[str, Any]) -> None:
+    files = _file_inventory(root, exclude={"identity.json"})
     value = {
         "schemaVersion": IDENTITY_SCHEMA_VERSION,
         "provider": lock["provider"],
         "runtimeVersion": lock["runtime_version"],
-        "identity": identity,
+        "identity": _base_identity(lock, files),
         "platform": lock["platform"],
         "architecture": lock["architecture"],
         "baseExecutable": "base/python.exe",
         "uvExecutable": "bin/uv.exe",
         "baselineRequirements": lock.get("baseline_requirements", []),
+        "baselineInBase": True,
         "files": files,
     }
     (root / "identity.json").write_bytes(_canonical_json_bytes(value))
@@ -167,7 +176,11 @@ def _verify_prepared(root: Path, lock: dict[str, Any], *, run_smoke: bool) -> bo
             return False
         identity = json.loads((root / "identity.json").read_text(encoding="utf-8"))
         staged_lock = json.loads((root / "vendor-lock.json").read_text(encoding="utf-8"))
-        if staged_lock != lock or identity.get("schemaVersion") != IDENTITY_SCHEMA_VERSION:
+        if (
+            staged_lock != lock
+            or identity.get("schemaVersion") != IDENTITY_SCHEMA_VERSION
+            or identity.get("baselineInBase") is not True
+        ):
             return False
         expected_fields = {
             "provider": lock["provider"],
@@ -183,16 +196,12 @@ def _verify_prepared(root: Path, lock: dict[str, Any], *, run_smoke: bool) -> bo
         files = identity.get("files")
         if not isinstance(files, list) or files != _file_inventory(root, exclude={"identity.json"}):
             return False
-        identity_input = {
-            "provider": lock["provider"],
-            "runtimeVersion": lock["runtime_version"],
-            "platform": lock["platform"],
-            "architecture": lock["architecture"],
-            "pythonArchiveSha256": lock["python"]["sha256"],
-            "uvArchiveSha256": lock["uv"]["sha256"],
-            "files": files,
-        }
-        if identity.get("identity") != _sha256_bytes(_canonical_json_bytes(identity_input)):
+        installed = {file["path"] for file in files}
+        for wheel in lock["baseline_wheels"]:
+            distribution = "-".join(wheel["filename"].split("-")[:2])
+            if f"base/Lib/site-packages/{distribution}.dist-info/METADATA" not in installed:
+                return False
+        if identity.get("identity") != _base_identity(lock, files):
             return False
         if run_smoke:
             _capability_smoke(root, lock)
@@ -201,14 +210,75 @@ def _verify_prepared(root: Path, lock: dict[str, Any], *, run_smoke: bool) -> bo
         return False
 
 
+def _install_base_baseline(root: Path, lock: dict[str, Any]) -> None:
+    requirements = lock["baseline_requirements"]
+    site = root / "base" / "Lib" / "site-packages"
+    _run(
+        [
+            str(root / "bin" / "uv.exe"),
+            "--offline",
+            "--no-config",
+            "--no-cache",
+            "--no-python-downloads",
+            "pip",
+            "install",
+            "--python",
+            str(root / "base" / "python.exe"),
+            "--target",
+            str(site),
+            "--no-index",
+            "--no-build",
+            "--link-mode",
+            "copy",
+            "--find-links",
+            str(root / "baseline-wheels"),
+            *requirements,
+        ],
+        timeout=180,
+    )
+    # --target emits wrappers with absolute staging paths and uv_cache.json with
+    # build-machine timestamps. The immutable base exposes imports; sessions
+    # that install packages receive their own entry points from the same wheels.
+    for record in site.glob("*.dist-info/RECORD"):
+        with record.open(encoding="utf-8", newline="") as source:
+            rows = list(csv.reader(source))
+        metadata = record.parent.name + "/uv_cache.json"
+        retained = [row for row in rows if not row[0].startswith("bin/") and row[0] != metadata]
+        if len(retained) != len(rows):
+            (record.parent / "uv_cache.json").unlink(missing_ok=True)
+            with record.open("w", encoding="utf-8", newline="") as target:
+                csv.writer(target, lineterminator="\n").writerows(retained)
+    wrappers = site / "bin"
+    if wrappers.is_dir():
+        shutil.rmtree(wrappers)
+    _remove_regenerable_bytecode(site)
+
+
 def _capability_smoke(root: Path, lock: dict[str, Any]) -> None:
     python = root / "base" / "python.exe"
     uv = root / "bin" / "uv.exe"
     script = (
         "import csv,json,sqlite3,ssl,sys,tarfile,zipfile;"
-        "assert '.'.join(map(str,sys.version_info[:3]))==sys.argv[1]"
+        "from importlib.metadata import version;"
+        "from openpyxl import Workbook;import pandas as pd;from docx import Document;"
+        "from pypdf import PdfReader;import pdfplumber;"
+        "assert '.'.join(map(str,sys.version_info[:3]))==sys.argv[1];"
+        "assert all(version(name)==pin for name,pin in "
+        "(r.split('==') for r in sys.argv[2:]));"
+        "assert Workbook().active is not None and pd.Series([1]).sum()==1"
     )
-    _run([str(python), "-I", "-B", "-c", script, str(lock["runtime_version"])])
+    _run(
+        [
+            str(python),
+            "-I",
+            "-B",
+            "-c",
+            script,
+            str(lock["runtime_version"]),
+            *lock["baseline_requirements"],
+        ],
+        timeout=60,
+    )
     completed = _run([str(uv), "--version"])
     if not completed.stdout.strip().startswith(f"uv {lock['uv']['version']}"):
         raise RuntimeError("managed uv version smoke failed")
@@ -248,6 +318,8 @@ def _sanitized_env() -> dict[str, str]:
     result = {name: os.environ[name] for name in allowed if name in os.environ}
     result.update(
         {
+            "TEMP": tempfile.gettempdir(),
+            "TMP": tempfile.gettempdir(),
             "PYTHONNOUSERSITE": "1",
             "PYTHONSAFEPATH": "1",
             "PYTHONDONTWRITEBYTECODE": "1",

@@ -1,0 +1,87 @@
+{
+  "platform": "win32",
+  "pythonHostVersion": "3.12.6",
+  "payloadRootId": "e4e324b3f43fa104650e117c8f7e8c318215ba83394c8975793d89490d6d252a",
+  "observations": [
+    {
+      "phases": {
+        "payload_validation": 82718.0,
+        "base_probe": 266.0,
+        "package_manager_probe": 1312.0
+      },
+      "sessions": [
+        {
+          "key": "existing",
+          "revision": 0,
+          "writableRoots": [],
+          "prepareResolveMs": 1.346,
+          "popenMs": 6.736,
+          "subprocessTotalMs": 99.493,
+          "parentLaunchToPopenMs": 97398.431,
+          "parentLaunchToExitMs": 97491.188,
+          "stdout": "42",
+          "exitCode": 0
+        },
+        {
+          "key": "new0",
+          "revision": 0,
+          "writableRoots": [],
+          "prepareResolveMs": 1.763,
+          "popenMs": 3.363,
+          "subprocessTotalMs": 94.532,
+          "parentLaunchToPopenMs": 97496.334,
+          "parentLaunchToExitMs": 97587.503,
+          "stdout": "42",
+          "exitCode": 0
+        }
+      ],
+      "fullHashes": 6904,
+      "reused": 0,
+      "status": "ready",
+      "globalMs": 84320.918,
+      "parentLaunchToGlobalReadyMs": 97390.329,
+      "preinstalledPackages": "pypdf, docx, openpyxl",
+      "processId": 51304
+    },
+    {
+      "phases": {
+        "payload_validation": 2484.0,
+        "base_probe": 250.0,
+        "package_manager_probe": 31.0
+      },
+      "sessions": [
+        {
+          "key": "existing",
+          "revision": 0,
+          "writableRoots": [],
+          "prepareResolveMs": 0.805,
+          "popenMs": 5.98,
+          "subprocessTotalMs": 92.412,
+          "parentLaunchToPopenMs": 15226.928,
+          "parentLaunchToExitMs": 15313.36,
+          "stdout": "42",
+          "exitCode": 0
+        },
+        {
+          "key": "new1",
+          "revision": 0,
+          "writableRoots": [],
+          "prepareResolveMs": 1.538,
+          "popenMs": 3.203,
+          "subprocessTotalMs": 96.142,
+          "parentLaunchToPopenMs": 15318.122,
+          "parentLaunchToExitMs": 15411.061,
+          "stdout": "42",
+          "exitCode": 0
+        }
+      ],
+      "fullHashes": 0,
+      "reused": 6904,
+      "status": "ready",
+      "globalMs": 2767.955,
+      "parentLaunchToGlobalReadyMs": 15220.128,
+      "preinstalledPackages": "pypdf, docx, openpyxl",
+      "processId": 46380
+    }
+  ]
+}

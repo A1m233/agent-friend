@@ -48,12 +48,9 @@ from agent.paths import (
     tool_execution_evidence_dir,
 )
 from agent.runtime import (
-    PRE_TURN_PROCEED,
-    AgentEvent,
     AgentRuntime,
     HookKind,
     PostTurnContext,
-    PreTurnDecision,
     RuntimeInstanceIdentity,
 )
 from agent.scheduled_tasks import (
@@ -793,11 +790,6 @@ def build_runtime(
         )
     )
 
-    def prepare_execution_environment(event: AgentEvent) -> PreTurnDecision:
-        if event.session_id:
-            execution_environment_manager.prepare_before_turn(event.session_id)
-        return PRE_TURN_PROCEED
-
     def release_execution_environment(context: PostTurnContext) -> None:
         if context.event.session_id and context.run_id:
             execution_environment_manager.release_run(
@@ -805,7 +797,6 @@ def build_runtime(
                 context.run_id,
             )
 
-    agent_runtime.register_hook(HookKind.PRE_TURN, prepare_execution_environment)
     agent_runtime.register_hook(HookKind.POST_TURN, release_execution_environment)
     session_change_broker.set_publisher(agent_runtime.listeners.publish_session_change)
     scheduled_task_service.add_wake_listener(agent_runtime.listeners.publish_scheduled_tasks_change)
