@@ -1,10 +1,8 @@
 # agent-friend
 
+<img src="frontend/src-tauri/icons/source/af-agent-app-1024.png" width="180" alt="agent-friend 项目形象：白发狼耳、戴着金框眼镜的角色。">
+
 **agent-friend 是一个常驻桌面的个人 Agent。** 它能帮你查资料、整理文件、按时办事，也会记住你们聊过的事，有时带着自己的新作品主动来找你。
-
-<img src=".github/assets/readme/windowsill-painting.jpg" width="300" alt="《借过一下》：雨后的窗台，一只猫爪刚搭上窗沿。">
-
-![agent-friend 主动发来《借过一下》和画这幅画时的构思。](.github/assets/readme/painting-message.png)
 
 ## 可以和它做什么
 
@@ -16,6 +14,10 @@
 ### 主动陪伴
 
 它有时也会带个小作品来找你。
+
+<img src=".github/assets/readme/windowsill-painting.jpg" width="300" alt="《借过一下》：雨后的窗台，一只猫爪刚搭上窗沿。">
+
+![agent-friend 主动发来《借过一下》和画这幅画时的构思。](.github/assets/readme/painting-message.png)
 
 ![agent-friend 主动分享的纸牌游戏《你先挑》：单抽时三袋牌循环占优，改成每人抽两次比总和，甲对乙的胜负又翻了过来。](.github/assets/readme/pick-first-game.png)
 
