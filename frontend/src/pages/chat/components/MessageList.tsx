@@ -28,6 +28,7 @@ import {
 import { runtimeCredentialGroupForModel } from "@/stores/conversation";
 import { useSocialAuthRequestsStore } from "@/stores/socialAuthRequests";
 import { socialAuthRequestRefs } from "./activity/primaryActivity";
+import { hideCompletedCompactions } from "./activity/compactionPresentation";
 import {
   sessionRunPresentation,
   shouldShowMessageActionBar,
@@ -763,7 +764,10 @@ export function MessageTimeline({
   referenceTarget = null,
   onReferenceTargetHandled,
 }: MessageTimelineProps) {
-  const messages = useMemo(() => groupRecoveryMessages(runMessages), [runMessages]);
+  const messages = useMemo(
+    () => hideCompletedCompactions(groupRecoveryMessages(runMessages), activeRunId),
+    [runMessages, activeRunId],
+  );
   const scrollRef = useRef<HTMLDivElement>(null);
   const prependingRef = useRef(false);
   const [historyControlVisible, setHistoryControlVisible] = useState(hasOlderHistory);

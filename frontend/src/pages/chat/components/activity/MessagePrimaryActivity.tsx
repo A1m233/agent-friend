@@ -13,8 +13,8 @@ export function CompactionActivity({
   isPrimaryActivity: boolean;
   legacyActivity: boolean;
 }) {
-  const running = block.status === "running";
-  const live = running && (isPrimaryActivity || legacyActivity);
+  if (block.status !== "running") return null;
+  const live = isPrimaryActivity || legacyActivity;
   return (
     <p
       className="flex items-center gap-2 px-1 text-xs text-muted"
@@ -22,9 +22,7 @@ export function CompactionActivity({
       data-primary-activity={isPrimaryActivity ? "compaction" : undefined}
     >
       <StatusDot tone="muted" pulse={live} />
-      {running
-        ? live ? "正在整理较长对话…" : "较长对话整理"
-        : "已整理较长对话"}
+      {live ? "正在整理较长对话…" : "较长对话整理"}
     </p>
   );
 }
