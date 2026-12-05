@@ -64,6 +64,15 @@ describe("primary activity projection", () => {
     return container.querySelectorAll<HTMLElement>("[data-primary-activity]");
   }
 
+  it("does not render a completed compaction even if activity selection is stale", async () => {
+    await act(async () => root.render(createElement(CompactionActivity, {
+      block: { kind: "compaction", activityId: "compact-a", status: "complete" },
+      isPrimaryActivity: true,
+      legacyActivity: true,
+    })));
+    expect(container.innerHTML).toBe("");
+  });
+
   it("keeps compaction as the only activity after the slow fallback threshold", async () => {
     await render({
       surface: "message",

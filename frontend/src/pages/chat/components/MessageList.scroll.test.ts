@@ -294,22 +294,64 @@ describe("MessageTimeline disclosure scrolling", () => {
     expect(element.scrollTop).toBe(element.scrollHeight - element.clientHeight);
   }
 
+  it.each(["commentary", "final_answer"] as const)(
+    "removes the compaction notice as soon as it finishes while %s is streaming",
+    async (phase) => {
+      const text = { kind: "text" as const, mid: "reply", text: "当前回复", phase };
+      const activity = { kind: "compaction" as const, activityId: "compact" };
+      const message: ChatMessage = {
+        id: "reply", role: "assistant", runId: "run", status: "streaming", createdAt: "2026-09-10T00:00:00Z",
+        blocks: [text, { ...activity, status: "running" }],
+      };
+      await renderTimeline([message], true, false, {
+        activeRunId: "run", primaryActivity: { surface: "message", kind: "compaction", messageId: "reply", activityId: "compact" },
+      });
+      expect(container.textContent).toContain("正在整理较长对话…");
+
+      await renderTimeline([{ ...message, blocks: [text, { ...activity, status: "complete" }] }], true, false, {
+        activeRunId: "run", primaryActivity: { surface: "none", kind: "none" },
+      });
+      expect(container.textContent).toContain(text.text);
+      expect(container.textContent).not.toContain("整理较长对话");
+    },
+  );
+
+  it("keeps the error and recovery action when a failed run has only a past compaction", async () => {
+    const onContinueToolResult = vi.fn();
+    const message: ChatMessage = {
+      id: "failed", role: "assistant", runId: "run", createdAt: "2026-09-10T00:00:00Z",
+      status: "error", runOutcome: "failed", error: "上下文空间不足", canContinue: true,
+      recoveryAction: "compact_then_resume", blocks: [{ kind: "compaction", activityId: "compact", status: "complete" }],
+    };
+    await renderTimeline([message], false, false, { onContinueToolResult });
+    expect(container.textContent).toContain(message.error);
+    expect(container.textContent).not.toContain("已整理较长对话");
+    const retry = [...container.querySelectorAll("button")].find(button => button.textContent === "压缩后继续");
+    expect(retry).toBeDefined();
+    await act(async () => retry!.click());
+    expect(onContinueToolResult).toHaveBeenCalledExactlyOnceWith(message.id);
+  });
+
   it("renders a restored turn with one disclosure, grouped tools and directly copyable full text", async () => {
     const finalText = `full reply ${"正文".repeat(20_000)}`;
     const meta = { run_id: "restored-run" };
     const ts = "2026-09-10T00:00:00Z";
     const items = projectSessionEvents([
+      { type: "compaction", uuid: "compact-only", ts, meta: { run_id: "previous" }, payload: {} },
+      { type: "run_terminal", uuid: "previous-terminal", ts, meta: { run_id: "previous" }, payload: { status: "completed" } },
       { type: "assistant_message", uuid: "progress", ts, meta, payload: { content: "progress", phase: "commentary" } },
       ...[1, 2].flatMap((index) => [
         { type: "tool_call_request", uuid: `request:${index}`, ts, meta,
           payload: { event_tool_call_id: `tool:${index}`, tool_name: "recall_past_chats", args: { query: `query ${index}` } } },
         { type: "tool_call_result", uuid: `result:${index}`, ts, meta,
           payload: { event_tool_call_id: `tool:${index}`, content: `result ${index}` } },
+        ...(index === 1 ? [{ type: "compaction", uuid: "between-tools", ts, meta, payload: {} }] : []),
       ]),
       { type: "assistant_message", uuid: "final", ts, meta, payload: { content: finalText, phase: "final_answer" } },
+      { type: "compaction", uuid: "after-answer", ts, meta, payload: {} },
       { type: "run_terminal", uuid: "terminal", ts, meta, payload: { status: "completed" } },
     ]);
-    expect(items).toHaveLength(1);
+    expect(items).toHaveLength(2);
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -318,11 +360,13 @@ describe("MessageTimeline disclosure scrolling", () => {
       await measureMountedRows();
       await flushFrames();
       expect(container.querySelectorAll("[data-message-id]")).toHaveLength(1);
+      expect(container.querySelector('[data-message-id="compact-only"]')).toBeNull();
       expect(container.querySelectorAll("[data-run-separator]")).toHaveLength(1);
       expect(container.textContent).toContain(finalText);
       expect(container.textContent).not.toContain("加载完整内容");
       expect(container.textContent).not.toContain("加载较新的消息");
       await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="展开执行过程"]')!.click());
+      expect(container.textContent).not.toContain("已整理较长对话");
       expect(container.textContent).toContain("执行了 2 个步骤：搜索");
       const copyButtons = container.querySelectorAll<HTMLButtonElement>('button[aria-label="复制消息"]');
       expect(copyButtons).toHaveLength(1);
