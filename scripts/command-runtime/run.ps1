@@ -5,6 +5,7 @@ $ErrorActionPreference = "Stop"
 # workspace-probe --case safety|descendant selects separate native boundary checks.
 # workspace-probe --case production checks the shipped worker source and host cleanup.
 # workspace-probe --case workflow checks public commands and confirmed recovery end to end.
+# MAA dry-run errors 10013 and 11001 verify launch only, not the task plan.
 # workspace-admin-probe --report NEW_FILE inspects installer-smoke workspace recovery prerequisites.
 # Its Windows prepare-fixture case requires protected recovery state and ticket directories.
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)

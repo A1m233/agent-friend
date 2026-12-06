@@ -61,6 +61,29 @@ def test_workspace_workflow_archives_recovery_sources_using_repository_paths(
     } <= set(names)
 
 
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        (
+            "Error: Network error io: 不知道这样的主机。 (os error 11001)",
+            "maa_name_resolution_failed",
+        ),
+        ("Error: Network error io: access denied (os error 10013)", "maa_network_denied"),
+        ("Error: Network error io: no host (os error 110010)", "maa_failed"),
+        ("Error: config not found (os error 11001)", "maa_failed"),
+        ("Network error\nUnrelated error (os error 11001)", "maa_failed"),
+    ],
+)
+def test_workspace_maa_network_failures_do_not_verify_the_task_plan(
+    monkeypatch: pytest.MonkeyPatch, stderr: str, expected: str
+) -> None:
+    monkeypatch.syspath_prepend(str(MODULE_PATH.parent))
+    consumer = importlib.import_module("workspace_probe.consumer")
+    result = consumer.maa_result({"exit_code": 1, "stderr": stderr})
+    assert result["program_result"] == expected
+    assert result["exit_code"] == 1 and result["task_plan_verified"] is False
+
+
 @pytest.mark.parametrize("case", ["safety", "production", "workflow"])
 def test_workspace_probe_passes_selected_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str

@@ -247,7 +247,7 @@ def _run(
             )
             data: dict[str, Any] = json.loads(result.text)
             if call == "maa-restored":
-                facts["consumers"]["maa_dry_run"] = consumer.maa_result(data)
+                facts["consumers"]["maa_dry_run"].update(consumer.maa_result(data))
             if read_result is not None and not result.is_error:
                 # The next consumer uses the same turn's read capability. Wait
                 # for independent native closure and the host's count receipt;
@@ -306,7 +306,7 @@ def _run(
                         call == "maa-restored"
                         and data.get("exit_code") == 1
                         and facts["consumers"]["maa_dry_run"]["program_result"]
-                        == "maa_network_denied"
+                        in {"maa_network_denied", "maa_name_resolution_failed"}
                     )
                 )
                 and data.get("execution_result") == "exited"
@@ -524,11 +524,11 @@ def _run(
         invoke(HISTORICAL, "confirmed-write", count_argv, count_roots, writable=True)
         require(counter.read_bytes() == b"1", "counter_after_command")
         until("historical_post_exit", lambda: artifact(*submitted[-1]))
+        facts["consumers"]["maa_dry_run"] = {
+            "argv": ["maa", *maa[1:]],
+            "executable_sha256": hashlib.sha256(Path(maa[0]).read_bytes()).hexdigest(),
+        }
         invoke(HISTORICAL, "maa-restored", maa, maa_roots, writable=True)
-        facts["consumers"]["maa_dry_run"].update(
-            argv=["maa", *maa[1:]],
-            executable_sha256=hashlib.sha256(Path(maa[0]).read_bytes()).hexdigest(),
-        )
 
         attachment = consumers.restored_attachment()
         read = invoke(
