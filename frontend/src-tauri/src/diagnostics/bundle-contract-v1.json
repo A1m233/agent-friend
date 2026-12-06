@@ -1,6 +1,6 @@
 {
   "formatVersion": 1,
-  "schemaRevision": 25,
+  "schemaRevision": 26,
   "core": {
     "manifestFields": [
       "capabilities",
@@ -216,7 +216,7 @@
       ]
     },
     {
-      "id": "command-runtime-health-v3",
+      "id": "command-runtime-health-v4",
       "manifestFields": [],
       "requiredEntries": [
         "diagnostics/command-runtime.json"

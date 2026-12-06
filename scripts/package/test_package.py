@@ -1125,6 +1125,29 @@ def test_runtime_entry_parser_requires_explicit_subcommand() -> None:
     assert status.require_operational is True
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "comparison", "error"),
+    [
+        (None, "second", "same", "unavailable"),
+        ("first", None, "same", "unavailable"),
+        ("first", "second", "unknown", "did not confirm"),
+        ("first", "second", "changed", "did not confirm"),
+    ],
+)
+def test_runtime_doctor_requires_positive_boot_evidence(
+    monkeypatch, first, second, comparison, error
+) -> None:
+    from agent.command_runtime.lifecycle import boot
+
+    entry = _load("runtime_boot_evidence", PACKAGE_DIR / "runtime_entry.py")
+    monkeypatch.setattr(entry, "sys", SimpleNamespace(platform="win32"))
+    observations = iter([first, second])
+    monkeypatch.setattr(boot, "capture_boot_observation", lambda: next(observations))
+    monkeypatch.setattr(boot, "compare_boot_observations", lambda a, b: comparison)
+    with pytest.raises(RuntimeError, match=error):
+        entry._smoke_boot_observations()
+
+
 def test_doctor_without_configured_model_checks_static_html_extraction(monkeypatch, capsys) -> None:
     runtime_entry = _load("runtime_entry_without_model", PACKAGE_DIR / "runtime_entry.py")
     monkeypatch.delenv("AGENT_FRIEND_MEMORY_MODEL_DIR", raising=False)
@@ -1139,6 +1162,7 @@ def test_doctor_without_configured_model_checks_static_html_extraction(monkeypat
         "ok": True,
         "safe_continuation": True,
         "unknown_not_replayed": True,
+        "boot_observations": "same" if sys.platform == "win32" else "not_applicable",
     }
     assert payload["checks"]["capability:desktop_application_launch"] == {
         "ok": True,

@@ -5,21 +5,27 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
 import portalocker
 
+from .boot import MAX_BOOT_OBSERVATION_LENGTH, capture_boot_observation, compare_boot_observations
 from .windows import protect_directory, uptime_ms
 
 Phase = Literal["queued", "preparing", "starting", "running", "reconciling", "stopping", "finished"]
 ResourceState = Literal["not_created", "active", "closed", "unverified"]
 ExecutionResult = Literal["not_started", "unknown", "exited"]
+StartDisposition = Literal[
+    "not_submitted", "may_have_started", "acknowledged", "rejected_before_start", "legacy_unknown"
+]
 MAX_RECORDS = 512
+BootRelation = Literal["same", "changed", "unknown"]
 MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -56,12 +62,29 @@ class LifecycleRecord:
     updated_at: float = field(default_factory=time.time)
     uptime_ms: int | None = field(default_factory=uptime_ms)
     version: int = 1
+    start_disposition: StartDisposition = "not_submitted"
+    dispatch_sealed: bool = False
+    # May be a later observation of an old unresolved record, not its creation epoch.
+    boot_observation: str | None = None
 
     def public(self) -> dict[str, Any]:
         value = asdict(self)
         # Boot observations are host evidence, not a user action token.
         value.pop("uptime_ms", None)
+        value.pop("boot_observation")
         return value
+
+
+_V2_FIELDS = frozenset(f.name for f in fields(LifecycleRecord))
+_V1_FIELDS = _V2_FIELDS - {"start_disposition", "dispatch_sealed", "boot_observation"}
+
+
+def _settled(record: LifecycleRecord) -> bool:
+    return (
+        record.phase == "finished"
+        and record.resource_state in {"closed", "not_created"}
+        and not record.reconciliation_required
+    )
 
 
 class LifecycleStore:
@@ -74,6 +97,8 @@ class LifecycleStore:
         self._recoveries: list[dict[str, Any]] = []
         self._owner: portalocker.Lock | None = None
         self.error: str | None = None
+        self._boot: str | None = None
+        self._boot_relations: dict[str, BootRelation] = {}
         if directory is None:
             return
         try:
@@ -85,11 +110,17 @@ class LifecycleStore:
                 flags=portalocker.LOCK_EX | portalocker.LOCK_NB,
             )
             self._owner.acquire()
+            self._boot = capture_boot_observation()
+            if self._boot is not None:
+                self._boot_relations[self._boot] = "same"
             self._load()
         except portalocker.exceptions.LockException:
             self.error = "lifecycle_owner_active"
             self._owner = None
-        except (OSError, ValueError, TypeError, KeyError):
+        except LifecycleUnavailable:
+            # A failed migration/write keeps the last durable journal intact.
+            self.error = "lifecycle_write_failed"
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
             self.error = "lifecycle_state_unavailable"
 
     def require_available(self) -> None:
@@ -105,22 +136,33 @@ class LifecycleStore:
     def save_recoveries(self, recoveries: list[dict[str, Any]]) -> None:
         with self._lock:
             self.require_available()
-            self._recoveries = copy.deepcopy(recoveries[-64:])
-            self._save()
+            self._commit(self._records, copy.deepcopy(recoveries[-64:]))
 
     def begin(self, operation_id: str, **fields: Any) -> LifecycleRecord:
         with self._lock:
             self.require_available()
             if operation_id in self._records:
                 raise LifecycleUnavailable("operation_already_registered")
-            self._prune()
-            if len(self._records) >= MAX_RECORDS:
+            records = self._records.copy()
+            self._prune(records)
+            if len(records) >= MAX_RECORDS:
                 raise LifecycleUnavailable("lifecycle_capacity_exhausted")
-            record = LifecycleRecord(operation_id, self.runtime_instance_id, **fields)
+            record = LifecycleRecord(
+                operation_id, self.runtime_instance_id, boot_observation=self._boot, **fields
+            )
             self._validate(record)
-            self._records[operation_id] = record
-            self._save()
+            parent = records.get(record.parent_operation_id or "")
+            if parent is not None and (
+                parent.dispatch_sealed or parent.runtime_instance_id != self.runtime_instance_id
+            ):
+                raise LifecycleUnavailable("operation_dispatch_sealed")
+            records[operation_id] = record
+            self._commit(records, self._recoveries)
             return copy.deepcopy(record)
+
+    def boot_status(self, record: LifecycleRecord) -> BootRelation:
+        """Export only the comparison of previously captured observations."""
+        return self._boot_relations.get(record.boot_observation or "", "unknown")
 
     def get(self, operation_id: str) -> LifecycleRecord | None:
         with self._lock:
@@ -139,7 +181,13 @@ class LifecycleStore:
     ) -> LifecycleRecord:
         with self._lock:
             self.require_available()
-            record = copy.deepcopy(self._records[operation_id])
+            old = self._records[operation_id]
+            record = copy.deepcopy(old)
+            if old.dispatch_sealed and (
+                changes.get("dispatch_sealed") is False
+                or changes.get("start_disposition") == "may_have_started"
+            ):
+                raise LifecycleUnavailable("operation_dispatch_sealed")
             for key, value in changes.items():
                 if key not in {
                     "phase",
@@ -150,9 +198,29 @@ class LifecycleStore:
                     "stop_reason",
                     "exit_code",
                     "executor_instance_id",
+                    "start_disposition",
+                    "dispatch_sealed",
                 }:
                     raise ValueError(f"immutable lifecycle field: {key}")
                 setattr(record, key, value)
+            if (
+                old.start_disposition in {"acknowledged", "rejected_before_start"}
+                and record.start_disposition != old.start_disposition
+            ):
+                raise LifecycleUnavailable("conflicting_start_disposition")
+            # A delayed caller or transport shutdown cannot reverse an observed closure.
+            if _settled(old) and (old.resource_state == "closed" or old.dispatch_sealed):
+                record.phase = old.phase
+                record.resource_state = old.resource_state
+                record.resource_evidence = old.resource_evidence
+                record.reconciliation_required = False
+            if old.execution_result == "exited":
+                record.execution_result = old.execution_result
+                record.exit_code = old.exit_code
+            elif (
+                old.start_disposition == "acknowledged" and record.execution_result == "not_started"
+            ):
+                record.execution_result = old.execution_result
             if failure is not None:
                 if (
                     not failure
@@ -163,12 +231,49 @@ class LifecycleStore:
                 record.first_failure = record.first_failure or failure
                 if failure not in record.failures:
                     record.failures = [*record.failures[-7:], failure]
+            if record == old:
+                return copy.deepcopy(old)
             record.version += 1
             record.updated_at = time.time()
             self._validate(record)
-            self._records[operation_id] = record
-            self._save()
-            return copy.deepcopy(record)
+            records = {**self._records, operation_id: record}
+            self._converge(records, record.parent_operation_id or operation_id)
+            self._commit(records, self._recoveries)
+            return copy.deepcopy(records[operation_id])
+
+    def reopen_unstarted(self, operation_id: str) -> LifecycleRecord:
+        """Continue the same authorized caller after an established pre-start failure."""
+        with self._lock:
+            self.require_available()
+            record = self._records[operation_id]
+            if (
+                record.runtime_instance_id != self.runtime_instance_id
+                or record.kind != "command"
+                or not record.dispatch_sealed
+                or not _settled(record)
+                or record.execution_result != "not_started"
+                or record.start_disposition not in {"not_submitted", "rejected_before_start"}
+                or record.stop_reason is not None
+                or any(
+                    not _settled(child)
+                    for child in self._records.values()
+                    if child.parent_operation_id == operation_id
+                )
+            ):
+                raise LifecycleUnavailable("operation_not_retryable")
+            reopened = replace(
+                record,
+                phase="preparing",
+                start_disposition="not_submitted",
+                dispatch_sealed=False,
+                resource_state="not_created",
+                resource_evidence="not_submitted",
+                executor_instance_id=None,
+                version=record.version + 1,
+                updated_at=time.time(),
+            )
+            self._commit({**self._records, operation_id: reopened}, self._recoveries)
+            return copy.deepcopy(reopened)
 
     def blockers(self, *, maintenance: bool = False) -> tuple[LifecycleRecord, ...]:
         return tuple(
@@ -178,16 +283,75 @@ class LifecycleStore:
             or (maintenance and r.resource_state in {"active", "unverified"})
         )
 
-    def _prune(self) -> None:
+    @staticmethod
+    def _converge(records: dict[str, LifecycleRecord], operation_id: str) -> None:
+        parent = records.get(operation_id)
+        if (
+            parent is None
+            or parent.kind != "command"
+            or not parent.dispatch_sealed
+            or parent.execution_result != "not_started"
+            or parent.start_disposition not in {"not_submitted", "rejected_before_start"}
+        ):
+            return
+        children = [r for r in records.values() if r.parent_operation_id == operation_id]
+        if any(not _settled(child) for child in children):
+            state: ResourceState = "unverified"
+            evidence, pending = "preparation_children_pending", True
+        elif _settled(parent) and (not children or parent.resource_state == "closed"):
+            return
+        elif children:
+            state, evidence, pending = "closed", "preparation_children_closed", False
+        else:
+            state, pending = "not_created", False
+            evidence = (
+                "explicit_start_rejection"
+                if parent.start_disposition == "rejected_before_start"
+                else "not_submitted"
+            )
+        if (parent.resource_state, parent.resource_evidence, parent.reconciliation_required) == (
+            state,
+            evidence,
+            pending,
+        ) and (pending or parent.phase == "finished"):
+            return
+        records[operation_id] = replace(
+            parent,
+            phase=parent.phase if pending else "finished",
+            resource_state=state,
+            resource_evidence=evidence,
+            reconciliation_required=pending,
+            version=parent.version + 1,
+            updated_at=time.time(),
+        )
+
+    @staticmethod
+    def _prune(records: dict[str, LifecycleRecord]) -> None:
+        # A finished child can still be the proof needed to retire its parent.
+        protect_children_of = {
+            r.operation_id
+            for r in records.values()
+            if r.kind == "command" and not (_settled(r) and r.dispatch_sealed)
+        }
+        protect_children_of.update(
+            child.parent_operation_id
+            for child in records.values()
+            if child.parent_operation_id is not None and not _settled(child)
+        )
+        protected_parents = {
+            r.parent_operation_id
+            for r in records.values()
+            if r.parent_operation_id in protect_children_of
+        }
         completed = [
             r
-            for r in self._records.values()
-            if r.phase == "finished"
-            and r.resource_state in {"closed", "not_created"}
-            and not r.reconciliation_required
+            for r in records.values()
+            if _settled(r)
+            and r.parent_operation_id not in protect_children_of
+            and r.operation_id not in protected_parents
         ]
         for record in sorted(completed, key=lambda r: r.updated_at)[:-128]:
-            del self._records[record.operation_id]
+            del records[record.operation_id]
 
     def _load(self) -> None:
         assert self.directory is not None
@@ -201,13 +365,14 @@ class LifecycleStore:
             {"records": data.get("records"), "recoveries": data.get("recoveries", [])}
         ):
             raise ValueError("lifecycle checksum mismatch")
+        schema = data.get("schemaVersion")
         if (
-            data.get("schemaVersion") != 1
+            type(schema) is not int
+            or schema not in {1, 2}
             or not isinstance(data.get("records"), list)
             or len(data["records"]) > MAX_RECORDS
         ):
             raise ValueError("invalid lifecycle schema")
-        current_uptime = uptime_ms()
         recoveries = data.get("recoveries", [])
         if not isinstance(recoveries, list) or len(recoveries) > 64:
             raise ValueError("invalid recovery history")
@@ -233,44 +398,90 @@ class LifecycleStore:
                 )
             ):
                 raise ValueError("invalid recovery record")
-        self._recoveries = recoveries
+        records: dict[str, LifecycleRecord] = {}
         for raw in data["records"]:
+            if not isinstance(raw, dict) or raw.keys() != (
+                _V1_FIELDS if schema == 1 else _V2_FIELDS
+            ):
+                raise ValueError("incomplete lifecycle record")
             record = LifecycleRecord(**raw)
+            if schema == 1:
+                # All supported v1 writers persist the executor before process/start.
+                # This establishes only the parent's dispatch, never a helper's closure.
+                record.start_disposition = (
+                    "not_submitted"
+                    if record.kind == "command"
+                    and record.execution_result == "not_started"
+                    and record.executor_instance_id is None
+                    else "legacy_unknown"
+                )
             self._validate(record)
-            if not isinstance(record.operation_id, str) or record.operation_id in self._records:
+            if (
+                schema == 1
+                and record.resource_evidence == "system_restarted"
+                and record.resource_state == "closed"
+                and _settled(record)
+            ):
+                # The v1 writer already established closure on this machine.
+                # Keep its provenance distinct from closure established by a v2 capsule.
+                record.resource_evidence = "legacy_system_restarted"
+            if record.operation_id in records:
                 raise ValueError("invalid operation identity")
-            if record.phase not in {
-                "queued",
-                "preparing",
-                "starting",
-                "running",
-                "reconciling",
-                "stopping",
-                "finished",
-            } or record.resource_state not in {"not_created", "active", "closed", "unverified"}:
-                raise ValueError("invalid lifecycle facts")
-            if record.runtime_instance_id != self.runtime_instance_id and record.resource_state in {
-                "active",
-                "unverified",
-            }:
-                # A decreasing 64-bit OS uptime proves a reboot. A larger value
-                # proves nothing; never infer a reboot from wall-clock changes.
-                rebooted = (
-                    current_uptime is not None
-                    and type(record.uptime_ms) is int
-                    and current_uptime < record.uptime_ms
+            if (
+                self._boot is not None
+                and record.boot_observation is not None
+                and record.boot_observation not in self._boot_relations
+            ):
+                self._boot_relations[record.boot_observation] = compare_boot_observations(
+                    record.boot_observation, self._boot
                 )
-                record.resource_state = "closed" if rebooted else "unverified"
-                record.resource_evidence = (
-                    "system_restarted" if rebooted else "previous_runtime_unconfirmed"
-                )
-                record.reconciliation_required = not rebooted
-                record.phase = "finished"
+            relation = self.boot_status(record)
+            if record.resource_evidence == "system_restarted" and relation != "changed":
+                # A v2 machine-bound release needs its corresponding proof on reload.
+                record.resource_state = "unverified"
+                record.resource_evidence = "system_restart_unconfirmed_here"
+                record.reconciliation_required = True
                 record.version += 1
-            elif record.phase == "queued" and record.resource_state == "not_created":
-                record.phase = "finished"
-            self._records[record.operation_id] = record
-        self._save()
+                record.updated_at = time.time()
+            if record.runtime_instance_id != self.runtime_instance_id:
+                before = copy.copy(record)
+                record.dispatch_sealed = True
+                if (
+                    record.resource_state in {"active", "unverified"}
+                    or record.reconciliation_required
+                ):
+                    if relation == "changed":
+                        record.resource_state, record.resource_evidence = (
+                            "closed",
+                            "system_restarted",
+                        )
+                        record.reconciliation_required = False
+                    else:
+                        record.resource_state = "unverified"
+                        record.reconciliation_required = True
+                    record.phase = "finished"
+                elif record.resource_state in {"not_created", "closed"}:
+                    record.phase = "finished"
+                if record != before:
+                    record.version += 1
+                    record.updated_at = time.time()
+            if record.boot_observation is None:
+                # The current boot now bounds how late this operation could have started.
+                # Never replace an existing but undecipherable/different-machine witness.
+                record.boot_observation = self._boot
+            records[record.operation_id] = record
+        for record in records.values():
+            parent = records.get(record.parent_operation_id or "")
+            if parent is not None and (
+                record.kind != "prepare"
+                or parent.kind != "command"
+                or record.runtime_instance_id != parent.runtime_instance_id
+                or record.scope != parent.scope
+            ):
+                raise ValueError("invalid lifecycle parent")
+        for operation_id in records:
+            self._converge(records, operation_id)
+        self._commit(records, recoveries)
 
     @staticmethod
     def _validate(record: LifecycleRecord) -> None:
@@ -288,6 +499,14 @@ class LifecycleStore:
             )
             or not record.operation_id
             or not record.runtime_instance_id
+            or any(
+                value is not None and (not isinstance(value, str) or len(value) > 256)
+                for value in (
+                    record.parent_operation_id,
+                    record.executor_instance_id,
+                    record.stop_reason,
+                )
+            )
         ):
             raise ValueError("invalid lifecycle identity")
         if (
@@ -306,6 +525,26 @@ class LifecycleStore:
             or record.execution_result not in {"not_started", "unknown", "exited"}
             or record.resource_state not in {"not_created", "active", "closed", "unverified"}
             or type(record.reconciliation_required) is not bool
+            or type(record.dispatch_sealed) is not bool
+            or record.start_disposition
+            not in {
+                "not_submitted",
+                "may_have_started",
+                "acknowledged",
+                "rejected_before_start",
+                "legacy_unknown",
+            }
+            or (
+                record.boot_observation is not None
+                and (
+                    not isinstance(record.boot_observation, str)
+                    or not 0 < len(record.boot_observation) <= MAX_BOOT_OBSERVATION_LENGTH
+                )
+            )
+            or any(
+                type(value) not in {float, int} or not math.isfinite(value)
+                for value in (record.created_at, record.updated_at)
+            )
             or type(record.version) is not int
             or record.version < 1
             or not record.resource_evidence
@@ -330,16 +569,22 @@ class LifecycleStore:
         ):
             raise ValueError("invalid lifecycle facts")
 
-    def _save(self) -> None:
-        if self.directory is None:
-            return
+    def _commit(
+        self, records: dict[str, LifecycleRecord], recoveries: list[dict[str, Any]]
+    ) -> None:
+        if self.directory is not None:
+            self._save(records, recoveries)
+        self._records, self._recoveries = records, recoveries
+
+    def _save(self, records: dict[str, LifecycleRecord], recoveries: list[dict[str, Any]]) -> None:
+        assert self.directory is not None
         try:
             payload = {
-                "records": [asdict(r) for r in self._records.values()],
-                "recoveries": self._recoveries,
+                "records": [asdict(r) for r in records.values()],
+                "recoveries": recoveries,
             }
             content = json.dumps(
-                {"schemaVersion": 1, "payloadSha256": _digest(payload), **payload},
+                {"schemaVersion": 2, "payloadSha256": _digest(payload), **payload},
                 ensure_ascii=False,
             )
             if len(content.encode("utf-8")) > MAX_BYTES:

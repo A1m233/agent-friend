@@ -11,6 +11,7 @@ import {
   type PermissionItemSnapshot,
 } from "@/lib/permissions";
 import { executeMicrophonePermissionAttempt } from "@/services/permissions/microphone";
+import type { SandboxRecoverySnapshot } from "@/services/api/commandRuntime";
 import { SettingsGroup } from "../components/SettingsGroup";
 import { SettingsPageLayout } from "../components/SettingsPageLayout";
 import { useCommandRuntimeStore } from "@/stores";
@@ -39,6 +40,31 @@ function requestId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `permission-${Date.now()}`;
 }
 
+function blockerMessage(blocker: SandboxRecoverySnapshot["blockers"][number]): string {
+  if (blocker.reason === "lifecycle_owner_active") {
+    return "另一个应用实例正在使用这份沙箱记录。请退出那个实例，再重新打开当前应用。";
+  }
+  if (blocker.available_actions.includes("wait_for_tasks")) {
+    return blocker.available_actions.includes("cancel_command")
+      ? "仍有任务运行，请等待它完成，或回到对应会话停止该任务。"
+      : "任务仍在准备中。请等待它结束，再重新核对。";
+  }
+  if (!blocker.available_actions.includes("recheck")) {
+    return "沙箱记录暂时无法核对。请导出诊断包。";
+  }
+  if (blocker.reason === "sandbox_maintenance_busy") {
+    return "另一个沙箱修复正在进行。请等待它结束，再重新核对。";
+  }
+  const pending = blocker.reason.includes("elevated")
+    ? "尚未确认管理员准备操作已结束。如有系统确认窗口，请先处理。"
+    : "尚未确认旧操作已结束。";
+  if (blocker.boot_proof === "same" && blocker.available_actions.includes("restart_windows")) {
+    return pending + "已记录本次 Windows 启动状态。请保存工作，在 Windows 电源菜单选择“重新启动”，然后打开 AF，点“重新核对”。";
+  }
+  const missingProof = blocker.boot_proof === "unknown" ? "暂时无法核实 Windows 启动状态。" : "";
+  return pending + missingProof + "请重新核对，若仍受阻，请导出诊断包。";
+}
+
 export function PermissionPanel() {
   const snapshot = usePermissionSnapshot();
   const [busy, setBusy] = useState(false);
@@ -50,7 +76,9 @@ export function PermissionPanel() {
   const setupError = useCommandRuntimeStore((state) => state.setupError);
   const setupWindowsSandbox = useCommandRuntimeStore((state) => state.setupWindowsSandbox);
   const cancelSandboxRecovery = useCommandRuntimeStore((state) => state.cancelSandboxRecovery);
-  const recovery = runtimeStatus?.recovery ?? runtimeStatus?.sandbox_capability.recovery;
+  const recovery = statusReadFailed ? null : runtimeStatus?.recovery ?? runtimeStatus?.sandbox_capability.recovery;
+  const previousRuntime = Boolean(recovery?.runtime_instance_id && runtimeStatus?.runtime_instance_id
+    && recovery.runtime_instance_id !== runtimeStatus.runtime_instance_id);
   const sandbox = statusReadFailed ? undefined : runtimeStatus?.sandbox_capability;
   useEffect(() => {
     // The store exposes failed reads beside the retry action.
@@ -221,21 +249,17 @@ export function PermissionPanel() {
             verifying: "正在执行沙箱验证命令…",
             finished: "正在确认修复结果…",
           }[recovery.phase] : {
-            succeeded: "沙箱已验证可用，可以重新发起命令。之前结果不明的命令不会自动重跑。",
-            blocked: "修复暂时受阻。处理下面的事项后，可以重新核对。",
+            succeeded: sandbox?.ready
+              ? "沙箱已验证可用，可以重新发起命令。之前结果不明的命令不会自动重跑。"
+              : "上次修复通过了验证。当前沙箱需要重新准备。",
+            blocked: previousRuntime ? "上次修复受阻，请重新核对当前状态。" : "修复暂时受阻。处理下面的事项后，可以重新核对。",
             failed: "本次修复未完成，可以重新核对或导出诊断。",
             cancelled: "本次修复已取消；仍未确认结束的资源会继续列在下方。",
             interrupted: "上次修复被中断，需重新核对资源状态。",
           }[recovery.result]}</p>
-          {recovery.blockers.length ? <ul className="list-disc space-y-1 pl-5 text-muted">
+          {!previousRuntime && recovery.blockers.length ? <ul className="list-disc space-y-1 pl-5 text-muted">
             {recovery.blockers.map((blocker, index) => <li key={blocker.operation_id ?? index}>
-              {blocker.reason === "active_command"
-                ? "仍有任务运行，请等待它完成，或回到对应会话停止该任务。"
-                : blocker.reason === "lifecycle_owner_active"
-                  ? "另一个应用实例正在使用这份沙箱状态，请先退出那个实例。"
-                  : blocker.reason.includes("elevated")
-                    ? "管理员准备操作尚未确认结束，请处理系统确认窗口后重新核对；仍无法确认时可重启 Windows。"
-                    : "旧操作的资源尚未确认结束。可重新核对；仍无法确认时，请保存工作后重启 Windows，或导出诊断。"}
+              {blockerMessage(blocker)}
             </li>)}
           </ul> : null}
           <div className="flex flex-wrap justify-end gap-2">

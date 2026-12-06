@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,6 +34,97 @@ def test_terminal_recovery_errors_do_not_instruct_blind_retries(code: str, statu
     assert result.meta["requires_user_action"] is True
     if status == "unknown":
         assert "executed" not in result.meta
+
+
+@pytest.mark.parametrize("reason", ["lifecycle_write_failed", "lifecycle_owner_active"])
+def test_unavailable_journal_does_not_suggest_windows_restart(reason: str) -> None:
+    result = _command_runtime_error_result(
+        CommandRuntimeError("command_lifecycle_unavailable", reason), fallback_status="failed"
+    )
+    payload = json.loads(result.text)
+    assert payload["reason"] == reason
+    assert payload["available_actions"] == ["export_diagnostics"]
+    assert "Windows" not in payload["message"] and payload["retryable"] is False
+    assert result.meta["requires_user_action"] and result.meta["executed"] is False
+
+
+def test_restart_guidance_waits_for_healthy_tasks_and_all_boot_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = CommandRuntime(None, codex_home=tmp_path / "home", execution_root=tmp_path / "exec")
+    try:
+        store = runtime._lifecycle
+        monkeypatch.setattr(store, "boot_status", lambda record: "same")
+        store.begin(
+            "old",
+            kind="prepare",
+            phase="finished",
+            resource_state="unverified",
+            resource_evidence="preparation_unconfirmed",
+            reconciliation_required=True,
+        )
+        assert "restart_windows" in runtime._recovery_blockers()[0]["available_actions"]
+        store.begin("healthy", phase="running", resource_state="active", execution_result="unknown")
+        mixed = runtime._recovery_blockers()
+        assert all("restart_windows" not in item["available_actions"] for item in mixed)
+        assert any("wait_for_tasks" in item["available_actions"] for item in mixed)
+        store.change(
+            "healthy", phase="finished", resource_state="unverified", reconciliation_required=True
+        )
+        monkeypatch.setattr(
+            store,
+            "boot_status",
+            lambda record: "same" if record.operation_id == "old" else "unknown",
+        )
+        assert all(
+            "restart_windows" not in item["available_actions"]
+            for item in runtime._recovery_blockers()
+        )
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sandbox recovery entry")
+@pytest.mark.parametrize(
+    "proof,offered_restart,expect_restart",
+    [("same", True, True), ("unknown", True, False), (None, True, False), ("same", False, False)],
+)
+def test_blocked_recovery_offers_only_verified_user_actions_to_the_tool(
+    tmp_path: Path, proof: str | None, offered_restart: bool, expect_restart: bool
+) -> None:
+    runtime = CommandRuntime(None, codex_home=tmp_path / "home", execution_root=tmp_path / "exec")
+    offered = ["recheck", "export_diagnostics", "private-action"]
+    if offered_restart:
+        offered.append("restart_windows")
+    blocker = {
+        "operation_id": "private-operation",
+        "session_id": "private-session",
+        "reason": "preparation_unconfirmed",
+        "boot_proof": proof,
+        "available_actions": offered,
+    }
+    runtime._recovery = SandboxRecovery(
+        ready=lambda: False,
+        idle=lambda: False,
+        repair=lambda _: pytest.fail("blocked repair must not provision"),
+        retryable=lambda _: False,
+        blockers=lambda: [blocker],
+    )
+    try:
+        with pytest.raises(CommandRuntimeError) as caught:
+            runtime.prepare_owned_read_only_workdir(tmp_path, {})
+        result = _command_runtime_error_result(caught.value, fallback_status="failed")
+        payload = json.loads(result.text)
+        expected = {"recheck", "export_diagnostics"}
+        if expect_restart:
+            expected.add("restart_windows")
+        assert set(payload["available_actions"]) == expected
+        assert ("重新启动" in payload["message"]) == expect_restart
+        assert payload["process_status"] == "not_started"
+        assert payload["retryable"] is False and result.is_error
+        assert "private" not in result.text
+    finally:
+        runtime.close()
 
 
 def test_concurrent_callers_share_repair_and_cancel_independently() -> None:

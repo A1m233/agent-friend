@@ -14,6 +14,8 @@ commands: dict[str, str] = {}
 network_requests: dict[object, str] = {}
 pending_rejections: dict[str, object] = {}
 pending_metadata: list[object] = []
+next_metadata_reply: dict[str, object] | None = None
+next_start_reply: dict[str, object] | None = None
 
 
 def send(value: dict[str, object]) -> None:
@@ -65,21 +67,32 @@ for raw_line in sys.stdin:
     elif method == "initialized":
         continue
     elif method == "fixture/release-rejections":
-        for pending_id in pending_rejections.values():
-            send(
-                {
-                    "id": pending_id,
-                    "error": {
-                        "code": -32603,
-                        "message": "windows sandbox failed: orchestrator_helper_launch_canceled: 1223",
-                    },
-                }
-            )
+        for process_id, pending_id in pending_rejections.items():
+            if params.get("started") is True:
+                live.add(process_id)
+                commands[process_id] = "fake:streaming"
+                send({"id": pending_id, "result": {"sandboxType": "windowsRestrictedToken"}})
+            else:
+                send(
+                    {
+                        "id": pending_id,
+                        "error": {
+                            "code": -32603,
+                            "message": "windows sandbox failed: orchestrator_helper_launch_canceled: 1223",
+                        },
+                    }
+                )
         pending_rejections.clear()
         notify("fixture/rejections-released", {})
+    elif method == "fixture/next-start-reply":
+        next_start_reply = params["reply"]
     elif method == "process/start":
         process_id = params["processId"]
         command = params["argv"][-1]
+        if next_start_reply is not None:
+            send({"id": request_id, **next_start_reply})
+            next_start_reply = None
+            continue
         if command == "fake:disconnect":
             sys.stdout.close()
             break
@@ -89,7 +102,9 @@ for raw_line in sys.stdin:
         live.add(process_id)
         commands[process_id] = command
         sandbox_type = (
-            "none" if command == "fake:none-sandbox" or "sandbox" not in params else "windows"
+            "none"
+            if command == "fake:none-sandbox" or "sandbox" not in params
+            else "windowsRestrictedToken"
         )
         if command == "fake:network":
             network_requests[request_id] = process_id
@@ -137,10 +152,16 @@ for raw_line in sys.stdin:
             )
         else:
             send({"id": request_id, "error": {"code": -32600, "message": "unknown process"}})
+    elif method == "fixture/next-metadata-reply":
+        next_metadata_reply = params["reply"]
     elif method == "fs/getMetadata":
         if "delay-metadata" in params.get("path", ""):
             pending_metadata.append(request_id)
             notify("fixture/metadata-pending", {})
+            continue
+        if next_metadata_reply is not None:
+            send({"id": request_id, **next_metadata_reply})
+            next_metadata_reply = None
             continue
         send(
             {
@@ -156,7 +177,7 @@ for raw_line in sys.stdin:
         )
     elif method == "fixture/release-preparations":
         for pending_id in pending_metadata:
-            send({"id": pending_id, "result": {"isDirectory": True}})
+            send({"id": pending_id, **params.get("reply", {"result": {"isDirectory": True}})})
         pending_metadata.clear()
         notify("fixture/preparations-released", {})
     elif method == "process/write":

@@ -269,7 +269,7 @@ def test_repair_requires_both_execution_modes_and_filesystem_preparation(
         calls.append("visibility")
         if failure == "visibility":
             raise ExecServerError("orchestrator_helper_launch_canceled: launch setup helper: 1223")
-        return {}
+        return {"isDirectory": True}
 
     def start(**kwargs: Any) -> SimpleNamespace:
         entries = kwargs["sandbox"]["permissions"]["file_system"]["entries"]

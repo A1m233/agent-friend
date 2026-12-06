@@ -266,7 +266,7 @@ def test_buffered_process_collects_terminal_output(runtime: CommandRuntime) -> N
     assert finished.status == "exited"
     assert finished.exit_code == 0
     assert finished.stdout_tail == b"buffered output"
-    assert finished.sandbox_type == "windows"
+    assert finished.sandbox_type == "windowsRestrictedToken"
 
 
 def test_streaming_process_accepts_input_and_is_run_scoped(runtime: CommandRuntime) -> None:
@@ -1262,9 +1262,13 @@ def test_windows_setup_command_elevates_for_the_original_product_user(tmp_path: 
         proxy_port=15236,
     )
     parent = base64.b64decode(command[-1]).decode("utf-16-le")
-    assert "-Verb RunAs" in parent
-    encoded_child = parent.split("'-EncodedCommand','", 1)[1].split("'", 1)[0]
-    child = base64.b64decode(encoded_child).decode("utf-16-le")
+    assert "$info.UseShellExecute=$true;$info.Verb='runas'" in parent
+    assert "[Diagnostics.Process]::Start($info)" in parent
+    assert " -Wait -PassThru " in parent
+    assert "$p.WaitForExit();if(!$receipt.WaitOne(0))" in parent
+    child = parent.split("$afWork={", 1)[1].split("}.ToString();$encodedWork=", 1)[0]
+    assert "[Text.Encoding]::Unicode.GetBytes($afWork)" in parent
+    assert "'-EncodedCommand',$encodedWork) -Wait -PassThru" in parent
     assert f"$env:CODEX_HOME='{codex_home}'" in child
     assert f"& '{executable}'" in child
     assert "-c default_permissions=agent_friend_network" in child
