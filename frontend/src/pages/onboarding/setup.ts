@@ -16,6 +16,7 @@ export interface SetupStatus {
 }
 
 export const readStatus = () => invoke<SetupStatus>("get_onboarding_status");
+export const dismissOnboarding = () => invoke<void>("dismiss_onboarding");
 export const selectModel = (purpose: "chat" | "memory", { provider, model, reasoningPreset }: ModelSelection) =>
   invoke<void>("select_onboarding_model", { purpose, model: { provider, model, reasoningPreset } });
 

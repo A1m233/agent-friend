@@ -1352,7 +1352,6 @@ pub fn run() {
         runtime_services::endpoints::init_script(),
         settings::build_init_script(&bootstrap_settings)
     );
-    let offer_onboarding = !bootstrap_settings.onboarding_completed;
     let settings_state = Arc::new(Mutex::new(bootstrap_settings));
     settings_phase.finish(true);
     let pet_evidence_identity = pet_input_evidence::integration::runtime_identity(
@@ -1540,6 +1539,7 @@ pub fn run() {
         open_todos,
         onboarding::window::open_onboarding,
         onboarding::window::take_onboarding_step,
+        onboarding::window::dismiss_onboarding,
         onboarding::window::finish_onboarding,
         onboarding::get_onboarding_status,
         onboarding::select_onboarding_model,
@@ -1654,6 +1654,7 @@ pub fn run() {
         open_todos,
         onboarding::window::open_onboarding,
         onboarding::window::take_onboarding_step,
+        onboarding::window::dismiss_onboarding,
         onboarding::window::finish_onboarding,
         onboarding::get_onboarding_status,
         onboarding::select_onboarding_model,
@@ -1950,6 +1951,8 @@ pub fn run() {
             spawn_cursor_feed(app.handle());
             // 015 · 启动 push channel 长 SSE 订阅；事件经 emit_to("pet", "agent://push", ...) 透传到 pet webview
             push_subscriber::spawn_push_subscriber(app.handle(), bridge_base_url());
+            let setup_command =
+                onboarding::activate(app.handle(), &std::env::args().collect::<Vec<_>>());
             let handle = app.handle().clone();
             let supervisor = setup_runtime_service_supervisor.clone();
             let recovery_settings = setup_settings_state.clone();
@@ -1968,12 +1971,16 @@ pub fn run() {
                         return;
                     }
                 }
-                if let Err(error) = supervisor
+                let bridge = supervisor
                     .start(Some(&handle), runtime_services::RuntimeServiceKind::Bridge)
-                    .await
-                {
+                    .await;
+                if let Err(error) = &bridge {
                     log::error!("bridge supervisor startup failed: {error}");
                 }
+                tauri::async_runtime::spawn(onboarding::defaults::recover(
+                    handle.clone(),
+                    bridge.is_ok() && !setup_command,
+                ));
                 let voice_mode = std::env::var("AGENT_FRIEND_DEV_VOICE_MODE")
                     .unwrap_or_else(|_| "local".to_string());
                 if voice_mode != "off" {
@@ -2043,17 +2050,6 @@ pub fn run() {
                 app.handle(),
                 &setup_webview_diagnostics_manager,
             );
-            tauri::async_runtime::spawn(onboarding::defaults::recover(app.handle().clone()));
-            let setup_command =
-                onboarding::activate(app.handle(), &std::env::args().collect::<Vec<_>>());
-            if offer_onboarding && !setup_command {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = onboarding::window::show(&handle, None).await {
-                        log::warn!("could not open setup assistant: {error}");
-                    }
-                });
-            }
             setup_phase.finish(true);
             Ok(())
         })

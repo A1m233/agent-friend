@@ -75,6 +75,74 @@ afterEach(async () => {
 });
 
 describe("first run", () => {
+  it("preserves saved defaults when the welcome page is used before status finishes loading", async () => {
+    status.models.unshift({ provider: "deepseek", model: "deepseek/first", label: "First model" });
+    let resolveStatus!: (value: SetupStatus) => void;
+    const pending = new Promise<SetupStatus>((resolve) => { resolveStatus = resolve; });
+    f.invoke.mockImplementation(async (name) => name === "get_onboarding_status" ? pending : undefined);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await act(async () => root.render(createElement(Onboarding, { active: true, onStart: f.start })));
+    await click("一起设置");
+    await act(async () => resolveStatus(status));
+    await click("继续");
+    expect(container.querySelector('[aria-label="默认模型"]')?.textContent).toContain(f.chat.model);
+    await click("继续");
+    expect(f.invoke).toHaveBeenCalledWith("select_onboarding_model", { purpose: "chat", model: f.chat });
+    expect(container.querySelector('[aria-label="记忆模型"]')?.textContent).toContain(f.memory.model);
+  });
+
+  it("shows an unavailable saved model instead of silently selecting the first usable model", async () => {
+    status = { ...status, chatReady: false, models: [
+      { provider: "deepseek", model: "deepseek/first", label: "First model" },
+      status.models[1],
+    ] };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => root.render(createElement(Onboarding, {
+      active: true, navigation: { step: "chat", requestId: 1 }, onStart: f.start,
+    })));
+    expect(container.querySelector('[aria-label="默认模型"]')?.textContent).toContain(f.chat.model);
+    expect(container.querySelector('[aria-label="调用渠道"]')?.textContent).toContain("custom");
+    expect(container.textContent).toContain("已保留原配置");
+    expect(button("继续")?.disabled).toBe(true);
+    expect(f.invoke.mock.calls.some(([name]) => name === "select_onboarding_model")).toBe(false);
+  });
+
+  it("keeps an unavailable memory selection until the user explicitly chooses to use the chat model", async () => {
+    status = { ...status, memoryReady: false, models: [status.models[0]] };
+    await click("一起设置");
+    await click("继续");
+    await click("继续");
+    expect(container.querySelector('[aria-label="记忆模型"]')?.textContent).toContain(f.memory.model);
+    expect(button("继续")?.disabled).toBe(true);
+    await click("沿用对话模型");
+    expect(container.querySelector('[aria-label="记忆模型"]')?.textContent).toContain(f.chat.model);
+    expect(button("继续")?.disabled).toBe(false);
+  });
+
+  it("offers permanent dismissal before setup is ready without marking setup completed", async () => {
+    status.models = [];
+    expect(container.querySelector("footer")?.textContent).toContain("不再提示");
+    await click("不再提示");
+    expect(f.invoke).toHaveBeenCalledWith("dismiss_onboarding");
+    expect(f.completed).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+    await click("一起设置");
+    expect(container.querySelector("footer")?.textContent).toContain("不再提示");
+  });
+
+  it("keeps dismissal failures visible on the welcome page and allows retry", async () => {
+    f.invoke.mockImplementation(async (name) => {
+      if (name === "dismiss_onboarding") throw new Error("无法保存提示偏好");
+      return status;
+    });
+    await click("不再提示");
+    expect(heading()).toBe("嗨！我是你的 agent-friend ！");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("无法保存提示偏好");
+    expect(button("不再提示")?.disabled).toBe(false);
+    expect(f.completed).not.toHaveBeenCalled();
+  });
+
   it("shows the same agent instructions that the welcome page copies", async () => {
     vi.useFakeTimers();
     expect(container.querySelector("details")).toBeNull();
@@ -136,11 +204,11 @@ describe("first run", () => {
       [...container.querySelectorAll("footer button")].map((b) => b.textContent?.trim());
     for (const title of ["这下可以开聊啦！", "自主陪伴与通知", "和伙伴一起调整人格"]) {
       expect(heading()).toBe(title);
-      expect(footerLabels()).toEqual(["上一步", "继续"]);
+      expect(footerLabels()).toEqual(["不再提示", "上一步", "继续"]);
       await click("继续");
     }
     expect(heading()).toBe("用说话代替打字");
-    expect(footerLabels()).toEqual(["上一步", "完成并开始使用"]);
+    expect(footerLabels()).toEqual(["不再提示", "上一步", "完成并开始使用"]);
     expect(f.start).not.toHaveBeenCalled();
     await click("完成并开始使用");
     expect(f.start).toHaveBeenCalledOnce();

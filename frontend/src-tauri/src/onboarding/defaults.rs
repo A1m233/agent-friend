@@ -96,16 +96,25 @@ pub(crate) async fn after_change(app: &AppHandle) {
     }
 }
 
-pub(crate) async fn recover(app: AppHandle) {
+pub(crate) async fn recover(app: AppHandle, check_onboarding: bool) {
     let state = app.state::<DefaultsState>();
+    // Finish any pending first-model selection before checking the two defaults.
+    // Recovery retries only repair defaults; they must not reopen the assistant.
+    let mut observed = observe(&app).await;
+    if check_onboarding && observed.is_ok() {
+        if let Err(error) = super::window::offer_at_startup(&app).await {
+            log::warn!("setup assistant startup check failed: {error}");
+        }
+    }
     loop {
-        match observe(&app).await {
+        match observed {
             Ok(()) => state.retry.notified().await,
             Err(e) => {
                 log::warn!("first model defaults: {e}; retrying");
                 tokio::time::sleep(Duration::from_secs(15)).await;
             }
         }
+        observed = observe(&app).await;
     }
 }
 
