@@ -150,25 +150,48 @@ def test_frozen_worker_prepares_only_product_bundle_and_retains_real_resource_fa
             assert calls == ["prepare"] and result["worker_execution"] == "not_started"
             record = runtime.command_resource_record(result["worker_process_id"])
             assert record and record.execution_result == "not_started"
+            assert record.dispatch_sealed and record.start_disposition == "not_submitted"
+            (child,) = [
+                item
+                for item in runtime._lifecycle.records()
+                if item.parent_operation_id == record.operation_id
+            ]
+            assert child.kind == "prepare" and child.first_failure == "read_access_failed"
             if case == "prepare_unknown":
                 assert (
                     result["phase"] == "requires_reconciliation"
                     and record.resource_state == "unverified"
                 )
+                assert record.resource_evidence == "preparation_children_pending"
+                assert child.reconciliation_required and child.resource_state == "unverified"
                 assert result["worker_process_id"] in service._uncertain
                 receipt = manager.store.snapshot(scope.key, scope.binding).receipt
                 assert receipt and receipt.status == "running"
-                # Deliver exact positive closure solely to clean up this synthetic helper fixture.
+                # Only the original helper's late receipt can settle this preparation.
+                # The runtime must publish the parent closure to the workspace observer.
                 runtime._lifecycle.change(
-                    record.operation_id,
+                    child.operation_id,
                     phase="finished",
                     resource_state="closed",
+                    resource_evidence="owned_helper_closed",
                     reconciliation_required=False,
                 )
-                runtime._publish_state(runtime._processes[record.operation_id])
+                runtime._reconcile_sandbox_operations()
+                service._executor.shutdown(wait=True)
+                assert record.operation_id not in service._uncertain
+                receipt = manager.store.snapshot(scope.key, scope.binding).receipt
+                assert receipt and receipt.status == "failed"
+                assert receipt.last_error == "workspace_count_reconciled_access_denied"
+                assert not manager.store.count_attempts(op)
+                assert calls == ["prepare"]
             else:
                 assert result["error_code"] == "managed_environment_read_access_failed"
-                assert record.phase == "finished" and record.resource_state == "not_created"
+                assert child.resource_evidence == "owned_helper_closed"
+                assert result["resource_state"] == "closed"
+            parent = runtime.command_resource_record(record.operation_id)
+            assert parent and parent.phase == "finished" and parent.resource_state == "closed"
+            assert parent.resource_evidence == "preparation_children_closed"
+            assert not parent.reconciliation_required and parent.execution_result == "not_started"
     finally:
         runtime.close()
         service.close()
