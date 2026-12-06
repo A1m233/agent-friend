@@ -21,6 +21,8 @@ pub struct Settings {
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
+    pub onboarding_dismissed: bool,
+    #[serde(default)]
     pub first_model_defaults: FirstModelDefaults,
     #[serde(default)]
     pub authorization_mode: AuthorizationMode,
@@ -283,6 +285,7 @@ impl Default for Settings {
         Self {
             model_connections: default_model_connections(),
             onboarding_completed: false,
+            onboarding_dismissed: false,
             first_model_defaults: FirstModelDefaults::Unchecked,
             theme: ThemeMode::Light,
             authorization_mode: AuthorizationMode::AutoReview,
@@ -934,6 +937,10 @@ pub fn set_setting(
             s.onboarding_completed =
                 serde_json::from_value(payload.value.clone()).map_err(|e| e.to_string())?;
         }
+        "onboardingDismissed" => {
+            s.onboarding_dismissed =
+                serde_json::from_value(payload.value.clone()).map_err(|e| e.to_string())?;
+        }
         "voiceTunnelConsentAccepted" => {
             let accepted: bool = serde_json::from_value(payload.value.clone())
                 .map_err(|e| format!("invalid voiceTunnelConsentAccepted: {e}"))?;
@@ -1247,6 +1254,23 @@ mod tests {
             .next_first_model_defaults(&reopened, Settled, Some(&chat))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn dismissing_onboarding_survives_reload_without_completing_setup() {
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("onboardingDismissed");
+        let mut settings: Settings = serde_json::from_value(legacy).unwrap();
+        assert!(!settings.onboarding_dismissed);
+        settings.onboarding_dismissed = true;
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["onboardingDismissed"], true);
+        let reopened: Settings = serde_json::from_value(saved).unwrap();
+        assert!(reopened.onboarding_dismissed);
+        assert!(!reopened.onboarding_completed);
     }
 
     #[test]

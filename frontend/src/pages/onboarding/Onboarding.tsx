@@ -13,7 +13,7 @@ import { PersonaPanel } from "@/pages/settings/components/PersonaPanel";
 import { CompanionshipSetting } from "@/pages/settings/components/CompanionshipSetting";
 import { SettingsGroup } from "@/pages/settings/components/SettingsGroup";
 import { NotificationSettings } from "@/pages/settings/components/NotificationSettings";
-import { guidePrompt, missingStep, readStatus, selectModel, type SetupStatus, type Step } from "./setup";
+import { dismissOnboarding, guidePrompt, missingStep, readStatus, selectModel, type SetupStatus, type Step } from "./setup";
 import { SpeechInput } from "./SpeechInput";
 
 const titles: Record<Step, string> = {
@@ -45,7 +45,7 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
   const [visited, setVisited] = useState<Step[]>([]);
   const [history, setHistory] = useState<Step[]>([]);
   const [status, setStatus] = useState<SetupStatus | null>(null);
-  const [channel, setChannel] = useState<"deepseek" | "kimi" | "custom">("deepseek");
+  const [channelDraft, setChannel] = useState<"deepseek" | "kimi" | "custom">();
   const [chat, setChat] = useState<ModelSelection>();
   const [memory, setMemory] = useState<ModelSelection>();
   const [busy, setBusy] = useState(false);
@@ -54,6 +54,7 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
   const [chatSetting] = useSetting("chatModel");
   const [memorySetting] = useSetting("memoryModel");
   const [connections] = useSetting("modelConnections");
+  const channel = channelDraft ?? (chatSetting.provider === "openrouter" ? "custom" : chatSetting.provider);
   const bridge = useConnectionStore((s) => s.status);
   const groups = useRuntimeCredentialStore((s) => s.groups);
   const latest = useRef(0);
@@ -137,11 +138,11 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
     }
   }
   const available = status?.models ?? [];
-  const choice = (draft?: ModelSelection, saved?: ModelSelection): ModelSelection | undefined =>
-    [draft, saved, available[0]].find((s) => s && available.some((m) => m.model === s.model && m.provider === s.provider));
-  const currentChat = choice(chat, status?.chatModel);
-  const currentMemory = choice(memory, status?.memoryReady ? status.memoryModel : status?.chatModel);
+  const currentChat = chat ?? chatSetting;
+  const currentMemory = memory ?? memorySetting;
   const stepSelection = step === "chat" ? currentChat : currentMemory;
+  const stepSelectionReady = available.some((model) =>
+    model.provider === stepSelection.provider && model.model === stepSelection.model);
   const optional = personalSteps.includes(step);
   const currentSteps = optional ? personalSteps : basicSteps;
   const lastStep = step === steps.at(-1);
@@ -159,23 +160,14 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
     setHistory([]);
     setChat(undefined);
     setMemory(undefined);
+    setChannel(undefined);
   }
   async function forward() {
-    if (step === "welcome") {
-      const current =
-        status?.models.find((m) => m.provider === status.chatModel.provider) ?? status?.models[0];
-      if (current && current.provider !== "openrouter") setChannel(current.provider);
-    }
     if (step === "connect") {
       const next = await refresh();
       const selected = next.models.filter((m) => m.provider === channel);
       if (!selected.length) throw new Error("这个服务还没有可用模型，请保存并应用连接，或选择已连接的服务。");
       const previous = history.at(-1);
-      if (previous === "memory") {
-        if (!selected.some((m) => m.model === currentMemory?.model)) setMemory(selected[0]);
-      } else if (!selected.some((m) => m.model === currentChat?.model)) {
-        setChat(selected[0]);
-      }
       if (previous === "chat" || previous === "memory") {
         back();
         return;
@@ -183,8 +175,9 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
     }
     if (step === "chat" || step === "memory") {
       const selection = step === "chat" ? currentChat : currentMemory;
-      if (!selection) throw new Error("请先连接模型服务，再确认模型。");
       await selectModel(step, selection);
+      if (step === "chat") setChat(undefined);
+      else setMemory(undefined);
       const now = await refresh();
       if (step === "memory") {
         const missing = missingStep(now);
@@ -297,17 +290,20 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
           )}
           {(step === "chat" || step === "memory") && (
             <div className="space-y-2 rounded-lg border border-border bg-surface/50 p-5">
-              {stepSelection ? (
-                <ModelSelectionRows
-                  key={step}
-                  selection={stepSelection}
-                  purpose={step}
-                  modelLabel={step === "chat" ? "默认模型" : "记忆模型"}
-                  onChange={step === "chat" ? setChat : setMemory}
-                  allowedModels={available.map((m) => m.model)}
-                  disabled={busy}
-                />
-              ) : <p className="text-sm text-muted">请先连接模型服务。</p>}
+              <ModelSelectionRows
+                key={step}
+                selection={stepSelection}
+                purpose={step}
+                modelLabel={step === "chat" ? "默认模型" : "记忆模型"}
+                onChange={step === "chat" ? setChat : setMemory}
+                allowedModels={available.map((m) => m.model)}
+                disabled={busy}
+              />
+              {status && !stepSelectionReady && (
+                <p role="status" className="text-sm text-muted">
+                  当前选择的模型暂不可用，已保留原配置。请检查模型连接，或手动选择其他模型。
+                </p>
+              )}
             </div>
           )}
           {(step === "chat" || step === "memory") && (
@@ -346,7 +342,7 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
               </SettingsGroup>
             </div>
           )}
-          {step !== "welcome" && error && (
+          {error && (
             <div role="alert" className="text-sm text-danger">
               {error}{" "}
               <Button
@@ -363,21 +359,28 @@ export default function Onboarding({ active, navigation, onStart }: { active: bo
           )}
         </div>
       </ScrollArea>
-      {step !== "welcome" && (
-        <footer className="shrink-0 border-t border-border">
-          <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2 px-6 py-4">
-            {history.length > 0 && (
-              <Button className="mr-auto" variant="ghost" disabled={busy} onClick={back}>
-                <ArrowLeft />
-                上一步
-              </Button>
-            )}
-            <Button disabled={busy} onClick={() => void run(forward)}>
+      <footer className="shrink-0 border-t border-border">
+        <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2 px-6 py-4">
+          <Button variant="ghost" disabled={busy} onClick={() => void run(dismissOnboarding)}>
+            不再提示
+          </Button>
+          <div className="flex-1" />
+          {history.length > 0 && (
+            <Button variant="ghost" disabled={busy} onClick={back}>
+              <ArrowLeft />
+              上一步
+            </Button>
+          )}
+          {step !== "welcome" && (
+            <Button
+              disabled={busy || ((step === "chat" || step === "memory") && !stepSelectionReady)}
+              onClick={() => void run(forward)}
+            >
               {lastStep ? "完成并开始使用" : "继续"}
             </Button>
-          </div>
-        </footer>
-      )}
+          )}
+        </div>
+      </footer>
     </section>
   );
 }

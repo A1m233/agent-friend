@@ -63,18 +63,19 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|_| "本机服务暂不可用".into())
 }
 
+fn model_ready(models: &[AvailableModel], selection: &ModelSelection) -> bool {
+    models
+        .iter()
+        .any(|m| m.provider == selection.provider && m.model == selection.model)
+}
+
 #[tauri::command]
 pub async fn get_onboarding_status(app: AppHandle) -> Result<SetupStatus, String> {
     let settings = settings::migration_snapshot(&app.state())?;
     let models = available_models(&app, &settings).await?;
-    let ready = |selection: &ModelSelection| {
-        models
-            .iter()
-            .any(|m| m.provider == selection.provider && m.model == selection.model)
-    };
     Ok(SetupStatus {
-        chat_ready: ready(&settings.chat_model),
-        memory_ready: ready(&settings.memory_model),
+        chat_ready: model_ready(&models, &settings.chat_model),
+        memory_ready: model_ready(&models, &settings.memory_model),
         chat_model: settings.chat_model,
         memory_model: settings.memory_model,
         models,

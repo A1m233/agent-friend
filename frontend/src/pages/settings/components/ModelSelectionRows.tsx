@@ -50,7 +50,8 @@ export function ModelSelectionRows({
           }}
         >
           <SelectTrigger className="min-w-48" aria-label="调用渠道">
-            <SelectValue />
+            <SelectValue>{modelProvidersFromCatalog(catalog).find((provider) => provider.id === selection.provider)?.label
+              ?? selection.provider}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             {providers.map((provider) => (
