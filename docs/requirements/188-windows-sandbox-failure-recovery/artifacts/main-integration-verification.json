@@ -7,6 +7,8 @@
   "combinedTests": "af14d084f98abacb42c9a449f41223e7cee127a0",
   "runtimeFix": "d3d32d46606ac3e22f8667573d6cdce8ca7b5e4b",
   "probeFix": "74dbc83ee9d96683f04568e8a93ae2e412ae6dc8",
+  "candidateSource": "669e83a44047848d209f7ee921d09eead35bb0d6",
+  "installerHarnessFix": "947ab057a7e60ec1537a742c022c18e02b27bff9",
   "checkProvenance": {
     "commitAnchors": "Reproducible content anchors; they do not imply every check ran after its anchor was committed.",
     "packageTests": "Ran on base with the frozen releaseGate changeset before its commit.",
@@ -14,9 +16,23 @@
     "frontendAndRust": "Started at merge188; later test-only and Python-only changes did not change these inputs.",
     "backendFullSuite": "Started at merge188 with the test overlay later committed as combinedTests.",
     "disconnectRetest": "Ran on combinedTests with the implementation and tests later committed as runtimeFix.",
-    "probeTests": "Ran on runtimeFix with the harness changes later committed as probeFix."
+    "probeTests": "Ran on runtimeFix with the harness changes later committed as probeFix.",
+    "installerHarnessTests": "Ran on candidateSource with the pending harness changes. After a raw-string-only test edit, the added regression was rerun before committing installerHarnessFix."
   },
   "checks": {
+    "installerHarnessTests": {
+      "sourceAnchor": "installerHarnessFix",
+      "passed": 47,
+      "seconds": 18.71,
+      "focusedRetestPassed": 1,
+      "test": "scripts/package/test_installer_smoke.py::test_installer_timeout_fails_scenario_and_blocks_verification",
+      "installerTimeoutSeconds": 600,
+      "interruptionInjectionSeconds": 90,
+      "processExitAssertionSeconds": 10,
+      "ruff": "passed",
+      "format": "passed",
+      "diffCheck": "passed"
+    },
     "packageTests": {"sourceAnchor": "releaseGate", "passed": 120},
     "probeTests": {
       "sourceAnchor": "probeFix",
@@ -101,16 +117,96 @@
     "sourceAnchor": "runtimeFix",
     "status": "superseded_for_final_matrix",
     "buildAtDecision": "in_progress",
+    "buildResult": "passed",
+    "packageInputSha256": "0378c554cd92296e25b2ff57dee086ae82620083bdbe008974dc5e6f13f1546e",
+    "releaseManifestSha256": "f7a0b4c9f6238ca34e4ee8990afa7f1a2c47654afb7b1a654bf0ef5dc5862ffa",
+    "buildReportSha256": "c88d7fe3086e064ce0b69aa7cb4b85a48d773c4ff1db69067dc68b9b439b6307",
     "matrix": "not_run",
     "reason": "Four probe scripts participating in packageInputSha256 changed in probeFix."
   },
   "installerSmoke": {
-    "sourceAnchor": "probeFix",
-    "buildId": null,
+    "sourceAnchor": "candidateSource",
+    "buildId": "20261206T142054Z-669e83a44047-aa3e5251",
+    "buildResult": "passed",
+    "buildMode": "local-test",
+    "profileId": "installer-smoke",
+    "publishable": false,
     "projectVersion": "0.4.5",
     "guideRelease": "r139",
     "guideCommit": "ca784e7a356fdce3119d9a8f02b4d15b133473f8",
-    "matrix": "pending",
-    "independentVerification": "pending"
+    "guideSnapshotSha256": "14617cad9f1127da07b99d73ce40a11914d65450d7ec0a6bde652c956c285799",
+    "guideLifecycle": "transient",
+    "dirty": true,
+    "provenance": "candidateSource adds only 188 evidence to probeFix. The isolated local-test build applied the temporary Guide baseline.",
+    "sourceTreeSha256": "700f13cb42a9e0f2a21c09f39f2f3ffd8133839e84eef46e9e8cbf733a9872fa",
+    "packageInputSha256": "224a12684dfa401c110855cfc4bff91115ebc99814a2127e095b1de11b73a501",
+    "releaseManifestSha256": "e45f5b52bf9a449a89251eba6d7ee3550ce43898a36f8ee4f550f4e0cba10198",
+    "buildReportSha256": "f8e978908b9f78944cb3d23bf2a2283089765485e14cf4e85afe9e7e2a3e0f43",
+    "installerSha256": "6c988f9c0a82d355d1ee2ef2c4c3d7383f82cdac8583b131dad0dd94e8c60a3b",
+    "installerBytes": 451611735,
+    "runtimeVerification": {
+      "archive": "frozen-runtime-669e83a4.json",
+      "reportSha256": "ecd100e268c08a341ccd31987e0e013e8ce7457ac15c77eac37d67b3a46bdf66",
+      "runtimeInventorySha256": "e0f4383f51da4359cd8d645f61f2ed0f686c338b4505e1c962f0603fbbf5fe7b",
+      "doctor": "passed",
+      "frozenServices": {"bridge": "passed", "voice": "passed"}
+    },
+    "matrix": "failed",
+    "matrixReport": {
+      "archive": "installer-matrix-669e83a4-failed.json",
+      "sha256": "96c28daaed358a426fdf5fd1dfeabce864ae6be1600b51099597f896f0cdf7a1",
+      "createdAt": "2026-12-06T15:46:53.845217+00:00",
+      "passed": 14,
+      "failed": 2,
+      "failures": [
+        {
+          "name": "version_history_upgrade_repair_migration",
+          "startedAt": "2026-12-06T15:17:49.170024+00:00",
+          "endedAt": "2026-12-06T15:21:28.029266+00:00",
+          "exception": "TimeoutExpired",
+          "installerTimeoutSeconds": 180,
+          "attemptLog": {
+            "archive": "installer-attempt-37824-669e83a4.log",
+            "sha256": "a093220b11ed1fffdd128dfc1e2c0c261e50c806dca0ee0a5476cd6f5e300773",
+            "preinstallExitCode": 0,
+            "preinstallSeconds": 134.33,
+            "extractStartElapsedSeconds": 136.144,
+            "extractStartedAt": "2026-12-06T15:20:45.166Z",
+            "approxSecondsToScenarioEnd": 43,
+            "lastObservedEvent": "extract-resources|start"
+          }
+        },
+        {
+          "name": "running_shell_upgrade",
+          "startedAt": "2026-12-06T15:34:58.016834+00:00",
+          "endedAt": "2026-12-06T15:38:40.648005+00:00",
+          "exception": "TimeoutExpired",
+          "installerTimeoutSeconds": 180,
+          "attemptLog": {
+            "archive": "installer-attempt-7832-669e83a4.log",
+            "sha256": "9421b8c03a5ef82db147cd994408b13760eaa31913551488e648cd7a3258b81d",
+            "preinstallExitCode": 0,
+            "preinstallSeconds": 124.698,
+            "ownedProcessesTerminated": 2,
+            "processCheck": "ok",
+            "copyMain": "ok",
+            "extractStartElapsedSeconds": 126.532,
+            "extractStartedAt": "2026-12-06T15:37:48.206Z",
+            "approxSecondsToScenarioEnd": 52,
+            "lastObservedEvent": "extract-resources|start"
+          }
+        }
+      ],
+      "timingReference": "extractStartElapsedSeconds uses the attempt start in the installer log. Approximate remaining time uses the interval from extraction start to the scenario end in the matrix report.",
+      "successfulExtractions": {"count": 7, "minSeconds": 63.83, "maxSeconds": 75.23},
+      "interactiveLanguageSelector": "not-run",
+      "productionUpgradeExecuted": false,
+      "installedDoctor": {
+        "governed_command_runtime": {"status": "not-injected", "runtime_exercised": false}
+      },
+      "scope": "Restricted execution was exercised by the staged candidate doctor and the native workflow. The installed doctor did not exercise that capability."
+    },
+    "independentVerification": "not_run",
+    "newCandidateAndFullMatrix": "pending"
   }
 }
