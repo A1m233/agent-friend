@@ -1,0 +1,75 @@
+{
+  "source": {
+    "file": "af-190-admin-pins-r4-20261204-215302888.json",
+    "sha256": "3d690d804a389593d747082ae52c5cc271f0a2624202c6ed4017175a8fe64b96"
+  },
+  "observed_at": "2026-12-04T13:53:03.233632+00:00",
+  "entry": "agent.session_workspaces.native.pin_relative",
+  "status": "pins_verified",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "source_sha256": {
+    "pin_fixture.py": "0e5d94663a82efb243593cabe3e80199f0c241935b9ee52563c909f54ffd4241",
+    "worker.py": "1baf4f99454b499d5f1373cb9d695d38d804e73cd455bd43cc6b848ba9421ef4"
+  },
+  "elevation_requested": false,
+  "command_lifecycles": [
+    {
+      "sandbox": "windowsRestrictedToken",
+      "exit_code": 0,
+      "resources": "closed"
+    },
+    {
+      "sandbox": "windowsRestrictedToken",
+      "exit_code": 0,
+      "resources": "closed"
+    },
+    {
+      "sandbox": "windowsRestrictedToken",
+      "exit_code": 0,
+      "resources": "closed"
+    },
+    {
+      "sandbox": "windowsRestrictedToken",
+      "exit_code": 0,
+      "resources": "closed"
+    },
+    {
+      "sandbox": "windowsRestrictedToken",
+      "exit_code": 0,
+      "resources": "closed"
+    }
+  ],
+  "parent_and_leaf_rename_while_pinned": {
+    "parent_winerror": 32,
+    "leaf_winerror": 32
+  },
+  "renames_after_release": "succeeded",
+  "concurrent_writer": {
+    "host_open_winerror": 32,
+    "released_pin": "succeeded"
+  },
+  "concurrent_delete_handle": {
+    "host_open_winerror": 32,
+    "released_pin": "succeeded"
+  },
+  "unchanged_original_file_sha256": "7f0b759e317cf39890d1a2e08d7144b50251ba4bc6c5f61c58921980722ab34e",
+  "original_identity_after_release": "matched (investigator observation)",
+  "earlier_fixture_runs": [
+    {
+      "file": "af-190-admin-pins-20261204-215143318.json",
+      "sha256": "b0704afe770410dd45a1116359c7ff8ae3019f445b4b1ffb61bd012e476b2d9c",
+      "status": "failed"
+    },
+    {
+      "file": "af-190-admin-pins-r2-20261204-215206956.json",
+      "sha256": "5f33570b02011edc60a3ffca35e50716ffa6b71a90fb4d1e4bbe52a2615425e0",
+      "status": "failed"
+    },
+    {
+      "file": "af-190-admin-pins-r3-20261204-215233480.json",
+      "sha256": "b040107db21eb6a989c1d4914dd5005a7da340b24adca8e3fa1d6868fb9d445c",
+      "status": "failed"
+    }
+  ],
+  "scope": "Windows sharing semantics at Python native entry. Earlier runs were fixture or observation failures. Rust guard, installed helper and UAC were outside this test."
+}

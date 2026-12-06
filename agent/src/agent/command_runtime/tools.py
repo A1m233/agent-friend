@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import uuid4
 
 from ..approvals import ApprovalBroker
@@ -28,6 +28,13 @@ from ..execution_environment.native import NativeTools
 from ..filesystem.policy import resolve_locator
 from ..filesystem.service import FilesystemError
 from ..paths import command_workspaces_dir, skills_dir
+from ..session_workspaces.coordination import WorkspaceConflict
+from ..session_workspaces.manager import (
+    WorkspaceManager,
+    WorkspacePlan,
+    WorkspaceScope,
+    WorkspaceUnavailable,
+)
 from ..sessions.tool_execution_evidence import ToolExecutionEvidenceStore
 from ..skills.models import SkillTurnSnapshot
 from ..skills.update_receipts import (
@@ -72,8 +79,27 @@ from .workspace import (
     MAX_SESSION_WORKSPACE_FILES,
     check_workspace_budget,
     reject_linked_path,
-    session_workspace_path,
 )
+
+if TYPE_CHECKING:
+    from ..session_workspaces.recovery import WorkspaceRecoveryService
+
+
+class _WorkspaceAccessDenied(CommandRuntimeError):
+    """The user-approved v1 projection, only when a bound recovery entry exists."""
+
+    def __init__(self, relative_path: str) -> None:
+        super().__init__(
+            "session_workspace_usage_unavailable",
+            "会话工作目录有不可读取的产物，无法完整核算用量。本次命令未启动；"
+            "请用户先通过该操作的工作区恢复入口处理，再按原参数重试。",
+        )
+        self.workspace = {
+            "reason": "access_denied",
+            "relative_path": relative_path,
+            "recovery_state": "requires_confirmation",
+        }
+
 
 logger = logging.getLogger(__name__)
 
@@ -250,6 +276,16 @@ def _command_runtime_error_result(
     *,
     fallback_status: str,
 ) -> ToolResult:
+    if isinstance(exc, _WorkspaceAccessDenied):
+        return _result(
+            {
+                "status": fallback_status,
+                "error": exc.code,
+                "message": str(exc),
+                "workspace": exc.workspace,
+            },
+            error=True,
+        )
     if exc.code == "command_runtime_unavailable":
         return _command_runtime_unavailable_result()
     if exc.code == "inherited_proxy_unavailable":
@@ -673,6 +709,8 @@ class ExecCommandTool:
         execution_environment_manager: ExecutionEnvironmentManager | None = None,
         tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
         image_output: CommandImageOutput | None = None,
+        workspace_manager: WorkspaceManager | None = None,
+        workspace_recovery: WorkspaceRecoveryService | None = None,
     ) -> None:
         self._runtime = runtime
         self._broker = broker
@@ -680,8 +718,17 @@ class ExecCommandTool:
         self._native_tools = NativeTools.from_environment(self._base_env)
         self._personal_skills_root = (personal_skills_root or skills_dir()).resolve()
         self._session_workspaces_root = (
-            session_workspaces_root or command_workspaces_dir()
+            session_workspaces_root
+            or (
+                workspace_manager.workspaces_root if workspace_manager else command_workspaces_dir()
+            )
         ).resolve()
+        self._workspaces = workspace_manager or WorkspaceManager(self._session_workspaces_root)
+        if workspace_recovery is None and isinstance(runtime, CommandRuntime):
+            from ..session_workspaces.recovery import WorkspaceRecoveryService
+
+            workspace_recovery = WorkspaceRecoveryService(self._workspaces, runtime)
+        self._workspace_recovery = workspace_recovery
         self._execution_environment_manager = execution_environment_manager
         self._tool_execution_evidence_store = tool_execution_evidence_store
         self._image_output = image_output
@@ -748,6 +795,11 @@ class ExecCommandTool:
             approval_reason = approval_reason or _default_command_reason(details)
         except ManagedEnvironmentError as exc:
             return _managed_environment_error_result(exc)
+        except (WorkspaceUnavailable, WorkspaceConflict) as exc:
+            return _command_runtime_error_result(
+                CommandRuntimeError(exc.code, "工作区当前无法安全写入；本次命令未启动"),
+                fallback_status="denied",
+            )
         except CommandRuntimeError as exc:
             return _command_runtime_error_result(exc, fallback_status="denied")
         except (TypeError, ValueError) as exc:
@@ -853,6 +905,31 @@ class ExecCommandTool:
             )
         try:
             self._validate_path_identities(path_identities)
+            if details.workspace_plan is not None and (
+                details.workspace_plan.existing_binding is None
+                or details.filesystem_access != "read_only"
+                or details.workspace_directories
+            ):
+                self._workspaces.ensure(details.workspace_plan)
+            for directory in details.workspace_directories:
+                scope = self._workspaces.scope_for_path(directory)
+                if scope is None:
+                    raise WorkspaceConflict("workspace_scope_mismatch")
+                with self._workspaces.materialization(scope):
+                    reject_linked_path(directory)
+                    directory.mkdir(parents=True, exist_ok=False)
+            workspace_scopes = self._workspace_scopes(
+                workdir,
+                roots,
+                writable=details.filesystem_access in {"read_write", "unrestricted"},
+                planned=None,
+                unrestricted=details.execution == "host_user",
+            )
+            for scope in workspace_scopes:
+                self._workspace_preflight(scope, session_id, tool_call_id)
+            path_identities = tuple(
+                (path, self._path_identity(path)) for path in {workdir, *[p for p, _ in roots]}
+            )
             pending_update = prepare_update_receipt(
                 details,
                 args.get(COMMAND_SKILL_SNAPSHOT_ARG),
@@ -861,6 +938,11 @@ class ExecCommandTool:
             )
         except CommandRuntimeError as exc:
             return _command_runtime_error_result(exc, fallback_status="failed")
+        except (WorkspaceUnavailable, WorkspaceConflict) as exc:
+            return _command_runtime_error_result(
+                CommandRuntimeError(exc.code, "工作区当前无法安全写入；本次命令未启动"),
+                fallback_status="failed",
+            )
         except (OSError, ValueError) as exc:
             return _result(
                 {"status": "failed", "error": "skill_update_preflight_failed", "message": str(exc)},
@@ -943,6 +1025,30 @@ class ExecCommandTool:
                 recovery_control.check_cancelled()
                 self._runtime.check_process_cancelled(process_id)
 
+            check_preparation_cancelled()
+            if self._workspace_recovery is not None:
+                self._workspace_recovery.track_process(
+                    tuple(
+                        (
+                            scope,
+                            tuple(
+                                {
+                                    path.relative_to(scope.path).as_posix()
+                                    for path, writes in (
+                                        (workdir, details.filesystem_access != "read_only"),
+                                        *roots,
+                                    )
+                                    if writes and path.is_relative_to(scope.path)
+                                }
+                            )
+                            or (".",),
+                        )
+                        for scope in workspace_scopes
+                    ),
+                    process_id,
+                    "host" if details.execution == "host_user" else "sandbox",
+                )
+
             checkpoint = args.get(COMMAND_EXECUTION_CHECKPOINT_ARG)
             if callable(checkpoint):
                 cast(Callable[[str, str, str | None], None], checkpoint)(
@@ -1010,6 +1116,16 @@ class ExecCommandTool:
                     evidence_ref=evidence_ref,
                 )
                 start_rpc_seconds = time.monotonic() - start_rpc_started
+        except (WorkspaceUnavailable, WorkspaceConflict) as exc:
+            self._runtime.finish_unstarted_process(process_id, cancelled=False)
+            if self._workspace_recovery is not None:
+                self._workspace_recovery.release_unstarted(workspace_scopes, process_id)
+            if environment_manager is not None:
+                environment_manager.release_process(process_id)
+            return _command_runtime_error_result(
+                CommandRuntimeError(exc.code, "工作区当前无法安全写入；本次命令未启动"),
+                fallback_status="failed",
+            )
         except CommandRuntimeError as exc:
             if exc.code == "process_start_outcome_unknown" and process_id is not None:
                 uncertain_id = process_id
@@ -1220,7 +1336,9 @@ class ExecCommandTool:
         images: tuple[AttachmentRef, ...] = ()
         if not result_error and image_scope is not None and self._image_output is not None:
             try:
-                images = self._image_output.collect(result_payload, context, image_scope)
+                images = self._image_output.collect(
+                    result_payload, context, image_scope, session_id=session_id
+                )
             except (ValueError, OSError, FilesystemError, AttachmentError) as exc:
                 result_payload.update(
                     error="command_images_failed",
@@ -1367,6 +1485,7 @@ class ExecCommandTool:
         skill_binding: CommandSkillBinding | None = None
         skill_snapshot: SkillExecutionSnapshot | None = None
         screenshot_output: Path | None = None
+        workspace_plan: WorkspacePlan | None = None
         raw_skill = args.get("skill")
         if execution == "host_user" and raw_skill is not None:
             raise CommandRuntimeError(
@@ -1375,7 +1494,8 @@ class ExecCommandTool:
             )
         if raw_skill is None:
             if raw_workdir is None:
-                requested_workdir = self._session_workdir(session_id)
+                workspace_plan = self._workspaces.plan(session_id)
+                requested_workdir = workspace_plan.path
                 cwd_source = "session_managed"
             else:
                 if (
@@ -1471,18 +1591,15 @@ class ExecCommandTool:
                         "screenshot_write_access_required",
                         "截图会生成图片，请申请 filesystem=read_write；不需要添加 home 写权限。",
                     )
-                session_workdir = self._session_workdir(session_id)
-                self._check_session_workspace_budget(session_workdir)
+                workspace_plan = self._workspaces.plan(session_id)
+                session_workdir = workspace_plan.path
                 screenshot_output = session_workdir / "outputs" / f"screenshot-{uuid4().hex}"
                 reject_linked_path(screenshot_output)
-                screenshot_output.mkdir(parents=True, exist_ok=False)
                 roots = (*roots, (screenshot_output, True))
         if execution == "host_user":
             filesystem = "unrestricted"
             network = "unrestricted"
             roots = ()
-        if cwd_source == "session_managed" and filesystem == "read_write":
-            self._check_session_workspace_budget(workdir)
         derived_roots: tuple[tuple[Path, bool], ...]
         managed: ResolvedManagedCommand | None = None
         if parsed_argv is not None:
@@ -1569,6 +1686,23 @@ class ExecCommandTool:
                 roots = (*roots, (self._native_tools.root, False))
         if execution == "sandboxed":
             roots = (*roots, (run_temp, True))
+        workspace_scopes = self._workspace_scopes(
+            workdir,
+            roots,
+            writable=filesystem in {"read_write", "unrestricted"},
+            planned=workspace_plan,
+            unrestricted=execution == "host_user",
+        )
+        for scope in workspace_scopes:
+            self._workspace_preflight(
+                scope, session_id, str(args.get(COMMAND_TOOL_CALL_ID_ARG) or "")
+            )
+        if workspace_plan is not None and (
+            filesystem in {"read_write", "unrestricted"} or screenshot_output is not None
+        ):
+            self._workspace_preflight(
+                workspace_plan, session_id, str(args.get(COMMAND_TOOL_CALL_ID_ARG) or "")
+            )
         derived_paths: set[Path] = {path for path, _writable in derived_roots}
         internal_paths: set[Path] = (
             {*managed.read_only_roots, *managed.writable_roots} if managed is not None else set()
@@ -1632,11 +1766,19 @@ class ExecCommandTool:
                 launch_workdir=str(workdir),
                 environment_overrides=environment_overrides,
                 managed_command=managed,
+                workspace_plan=workspace_plan,
+                workspace_scopes=workspace_scopes,
+                workspace_directories=(screenshot_output,) if screenshot_output is not None else (),
             ),
             workdir,
             roots,
             run_temp,
-            tuple((path, self._path_identity(path)) for path in {workdir, *[p for p, _ in roots]}),
+            tuple(
+                (anchor, self._path_identity(anchor))
+                for anchor in {
+                    self._existing_anchor(path) for path in {workdir, *[p for p, _ in roots]}
+                }
+            ),
         )
 
     def _resolve_managed_command(
@@ -1761,11 +1903,80 @@ class ExecCommandTool:
         return ((executable_root, False),)
 
     def _session_workdir(self, session_id: str) -> Path:
-        self._session_workspaces_root.mkdir(parents=True, exist_ok=True)
-        workdir = session_workspace_path(self._session_workspaces_root, session_id)
-        workdir.mkdir(exist_ok=True)
-        self._reject_linked_path(workdir)
-        return workdir.resolve()
+        return self._workspaces.ensure(self._workspaces.plan(session_id)).path
+
+    @staticmethod
+    def _existing_anchor(path: Path) -> Path:
+        for candidate in (path, *path.parents):
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                continue
+            return candidate
+        raise CommandRuntimeError("host_path_not_found", "命令目录的父目录不存在")
+
+    def _workspace_scopes(
+        self,
+        workdir: Path,
+        roots: tuple[tuple[Path, bool], ...],
+        *,
+        writable: bool,
+        planned: WorkspacePlan | None,
+        unrestricted: bool = False,
+    ) -> tuple[WorkspaceScope, ...]:
+        scopes: dict[str, WorkspaceScope] = {}
+        for path, writes in ((workdir, writable), *roots):
+            if not writes:
+                continue
+            if unrestricted and not path.is_relative_to(self._session_workspaces_root):
+                # Unrestricted host processes are registered globally, rather
+                # than treating cwd as their complete write boundary.
+                continue
+            control = self._workspaces.state_directory
+            if path.is_relative_to(control) or control.is_relative_to(path):
+                raise WorkspaceConflict("workspace_private_state_write_forbidden")
+            if (
+                planned is not None
+                and planned.existing_binding is None
+                and path.is_relative_to(planned.path)
+            ):
+                continue
+            scope = self._workspaces.scope_for_path(path)
+            if scope is not None:
+                scopes[scope.key] = scope
+        return tuple(scopes.values())
+
+    def _workspace_preflight(
+        self, target: WorkspacePlan | WorkspaceScope, session_id: str, tool_call_id: str
+    ) -> None:
+        try:
+            self._workspaces.preflight(target)
+        except WorkspaceUnavailable as exc:
+            failure = exc.usage.failure
+            recovery = self._workspace_recovery
+            scope = (
+                target
+                if isinstance(target, WorkspaceScope)
+                else (
+                    WorkspaceScope(target.path.name, target.path, target.existing_binding)
+                    if target.existing_binding is not None
+                    else None
+                )
+            )
+            if (
+                failure is not None
+                and failure.kind == "access_denied"
+                and recovery is not None
+                and recovery.available
+                and scope is not None
+                and recovery.note_failure(session_id, tool_call_id, scope)
+            ):
+                raise _WorkspaceAccessDenied(failure.relative_path or ".") from exc
+            raise CommandRuntimeError(
+                exc.code, "无法确认会话命令目录用量；新的写入请求已拒绝"
+            ) from exc
+        except WorkspaceConflict as exc:
+            raise CommandRuntimeError(exc.code, "工作区当前无法安全写入；本次命令未启动") from exc
 
     @staticmethod
     def _check_session_workspace_budget(workdir: Path) -> None:
@@ -2540,6 +2751,9 @@ def make_command_tools(
     execution_environment_manager: ExecutionEnvironmentManager | None = None,
     tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
     image_output: CommandImageOutput | None = None,
+    *,
+    workspace_manager: WorkspaceManager | None = None,
+    workspace_recovery: WorkspaceRecoveryService | None = None,
 ) -> list[Tool]:
     return [
         ExecCommandTool(
@@ -2548,12 +2762,16 @@ def make_command_tools(
             execution_environment_manager=execution_environment_manager,
             tool_execution_evidence_store=tool_execution_evidence_store,
             image_output=image_output,
+            workspace_manager=workspace_manager,
+            workspace_recovery=workspace_recovery,
         ),
         HostProcessStartTool(
             runtime,
             broker,
             execution_environment_manager=execution_environment_manager,
             tool_execution_evidence_store=tool_execution_evidence_store,
+            workspace_manager=workspace_manager,
+            workspace_recovery=workspace_recovery,
         ),
         WriteStdinTool(runtime),
         TerminateCommandTool(runtime),

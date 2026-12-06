@@ -1,0 +1,28 @@
+{
+  "source": {
+    "file": "af-190-backend-admin-final.log",
+    "sha256": "7f133492006aa7847759d3d814562830b6106365ffe126221ce88a261b4ee514"
+  },
+  "command": "scripts/check/run.ps1 --stage backend",
+  "static": {
+    "ruff_format_files": 1308,
+    "mypy_files": 1056
+  },
+  "pytest": {
+    "collected": 5426,
+    "passed": 5418,
+    "skipped": 8,
+    "warnings": 23,
+    "seconds": 1051.15
+  },
+  "stage_seconds": 1081.7,
+  "exit_code": 0,
+  "after_tests": "An atexit callback in bilibili_api reported a closed event loop and an unawaited cleanup coroutine; the stage returned success.",
+  "concurrent_change": {
+    "files": [
+      "scripts/package/workspace_maintenance.py",
+      "scripts/package/test_workspace_maintenance.py"
+    ],
+    "qualification": "The packaging import policy changed during the full backend check. Its final state passed three dedicated PE policy tests, Ruff and mypy. The real binary was inspected independently."
+  }
+}

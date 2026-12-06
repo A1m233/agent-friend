@@ -45,7 +45,9 @@ mod tray_artwork;
 mod ui_state;
 mod webview_diagnostics;
 mod window_placement;
+mod workspace_recovery;
 use pet_input_evidence::integration::{record_pet_input_evidence, PetWebviewState};
+pub use workspace_recovery::run_native_cli as run_workspace_recovery_cli;
 #[cfg(target_os = "windows")]
 mod windows_display_state;
 
@@ -1493,6 +1495,8 @@ pub fn run() {
     // 028 · settings command 注册到 app 级 invoke_handler，不走路径 plugin 权限文件。
     #[cfg(debug_assertions)]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        workspace_recovery::get_workspace_admin_recovery_availability,
+        workspace_recovery::start_workspace_admin_recovery,
         runtime_observability::startup::record_startup_milestone,
         open_chat,
         open_chat_session,
@@ -1606,6 +1610,8 @@ pub fn run() {
     ]);
     #[cfg(not(debug_assertions))]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        workspace_recovery::get_workspace_admin_recovery_availability,
+        workspace_recovery::start_workspace_admin_recovery,
         runtime_observability::startup::record_startup_milestone,
         open_chat,
         open_chat_session,

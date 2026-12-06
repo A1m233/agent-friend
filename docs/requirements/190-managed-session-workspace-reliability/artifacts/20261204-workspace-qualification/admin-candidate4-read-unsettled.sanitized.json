@@ -1,0 +1,57 @@
+{
+  "sources": [
+    {
+      "file": "candidate4-read-prepare.json",
+      "sha256": "250d27667eb69b16e8b0d47d14624f24bf199936507645e155dfb7d71ee58d28"
+    },
+    {
+      "file": "candidate4-read-run.json",
+      "sha256": "9cf54b1b43d3bbb3af1442893862a55de8e17e6755b04ef067af88329ee3d159"
+    },
+    {
+      "file": "observation.json",
+      "sha256": "2d3d0ccd213969b92620e41dce8fa89bf773b7cf7558ae3c84a8d03f335853b9"
+    }
+  ],
+  "private_source_copy_digests": [
+    {
+      "file": "admin-qualification.json",
+      "sha256": "a92a10afe85ff4007bcdb92a0d8123345112d8b8eba87f2d49e3653dad9f63b5"
+    },
+    {
+      "file": "admin-requests.json",
+      "sha256": "1473c72583ace3c07a2824c0a09ba54465e5d2db67dfa3439c5e99e25d55336f"
+    },
+    {
+      "file": "admin-results.jsonl",
+      "sha256": "d565e184f185596d6c8b34dcfa16a855d520974df6fa2dc2aa0551c4e9a36e9a"
+    }
+  ],
+  "installed_build": "20261205T050123Z-36a0f613f8b3-66af33c6",
+  "run_observed_at": "2026-12-05T06:02:05.574319+00:00",
+  "phases": [
+    "broker_ready",
+    "awaiting_elevation"
+  ],
+  "native_terminal": {
+    "status": "requires_reconciliation",
+    "error_code": "workspace_admin_resources_unverified",
+    "broker_closed": false,
+    "worker_state": "unknown"
+  },
+  "harness_status": "failed",
+  "independent_resource_check_at": "2026-12-05T06:11:25.671670+00:00",
+  "cleanup_at_recording": "retained; cleanup preparation only",
+  "timeout_seconds": 120,
+  "later_original_process_check": {
+    "host_exited": true,
+    "broker_exited": true,
+    "worker": "unknown; no recorded identity"
+  },
+  "process_inventory": {
+    "examined": 437,
+    "same_name_images": 0,
+    "query_gaps": 0
+  },
+  "scope": "No explicit cancellation, worker identity, plan, modification, or successful selected-file read. An empty later process snapshot cannot identify a historical worker."
+}

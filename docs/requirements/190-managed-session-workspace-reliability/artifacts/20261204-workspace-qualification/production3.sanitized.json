@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "f1d1f84ad8a82fb72a6027355e25d76e38a4dfd769c0d783356019dbcda668f9",
+  "source_report_last_write_at": "2026-12-04T00:35:20+08:00",
+  "status": "completed",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "case": "production",
+  "qualification": "production_offline_worker_and_host_cleanup_passed",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "worker_sha256": "338ff05e178c58d46b673b1bea5ce049f54224ec2155974775e8fb54b39ea9b9",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "source_archive_sha256": "9d82ca6481ff84538bf6ef3f225e16c2b5c1d2fff29d98dd56d215321a785282",
+  "source_member_sha256": {
+    "probe.py": "f2668a507b2aa39e73b11b745b365bd552a0ec1e62f1bfabea66b92176333565",
+    "run.py": "32e2d20e2bc5515c6df0d28c521931c32a9df785c870e84e9dae5d856d967760",
+    "production.py": "f72d9a3a1b52c9199132d10ea5840a63f4fff4bf8332f572594ad65e2ecf8795",
+    "production_fixture.py": "6ab88df5317799c6ec642b11bf67c6f52d414a1768db75398b863bb9110a9f57",
+    "types.py": "3e6076220f90eaf4ae02033d81d24c47671f8efa6d6c1484428528a736c61c0a",
+    "native.py": "460db0ba00ea92edfe7db68a66fc9c97efae279f9bda8d8e43445a7fef54bd1a",
+    "maintenance_worker.py": "338ff05e178c58d46b673b1bea5ce049f54224ec2155974775e8fb54b39ea9b9",
+    "usage.py": "a3ef4da475d1463b8eb45e12fa38d643c1571534993c51c9b2fa7a6392e6eca4",
+    "safe_cleanup.py": "a6f3eab46a57c96f654f37763f79a564de3a1c8259c8babf6ab836d00544054e"
+  },
+  "source_member_count": 9,
+  "initial_usage": {
+    "status": "unknown",
+    "files": 0,
+    "bytes": 0,
+    "failure": {
+      "kind": "access_denied",
+      "relative_path": "private",
+      "winerror": 5,
+      "errno": 13
+    },
+    "limit_exceeded": false
+  },
+  "after_count": {
+    "usage": {
+      "status": "compliant",
+      "files": 2,
+      "bytes": 57,
+      "failure": null,
+      "limit_exceeded": false
+    },
+    "file_reads_denied": true
+  },
+  "after_read": {
+    "selected_matches": true,
+    "unselected_denied": true
+  },
+  "cleanup": {
+    "status": "complete",
+    "removed_count": 4
+  },
+  "commands": [
+    {
+      "action": "create",
+      "phase": "finished",
+      "exit_code": 0,
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "worker": {
+        "restricted": true,
+        "elevated": false,
+        "directory_identity_preserved": true,
+        "status": "created",
+        "changed_count": 0
+      }
+    },
+    {
+      "action": "count",
+      "phase": "finished",
+      "exit_code": 0,
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "worker": {
+        "status": "verified",
+        "phase": "complete",
+        "inspected": 3,
+        "first_error": null,
+        "changed_count": 3
+      }
+    },
+    {
+      "action": "read",
+      "phase": "finished",
+      "exit_code": 0,
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "worker": {
+        "status": "verified",
+        "phase": "complete",
+        "inspected": 2,
+        "first_error": null,
+        "changed_count": 1
+      }
+    },
+    {
+      "action": "delete",
+      "phase": "finished",
+      "exit_code": 0,
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "worker": {
+        "status": "verified",
+        "phase": "complete",
+        "inspected": 3,
+        "first_error": null,
+        "changed_count": 3
+      }
+    }
+  ]
+}

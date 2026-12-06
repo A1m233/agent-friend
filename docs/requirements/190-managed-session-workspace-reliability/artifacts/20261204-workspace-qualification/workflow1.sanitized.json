@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "8cae1809bbf3871117ff30c222424cfafce95c3e53335c8e0a0bd98f8d7697d6",
+  "source_report_last_write_at": "2026-12-04T00:03:58+08:00",
+  "product_source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "case": "workflow",
+  "status": "completed",
+  "qualification": "native_public_command_recovery_and_post_exit_passed",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "worker_sha256": "6c883e32b764fb2b76cff45a20b37505537e86f01c40835db7dd02d0880237b6",
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "host_cost_metadata_network_disabled": true,
+  "source_archive_sha256": "b275b95b64193aae0e8e4832f0394232c892825b053546775288e52780733072",
+  "source_archive_member_sha256": {
+    "probe.py": "f6419ed7565260e7796371ffca9ef78fc06824b776a1a9b855d18b37c7565317",
+    "run.py": "32e2d20e2bc5515c6df0d28c521931c32a9df785c870e84e9dae5d856d967760",
+    "workflow.py": "62895051b4289d7c392c2d7438becc4d61cb8ecfdb587c412bf5a05d8c9108ca",
+    "production.py": "62c8015dc45cbe64f25bcd3587c807daff0ce180cd70071270e4fe36a170fda5",
+    "production_fixture.py": "6ab88df5317799c6ec642b11bf67c6f52d414a1768db75398b863bb9110a9f57",
+    "types.py": "69653b001c9b789e8a3c5a5853897a6e8d1688afb187d2ba6b097a3cba9427c7",
+    "native.py": "56905a275ac5d55ea9d6a1483548ac69afe37bfbe6e22d882ab502b11fe530db",
+    "maintenance_worker.py": "6c883e32b764fb2b76cff45a20b37505537e86f01c40835db7dd02d0880237b6",
+    "usage.py": "a3ef4da475d1463b8eb45e12fa38d643c1571534993c51c9b2fa7a6392e6eca4",
+    "safe_cleanup.py": "2885d11e2824a4e463e70303be670134c3cf3e10ae25722108037b06e28869ac",
+    "manager.py": "708cb443218a386aec88909d8d16b219e13ba4caf92ea2eb80604d8e6bc2a32b",
+    "coordination.py": "fa164f6469a5976b9cab2eb2276d1501da502f9bf818af9eb9398a92a0c504b2",
+    "recovery.py": "fd2cd072dee2455963977e0df044fdc8fe5c5ed9200fb5e52f9c844a11704451",
+    "tools.py": "9104abbfd1ec6d527e0ac014a3e381559ec2824b42b6092c802c9c12b6383281",
+    "runtime.py": "fc5991d5b15d48d5d6d497d42fad1e452604fc3f094c900493c05dba1c854730",
+    "models.py": "a3f4fc09be93953111efec965cf156115cc2274598de5243e9a3df93ab47295d",
+    "exec_server.py": "33ceab7dec2fbc446efd06773f744a4541661de753ce7ed47a4ec6e10954ce0a",
+    "store.py": "a8bda03e0f23d01f9329c5e65198465caa998742ae7f9e981d47d9db35bb58f6",
+    "process.py": "45badd65301780981c3a8eded1020b7b749a342d0bec92d9d60ab692a5293731",
+    "windows.py": "a5a81c64726a8f76009878a27c88df9c46d016b752ec8b590ddbe5f9afa9801c",
+    "broker.py": "08c86a1e017b8e2b1272e132e8b716bd8107e75543fab531a3cea5a969a907ce",
+    "paths.py": "9e723da092ce3af4707395854477ca02a0fd481578bf1df640b8f2ed346e8228",
+    "context.py": "310d58633b2e1b32a856a508579f6656cf3b5db659840c3cd73cdf8d96ed84c7",
+    "session.py": "a1f82bbc3bf83dbb23ae616aec69b10904960e2db3c4afbec19b95c4bd3763d8"
+  },
+  "workflow_source_sha256": {
+    "scripts/command-runtime/workspace_probe/workflow.py": "62895051b4289d7c392c2d7438becc4d61cb8ecfdb587c412bf5a05d8c9108ca",
+    "scripts/command-runtime/workspace_probe/production.py": "62c8015dc45cbe64f25bcd3587c807daff0ce180cd70071270e4fe36a170fda5",
+    "scripts/command-runtime/workspace_probe/production_fixture.py": "6ab88df5317799c6ec642b11bf67c6f52d414a1768db75398b863bb9110a9f57",
+    "agent/src/agent/session_workspaces/types.py": "69653b001c9b789e8a3c5a5853897a6e8d1688afb187d2ba6b097a3cba9427c7",
+    "agent/src/agent/session_workspaces/native.py": "56905a275ac5d55ea9d6a1483548ac69afe37bfbe6e22d882ab502b11fe530db",
+    "agent/src/agent/session_workspaces/maintenance_worker.py": "6c883e32b764fb2b76cff45a20b37505537e86f01c40835db7dd02d0880237b6",
+    "agent/src/agent/session_workspaces/usage.py": "a3ef4da475d1463b8eb45e12fa38d643c1571534993c51c9b2fa7a6392e6eca4",
+    "agent/src/agent/session_workspaces/safe_cleanup.py": "2885d11e2824a4e463e70303be670134c3cf3e10ae25722108037b06e28869ac",
+    "agent/src/agent/session_workspaces/manager.py": "708cb443218a386aec88909d8d16b219e13ba4caf92ea2eb80604d8e6bc2a32b",
+    "agent/src/agent/session_workspaces/coordination.py": "fa164f6469a5976b9cab2eb2276d1501da502f9bf818af9eb9398a92a0c504b2",
+    "agent/src/agent/session_workspaces/recovery.py": "fd2cd072dee2455963977e0df044fdc8fe5c5ed9200fb5e52f9c844a11704451",
+    "agent/src/agent/command_runtime/tools.py": "9104abbfd1ec6d527e0ac014a3e381559ec2824b42b6092c802c9c12b6383281",
+    "agent/src/agent/command_runtime/runtime.py": "fc5991d5b15d48d5d6d497d42fad1e452604fc3f094c900493c05dba1c854730",
+    "agent/src/agent/command_runtime/models.py": "a3f4fc09be93953111efec965cf156115cc2274598de5243e9a3df93ab47295d",
+    "agent/src/agent/command_runtime/exec_server.py": "33ceab7dec2fbc446efd06773f744a4541661de753ce7ed47a4ec6e10954ce0a",
+    "agent/src/agent/command_runtime/lifecycle/store.py": "a8bda03e0f23d01f9329c5e65198465caa998742ae7f9e981d47d9db35bb58f6",
+    "agent/src/agent/command_runtime/lifecycle/process.py": "45badd65301780981c3a8eded1020b7b749a342d0bec92d9d60ab692a5293731",
+    "agent/src/agent/command_runtime/lifecycle/windows.py": "a5a81c64726a8f76009878a27c88df9c46d016b752ec8b590ddbe5f9afa9801c",
+    "agent/src/agent/approvals/broker.py": "08c86a1e017b8e2b1272e132e8b716bd8107e75543fab531a3cea5a969a907ce",
+    "agent/src/agent/paths.py": "9e723da092ce3af4707395854477ca02a0fd481578bf1df640b8f2ed346e8228",
+    "agent/src/agent/tool_runtime/context.py": "310d58633b2e1b32a856a508579f6656cf3b5db659840c3cd73cdf8d96ed84c7",
+    "agent/src/agent/sessions/session.py": "a1f82bbc3bf83dbb23ae616aec69b10904960e2db3c4afbec19b95c4bd3763d8"
+  },
+  "fault_source": "restricted_identity_private_directory_same_volume_move",
+  "historical_fixture": {
+    "sandbox_type": "windowsRestrictedToken",
+    "exit_code": 0,
+    "status": "created",
+    "restricted": true,
+    "elevated": false,
+    "directory_identity_preserved": true
+  },
+  "initial_usage": {
+    "status": "unknown",
+    "files": 0,
+    "bytes": 0,
+    "failure": {
+      "kind": "access_denied",
+      "relative_path": "private",
+      "winerror": 5,
+      "errno": 13
+    },
+    "limit_exceeded": false
+  },
+  "approvals": [
+    "confirmed-write",
+    "new-output",
+    "next-command"
+  ],
+  "operations": [
+    {
+      "action": "blocked-write",
+      "session": "qualification-190-historical",
+      "business_start_count": 0,
+      "counter": 0,
+      "result": {
+        "error": "session_workspace_usage_unavailable",
+        "message": "会话工作目录有不可读取的产物，无法完整核算用量。本次命令未启动；请用户先通过该操作的工作区恢复入口处理，再按原参数重试。",
+        "workspace": {
+          "reason": "access_denied",
+          "recovery_state": "requires_confirmation",
+          "relative_path": "private"
+        },
+        "process_status": "not_started",
+        "semantic_status": "not_evaluated",
+        "status": "denied"
+      }
+    },
+    {
+      "action": "confirmed-write",
+      "session": "qualification-190-historical",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "semantic_status": "not_evaluated",
+        "status": "exited",
+        "phase": "finished",
+        "exit_code": 0,
+        "sandbox_type": "windowsRestrictedToken",
+        "resource_evidence": "root_closed",
+        "resource_state": "unverified"
+      }
+    },
+    {
+      "action": "new-output",
+      "session": "qualification-190-new-output",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "semantic_status": "not_evaluated",
+        "status": "exited",
+        "phase": "finished",
+        "exit_code": 0,
+        "sandbox_type": "windowsRestrictedToken",
+        "resource_evidence": "root_closed",
+        "resource_state": "unverified"
+      },
+      "fixture": {
+        "status": "created",
+        "restricted": true,
+        "elevated": false,
+        "directory_identity_preserved": true
+      }
+    },
+    {
+      "action": "next-command",
+      "session": "qualification-190-new-output",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "semantic_status": "not_evaluated",
+        "status": "exited",
+        "phase": "finished",
+        "exit_code": 0,
+        "sandbox_type": "windowsRestrictedToken",
+        "resource_evidence": "root_closed",
+        "resource_state": "unverified"
+      },
+      "expected_output_observed": true
+    }
+  ],
+  "historical_recovery": {
+    "session_id": "qualification-190-historical",
+    "status": "verified",
+    "phase": "complete",
+    "usage_status": "compliant",
+    "version": 3
+  },
+  "counter_after_maintenance": 0,
+  "new_output": {
+    "business_process_matches_new_output": true,
+    "observation": {
+      "usage_status": "unknown",
+      "files": 0,
+      "bytes": 0,
+      "failure": {
+        "kind": "access_denied",
+        "relative_path": "private",
+        "winerror": 5,
+        "errno": 13
+      }
+    },
+    "maintenance": {
+      "status": "verified",
+      "phase": "complete",
+      "usage_status": "compliant"
+    },
+    "host_usage_after": {
+      "status": "compliant",
+      "files": 2,
+      "bytes": 57,
+      "failure": null,
+      "limit_exceeded": false
+    }
+  },
+  "cleanup": {
+    "qualification-190-historical": {
+      "status": "complete",
+      "error": null,
+      "removed_count": 4,
+      "native_error": null,
+      "pending_object": false,
+      "reconciliation_required": false,
+      "grant_status": "verified",
+      "grant_error": null,
+      "first_error": "workspace_cleanup_access_denied",
+      "first_native_error": 5
+    },
+    "qualification-190-new-output": {
+      "status": "complete",
+      "error": null,
+      "removed_count": 4,
+      "native_error": null,
+      "pending_object": false,
+      "reconciliation_required": false,
+      "grant_status": "verified",
+      "grant_error": null,
+      "first_error": "workspace_cleanup_access_denied",
+      "first_native_error": 5
+    }
+  },
+  "original_report_remaining_gates": [
+    "online_identity",
+    "untrusted_writers_and_descendants",
+    "native_adversarial_objects",
+    "historical_admin_trust",
+    "consumer_integration"
+  ],
+  "redactions": "Only fixed fixture data. Omitted original account SIDs, storage and process identifiers, absolute directories and raw stdout/stderr. The original ZIP contains only source files."
+}

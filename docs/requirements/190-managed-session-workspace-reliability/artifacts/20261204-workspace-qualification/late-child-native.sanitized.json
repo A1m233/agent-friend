@@ -1,0 +1,28 @@
+{
+  "source_report_sha256": "3a8ddf2b6be026f3bd9d7e6903e52df4e1df93c17e9346d2177416472517fbfe",
+  "last_write_at": "2026-12-04T01:28:04+08:00",
+  "kind": "ordinary_host_job_descendant_late_natural_release",
+  "backend": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "runtime": "f83332459dcef6de7ef4e39cbd362f488e5979c8db2c95ed2473e6beb1a79fe7",
+  "fixture": "db137efcd415d6cd9b64b51b5bc6dbbecb707c4b9bacf4539d8ecfd724d8def7",
+  "commands": 1,
+  "parent": {
+    "result": "exited",
+    "status": "unverified",
+    "exit_code": 0
+  },
+  "late_live": {
+    "seconds": 3.25,
+    "wait": 258,
+    "closed_already": false,
+    "state": "unverified"
+  },
+  "child_wait_after_release": 0,
+  "settled": {
+    "seconds": 4.032,
+    "state": "closed",
+    "evidence": "observed_exit_owned_scope_empty",
+    "exit_code": 0
+  },
+  "status": "completed"
+}

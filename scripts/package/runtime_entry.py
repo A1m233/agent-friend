@@ -105,6 +105,118 @@ def _runtime_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _smoke_workspace_maintenance() -> dict[str, Any]:
+    """Run packaged native APIs on disposable files under the ordinary host identity."""
+    if os.name != "nt":
+        return {"status": "not_applicable"}
+    from agent.session_workspaces import native
+    from agent.session_workspaces.safe_cleanup import remove_workspace
+    from agent.session_workspaces.usage import scan_usage
+
+    actor = native.current_identity()
+    if actor.elevated:
+        raise RuntimeError("workspace maintenance doctor requires an unelevated host")
+    with tempfile.TemporaryDirectory(prefix="af-frozen-workspace-") as tmp:
+        # Production launches a fresh copy of the runtime outside the bridge.
+        # Exercise its dispatcher, imports and structured worker failure together.
+        launcher = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            launcher.extend(["-I", "-B", str(Path(__file__).resolve())])
+        dispatch = subprocess.run(
+            [*launcher, "workspace-maintenance", "--request", str(Path(tmp) / "request.json")],
+            cwd=tmp,
+            env={
+                **{
+                    key: os.environ[key]
+                    for key in (
+                        "SystemRoot",
+                        "WINDIR",
+                        "PATH",
+                        "TEMP",
+                        "TMP",
+                        "USERPROFILE",
+                        "APPDATA",
+                        "LOCALAPPDATA",
+                    )
+                    if key in os.environ
+                },
+                "AGENT_FRIEND_DATA_DIR": str(Path(tmp) / "data"),
+                "AGENT_FRIEND_LOG_DIR": str(Path(tmp) / "logs"),
+                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        try:
+            outcome = json.loads(dispatch.stdout)
+        except (ValueError, UnicodeError) as error:
+            raise RuntimeError(
+                f"workspace maintenance process returned no valid worker response "
+                f"(exit {dispatch.returncode})"
+            ) from error
+        if not (
+            dispatch.returncode == 1
+            and outcome.get("status") == "failed"
+            and outcome.get("phase") == "request"
+            and outcome.get("inspected") == 0
+            and outcome.get("changed") == []
+            and outcome.get("first_error", {}).get("code") == "workspace_original_identity_required"
+        ):
+            raise RuntimeError(
+                "workspace maintenance process did not return the expected identity refusal"
+            )
+        root = Path(tmp) / "command-workspaces" / ("session-" + "e" * 64)
+        root.mkdir(parents=True)
+        private = root / "private"
+        private.mkdir(mode=0o700)
+        (private / "body.bin").write_bytes(b"fixture")
+        with native.pin_root(root) as workspace:
+            binding = workspace.binding
+            with native.pin_relative(
+                workspace, "private", directory=True, access="maintain"
+            ) as item:
+                baseline = native.read_descriptor(item)
+                changed = native.grant_host_access(
+                    item,
+                    expected=item.binding,
+                    original_actor_sid=actor.sid,
+                    host_sid=actor.sid,
+                    capability="count",
+                )
+                second = native.grant_host_access(
+                    item,
+                    expected=item.binding,
+                    original_actor_sid=actor.sid,
+                    host_sid=actor.sid,
+                    capability="count",
+                )
+                after = native.read_descriptor(item)
+                if (
+                    not changed
+                    or second
+                    or baseline.owner != after.owner
+                    or baseline.control != after.control
+                ):
+                    raise RuntimeError("frozen workspace object grant was not verified")
+            usage = scan_usage(root)
+            if (usage.status, usage.files, usage.bytes) != ("compliant", 1, 7):
+                raise RuntimeError("frozen workspace accounting failed")
+        cleanup = remove_workspace(root, binding)
+        if cleanup.status != "complete" or cleanup.removed_count != 3:
+            raise RuntimeError("frozen workspace fixture cleanup failed")
+    return {
+        "status": "verified",
+        "scope": "single_host_identity",
+        "standalone_dispatch": "ordinary_identity_rejected",
+        "raw_descriptor": True,
+        "count_grant_idempotent": True,
+        "usage_complete": True,
+        "bound_cleanup": True,
+    }
+
+
 def _build_identity() -> dict[str, Any]:
     if not BUILD_IDENTITY_JSON:
         raise RuntimeError("frozen runtime build identity is unavailable")
@@ -1096,6 +1208,16 @@ def _smoke_command_runtime() -> dict[str, Any]:
             finally:
                 default_context.close_commands()
 
+            # The approved command above has prepared this managed Python's ordinary sandbox
+            # read/execute access. The frozen worker must still qualify its own executable.
+            workspace_maintenance: dict[str, Any] = {"status": "source-mode"}
+            if getattr(sys, "frozen", False):
+                from capability_smoke.workspace_maintenance import run_workspace_smoke
+
+                workspace_maintenance = run_workspace_smoke(
+                    executable, Path(codex_home_value), base_root / "python.exe", command_env
+                )
+                workspace_maintenance["buildIdentity"] = _build_identity()
             read_only_context = ToolRunContext.create("")
             read_only_broker = ApprovalBroker()
             read_only_tool = ExecCommandTool(
@@ -1327,6 +1449,7 @@ def _smoke_command_runtime() -> dict[str, Any]:
                 "session_managed_cwd": True,
                 "managed_python_sandboxed": True,
                 "managed_python_revision": 0,
+                "restricted_workspace_maintenance": workspace_maintenance,
                 "session_managed_read_only": True,
                 "skill_snapshot_fingerprint": skill_fingerprint,
                 "skill_tool_path": True,
@@ -1574,6 +1697,13 @@ def _doctor() -> int:
         checks["capability:session_files"] = {"ok": False, "error": str(exc)}
     else:
         checks["capability:session_files"] = {"ok": True, **file_details}
+
+    try:
+        workspace_details = _smoke_workspace_maintenance()
+    except Exception as exc:
+        checks["capability:workspace_maintenance"] = {"ok": False, "error": str(exc)}
+    else:
+        checks["capability:workspace_maintenance"] = {"ok": True, **workspace_details}
 
     try:
         filesystem_details = _smoke_filesystem_tools()
@@ -2010,6 +2140,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         subparsers.add_parser(command)
     subparsers.add_parser("doctor")
     subparsers.add_parser("build-identity")
+    workspace_parser = subparsers.add_parser("workspace-maintenance")
+    workspace_parser.add_argument("--request", type=Path, required=True)
     seed_parser = subparsers.add_parser("seed-credentials")
     seed_parser.add_argument("--payload", type=Path, required=True)
     seed_parser.add_argument("--key-file", type=Path, required=True)
@@ -2024,6 +2156,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
+    if args.command == "workspace-maintenance":
+        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        from agent.session_workspaces.maintenance_worker import main as maintain_workspace
+
+        return maintain_workspace([str(args.request)])
     if args.command == "doctor":
         return _doctor()
     if args.command == "build-identity":

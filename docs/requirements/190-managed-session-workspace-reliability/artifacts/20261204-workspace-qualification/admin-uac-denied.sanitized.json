@@ -1,0 +1,60 @@
+{
+  "source_reports": [
+    {
+      "file": "count-decline-uac2-prepare.json",
+      "sha256": "ab54e936a358c13d807015f2202f5a663c3792cf3aba9e747907495530e9cd17"
+    },
+    {
+      "file": "count-decline-uac2-run.json",
+      "sha256": "415840f099fb00593b8cb75a815d7b2d12a904951934ffe8f5eb939d97bc8608"
+    }
+  ],
+  "private_sources": [
+    {
+      "original_private_copy_group": "native-records",
+      "file_suffix": "-admin-qualification.json",
+      "sha256": "f5bbbc242bded3f91de2925934b951e43c26012a148c07f813369c2c7cf21394"
+    },
+    {
+      "original_private_copy_group": "native-records",
+      "file_suffix": "-admin-requests.json",
+      "sha256": "82cb65487be76922fa2a18d121d63216d6f13ae351997ed234ae8cce559ac6ba"
+    },
+    {
+      "original_private_copy_group": "native-records",
+      "file_suffix": "-admin-results.jsonl",
+      "sha256": "5ab7f5ce9a8998b0b1d507b2b72f9c297a9765c282bf767959c73df25b9fb2aa"
+    }
+  ],
+  "private_copy_policy": "Only hashes and role suffixes of the independent evidence copies are retained here. Host authority, ticket and journal contents are private.",
+  "build_id": "20261204T142603Z-66cc3c104a91-31814c63",
+  "fixture": "distinct isolated workspace",
+  "fixture_creator_resources": "closed",
+  "run_observed_at": "2026-12-04T16:07:34.817401+00:00",
+  "test_harness_expected": "declined-elevation",
+  "actual_windows_prompt_answer": "denied",
+  "answer_provenance": "user confirmation and native lifecycle",
+  "harness_status": "cancellation_verified",
+  "harness_exit_code": 0,
+  "host_process_exited": true,
+  "host_process_exit_code": 1,
+  "events": [
+    "broker_ready",
+    "awaiting_elevation",
+    "finished"
+  ],
+  "host_reply": {
+    "status": "cancelled",
+    "error_code": "workspace_elevation_cancelled"
+  },
+  "terminal": {
+    "worker_state": "not_created",
+    "broker_closed": true,
+    "status": "cancelled",
+    "code": "workspace_elevation_cancelled",
+    "winerror": 1223,
+    "changed_count": 0
+  },
+  "cleanup_at_observation": "Fixture retained. No cleanup result for this workspace was recorded.",
+  "boundary": "The user declined elevation. The broker terminated, the worker was never created and no permission changes were recorded. This run did not exercise post-elevation capability."
+}

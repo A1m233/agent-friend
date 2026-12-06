@@ -1,0 +1,66 @@
+{
+  "source": {
+    "file": "agent-friend-workspace-maintenance.identity.json",
+    "sha256": "7f25e8afd4c98d5a07ce8bbcaf83a1824b96281f2722eca8a8b2889610537602"
+  },
+  "fixed_file": {
+    "name": "agent-friend-workspace-maintenance.exe",
+    "sha256": "8dbfcbe3bb1fcdac237424ecfed7c9de154f06089a78159f647186a5b7e09c63",
+    "size": 1036800,
+    "build_identity": {
+      "buildId": "20261204T140900Z-66cc3c104a91-f8b0c064",
+      "buildMode": "local-test",
+      "dirty": true,
+      "distribution": "ordinary",
+      "productVersion": "0.4.2",
+      "profileId": "production",
+      "schemaVersion": 1,
+      "sourceCommit": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+      "sourceTreeSha256": "5b13ceb84f56704c368ea03af5eda14c7602530b748168df2d5bf979491cac12"
+    },
+    "pe": {
+      "dependentLoadFlags": 2048,
+      "imports": [
+        "advapi32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "kernel32.dll",
+        "netapi32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "shell32.dll",
+        "user32.dll"
+      ],
+      "machine": "amd64"
+    }
+  },
+  "stager_observations": {
+    "source_inputs_matched_before_after": 12,
+    "dynamic_crt": false,
+    "delay_load": false,
+    "clr": false,
+    "sxs_dependency": false,
+    "initial_static_result": "Rejected two observed imports under the earlier allowlist. The refined policy was qualified on a newly built file."
+  },
+  "version_smoke": {
+    "source": "parent investigator terminal observation, after matching file SHA-256",
+    "identity": "ordinary user",
+    "argv": [
+      "--version"
+    ],
+    "stdout": "agent-friend-workspace-maintenance 0.4.2",
+    "exit_code": 0,
+    "elevation_requested": false
+  },
+  "separate_installer_smoke_build": {
+    "status_at_observation": "started; artifact, installation and UAC not yet verified",
+    "log": "af-190-admin-installer-smoke-build1.log",
+    "guide_sequence": 134,
+    "source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+    "prebuild_package_input_sha256": "ceb37360a007a259540dad9a995b4655e85e2a85e483a8efafff3a34b438d1b3",
+    "prebuild_file_count": 1752,
+    "matrix_classification": "full-matrix"
+  }
+}

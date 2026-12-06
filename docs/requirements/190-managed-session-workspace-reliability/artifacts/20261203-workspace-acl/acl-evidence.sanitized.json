@@ -1,0 +1,162 @@
+{
+  "schema": "requirement-190.sanitized-acl-evidence.v1",
+  "observed_at": "2026-12-03T21:09:57.0143452+08:00",
+  "operation": "read_only_acl_inspection",
+  "redaction": "Local machine names, absolute user paths, SIDs and session identifiers removed; SDDL placeholders are not executable descriptors.",
+  "raw_sha256": "3e0102bf377e4979f972c2760deef9c90e714df177c9e84458c32c3d87805ec0",
+  "production_acl_mutations": 0,
+  "items": [
+    {
+      "relative_path": "cover_lab/deps",
+      "owner": "sandbox-offline-user",
+      "protected": false,
+      "sddl_redacted": "O:<sandbox-user-sid>G:<sandbox-primary-group-sid>D:AI(A;OICIID;0x1301bf;;;<other-local-capability-sid>)(A;OICIID;0x1301bf;;;<other-local-capability-sid>)(A;OICIID;0x1301bf;;;<other-local-capability-sid>)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;<desktop-user-sid>)",
+      "access": [
+        {
+          "principal": "sandbox-user-group",
+          "rights_mask": 1245631,
+          "type": 0,
+          "inherited": true,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "other-local-capability",
+          "rights_mask": 1245631,
+          "type": 0,
+          "inherited": true,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "other-local-capability",
+          "rights_mask": 1245631,
+          "type": 0,
+          "inherited": true,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "NT AUTHORITY\\SYSTEM",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": true,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "BUILTIN\\Administrators",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": true,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "desktop-user",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": true,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        }
+      ]
+    },
+    {
+      "relative_path": "cover_lab/deps/bin",
+      "owner": "sandbox-offline-user",
+      "protected": true,
+      "sddl_redacted": "O:<sandbox-user-sid>G:<sandbox-primary-group-sid>D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+      "access": [
+        {
+          "principal": "OWNER RIGHTS",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "NT AUTHORITY\\SYSTEM",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "BUILTIN\\Administrators",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        }
+      ]
+    },
+    {
+      "relative_path": "cover_lab/deps/numpy",
+      "owner": "sandbox-offline-user",
+      "protected": true,
+      "sddl_redacted": "O:<sandbox-user-sid>G:<sandbox-primary-group-sid>D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+      "access": [
+        {
+          "principal": "OWNER RIGHTS",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "NT AUTHORITY\\SYSTEM",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "BUILTIN\\Administrators",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 3,
+          "propagation_flags": 0
+        }
+      ]
+    },
+    {
+      "relative_path": "cover_lab/deps/typing_extensions.py",
+      "owner": "sandbox-offline-user",
+      "protected": true,
+      "sddl_redacted": "O:<sandbox-user-sid>G:<sandbox-primary-group-sid>D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)",
+      "access": [
+        {
+          "principal": "OWNER RIGHTS",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 0,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "NT AUTHORITY\\SYSTEM",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 0,
+          "propagation_flags": 0
+        },
+        {
+          "principal": "BUILTIN\\Administrators",
+          "rights_mask": 2032127,
+          "type": 0,
+          "inherited": false,
+          "inheritance_flags": 0,
+          "propagation_flags": 0
+        }
+      ]
+    }
+  ]
+}

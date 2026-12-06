@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "record_type": "transcribed_read_only_host_observation",
+  "source_report_sha256": "bb4a7f9c60c597e15de058fbd0ebde18b15b70cdb178168ab07b851cb0dd3c77",
+  "source_report_last_write_local": "2026-12-04T10:52:19.5189038+08:00",
+  "desktop_state_observed_at": "2026-12-04T10:56:29+08:00",
+  "system_boot_local": "2026-12-04T09:50:32.5000000+08:00",
+  "window_system": {
+    "os": "Windows 11",
+    "build": 26300,
+    "process_session": 1,
+    "active_console_session": 1,
+    "station": "Console",
+    "wts_connection_state": 0,
+    "wts_connection_state_label": "active",
+    "wts_session_flags": 0,
+    "wts_session_flags_label": "locked",
+    "thread_desktop": "Default",
+    "open_input_desktop": {
+      "access": "DESKTOP_READOBJECTS",
+      "succeeded": false,
+      "winerror": 5
+    },
+    "monitor_count": 2,
+    "virtual_screen_dimensions": [
+      4096,
+      1152
+    ]
+  },
+  "additional_read_only_checks": {
+    "lock_ui_observed_in_console_session": true,
+    "security_events_4800_4801_found_between_boot_and_query": false
+  },
+  "observed_failure": {
+    "screenshot_process_starts": 1,
+    "exit_code": 1,
+    "operation": "Graphics.CopyFromScreen",
+    "message": "invalid handle",
+    "view_image_reached": false,
+    "fixture_cleanup": "retained_unqualified_fixture"
+  },
+  "limits": "The desktop read occurred approximately four minutes and ten seconds after the report was written. The screen lock at the instant of capture was not observed. No screenshot or desktop change was requested by these checks.",
+  "lock_state_reference": "https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w"
+}

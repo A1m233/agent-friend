@@ -1,0 +1,47 @@
+{
+  "rust": {
+    "command": "scripts/check/run.ps1 --stage rust",
+    "source": {
+      "file": "af-190-rust-admin-final.log",
+      "sha256": "2916e18e44c3595676f9cd2d4c711770fa51b0d5f94bf6c174ad5bf66cb05b0a"
+    },
+    "passed_groups": [
+      379,
+      1,
+      9,
+      17
+    ],
+    "ignored": 3,
+    "release_check": "passed",
+    "stage_seconds": 81.9,
+    "exit_code": 0
+  },
+  "frontend": {
+    "command": "scripts/check/run.ps1 --stage frontend",
+    "source": "investigator transcription of original terminal output; no standalone log file, log hash, or final per-file input hash",
+    "files": 205,
+    "tests_passed": 1729,
+    "lint_and_typecheck_seconds": 24.9,
+    "test_stage_seconds": 57.1,
+    "build_seconds": 52.0,
+    "total_seconds": 134.0,
+    "exit_code": 0,
+    "focused": {
+      "files": [
+        "src/pages/chat/components/WorkspaceRecovery.test.ts",
+        "src/services/api/workspaceRecovery.test.ts"
+      ],
+      "tests_passed": 41,
+      "seconds": 21.11,
+      "exit_code": 0
+    }
+  },
+  "backend_at_observation": {
+    "source": "af-190-backend-admin-final.log",
+    "ruff_format_files": 1308,
+    "mypy_files": 1056,
+    "pytest_collected": 5426,
+    "pytest_result": "pending at this observation"
+  },
+  "scope": "Layer-specific automated checks. No installed elevated run or elevation prompt was exercised by these results."
+}

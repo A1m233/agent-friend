@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "6d8e1a803cc91a15beb7ea6efe8835b0054fee60fd219d48212a67bc3529c0d2",
+  "source_report_last_write_at": "2026-12-04T00:34:28+08:00",
+  "scope": "disposable ordinary-user objects only",
+  "native_sha256": "460db0ba00ea92edfe7db68a66fc9c97efae279f9bda8d8e43445a7fef54bd1a",
+  "samples": [
+    {
+      "case": "dir-previous",
+      "before_control": "0x8404",
+      "expected_control": "0x8404",
+      "after_control": "0x8004",
+      "owner_unchanged": true,
+      "group_unchanged": true,
+      "revision_unchanged": true,
+      "expected_aces_sha256": "1ac04292744e7850703c0dc81fcf2eb117e5c2b2af083dd407549cb41f8c9aa7",
+      "readback_aces_sha256": "1ac04292744e7850703c0dc81fcf2eb117e5c2b2af083dd407549cb41f8c9aa7",
+      "child_unchanged": true
+    },
+    {
+      "case": "dir-current",
+      "before_control": "0x8404",
+      "expected_control": "0x8404",
+      "after_control": "0x8404",
+      "owner_unchanged": true,
+      "group_unchanged": true,
+      "revision_unchanged": true,
+      "expected_aces_sha256": "1ac04292744e7850703c0dc81fcf2eb117e5c2b2af083dd407549cb41f8c9aa7",
+      "readback_aces_sha256": "1ac04292744e7850703c0dc81fcf2eb117e5c2b2af083dd407549cb41f8c9aa7",
+      "child_unchanged": true
+    },
+    {
+      "case": "file-previous",
+      "before_control": "0x8404",
+      "expected_control": "0x8404",
+      "after_control": "0x8004",
+      "owner_unchanged": true,
+      "group_unchanged": true,
+      "revision_unchanged": true,
+      "expected_aces_sha256": "c3b2b889fa748930917f59f631cae2bbef3e3ee6e1b14c5eb9ebc3a0bdce1ee5",
+      "readback_aces_sha256": "c3b2b889fa748930917f59f631cae2bbef3e3ee6e1b14c5eb9ebc3a0bdce1ee5",
+      "child_unchanged": null
+    },
+    {
+      "case": "file-current",
+      "before_control": "0x8404",
+      "expected_control": "0x8404",
+      "after_control": "0x8404",
+      "owner_unchanged": true,
+      "group_unchanged": true,
+      "revision_unchanged": true,
+      "expected_aces_sha256": "c3b2b889fa748930917f59f631cae2bbef3e3ee6e1b14c5eb9ebc3a0bdce1ee5",
+      "readback_aces_sha256": "c3b2b889fa748930917f59f631cae2bbef3e3ee6e1b14c5eb9ebc3a0bdce1ee5",
+      "child_unchanged": null
+    }
+  ]
+}

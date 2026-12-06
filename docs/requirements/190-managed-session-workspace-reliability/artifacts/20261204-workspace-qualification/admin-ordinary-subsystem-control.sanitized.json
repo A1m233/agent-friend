@@ -1,0 +1,68 @@
+{
+  "pair_source": {
+    "file": "pair.json",
+    "sha256": "8942ab2b8da930acd5b9a5cf5de57ea4f3d457ab2b614ae27bf1f8ad835cbd82"
+  },
+  "pair_validation": {
+    "gui_child_sha256": "e97e32425ff3a595b33bb19d097eb025cb94aba43dcb097eb950f5374c4de393",
+    "cui_child_sha256": "c245495766f96417a441b86e21c82f784726bd14113ce3ee4ee73df1a669a10e",
+    "same_parent_gui": true,
+    "matched_code_sections": true,
+    "only_changed_bytes": 1,
+    "difference": "PE subsystem field",
+    "parent_and_launch_configuration": "Same GUI parent, standard streams and launch flags; 45-second timeout."
+  },
+  "three_independent_ordinary_controls": [
+    {
+      "control": "CUI",
+      "report": {
+        "relative_to_private_temp": "af-190-confirmation-console45-yy5f373o/runs/930eeef882f54b018c1998fc47d43afb/observation.json",
+        "sha256": "62db004a1deaa281ac3639bbe184a7c98e6c51b5aa202531a58c2189ca211988"
+      },
+      "show_ms": 391,
+      "visible_at_show": true,
+      "topmost_at_show": false,
+      "foreground_at_show": false,
+      "configured_timeout_seconds": 45,
+      "observed_ms": 45344,
+      "samples": 438,
+      "outcome": "expired without a user choice",
+      "observer_exit": 0
+    },
+    {
+      "control": "paired GUI",
+      "report": {
+        "relative_to_private_temp": "af-190-confirmation-console45-yy5f373o/runs/cd70ada0e8f84ad0a5fe372a78dbd653/observation.json",
+        "sha256": "516a2152cac25f3c10fa99c80093f28d121fb9b6de21a8a74b9634fc5366352b"
+      },
+      "show_ms": 468,
+      "visible_at_show": true,
+      "topmost_at_show": false,
+      "foreground_at_show": false,
+      "configured_timeout_seconds": 45,
+      "observed_ms": 45406,
+      "samples": 439,
+      "outcome": "expired without a user choice",
+      "observer_exit": 0
+    },
+    {
+      "control": "original GUI at original location",
+      "report": {
+        "relative_to_private_temp": "af-190-confirmation-topmost45-yp8zuw76/runs/7defc6c899c04cf583bd435b0f0de6d2/observation.json",
+        "sha256": "a649029ac78048eaadb273a89d3cd700d3ad14d362d5c4ff004c60cb7d847d47"
+      },
+      "show_ms": 438,
+      "visible_at_show": true,
+      "topmost_at_show": false,
+      "foreground_at_show": false,
+      "configured_timeout_seconds": 45,
+      "observed_ms": 45375,
+      "samples": 336,
+      "outcome": "expired without a user choice",
+      "observer_exit": 0
+    }
+  ],
+  "original_gui_reused_sha256": "ce33ebbb2f585c2df3c069f198be254dd82a7a8c3d4002c62077d8d7ae99de59",
+  "finding": "Changing only the child executable subsystem did not restore topmost or foreground status under these test conditions. The same older GUI file also behaved differently across separate runs. The observations do not identify the underlying cause or establish a foreground-eligibility mechanism.",
+  "scope": "No UAC, permissions, automated choice or product source changes in these controls. Exit 0 means observation completed; all three windows timed out. No product rebuild for a subsystem change. A further foreground-initiator control was being prepared, not run at this cutoff."
+}

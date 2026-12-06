@@ -2125,8 +2125,14 @@ def test_screenshot_binding_uses_narrow_output_and_current_turn_image_scope(
         }
         ordinary["cmd"] = "echo ordinary"
         ordinary.pop("argv", None)
+        ordinary_output = tmp_path / "ordinary-output"
+        ordinary_output.mkdir()
+        ordinary["access"] = {
+            "filesystem": "read_write",
+            "additional_roots": [{"path": str(ordinary_output), "access": "read_write"}],
+        }
         _, _, ordinary_roots, _, _ = tool._parse(ordinary, context, session_id="s", run_id="r")
-        assert (Path.home().resolve(), True) in ordinary_roots
+        assert (ordinary_output.resolve(), True) in ordinary_roots
     finally:
         context.close_commands()
 
@@ -2652,7 +2658,7 @@ def test_ordinary_command_without_workdir_uses_stable_session_directory(
 
     assert first == second
     assert first != other
-    assert first.is_dir()
+    assert not first.exists()  # Parsing plans the stable path; authorization materializes it.
     assert first_details.cwd_source == "session_managed"
     assert second_details.workdir == str(first)
 
@@ -2789,13 +2795,16 @@ def test_environment_read_access_is_prepared_after_approval_before_launch(
 def test_session_workspace_over_quota_rejects_new_write_request(
     runtime: CommandRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import agent.command_runtime.tools as command_tools
+    from functools import partial
+
+    import agent.session_workspaces.manager as workspace_manager
+    from agent.session_workspaces.usage import scan_usage
 
     root = tmp_path / "session-workspaces"
     tool = ExecCommandTool(runtime, ApprovalBroker(), session_workspaces_root=root)
     workdir = tool._session_workdir("session-a")
     (workdir / "existing.bin").write_bytes(b"1234")
-    monkeypatch.setattr(command_tools, "MAX_SESSION_WORKSPACE_BYTES", 3)
+    monkeypatch.setattr(workspace_manager, "scan_usage", partial(scan_usage, max_bytes=3))
     context = ToolRunContext.create("")
 
     with pytest.raises(CommandRuntimeError) as raised:

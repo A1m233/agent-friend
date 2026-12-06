@@ -14,6 +14,7 @@ import type { ToolBlock, ToolStatus } from "@/types/chat";
 import { SocialAuthCard } from "./SocialAuthCard";
 import { ApplicationLaunchCard } from "./ApplicationLaunchCard";
 import { ToolResultImages } from "./ToolResultImages";
+import { offersWorkspaceRecovery, WorkspaceRecovery } from "./WorkspaceRecovery";
 import {
   useConversationStore,
   useCommandRuntimeStore,
@@ -387,6 +388,7 @@ function CommandRuntimeCard({
   const cancel = useCommandRuntimeStore((state) => state.cancel);
   const runtimeStatus = useCommandRuntimeStore((state) => state.runtimeStatus);
   const currentSessionId = useConversationStore((state) => state.currentSessionId);
+  const readOnly = useConversationStore((state) => Boolean(state.currentSessionId && state.readOnlySessionIds[state.currentSessionId]));
   const activeRunId = useConversationStore((state) => (
     sessionActiveRun(state, state.currentSessionId)?.run_id
   ));
@@ -412,6 +414,7 @@ function CommandRuntimeCard({
   const execution = details?.execution
     || (block.name === "host_process_start" ? "host_user" : args.execution || "sandboxed");
   const needsSandboxSetup = block.status !== "running"
+    && resultError !== "session_workspace_usage_unavailable"
     && commandNeedsSandboxPreparation(resultError, runtimeStatus, execution);
   const preferPersistedResult = block.status !== "running"
     && result.status !== undefined
@@ -567,6 +570,9 @@ function CommandRuntimeCard({
         <p className="mt-2 rounded-md border border-danger/40 bg-danger/10 p-2.5 text-danger">
           失败原因：{resultMessage}
         </p>
+      ) : null}
+      {currentSessionId && !readOnly && offersWorkspaceRecovery(block) ? (
+        <WorkspaceRecovery key={JSON.stringify([currentSessionId, block.toolCallId])} sessionId={currentSessionId} toolCallId={block.toolCallId} />
       ) : null}
       {needsSandboxSetup ? (
         <div className="mt-3 rounded-md border border-warning/40 bg-warning/10 p-2.5">

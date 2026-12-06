@@ -1,0 +1,49 @@
+{
+  "sources": [
+    {
+      "file": "diagnostic2-count-prepare.json",
+      "sha256": "16fc6f2446a5ffa918a18a7d4624ae1d6ff422fd46aa46792915cac753438ff7"
+    },
+    {
+      "file": "diagnostic2-count-run.json",
+      "sha256": "4be18e98ec21b6a3a53741df79d71a9f2486e2e84f4ba1453bf1895746ac47a2"
+    }
+  ],
+  "separately_preserved_native_record_sha256": [
+    {
+      "file": "admin-qualification.json",
+      "sha256": "b36b73326bcfa4c4324aca5c0e9610452be0e4ae211945303c9b36502e453819",
+      "bytes": 782
+    },
+    {
+      "file": "admin-requests.json",
+      "sha256": "3c810d00fbeb870db4f5b9cb620d691b5c955480f8cc1372a17dbfb5902756ff",
+      "bytes": 448
+    },
+    {
+      "file": "admin-results.jsonl",
+      "sha256": "af9f7ad8f1a1276fb55a154d2d8b1ccf2c14b1de87fa44540f37b398fd93c8d4",
+      "bytes": 1943
+    }
+  ],
+  "independent_copy_manifest": {
+    "file": "archive-manifest.json",
+    "sha256": "4c9c0b66b38344a70e87f4712a6304a434a64cd722f5ab41d6d7451905d11fa8"
+  },
+  "source_copy_check": "Investigator verified the original physical bindings and compared each source to its independent private copy while held open. Copies and links to the run report were independently rehashed for this index.",
+  "installed_build": "20261204T162017Z-66cc3c104a91-475405bb",
+  "observed_at": "2026-12-04T17:24:27.368413+00:00",
+  "actual_windows_prompt_answer": "allowed",
+  "phases": [
+    "broker_ready",
+    "awaiting_elevation",
+    "planning",
+    "finished"
+  ],
+  "first_reported_error": "workspace_worker_broker_image_admin_unsafe_path",
+  "host_exited": true,
+  "broker_closed": true,
+  "worker_state": "closed",
+  "changed_count": 0,
+  "boundary": "The elevated worker rejected the ordinary broker executable or loaded-module path during image verification. Only host modules were observed by this historical harness. No exact broker module or underlying ACL was identified in this run."
+}

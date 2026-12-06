@@ -1,0 +1,87 @@
+{
+  "experiments": [
+    {
+      "raw_report": {
+        "relative_to_private_temp": "af-190-confirmation-lab-c6b427129d/runs/c7c557eb14ba493086613da983548368/observation.json",
+        "sha256": "095b9defeefdae63992b90eb4b49de1ea3abb1ee8c7ef666a165c37b701943ea"
+      },
+      "mode": "ordinary non-elevated external experiment A",
+      "timeout_seconds": 15,
+      "observed_at_utc": "2026-12-05T05:46:06.441637+00:00",
+      "source_sha256": {
+        "configure_loader": "8d5e9c42ec11846b4028f82d9e740fb284b14df5908741ee5f86fe6206445563",
+        "confirm_plan": "3c2dc9dd0dc00be67b7d4ad955cbe761343db74cde38ac767bd4ccac7e21c511",
+        "ordinary_shell_exit": "ab4ca95f2ad237e9bdea69f3a6e0bd95c9dc78889a5f2ee91cd5c249ae188427"
+      },
+      "samples": 156,
+      "show_ms": 359,
+      "shown_window": {
+        "class": "#32770",
+        "is_visible": true,
+        "foreground": true,
+        "intersects_monitor": true,
+        "dwm_cloaked": 0,
+        "rect": [
+          784,
+          430,
+          1280,
+          737
+        ]
+      },
+      "input_desktop": "Default",
+      "outcome": "workspace_confirmation_expired",
+      "user_decision": null,
+      "host_exit": 0,
+      "user_observation_at_evidence_cutoff": "User reported not seeing the dialog."
+    },
+    {
+      "raw_report": {
+        "relative_to_private_temp": "af-190-confirmation-lab45-yv7d0kn8/runs/d1c3e2308a094f9da75b4d22c1f408b3/observation.json",
+        "sha256": "0879e5313c7df3eb21ac95eddc7a9677e9b613f2d3fecb787e2e40686036d3a3"
+      },
+      "mode": "ordinary non-elevated external experiment A",
+      "timeout_seconds": 45,
+      "observed_at_utc": "2026-12-05T05:51:27.754144+00:00",
+      "source_sha256": {
+        "configure_loader": "8d5e9c42ec11846b4028f82d9e740fb284b14df5908741ee5f86fe6206445563",
+        "confirm_plan": "3c2dc9dd0dc00be67b7d4ad955cbe761343db74cde38ac767bd4ccac7e21c511",
+        "ordinary_shell_exit": "ab4ca95f2ad237e9bdea69f3a6e0bd95c9dc78889a5f2ee91cd5c249ae188427"
+      },
+      "samples": 507,
+      "show_ms": 281,
+      "shown_window": {
+        "class": "#32770",
+        "is_visible": true,
+        "foreground": true,
+        "intersects_monitor": true,
+        "dwm_cloaked": 0,
+        "rect": [
+          784,
+          430,
+          1280,
+          737
+        ]
+      },
+      "input_desktop": "Default",
+      "outcome": "workspace_confirmation_expired",
+      "user_decision": null,
+      "host_exit": 0,
+      "snapshot_at_30094ms": {
+        "is_visible": true,
+        "foreground": true,
+        "intersects_monitor": true,
+        "dwm_cloaked": 0,
+        "rect": [
+          784,
+          430,
+          1280,
+          737
+        ]
+      },
+      "observer_terminal": "Read-only native window list and window state showed a desktop dialog with body text and Yes/No controls in the UI Automation tree; conversation contains the captured image, no separately archived screenshot.",
+      "user_observation_at_evidence_cutoff": "Asked whether seen directly on the desktop or only in chat; no answer recorded at this point."
+    }
+  ],
+  "scope": "The executable used an exact copy of the confirmation and loader functions, after an ordinary Shell open. No elevation, privileged worker, ACL modification, synthetic input or forced window activation. No product source change. Neither control recreates a window observation from the earlier B4 run.",
+  "unknowns": "Whether the second independent control was perceived directly by the user and why the B4 confirmation was not seen remain open."
+}

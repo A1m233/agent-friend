@@ -1,0 +1,27 @@
+{
+  "samples": [
+    {
+      "source": {
+        "file": "af-190-admin-preflight-r2-20261204-214933224.json",
+        "sha256": "065a6d33adef0fe84871bfecf69dc4586b69194338a5127020f9029d12ef2d71"
+      },
+      "observed_at": "2026-12-04T13:49:34.158693+00:00",
+      "elevation_requested": false,
+      "existing_ancestors": 6,
+      "qualified_existing": 1,
+      "absent_target_roots": 2
+    },
+    {
+      "source": {
+        "file": "af-190-admin-preflight-r3-20261204-215451992.json",
+        "sha256": "78e91c263d8770fabc31b1f29013714c5bb187d928c9a0f35d4a888ea029ecb9"
+      },
+      "observed_at": "2026-12-04T13:54:53.049347+00:00",
+      "elevation_requested": false,
+      "existing_ancestors": 6,
+      "qualified_existing": 6,
+      "absent_target_roots": 2
+    }
+  ],
+  "scope": "Isolated Python preflight. R2 used the same strict policy for leaves and ancestors. R3 evaluated existing ancestors separately from strict target roots. The installation and data target roots did not yet exist. The installed Rust entry point and UAC were outside these preflights."
+}

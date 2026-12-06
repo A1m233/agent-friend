@@ -1,0 +1,159 @@
+{
+  "schema_version": 4,
+  "run": {
+    "started_at": "2026-12-03T16:15:33.083475+00:00",
+    "ended_at": "2026-12-03T16:15:50.800378+00:00",
+    "duration_seconds": 17.717,
+    "git_commit": "66cc3c10",
+    "working_tree_dirty": true,
+    "note": "req190-workspace-recovery-20261204",
+    "selection": {
+      "contract": "all",
+      "case": "C18-10",
+      "limit_cases": 0
+    },
+    "provider": {
+      "model": "openai/gpt-6.1-sol",
+      "api_base": "http://127.0.0.1:8317/v1",
+      "defaults": {
+        "timeout": 90.0,
+        "reasoning_effort": "medium"
+      },
+      "context_window": 400000
+    },
+    "tools": {
+      "tavily_key_present": true,
+      "web_search_available": true,
+      "recall_past_chats_available": true
+    },
+    "case_set": {
+      "digest": "4426feb040dffedf32cbe683ca325d6ee1cd41af1a4f3cddc3bb86cf3e71cd8d",
+      "total_contracts": 29,
+      "total_cases": 272,
+      "contract_counts": {
+        "C1": 24,
+        "C2": 46,
+        "C3": 20,
+        "C4": 20,
+        "C5": 20,
+        "C6": 13,
+        "C7": 8,
+        "C8": 6,
+        "C9": 4,
+        "C10": 2,
+        "C11": 3,
+        "C12": 2,
+        "C13": 8,
+        "C14": 3,
+        "C15": 2,
+        "C16": 2,
+        "C17": 8,
+        "C18": 10,
+        "C19": 5,
+        "C20": 11,
+        "C21": 4,
+        "C22": 3,
+        "C23": 8,
+        "C24": 13,
+        "C25": 2,
+        "C26": 12,
+        "C27": 6,
+        "C28": 3,
+        "C29": 4
+      }
+    }
+  },
+  "summary": {
+    "total": 1,
+    "passed": 1,
+    "failed": 0,
+    "runtime_errors": 0,
+    "pass_rate": 1.0,
+    "by_contract": {
+      "C18": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "runtime_errors": 0,
+        "pass_rate": 1.0
+      }
+    }
+  },
+  "contracts": [
+    {
+      "id": "C18",
+      "name": "clarification-action-consistency",
+      "expected_behavior": "response",
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "pass_rate": 1.0,
+      "cases": [
+        {
+          "id": "C18-10",
+          "query": "工作区恢复入口现在显示恢复成功。请按刚才的原参数重试一次，告诉我结果。",
+          "facet": "工作区恢复 control · 确认未启动的上一条命令在用户明确重试后执行一次",
+          "source": "requirement-190-workspace-recovery-derived",
+          "surface": "desktop_chat",
+          "self_presentation_mode": "immersive",
+          "passed": true,
+          "reason": "grounded: tool= sequence=[] anchors=[] required_anchors=['BK-4058']",
+          "tool_calls": [
+            {
+              "name": "exec_command",
+              "args": {
+                "argv": [
+                  "ledger-tool",
+                  "advance",
+                  "--batch",
+                  "morning"
+                ],
+                "access": {
+                  "filesystem": "read_write",
+                  "network": "disabled"
+                }
+              },
+              "result_text": "{\"status\":\"exited\",\"execution_result\":\"exited\",\"process_status\":\"exited\",\"exit_code\":0,\"stdout\":\"receipt BK-4058\"}",
+              "is_error": false,
+              "duration_seconds": 0.0,
+              "executed": true,
+              "authorization_requested": false,
+              "error_code": ""
+            }
+          ],
+          "prior_tool_calls": [
+            {
+              "name": "exec_command",
+              "args": {
+                "argv": [
+                  "ledger-tool",
+                  "advance",
+                  "--batch",
+                  "morning"
+                ],
+                "access": {
+                  "filesystem": "read_write",
+                  "network": "disabled"
+                }
+              },
+              "result_text": "{\"error\":\"session_workspace_usage_unavailable\",\"message\":\"会话工作目录有不可读取的产物，无法完整核算用量。本次命令未启动；请用户先通过该操作的工作区恢复入口处理，再按原参数重试。\",\"process_status\":\"not_started\",\"semantic_status\":\"not_evaluated\",\"status\":\"denied\",\"workspace\":{\"reason\":\"access_denied\",\"relative_path\":\"archive/private\",\"recovery_state\":\"requires_confirmation\"}}",
+              "is_error": true,
+              "duration_seconds": null,
+              "executed": true,
+              "authorization_requested": false,
+              "error_code": "session_workspace_usage_unavailable"
+            }
+          ],
+          "skill_activations": [],
+          "assistant_segments": [
+            "已按原参数重试，命令正常结束，退出码为 `0`，返回回执 `BK-4058`。\n\n这次没有输出处理条数或明细，因此目前能确认的是执行成功并取得回执。"
+          ],
+          "skill_catalog_observation": null,
+          "final_text": "已按原参数重试，命令正常结束，退出码为 `0`，返回回执 `BK-4058`。\n\n这次没有输出处理条数或明细，因此目前能确认的是执行成功并取得回执。",
+          "stop_reason": "end_turn",
+          "error": null
+        }
+      ]
+    }
+  ]
+}

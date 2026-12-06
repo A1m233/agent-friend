@@ -1,0 +1,36 @@
+{
+  "source_report_sha256": "a848ed77e33b9dcb82beab8a59bb015ed32a81e07d0e6952273c9e578688a370",
+  "last_write_at": "2026-12-04T01:23:44+08:00",
+  "kind": "deterministic_job_idle_counter_and_real_services",
+  "sources": {
+    "agent/src/agent/command_runtime/runtime.py": "d5df0d355a7abb6545e098770c9f1ff447849fe5cae63b2ca229b167f491ff23",
+    "agent/src/agent/session_workspaces/recovery.py": "8d8e1514b79fe27a7b3308304a08dd6af0878955d8ce2bc2132c925a6a5201c3",
+    "agent/tests/test_workspace_command_integration.py": "6cb5793aa6cffd125fff10e467747b7d0d07db355f086572d2422c0201039816",
+    "agent/tests/fixtures/fake_exec_server.py": "89f19944171792b06746d9dc85b94254bede90809f1e2e534f576451645da5fe"
+  },
+  "job_idle_queries_while_child_active": 98,
+  "last_query_seconds_after_root": 1.97,
+  "simulated_child_exit_secs_after_root": 3.14,
+  "job_idle_queries_after_exit_and_UI": 0,
+  "get": {
+    "status": "blocked",
+    "phase": "admission",
+    "error_code": "workspace_in_use",
+    "version": 2
+  },
+  "post_new_key": {
+    "status": "blocked",
+    "phase": "admission",
+    "error_code": "workspace_in_use",
+    "version": 2
+  },
+  "status_before_direct_positive_recheck": "unverified",
+  "workspace_uses_before_direct_positive_recheck": 1,
+  "business_starts": 1,
+  "positive_control": {
+    "observed_job_idle": true,
+    "remaining_uses": 0,
+    "resource_state": "closed"
+  },
+  "same_operation_after_new_key": true
+}

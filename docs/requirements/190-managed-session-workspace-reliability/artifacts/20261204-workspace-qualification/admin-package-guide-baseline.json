@@ -1,0 +1,51 @@
+{
+  "target_product_version": "0.4.2",
+  "base_product_commit": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "product_overlay": "dirty; user-visible scope preview only",
+  "latest_remote": {
+    "sequence": 136,
+    "commit": "dfcc682153c10eaab570a58b1e29490b15e02914",
+    "default_managed_checkout": "clean, origin exact ref, prepare unchanged",
+    "published_numbered_releases_scanned": 136,
+    "excluded_newer_sequences": [
+      135,
+      136
+    ],
+    "min_product_version_for_both": "0.4.3"
+  },
+  "selected": {
+    "sequence": 134,
+    "release_id": 462109832,
+    "tag": "agent-friend-guide-r134",
+    "official_url": "https://github.com/A1m233/agent-friend-guide/releases/tag/agent-friend-guide-r134",
+    "published_at": "2026-11-29T06:02:17Z",
+    "immutable": true,
+    "draft": false,
+    "prerelease": false,
+    "product_version_range": [
+      "0.4.2",
+      "0.5.0 (exclusive)"
+    ],
+    "guide_commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d",
+    "guide_reviewed_product_commit": "e9d50ba844d5c847324536014457e0b33a16f46c",
+    "checkout_alias": "maintenance/agent-friend-guide-188-r134",
+    "verify": {
+      "checkout_clean": true,
+      "file_count": 17,
+      "snapshot_sha256": "c18c3cbd777ab99d3b6fe88083a981ef3f71eb8a869d39a6078f5015fd1ca314"
+    },
+    "asset_checks": {
+      "manifest_sha256": "0b3077937207a2d427513da2eb1a468e9b0238aab8d321ae8e3602e19341db19",
+      "zip_size": 244067,
+      "zip_sha256": "85d88e426d155c9bb1fddb70748ba7b7e92941b8342f5112e440a9ae84ddede4",
+      "github_digests_matched": true,
+      "zip_integrity": "passed"
+    }
+  },
+  "user_reference_preview": [
+    "using-agent-friend.md",
+    "troubleshooting.md",
+    "data-and-privacy.md"
+  ],
+  "actions": "Read-only release resolution and verification. No builtin sync, public content write or public release. Installer qualification is separate."
+}

@@ -1,0 +1,74 @@
+{
+  "sources": [
+    {
+      "file": "af-190-admin-installer-smoke-build4.log",
+      "sha256": "7f792a3b77e1e4297d3344e9cb0478e95acdf0ea0dcc7c40df5ed44a0558af5c"
+    },
+    {
+      "file": "build-20261205T050123Z-36a0f613f8b3-66af33c6.json",
+      "sha256": "8256458019138904d572979bada0f170e09c8ad96341c1b50b393e440e099b7d"
+    },
+    {
+      "file": "release.json",
+      "sha256": "c0dfa674a0ae55c4f4694783b1e41c5e447a6ba137a6aedee6724f4d70fddfd8"
+    },
+    {
+      "file": "symbols.json",
+      "sha256": "b283e75462cfdc20af36f066d9c208aec4d613ad40cfe3d1b2928f3b0e283c5a"
+    }
+  ],
+  "build_id": "20261205T050123Z-36a0f613f8b3-66af33c6",
+  "created_at": "2026-12-05T05:30:23.294026+00:00",
+  "profile": "installer-smoke",
+  "mode": "local-test",
+  "publishable": false,
+  "source_commit": "36a0f613f8b336eaa589a1a180bf7478232095df",
+  "source_tree_sha256": "39c6b238ef70851ee11096d1525a466d19ebe5a20e8e168776c407574ef0e944",
+  "package_input_sha256": "625de346520a093914f2cd1de12cf9bfccd466edf5536941c4617f2f79a18183",
+  "package_input_files": 1755,
+  "guide": {
+    "sequence": 134,
+    "source_commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d",
+    "snapshot_sha256": "c18c3cbd777ab99d3b6fe88083a981ef3f71eb8a869d39a6078f5015fd1ca314"
+  },
+  "disk_installer": {
+    "name": "agent-friend_0.4.2_windows_x64-local-test-NOT-FOR-DISTRIBUTION-setup.exe",
+    "size": 451504315,
+    "sha256": "33f97f562bc2d5e0a5487be2f665842efe56ca3f130d0d73406a75ba4288e81e"
+  },
+  "seconds": {
+    "pyinstaller": 220.6,
+    "runtime_stage_and_smoke": 615.5,
+    "frontend": 69.3,
+    "tauri_and_nsis": 721.4
+  },
+  "outer_exit_code": 0,
+  "package_doctor": {
+    "status": "verified",
+    "usage_complete": true,
+    "bound_cleanup": true,
+    "restricted_creator_resources": "closed",
+    "initial_host_failure": "access_denied",
+    "count": {
+      "files": 2,
+      "bytes": 57,
+      "contentAccess": "denied"
+    },
+    "read": {
+      "selectedContent": "verified",
+      "unselectedContent": "denied"
+    },
+    "closed_workers": [
+      "count",
+      "read",
+      "delete"
+    ],
+    "cleanup_removed_objects": 4,
+    "service_module_checks": {
+      "agent_bridge": true,
+      "voice_bridge": true
+    },
+    "bridge_voice_service_smokes": "passed in the standard build, confirmed by build owner"
+  },
+  "scope": "Completed candidate build and its staged runtime tests. Installed elevated maintenance and the final installer matrix require separate evidence."
+}

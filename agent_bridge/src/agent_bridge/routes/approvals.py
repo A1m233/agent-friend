@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agent import SessionNotFoundError
 
 from ..assembly import BridgeRuntime
+from .workspace_recovery import register_workspace_routes
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class CancelSandboxRecoveryBody(BaseModel):
 
 def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     router = APIRouter(prefix="/v1", tags=["approvals"])
+    register_workspace_routes(router, runtime)
 
     @router.post("/approvals/{request_id}/reauthorize-review")
     def reauthorize_review(request_id: str, body: ReviewRetryBody) -> dict[str, object]:

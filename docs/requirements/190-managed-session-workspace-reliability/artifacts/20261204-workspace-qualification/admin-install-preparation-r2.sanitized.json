@@ -1,0 +1,58 @@
+{
+  "sources": [
+    {
+      "file": "prepare-install-r2.json",
+      "sha256": "a3e7dfa29d27f72ab526ae86cd941cdab5d1f2959150f5fc16268119483c515b"
+    },
+    {
+      "file": "build-20261204T142603Z-66cc3c104a91-31814c63.json",
+      "sha256": "356a0de59372c175b73e515a578697bfc3b20b8df25bbcef4de75702137eed5b"
+    },
+    {
+      "file": "release.json",
+      "sha256": "d1d0d4cf0495b7f6ae07b3cbc60649e668df5f50db8b67ef1b88edb6727d4f78"
+    },
+    {
+      "file": "symbols.json",
+      "sha256": "0cb2a9a9466743ecc8198628f61f2c2ee1ebef0873162f8b4ecbb979f352e850"
+    },
+    {
+      "file": "af-190-admin-installer-smoke-build1.log",
+      "line": 2179,
+      "sha256": "cfc57bbce02b3fd79d61de2820ccfa5228bd976d86bc2fdd92052bdbb85dc16b"
+    }
+  ],
+  "installer_build": "20261204T142603Z-66cc3c104a91-31814c63",
+  "observed_at": "2026-12-04T15:49:13.555366+00:00",
+  "install_result": 0,
+  "preflight_result": "failed",
+  "preflight_error": "installed shell security or hash mismatch",
+  "scope": "Isolated installed candidate. File ACL evaluation passed. Qualification stopped on shell hash comparison before creating a workspace fixture or requesting UAC.",
+  "artifact_comparison": {
+    "source": "Independent investigator terminal observation; no separate raw comparison JSON or terminal file.",
+    "archived_image_sha256": "358a7f985fee3caef494911de494a991bdca14c88eef188d5e4a2b130555363b",
+    "installed_image_sha256": "753b90e44680005e42453979643f624727270c89a817d539c082c69af9e34887",
+    "bytes_each": 38194688,
+    "changed_bytes": 3,
+    "only_difference": "Tauri NSIS bundle-type marker in the read-only data section",
+    "whole_image_equality_after_expected_packaging_change": true,
+    "certificate_directory_present": false
+  },
+  "bundler": {
+    "version": "2.11.2",
+    "source": "https://github.com/tauri-apps/tauri/blob/499df79be65ef8c0670abc0207cd9e37b55d8491/crates/tauri-bundler/src/bundle.rs",
+    "archive_role": "Restored original Cargo output used for the symbol archive.",
+    "installed_image_role": "NSIS-specific packaged image."
+  },
+  "elevation_requested": false,
+  "qualification_harness_fix": {
+    "previous_source_sha256_from_investigator": "9211e2808b3f7b4e7d69a2e6f12d5a48519259f3bf6bc4b6c41c9d5c9be95355",
+    "source": "scripts/command-runtime/admin_probe/bootstrap.py",
+    "source_sha256": "2b1ac14dbbe1481daf7aeafda925aea6af59a450c4105cf7ea3ead3de7a46bbf",
+    "test": "scripts/check/test_workspace_admin_probe.py",
+    "test_sha256": "5a4c70597f680cb65ab54ab901c4d2898a23343c4b3e539a8d9988caefc246bf",
+    "targeted_tests_passed": 5,
+    "ruff": "passed",
+    "result": "The qualified verifier derives the expected packaged shell digest from the release-bound archived image and compares the full installed image. It matched this candidate. No elevation occurred."
+  }
+}

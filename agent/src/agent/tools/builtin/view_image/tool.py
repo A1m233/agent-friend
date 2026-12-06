@@ -76,8 +76,8 @@ class ViewImageTool:
                 meta={"error_kind": "image_model_unsupported"},
             )
         try:
+            session_id = args.get("__agent_friend_current_session_id")
             if "file_ref" in args:
-                session_id = args.get("__agent_friend_current_session_id")
                 if self._session_files is None or not isinstance(session_id, str) or not session_id:
                     raise SessionFileError("session_context_missing")
                 data, name = self._session_files.read_bytes(
@@ -92,6 +92,7 @@ class ViewImageTool:
                     scope_id=args["filesystem_scope_id"],
                     relative_path=args["path"],
                     max_bytes=TOOL_IMAGE_MAX_BYTES,
+                    session_id=session_id,
                 )
             snapshot = self._images.snapshot(data, display_name=name)
         except SessionFileError as exc:

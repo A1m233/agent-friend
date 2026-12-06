@@ -1,0 +1,77 @@
+{
+  "sources": [
+    {
+      "file": "candidate4-count2-prepare.json",
+      "sha256": "06b525858937102b608e28f00b12a008ef1c7edfaa6abc297410dd5a4893888d"
+    },
+    {
+      "file": "candidate4-count2-run.json",
+      "sha256": "14553e5d8b1d4fa73538d4d8697559f13c35ac8f3a8000725aed1a23e9060dad"
+    },
+    {
+      "file": "observation.json",
+      "sha256": "c6f61f6572c0425bd73be7abcc21a55722d63071af32d752dc7296c6224b404b"
+    }
+  ],
+  "private_source_copy_digests": [
+    {
+      "file": "admin-qualification.json",
+      "sha256": "2af3bcb549d7db8ed01b7254f084911bbb1c15a35e6ea2a4e8a7ffef907a66ff"
+    },
+    {
+      "file": "admin-requests.json",
+      "sha256": "ac76fc75582ffe5bdfc0e343f69aede2d5180e90897eb21a3c24b1f0a772f06c"
+    },
+    {
+      "file": "admin-results.jsonl",
+      "sha256": "a87ea199fdbe297ac26e805816cd27e77b5e98246b756d7cd248dda864e4a7ac"
+    }
+  ],
+  "installed_build": "20261205T050123Z-36a0f613f8b3-66af33c6",
+  "run_observed_at": "2026-12-05T05:59:21.060330+00:00",
+  "phases": [
+    "broker_ready",
+    "awaiting_elevation",
+    "planning",
+    "awaiting_confirmation",
+    "before_change",
+    "changed",
+    "before_change",
+    "changed",
+    "before_change",
+    "changed",
+    "finished"
+  ],
+  "native_terminal": {
+    "status": "applied",
+    "error_code": null,
+    "broker_closed": true,
+    "worker_state": "closed"
+  },
+  "harness_status": "native_operation_verified",
+  "independent_resource_check_at": "2026-12-05T06:11:25.733960+00:00",
+  "cleanup_at_recording": "retained; cleanup preparation only",
+  "ordinary_host_usage": {
+    "status": "compliant",
+    "files": 2,
+    "bytes": 53,
+    "failure": null,
+    "limit_exceeded": false
+  },
+  "object_changes": 3,
+  "matching_before_change_records": 3,
+  "file_body_access_remained_denied": true,
+  "confirmation_and_uac": "approved; native operation applied",
+  "later_resource_check": "original host, broker and worker all exited",
+  "window_observation": {
+    "source": {
+      "file": "observation.json",
+      "sha256": "a81d3b2ec52c05acaff1b9619a715bb0c685cd520b3a8fb36ffea6d257d8bdea"
+    },
+    "samples": 68,
+    "events": 26,
+    "show_visible": true,
+    "foreground_at_show": false
+  },
+  "user_report": "Needed to bring up the confirmation from the taskbar."
+}

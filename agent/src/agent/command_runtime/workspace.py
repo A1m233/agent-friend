@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import stat
 from collections.abc import Callable
 from pathlib import Path
@@ -47,30 +46,31 @@ def check_workspace_budget(
     max_bytes: int = MAX_SESSION_WORKSPACE_BYTES,
     max_files: int = MAX_SESSION_WORKSPACE_FILES,
 ) -> None:
-    """Preflight physical workspace usage; this is not an OS-enforced running quota."""
-    total = added_bytes
-    count = added_files
-    if added_bytes > max_file_bytes:
-        raise ValueError("session_workspace_quota_exceeded")
+    """Compatibility entry; the public workspace owner performs one usage check."""
+    from ..session_workspaces.usage import scan_usage
 
-    def fail_unreadable(error: OSError) -> None:
-        raise error
-
-    for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail_unreadable):
-        for name in [*dirs, *files]:
-            path = Path(directory) / name
-            reject_linked_path(path)
-        for name in files:
-            path = Path(directory) / name
-            if path == replacing:
-                continue
-            size = path.stat().st_size
-            if size > max_file_bytes:
-                raise ValueError("session_workspace_quota_exceeded")
-            count += 1
-            total += size
-    if total > max_bytes or count > max_files:
+    usage = scan_usage(
+        root,
+        added_bytes=added_bytes,
+        added_files=added_files,
+        replacing=replacing,
+        max_file_bytes=max_file_bytes,
+        max_bytes=max_bytes,
+        max_files=max_files,
+    )
+    if usage.status == "compliant":
+        return
+    if usage.status == "exceeded":
         raise ValueError("session_workspace_quota_exceeded")
+    failure = usage.failure
+    if failure is not None and failure.kind == "unsafe_path":
+        raise ValueError("session_workspace_unsafe_path")
+    path = str(root / failure.relative_path) if failure and failure.relative_path else str(root)
+    if failure is not None and failure.kind == "access_denied":
+        raise PermissionError(failure.errno or 13, "workspace usage is incomplete", path)
+    if failure is not None and failure.kind == "changed":
+        raise FileNotFoundError(failure.errno or 2, "workspace changed during inspection", path)
+    raise OSError(failure.errno if failure else 5, "workspace usage is incomplete", path)
 
 
 def session_workspace_path(root: Path, session_id: str) -> Path:

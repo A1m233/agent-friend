@@ -46,6 +46,7 @@ from agent.paths import (
     session_delivery_db_path,
     session_requests_db_path,
     tool_execution_evidence_dir,
+    workspace_state_dir,
 )
 from agent.runtime import (
     AgentRuntime,
@@ -59,6 +60,7 @@ from agent.scheduled_tasks import (
     ScheduledTaskStore,
 )
 from agent.scheduling import ScheduleCoordinator
+from agent.session_workspaces.manager import WorkspaceManager
 from agent.sessions import ToolExecutionEvidenceStore, ToolTransactionReconciler
 from agent.sessions.reading import session_reader
 from agent.sessions.residency import SessionResidency
@@ -131,6 +133,7 @@ from .settings import BridgeSettings
 from .social_auth import SocialAuthOrchestrator
 
 if TYPE_CHECKING:
+    from agent.session_workspaces.recovery import WorkspaceRecoveryService
     from agent.tools.builtin.social_platforms import SocialPlatformService
 
     from .companionship import CompanionshipService
@@ -295,6 +298,8 @@ class BridgeRuntime:
     approval_broker: ApprovalBroker | None = None
     """桌面文件与命令授权请求、会话决策模式及高危策略的进程级 broker。"""
     command_runtime: CommandRuntime | None = None
+    workspace_manager: WorkspaceManager | None = None
+    workspace_recovery: WorkspaceRecoveryService | None = None
     application_launch_evidence: ToolExecutionEvidenceStore | None = None
     session_delivery: SessionDeliveryService | None = None
     companionship: CompanionshipService | None = None
@@ -362,6 +367,8 @@ class BridgeRuntime:
             self.social_auth_orchestrator.close()
         if self.social_platform_service is not None:
             self.social_platform_service.close()
+        if self.workspace_recovery is not None:
+            self.workspace_recovery.close()
         if self.command_runtime is not None:
             self.command_runtime.close()
         if self.execution_environment_manager is not None:
@@ -385,9 +392,12 @@ def _make_persistent_session_manager(
     tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
     runtime_identity: RuntimeInstanceIdentity | None = None,
     attachment_store: AttachmentStore | None = None,
+    workspace_manager: WorkspaceManager | None = None,
+    workspace_recovery: WorkspaceRecoveryService | None = None,
 ) -> SessionManager:
-    from agent.paths import command_workspaces_dir
     from agent.session_files import SessionFileService
+
+    workspaces = workspace_manager or WorkspaceManager(command_workspaces_dir())
 
     return SessionManager(
         store=store,
@@ -402,11 +412,15 @@ def _make_persistent_session_manager(
         message_budget_renderer=(
             multimodal_adapter.render_budget_message if multimodal_adapter else None
         ),
-        session_file_service=SessionFileService(store, attachment_store, command_workspaces_dir())
+        session_file_service=SessionFileService(
+            store, attachment_store, workspaces.workspaces_root, workspace_manager=workspaces
+        )
         if attachment_store
         else None,
         skill_service=skill_service,
-        command_workspaces_root=command_workspaces_dir(),
+        command_workspaces_root=workspaces.workspaces_root,
+        workspace_manager=workspaces,
+        workspace_recovery=workspace_recovery,
         time_provider=time_provider,
         transaction_reconciler=transaction_reconciler,
         tool_execution_evidence_store=tool_execution_evidence_store,
@@ -536,6 +550,7 @@ def build_runtime(
         except CodexIdentityError:
             logger.warning("governed Codex payload rejected", exc_info=True)
     command_runtime_root = settings.sessions_dir.parent / "command-runtime"
+    workspace_manager = WorkspaceManager(command_workspaces_dir(settings.sessions_dir.parent))
     command_runtime = CommandRuntime(
         codex_executable,
         codex_home=command_runtime_root / "codex-home",
@@ -550,6 +565,9 @@ def build_runtime(
         if codex_path_value
         else "unknown",
     )
+    from agent.session_workspaces.recovery import WorkspaceRecoveryService
+
+    workspace_recovery = WorkspaceRecoveryService(workspace_manager, command_runtime)
     tool_evidence_store = ToolExecutionEvidenceStore(
         tool_execution_evidence_dir(settings.sessions_dir.parent)
     )
@@ -595,6 +613,7 @@ def build_runtime(
         log_dir(),
         default_settings_path(),
         tool_execution_evidence_dir(settings.sessions_dir.parent),
+        workspace_state_dir(settings.sessions_dir.parent),
     ]
     if getattr(sys, "frozen", False):
         product_paths.append(Path(sys.executable).resolve().parent)
@@ -615,7 +634,7 @@ def build_runtime(
         try:
             from agent.command_runtime.workspace import session_workspace_path
 
-            return session_workspace_path(command_workspaces_dir(), session_id)
+            return session_workspace_path(workspace_manager.workspaces_root, session_id)
         except ValueError:
             return None
 
@@ -711,6 +730,8 @@ def build_runtime(
         approval_broker=approval_broker,
         filesystem_policy=filesystem_policy,
         command_runtime=command_runtime,
+        workspace_manager=workspace_manager,
+        workspace_recovery=workspace_recovery,
         execution_environment_manager=execution_environment_manager,
         tool_execution_evidence_store=tool_evidence_store,
         desktop_application_launcher=NativeApplicationLauncher(
@@ -759,6 +780,8 @@ def build_runtime(
         tool_evidence_store,
         runtime_identity,
         attachment_store,
+        workspace_manager,
+        workspace_recovery,
     )
 
     turn_coordinator = SessionTurnCoordinator()
@@ -899,6 +922,8 @@ def build_runtime(
         social_platform_service=social_platform_service,
         approval_broker=approval_broker,
         command_runtime=command_runtime,
+        workspace_manager=workspace_manager,
+        workspace_recovery=workspace_recovery,
         execution_environment_manager=execution_environment_manager,
         application_launch_evidence=tool_evidence_store,
     )

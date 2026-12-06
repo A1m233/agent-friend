@@ -1,0 +1,80 @@
+{
+  "sources": [
+    {
+      "file": "af-190-admin-installer-smoke-build5.log",
+      "sha256": "ab56745640613eab43bc4cb7ecb2c3c39dac66a5dbdfd56d3e4354d1f93fc3d7"
+    },
+    {
+      "file": "build-20261205T061524Z-36a0f613f8b3-9e1c8f69.json",
+      "sha256": "052552c87d5db3666332182f7b2d9bf7046fce0734e6ec012c735edbdd8555d6"
+    },
+    {
+      "file": "release.json",
+      "sha256": "c4e18c860a46c22d8c6bf213d8746bf5c8fd26a27f5d0a15abe0b56391887dee"
+    },
+    {
+      "file": "symbols.json",
+      "sha256": "158cda79598b211e4544784c636826393a0418d8635974620900031f3b3330dc"
+    },
+    {
+      "file": "candidate5-prepare-install.json",
+      "sha256": "c994037e546b2e1bcbc09347366f028c7a3bc2875afae3f1715b3d94eb4fc3f2"
+    }
+  ],
+  "build_id": "20261205T061524Z-36a0f613f8b3-9e1c8f69",
+  "build_created_at": "2026-12-05T06:46:40.031012+00:00",
+  "profile": "installer-smoke",
+  "build_mode": "local-test",
+  "publishable": false,
+  "base_commit": "36a0f613f8b336eaa589a1a180bf7478232095df",
+  "source_tree_sha256": "50fa35231084fc81ce1acbf754230c18424c20af613764cefca3b978a1c1c255",
+  "package_input_sha256": "4420fd67e605b46ab786f213d49acb37d31f4e36fcf8be7accae58a377250798",
+  "package_input_files": 1755,
+  "guide": {
+    "release_sequence": 134,
+    "source_commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d",
+    "snapshot_sha256": "c18c3cbd777ab99d3b6fe88083a981ef3f71eb8a869d39a6078f5015fd1ca314"
+  },
+  "disk_installer": {
+    "name": "agent-friend_0.4.2_windows_x64-local-test-NOT-FOR-DISTRIBUTION-setup.exe",
+    "size": 451499229,
+    "sha256": "ecabd4f39ced5e29390c7145cda8d2094e4045a56f6a7e47a6aebce356b0f139"
+  },
+  "build_elapsed_seconds": {
+    "pyinstaller": 261.7,
+    "runtime_stage_and_smoke": 682.8,
+    "frontend": 91.9,
+    "tauri_and_nsis": 719.9
+  },
+  "outer_exit_code": 0,
+  "staged_runtime_workspace_doctor": {
+    "status": "verified",
+    "usage_complete": true,
+    "bound_cleanup": true
+  },
+  "prepare_install": {
+    "observed_at": "2026-12-05T06:49:17.859444+00:00",
+    "result": 0,
+    "status": "candidate_preflight_passed",
+    "installed_shell_sha256": "f081ebb837f534459339643b64a798eea3911783f4b19710bc620f81097f16f6",
+    "installed_shell_sha256_reread": true,
+    "archived_shell_sha256": "91d5c7ccf6902c11f9ca7332cbac4d924ff15705710dfe75bd4aa4a88dc9a3ad",
+    "helper_sha256": "3239847b4c0197e804b36ff9fa97d554a67b2012a3888a46dd05a337759a0197",
+    "elevation_requested": false
+  },
+  "scope_at_recording": "B5 built successfully and isolated installation preflight passed. No new B5 workspace fixture, UAC run, or final installer matrix result was included.",
+  "remaining_validation_order": {
+    "manual_batch_prepared": {
+      "file": "candidate5-positive-batch.py",
+      "sha256": "ce30fbb8156ac65bb638e22318779e8435e5369dbb7d38d479e39db6dc425c03",
+      "status": "prepared; not dispatched at this observation"
+    },
+    "reason": "Manual installed-candidate qualification depends on this exact payload stage. The standard full-matrix success path can reclaim it.",
+    "sequence": [
+      "Coordinate a new user-attended time for this candidate.",
+      "Use the preserved B5 stage for the five manual cases.",
+      "Then run the complete standard installer matrix for the same candidate."
+    ],
+    "status_at_observation": "Only isolated installation preparation completed; no B5 fixture or UAC run started."
+  }
+}

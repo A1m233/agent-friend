@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING
 from memory.search import MemorySearchService, QueryAnalyzer
 
 from ..memory_search import SessionHistorySource
+from ..paths import command_workspaces_dir
+from ..session_workspaces.manager import WorkspaceManager
 from .builtin.calculate import CalculateTool
 from .builtin.conversation_history import ConversationHistoryTool
 from .builtin.datetime_calculate import DateTimeCalculateTool
@@ -72,6 +74,7 @@ if TYPE_CHECKING:
     from ..execution_environment import ExecutionEnvironmentManager
     from ..filesystem import FilesystemApprovalBroker, ProtectedPathPolicy
     from ..scheduled_tasks import ScheduledTaskService
+    from ..session_workspaces.recovery import WorkspaceRecoveryService
     from ..sessions.catalog import SessionCatalog
     from ..sessions.store import SessionStore
     from ..sessions.tool_execution_evidence import ToolExecutionEvidenceStore
@@ -99,6 +102,8 @@ def make_default_registry(
     approval_broker: FilesystemApprovalBroker | None = None,
     filesystem_policy: ProtectedPathPolicy | None = None,
     command_runtime: CommandRuntime | None = None,
+    workspace_manager: WorkspaceManager | None = None,
+    workspace_recovery: WorkspaceRecoveryService | None = None,
     execution_environment_manager: ExecutionEnvironmentManager | None = None,
     tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
     desktop_application_launcher: NativeApplicationLauncher | None = None,
@@ -139,6 +144,11 @@ def make_default_registry(
     """
     from ..filesystem.tools import make_filesystem_tools
 
+    if workspace_manager is None and (
+        command_runtime is not None or (attachment_store is not None and session_store is not None)
+    ):
+        workspace_manager = WorkspaceManager(command_workspaces_dir())
+
     tools: list[Tool] = [CalculateTool(), DateTimeCalculateTool()]
     from ..paths import product_release_cache_path
     from ..product_info import ProductInfoService
@@ -157,14 +167,27 @@ def make_default_registry(
     if attachment_store is not None:
         from ..filesystem.service import FilesystemService
 
+        if command_runtime is not None and workspace_recovery is None:
+            from ..command_runtime.runtime import CommandRuntime
+            from ..session_workspaces.recovery import WorkspaceRecoveryService
+
+            if isinstance(command_runtime, CommandRuntime):
+                assert workspace_manager is not None
+                workspace_recovery = WorkspaceRecoveryService(workspace_manager, command_runtime)
+        image_filesystem = FilesystemService(
+            filesystem_policy, workspace_recovery=workspace_recovery
+        )
         session_files = None
         if session_store is not None:
-            from ..paths import command_workspaces_dir
             from ..session_files import SessionFileService
             from .builtin.session_files import SessionFilesTool
 
+            assert workspace_manager is not None
             session_files = SessionFileService(
-                session_store, attachment_store, command_workspaces_dir()
+                session_store,
+                attachment_store,
+                workspace_manager.workspaces_root,
+                workspace_manager=workspace_manager,
             )
             tools.append(SessionFilesTool(session_files))
             from .builtin.image_gen.tool import ImagegenTool
@@ -175,7 +198,7 @@ def make_default_registry(
 
         tools.append(
             ViewImageTool(
-                FilesystemService(filesystem_policy),
+                image_filesystem,
                 ImageReadingService(attachment_store),
                 session_files,
             )
@@ -186,9 +209,7 @@ def make_default_registry(
         from ..command_runtime.image_output import CommandImageOutput
 
         image_output = (
-            CommandImageOutput(
-                FilesystemService(filesystem_policy), ImageReadingService(attachment_store)
-            )
+            CommandImageOutput(image_filesystem, ImageReadingService(attachment_store))
             if attachment_store is not None
             else None
         )
@@ -200,6 +221,8 @@ def make_default_registry(
                 execution_environment_manager,
                 tool_execution_evidence_store,
                 image_output,
+                workspace_manager=workspace_manager,
+                workspace_recovery=workspace_recovery,
             )
         )
 

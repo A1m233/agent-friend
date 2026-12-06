@@ -1,0 +1,41 @@
+{
+  "sources": [
+    {
+      "file": "count-decline-uac-prepare.json",
+      "sha256": "d4ce25656fc3104cea34a5af5dc32f72aa295f716f9cc3a3ce35a1041c351c6e"
+    },
+    {
+      "file": "imports-preflight.json",
+      "sha256": "43febcdc914fa95ad0eed23d894ff78d218eb9b4772b2fe01e39f6e58dd06de3"
+    }
+  ],
+  "observed_at": "2026-12-04T16:00:46.168009+00:00",
+  "stage": "prepare-fixture",
+  "result": "failed",
+  "reported_error": "active install receipt is not canonical",
+  "fixture_id_issued": false,
+  "elevation_requested": false,
+  "static_import_preflight": {
+    "status": "static_imports_qualified",
+    "imports": 29,
+    "process_started": false
+  },
+  "contract_observation": {
+    "rust_owner": "frontend/src-tauri/src/install_contract.rs",
+    "existing_optional_informational_field": "versionHistory",
+    "python_package_parser": "scripts/package/install_contract.py",
+    "reason": "The preparatory harness applied the strict canonical payload receipt parser to the whole installed receipt, including the existing optional informational field.",
+    "harness_change_scope": "Only the harness recognizes and separates that optional field before invoking the original strict parser. Unknown remaining fields still fail the canonical comparison."
+  },
+  "qualification_boundary": "The user refusal case had not started. This preparation failure does not establish any UAC, broker or worker result.",
+  "harness_fix": {
+    "source_sha256": "1477dd44adde653c25d0bede1d4952578977f55c1f56b83ea4b6361fde034b6b",
+    "test_sha256": "b22e1a5f6c2d80eb0030100b308c62084170bbfd30d19725666085e6420e248e",
+    "installed_receipt_sha256": "fb97d3a4b4595042b7f69659e927614640336ec00c4e45595a3223f4a37e2e03",
+    "actual_receipt_read": "passed",
+    "focused_tests_passed": 6,
+    "focused_tests_seconds": 8.02,
+    "ruff": "passed",
+    "source": "Investigator terminal observations. No separate test log or raw receipt was archived."
+  }
+}

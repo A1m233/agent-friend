@@ -1,0 +1,26 @@
+{
+  "schema": "requirement-190.migration.v1",
+  "confirmed_date": "2026-12-03",
+  "from_requirement": "188-managed-session-workspace-reliability",
+  "to_requirement": "190-managed-session-workspace-reliability",
+  "source_branch": "feature/188-managed-session-workspace-reliability",
+  "source_head": "b511b6cef82c4d0dff06e1d638d9ac240edbb801",
+  "source_documents_untracked": true,
+  "target_branch": "feature/190-managed-session-workspace-reliability",
+  "target_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "reason": "Number collision with a separate 188 requirement; user approved continuation and migration.",
+  "archive": "original-188.zip",
+  "archive_sha256": "c18fccb4c6875755de08d10511348905dadd3ae3fa563b1d6ed1245d1872a133",
+  "original_files": [
+    {
+      "name": "evidence-index.md",
+      "sha256": "c2048e601d66ec7c7f2daffad79cc94e5cbbd69072efe3df05472cfeb96ffb33"
+    },
+    {
+      "name": "requirement.md",
+      "sha256": "c7b5eff24f7ab03d760a94f9d973e8241818085d590956c8148bb238d938997d"
+    }
+  ],
+  "content_status": "Original files moved and byte hashes verified before adding new evidence. Original baseline snapshot retained in archive.",
+  "old_branch_removed": false
+}

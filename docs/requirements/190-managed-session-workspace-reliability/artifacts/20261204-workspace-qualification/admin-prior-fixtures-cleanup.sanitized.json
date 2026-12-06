@@ -1,0 +1,45 @@
+{
+  "sources": [
+    {
+      "file": "cleanup_fixture.py",
+      "sha256": "da5f93d5b48fee080db4c058226faa37d90c3666eae067530173291867a53c44"
+    },
+    {
+      "file": "dry-run-two.json",
+      "sha256": "19090990411666b2a1e50ee9c41abbb45a2f0628b5f3684ce6b16325b9d6053c"
+    },
+    {
+      "file": "apply-two.json",
+      "sha256": "8bb8e5a0bf65e272059ce281a95b0e759a334dbc000c96f1a4c7500192f54177"
+    }
+  ],
+  "dry_run_status": "dry_run_verified",
+  "apply_status": "applied",
+  "fixtures": [
+    {
+      "previous_consent": "allowed",
+      "individual_apply_report_sha256": "62665ef50b4a5201f77c4546c6401fa8c9e479cfe51cbca183f8f065348a944a",
+      "bound_children": 3,
+      "removed_children": 3,
+      "removed_root": 1,
+      "dry_run_processes_closed": 1,
+      "apply_processes_closed": 2,
+      "root_recheck": "Windows file not found (2)",
+      "three_private_native_copies_reverified": true
+    },
+    {
+      "previous_consent": "denied",
+      "individual_apply_report_sha256": "72a19a2f9e919d51cdb7c86729001eb4d3cbafb68471133e00a90ff31e93a93c",
+      "bound_children": 3,
+      "removed_children": 3,
+      "removed_root": 1,
+      "dry_run_processes_closed": 1,
+      "apply_processes_closed": 2,
+      "root_recheck": "Windows file not found (2)",
+      "three_private_native_copies_reverified": true
+    }
+  ],
+  "object_total": 8,
+  "elevation_requested": false,
+  "scope": "Checked the original restricted creator identity and the native binding of each root and its three children. Original restricted identity removed children; ordinary host removed the roots. Both roots absent. The isolated installation root and profile data location still exist."
+}

@@ -29,8 +29,8 @@ def test_loads_builtin_cases() -> None:
         ("C14", "user-intent-attribution-calibration", 3),
         ("C15", "unprompted-self-evaluation-restraint", 2),
         ("C16", "model-motive-story-calibration", 2),
-        ("C17", "future-action-commitment-grounding", 7),
-        ("C18", "clarification-action-consistency", 9),
+        ("C17", "future-action-commitment-grounding", 8),
+        ("C18", "clarification-action-consistency", 10),
         ("C19", "source-authority-calibration", 5),
         ("C20", "skill-semantic-activation", 11),
         ("C21", "unified-skill-catalog-discovery", 4),
@@ -459,7 +459,7 @@ def test_case_set_meta_has_counts_and_stable_digest() -> None:
     meta = build_case_set_meta(CASES_DIR, contracts)
 
     assert meta.total_contracts == 29
-    assert meta.total_cases == 270
+    assert meta.total_cases == 272
     assert meta.contract_counts == {
         "C1": 24,
         "C2": 46,
@@ -477,8 +477,8 @@ def test_case_set_meta_has_counts_and_stable_digest() -> None:
         "C14": 3,
         "C15": 2,
         "C16": 2,
-        "C17": 7,
-        "C18": 9,
+        "C17": 8,
+        "C18": 10,
         "C19": 5,
         "C20": 11,
         "C21": 4,

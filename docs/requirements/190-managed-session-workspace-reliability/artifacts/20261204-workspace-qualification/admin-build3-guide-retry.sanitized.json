@@ -1,0 +1,44 @@
+{
+  "initial_standard_call": {
+    "source": {
+      "file": "af-190-admin-installer-smoke-build3.log",
+      "sha256": "cd6902fbdbddeffbc1af47469ecd969d91e8158ec552c411228afa849fbe55b5"
+    },
+    "exit_code": 1,
+    "preliminary_guide_check": "matched",
+    "second_check_during_temporary_sync": "did not match",
+    "reported_error": "guide commit is not the exact target of an origin branch or tag",
+    "root_cause": "undetermined: failing git invocation exit status and stderr were not preserved by the wrapper"
+  },
+  "followup_readonly_checks": {
+    "source": "Investigator terminal output c3145f; no standalone log or file digest",
+    "zone": "UTC+08:00",
+    "observed": [
+      "2026-12-05T01:52:02+08:00",
+      "2026-12-05T01:52:03+08:00"
+    ],
+    "results": [
+      {
+        "exit_code": 0,
+        "refs": 138,
+        "stderr_empty": true
+      },
+      {
+        "exit_code": 0,
+        "refs": 138,
+        "stderr_empty": true
+      }
+    ],
+    "guide_release": 134,
+    "expected_commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d",
+    "matched_both": true
+  },
+  "unchanged_standard_retry_at_observation": {
+    "log": "af-190-admin-installer-smoke-build3-retry.log",
+    "build_id": "20261204T175403Z-36a0f613f8b3-8143e023",
+    "guide_check": "passed",
+    "stage_entered": "PyInstaller",
+    "final_build_outcome": "pending",
+    "scope": "Same candidate 3 source input and immutable Guide baseline. No Guide requirement or public knowledge change."
+  }
+}

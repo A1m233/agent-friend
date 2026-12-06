@@ -11,12 +11,13 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .models import (
     DestructiveAction,
@@ -25,6 +26,10 @@ from .models import (
     FilesystemPermission,
 )
 from .policy import ProtectedPathPolicy, canonical_path, is_within
+
+if TYPE_CHECKING:
+    from ..session_workspaces.manager import WorkspaceScope
+    from ..session_workspaces.recovery import WorkspaceRecoveryService
 
 MAX_READ_CHARS = 10_000
 MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
@@ -53,8 +58,14 @@ class ResolvedPath:
 
 
 class FilesystemService:
-    def __init__(self, policy: ProtectedPathPolicy | None = None) -> None:
+    def __init__(
+        self,
+        policy: ProtectedPathPolicy | None = None,
+        *,
+        workspace_recovery: WorkspaceRecoveryService | None = None,
+    ) -> None:
         self.policy = policy or ProtectedPathPolicy.default()
+        self._workspace_recovery = workspace_recovery
 
     def resolve(
         self,
@@ -65,6 +76,33 @@ class FilesystemService:
         *,
         write: bool = False,
         allow_missing: bool = False,
+    ) -> ResolvedPath:
+        requested = self._requested_path(ledger, scope_id, relative_path, permission)
+        capability, raw_target = requested.capability, requested.path
+        try:
+            target = canonical_path(raw_target, allow_missing=allow_missing)
+        except FileNotFoundError as exc:
+            raise FilesystemError("not_found", "目标不存在。", path=str(raw_target)) from exc
+        root = canonical_path(capability.root, allow_missing=True)
+        if target != root and not is_within(target, root):
+            raise FilesystemError("scope_escape", "路径解析后超出授权范围。")
+        if self._is_link_component(raw_target, stop=root):
+            raise FilesystemError("link_not_allowed", "授权路径中包含符号链接或目录链接。")
+        if self.policy.is_protected(target) and not capability.allow_protected:
+            raise FilesystemError("protected_path", "该产品路径未被当前父目录授权覆盖。")
+        if write and not self.policy.generic_write_allowed(
+            target,
+            allow_instruction_metadata=capability.allow_protected,
+        ):
+            raise FilesystemError("protected_path", "产品内部状态不能通过通用文件工具写入。")
+        return ResolvedPath(capability, target)
+
+    @staticmethod
+    def _requested_path(
+        ledger: FilesystemAuthorizationLedger,
+        scope_id: str,
+        relative_path: str,
+        permission: FilesystemPermission,
     ) -> ResolvedPath:
         capability = ledger.scope(scope_id)
         if capability is None:
@@ -88,23 +126,7 @@ class FilesystemService:
         raw_target = (
             capability.root if capability.root_kind == "file" else capability.root / relative
         )
-        try:
-            target = canonical_path(raw_target, allow_missing=allow_missing)
-        except FileNotFoundError as exc:
-            raise FilesystemError("not_found", "目标不存在。", path=str(raw_target)) from exc
-        root = canonical_path(capability.root, allow_missing=True)
-        if target != root and not is_within(target, root):
-            raise FilesystemError("scope_escape", "路径解析后超出授权范围。")
-        if self._is_link_component(raw_target, stop=root):
-            raise FilesystemError("link_not_allowed", "授权路径中包含符号链接或目录链接。")
-        if self.policy.is_protected(target) and not capability.allow_protected:
-            raise FilesystemError("protected_path", "该产品路径未被当前父目录授权覆盖。")
-        if write and not self.policy.generic_write_allowed(
-            target,
-            allow_instruction_metadata=capability.allow_protected,
-        ):
-            raise FilesystemError("protected_path", "产品内部状态不能通过通用文件工具写入。")
-        return ResolvedPath(capability, target)
+        return ResolvedPath(capability, raw_target)
 
     @staticmethod
     def _is_link_component(path: Path, *, stop: Path) -> bool:
@@ -339,8 +361,121 @@ class FilesystemService:
         scope_id: str,
         relative_path: str,
         max_bytes: int,
+        session_id: str | None = None,
     ) -> tuple[bytes, str]:
-        resolved = self.resolve(ledger, scope_id, relative_path, "read_image")
+        try:
+            resolved = self.resolve(ledger, scope_id, relative_path, "read_image")
+            return self._read_resolved_image(resolved, max_bytes)
+        except PermissionError as exc:
+            failure: PermissionError | FilesystemError = exc
+        except FilesystemError as exc:
+            if not isinstance(exc.__cause__, PermissionError):
+                raise
+            failure = exc
+
+        recovery = self._workspace_recovery
+        if (
+            not isinstance(session_id, str)
+            or not session_id
+            or recovery is None
+            or not recovery.available
+        ):
+            raise failure
+        from ..session_workspaces import native
+        from ..session_workspaces.coordination import WorkspaceConflict
+        from ..session_workspaces.manager import WorkspaceUnavailable, workspace_name
+
+        requested = self._requested_path(ledger, scope_id, relative_path, "read_image")
+        path = requested.path
+        session_root = recovery.manager.workspaces_root / workspace_name(session_id)
+        if (
+            path == session_root
+            or not path.is_relative_to(session_root)
+            or not path.is_relative_to(requested.capability.root)
+            or (self.policy.is_protected(path) and not requested.capability.allow_protected)
+        ):
+            raise failure
+        try:
+            scope = recovery.manager.scope_for_path(path)
+            if (
+                scope is None
+                or scope.path != session_root
+                or path.parent.resolve(strict=True) != path.parent
+            ):
+                raise failure
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > max_bytes:
+                raise failure
+            relative = path.relative_to(session_root).as_posix()
+            parent_relative = path.parent.relative_to(session_root).as_posix()
+            with (
+                native.pin_root(session_root, expected=scope.binding) as root,
+                native.pin_relative(root, parent_relative, directory=True) as parent,
+            ):
+                # Windows can deny final-path resolution on the leaf while its parent
+                # can still identify the exact directory entry that the grant covers.
+                binding = native.named_binding(parent, path.name, directory=False)
+                deadline = time.monotonic() + 5
+                for _ in range(2):
+                    if not self._await_image_scope(recovery, scope, session_id, deadline):
+                        raise failure
+                    if ledger.scope(scope_id) != requested.capability:
+                        raise failure
+                    result = recovery.repair(
+                        scope,
+                        capability="read",
+                        selected=(relative,),
+                        expected_selected={relative: binding},
+                    )
+                    if result["status"] == "verified":
+                        break
+                    # A post-exit count can acquire the fence just after our snapshot.
+                    # Only a rejected admission is safe to retry.
+                    if (
+                        result.get("phase") != "admission"
+                        or result.get("error_code") != "workspace_maintenance_in_progress"
+                    ):
+                        raise failure
+                else:
+                    raise failure
+                with native.pin_relative(root, relative, directory=False) as leaf:
+                    if leaf.binding != binding:
+                        raise FilesystemError("file_changed", "授权目标在打开前发生变化。")
+                    resolved = self.resolve(ledger, scope_id, relative_path, "read_image")
+                    if resolved != requested:
+                        raise FilesystemError("file_changed", "授权目标在打开前发生变化。")
+                    return self._read_resolved_image(resolved, max_bytes)
+        except (OSError, native.NativeWorkspaceError, WorkspaceConflict, WorkspaceUnavailable):
+            raise failure from None
+
+    @staticmethod
+    def _await_image_scope(
+        recovery: WorkspaceRecoveryService, scope: WorkspaceScope, session_id: str, deadline: float
+    ) -> bool:
+        """Let the current session's exited writers and their post-exit counts settle."""
+        while True:
+            state = recovery.manager.store.snapshot(scope.key, scope.binding)
+            receipt = state.receipt
+            checking = receipt is not None and receipt.status == "running"
+            if not checking and not state.uses:
+                return True
+            if checking and (receipt is None or not receipt.operation_id.startswith("post_")):
+                return False
+            if state.uses:
+                if recovery.runtime is None:
+                    return False
+                exited = {
+                    p.process_id
+                    for p in recovery.runtime.snapshots(session_id=session_id)
+                    if p.phase == "finished" and p.execution_result == "exited"
+                }
+                if any(use.operation_id not in exited for use in state.uses):
+                    return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    def _read_resolved_image(self, resolved: ResolvedPath, max_bytes: int) -> tuple[bytes, str]:
         try:
             before = resolved.path.stat()
             if not stat.S_ISREG(before.st_mode):

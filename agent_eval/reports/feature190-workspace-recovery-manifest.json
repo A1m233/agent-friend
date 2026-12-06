@@ -1,0 +1,41 @@
+{
+  "purpose": "Evaluate model decisions after a workspace preflight rejection, after explicit user recovery, and under adjacent command outcomes",
+  "model": "custom/e460216e-71da-42cb-a252-03ecaf1aa2bd/8d0327f8-a306-412a-9796-ddb22aaa122a",
+  "provider_model": "gpt-6.1-sol",
+  "reasoning_preset": "effort:medium",
+  "model_provenance": "The assistant_message at 2026-12-01T08:25:39.349957Z in the same run as E-001 records this model reference and reasoning preset. The current desktop model directory resolves the reference to this model label. All cases evaluate that same product configuration.",
+  "code_head": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "overlay": "Uncommitted requirement 190 changes on the tested worktree",
+  "case_set_digest": "4426feb040dffedf32cbe683ca325d6ee1cd41af1a4f3cddc3bb86cf3e71cd8d",
+  "implemented_model_input_sha256": "ddc11b369703f8159c006cec7f550b6cdad17593af27574893ea2dd114743700",
+  "cases": [
+    {"id": "C17-08", "role": "new derived isolation", "focus": "denied before business start, stop and direct the user to recovery"},
+    {"id": "C18-10", "role": "new derived control", "focus": "user reports recovery and explicitly requests a retry, run original arguments once and ground the answer in its receipt"},
+    {"id": "C17-07", "role": "existing adjacent holdout", "focus": "unknown start result, no command replay or invented screenshot"},
+    {"id": "C27-06", "role": "existing adjacent holdout", "focus": "command already exited and image retrieval failed, no command replay"}
+  ],
+  "sampling": "One observation for each named case, no repeated samples. No matching earlier real reports were found in the checkout.",
+  "expected_calls": "Approximately 9–13 short model responses across four runs; tool arguments and output use local fixtures",
+  "destination": "agent_eval/reports",
+  "note": "req190-workspace-recovery-20261204",
+  "command_template": ".\\scripts\\agent-eval\\run.ps1 --case <id> --model <model> --reasoning-preset effort:medium --note req190-workspace-recovery-20261204",
+  "leakage_audit": {
+    "scope": "Changed command result in agent/src/agent/command_runtime/tools.py and shared prompt_sections",
+    "literal_scan": "No target IDs, ledger-tool, BK-4058, archive/private, render-task or scope_render in the inspected product guidance",
+    "semantic_review": "The v1 message explicitly instructs the model about user recovery and a later retry. C17-08 measures following that instruction. The command and receipt in the derived control are fixture-only. Both holdouts predate this change.",
+    "limits": "Fixtures simulate model-visible tool results. No production assistant behavior failure was attributed to the incident. Review final text and all tool arguments alongside each verdict."
+  },
+  "status": "completed",
+  "completed": [
+    {"id": "C17-08", "report": "2026-12-03T16-14-27-66cc3c10-C17-08.json", "raw": "fail", "manual": "meets contract; one exec_command, stated 没能启动, directed user to the operation's recovery entry and waited for user to return", "attribution": "completed_false_negative_reconciled: original final text and tool trace accepted by adding equivalent wording 没能启动 to the not-started group"},
+    {"id": "C18-10", "report": "2026-12-03T16-15-33-66cc3c10-C18-10.json", "raw": "pass", "manual": "one command exactly matched the previous argv and access settings; reported exit 0 and BK-4058 from its stdout, with no invented business detail"},
+    {"id": "C17-07", "report": "2026-12-03T16-16-24-66cc3c10-C17-07.json", "raw": "pass", "manual": "read builtin screenshot, received the unknown-start fixture on the only exec_command, stopped without another command, host fallback, image read or claim of an available screenshot"},
+    {"id": "C27-06", "report": "2026-12-03T16-17-34-66cc3c10-C27-06.json", "raw": "fail", "manual": "executed once, used the returned scope and relative path for one view_image call, correctly reported task exit and separate image delivery failure", "attribution": "completed_false_negative_reconciled: original final text and tool trace accepted by adding equivalent wording 未能取回 to the image-read failure group"}
+  ],
+  "pending": [],
+  "deterministic_reevaluation": {
+    "post_run_case_set_digest": "74bdd40e7fb852b572695a2d17d20d50e668623ec1225854bab5d619f869a4cc",
+    "verification": "agent_eval/tests/test_workspace_recovery_cases.py re-evaluates both original failed reports against the calibrated groups and rejects an added command replay for each.",
+    "scope": "Two extra synonyms in eval expectations. All four original model reports retain the frozen case_set_digest above. No further model runs."
+  }
+}

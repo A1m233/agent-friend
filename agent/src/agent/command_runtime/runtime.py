@@ -18,7 +18,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,7 +31,7 @@ from .diagnostics import CommandDiagnostics, classify_setup_error
 from .exec_server import ExecServerClient, ExecServerError, ExecServerRequest
 from .lifecycle.diagnostics import snapshot as lifecycle_diagnostics
 from .lifecycle.helpers import run_windows_helper
-from .lifecycle.store import LifecycleStore, LifecycleUnavailable
+from .lifecycle.store import LifecycleRecord, LifecycleStore, LifecycleUnavailable
 from .lifecycle.windows import maintenance_mutex
 from .models import (
     CommandMode,
@@ -1053,24 +1053,30 @@ class CommandRuntime:
                 return
 
             def observe() -> None:
+                interval: float | None = None
+                fast_until = 0.0
                 while not self._closed:
-                    self._resource_changed.wait()
+                    signalled = self._resource_changed.wait(interval)
                     self._resource_changed.clear()
-                    deadline = time.monotonic() + 2
-                    while not self._closed and time.monotonic() < deadline:
-                        try:
-                            self._observe_executor_resources()
-                        except (LifecycleUnavailable, OSError):
-                            break
-                        if not any(
+                    if self._closed:
+                        return
+                    if signalled:
+                        fast_until = time.monotonic() + 2
+                    # A failed observation cannot discharge a resource.
+                    with suppress(LifecycleUnavailable, OSError):
+                        self._observe_executor_resources()
+                    with self._lock:
+                        pending = any(
                             state.root_closed
-                            and (record := self._lifecycle.get(state.snapshot.process_id))
-                            is not None
-                            and record.resource_state == "unverified"
-                            for state in tuple(self._processes.values())
-                        ):
-                            break
-                        time.sleep(0.02)
+                            and state.snapshot.execution_result == "exited"
+                            and state.snapshot.resource_state == "unverified"
+                            for state in self._processes.values()
+                        )
+                    # Descendants can outlive the root by minutes without producing
+                    # another executor event. Check the owned Job until closure.
+                    interval = None
+                    if pending:
+                        interval = 0.02 if time.monotonic() < fast_until else 1.0
 
             self._resource_observer = threading.Thread(
                 target=observe, daemon=True, name="command-resources"
@@ -1081,6 +1087,9 @@ class CommandRuntime:
         self, control: ToolInvocationControl, validate: Callable[[], None]
     ) -> Any:
         return self._recovery.scope(control, validate)
+
+    def ready_sandbox_scope(self) -> AbstractContextManager[None]:
+        return self._recovery.ready_only()
 
     def setup_windows_sandbox(self, *, timeout_seconds: float = 300.0) -> dict[str, object]:
         if os.name != "nt" or self._exec_server_command is not None:
@@ -1583,6 +1592,26 @@ class CommandRuntime:
 
         with self._lock:
             self._evidence_listeners.append(listener)
+
+    @property
+    def instance_id(self) -> str:
+        return self._runtime_instance_id
+
+    def prior_command_records(self) -> tuple[LifecycleRecord, ...]:
+        """Bounded durable facts, loaded and reconciled by the original lifecycle journal."""
+        if self._lifecycle.error or self._lifecycle.directory is None:
+            return ()
+        return tuple(
+            record
+            for record in self._lifecycle.records()
+            if record.kind == "command" and record.runtime_instance_id != self.instance_id
+        )
+
+    def command_resource_record(self, process_id: str) -> LifecycleRecord | None:
+        """Look up resource evidence for the exact process in the owned lifecycle journal."""
+        if self._lifecycle.error or self._lifecycle.directory is None:
+            return None
+        return self._lifecycle.get(process_id)
 
     def add_sandbox_capability_listener(
         self, listener: Callable[[dict[str, object]], None]
@@ -2326,6 +2355,9 @@ class CommandRuntime:
                                 resource_evidence="owned_scope_closed",
                                 reconciliation_required=False,
                             )
+                            closed_state = self._processes.get(record.operation_id)
+                            if closed_state is not None:
+                                self._publish_state(closed_state)
         self._diagnostics.flush()
         self._lifecycle.close()
 

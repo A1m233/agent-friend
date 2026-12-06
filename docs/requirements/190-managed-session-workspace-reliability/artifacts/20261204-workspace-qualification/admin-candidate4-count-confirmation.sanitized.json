@@ -1,0 +1,65 @@
+{
+  "sources": [
+    {
+      "file": "candidate4-prepare-install.json",
+      "sha256": "88afee11ae195a3d7179bb993b55e11d6aa8608bda9b65ca7ae6de9fcac2bb23"
+    },
+    {
+      "file": "candidate4-count-prepare.json",
+      "sha256": "878f1958b8e02e79727334cbab0037d8f47521659a3c93d99eef8bd886aed0cf"
+    },
+    {
+      "file": "candidate4-count-run.json",
+      "sha256": "de08ff7422da37096cda4b924545b0b374afeafcb5c22f6d246bb015b61fd9e1"
+    }
+  ],
+  "separately_preserved_private_copies": [
+    {
+      "file": "admin-qualification.json",
+      "sha256": "b5a62494f24940d816266464720f3ebe4e8e9ea8a917106f1f0727ba87e4b42f",
+      "bytes": 782
+    },
+    {
+      "file": "admin-requests.json",
+      "sha256": "b31fe52cf721415beef7726d2590d3370d1dcf99aea3d65b6b50267718156a14",
+      "bytes": 448
+    },
+    {
+      "file": "admin-results.jsonl",
+      "sha256": "086522a0addb9118351b7daf5e102c35b4e58fa3c41e8822fca9d0018e29fe64",
+      "bytes": 1925
+    }
+  ],
+  "copy_evidence": {
+    "file": "observation.json",
+    "sha256": "21248dbff59e886356214c525d1388eb1b6f87bd3b10d3fd39dd1e329e0c7185"
+  },
+  "candidate_build": "20261205T050123Z-36a0f613f8b3-66af33c6",
+  "installation": {
+    "status": "candidate_preflight_passed",
+    "installer_exit": 0
+  },
+  "fixture_initial_state": {
+    "status": "fixture_prepared",
+    "creator_resources": "closed"
+  },
+  "run_observed_at": "2026-12-05T05:33:57.097426+00:00",
+  "actual_windows_prompt_answer": "allowed",
+  "second_confirmation_user_observation": "User explicitly reported seeing no object-confirmation window.",
+  "phases": [
+    "broker_ready",
+    "awaiting_elevation",
+    "planning",
+    "awaiting_confirmation"
+  ],
+  "terminal_at_run": {
+    "status": "requires_reconciliation",
+    "error_code": "workspace_admin_resources_unverified",
+    "broker_closed": true,
+    "worker_state": "unknown"
+  },
+  "run_exit_status": "failed",
+  "before_change_seen": false,
+  "highest_recorded_changed_count": 0,
+  "scope": "The operation advanced beyond the previous broker-image rejection to the logged awaiting_confirmation phase. The journal records that stage; it provides no evidence that a second dialog actually appeared. No successful administrator recovery, grant or cleanup occurred in this run."
+}

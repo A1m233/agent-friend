@@ -1,0 +1,54 @@
+{
+  "schema": "requirement-190.comparison-summary.v1",
+  "recorded_date": "2026-12-03",
+  "source_record": "Structured diagnostic tool output in the current investigation; summary transcribed after the probes. Standalone raw stdout was not retained.",
+  "pip_move": {
+    "python": "3.12.6",
+    "pip": "24.2",
+    "entry": "pip._internal.commands.install.InstallCommand._handle_target_dir",
+    "fixture": "Minimal synthetic package under pip TempDirectory; ordinary desktop user; same NTFS volume",
+    "network_calls": 0,
+    "package_install_calls": 0,
+    "production_sandbox_calls": 0,
+    "source_access_principals": [
+      "SYSTEM",
+      "Administrators",
+      "OWNER RIGHTS"
+    ],
+    "moved_access_principals": [
+      "SYSTEM",
+      "Administrators",
+      "OWNER RIGHTS"
+    ],
+    "source_inherited_aces": true,
+    "moved_dacl_protected": true,
+    "security_descriptor_byte_equal": false,
+    "same_file_id_before_after": true,
+    "source_absent_after_move": true,
+    "fixture_cleaned": true,
+    "limitation": "Proves the same-version move and ACL mechanism, not a full sandbox-to-host repair E2E."
+  },
+  "historical_budget_comparison": {
+    "python": "3.12.6",
+    "fixture": "Same existing affected session workspace; read-only metadata traversal",
+    "passed_revisions": [
+      "6d198cc2",
+      "22f1df32"
+    ],
+    "denied_revisions": [
+      "b85f334c",
+      "aa6e1ad6",
+      "66cc3c10"
+    ],
+    "denied_error": "session_workspace_usage_unavailable",
+    "native_error": "PermissionError / WinError 5",
+    "first_denied_relative_path": "cover_lab/deps/bin",
+    "limitation": "Earlier traversal skipping inaccessible directories is not a valid quota accounting or repair solution."
+  },
+  "historical_timeline": {
+    "2026-11-24": "Same-session daily business and ordinary writable command success observed.",
+    "2026-11-27T17:00:50+08:00": "External Python pip --target installation exited successfully under AF 0.4.1.",
+    "2026-11-27T17:04:25+08:00": "First matching preflight failure observed.",
+    "2026-12-03T14:07:54+08:00": "MAA connection precheck not started under AF 0.4.3."
+  }
+}

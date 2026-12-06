@@ -1,0 +1,58 @@
+{
+  "schema": "requirement-190.sanitized-access-check.v1",
+  "runtime_identity": {
+    "product_version": "0.4.3",
+    "source_commit": "aa6e1ad6b4df956eef21a907d80f7eaa4cbca9cb",
+    "user": "desktop-user",
+    "elevated": false
+  },
+  "source": "actual incident ACL read via administrative Get-Acl; AccessCheck uses actual running bridge token",
+  "raw_sha256": "d57c0775cc16c22fb802c158a221c47cafe54515e9611e31ee1f023877c53037",
+  "production_acl_mutations": 0,
+  "checks": [
+    {
+      "relative_path": "cover_lab/deps",
+      "actual_acl": {
+        "list_directory_or_read_file": true,
+        "read_acl": true
+      },
+      "counterfactual_host_read_grant_in_memory": {
+        "list_directory_or_read_file": true,
+        "read_acl": true
+      }
+    },
+    {
+      "relative_path": "cover_lab/deps/bin",
+      "actual_acl": {
+        "list_directory_or_read_file": false,
+        "read_acl": false
+      },
+      "counterfactual_host_read_grant_in_memory": {
+        "list_directory_or_read_file": true,
+        "read_acl": true
+      }
+    },
+    {
+      "relative_path": "cover_lab/deps/numpy",
+      "actual_acl": {
+        "list_directory_or_read_file": false,
+        "read_acl": false
+      },
+      "counterfactual_host_read_grant_in_memory": {
+        "list_directory_or_read_file": true,
+        "read_acl": true
+      }
+    },
+    {
+      "relative_path": "cover_lab/deps/typing_extensions.py",
+      "actual_acl": {
+        "list_directory_or_read_file": false,
+        "read_acl": false
+      },
+      "counterfactual_host_read_grant_in_memory": {
+        "list_directory_or_read_file": true,
+        "read_acl": true
+      }
+    }
+  ]
+}

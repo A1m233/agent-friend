@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "9bf8f4f2d835f222e30287c6cd1880b3b35ba0a9bab9728ced5408d62c287553",
+  "source_report_last_write_at": "2026-12-03T23:17:44+08:00",
+  "product_source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "status": "completed",
+  "qualification": "production_offline_worker_and_host_cleanup_passed",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "case": "production",
+  "commands": [
+    {
+      "action": "create",
+      "run_id": "production-create",
+      "stage": "wait",
+      "phase": "finished",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "result": {
+        "status": "created",
+        "actor_sid": "sandbox-offline",
+        "restricted": true,
+        "elevated": false,
+        "directory_identity_preserved": true
+      }
+    },
+    {
+      "action": "count",
+      "run_id": "production-count",
+      "stage": "wait",
+      "phase": "finished",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "result": {
+        "schema_version": 1,
+        "operation_id": "production-count",
+        "status": "verified",
+        "phase": "complete",
+        "inspected": 3,
+        "changed": [
+          {
+            "relative_path": "private",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "c08e1b000000cc000000000000000000"
+            }
+          },
+          {
+            "relative_path": "private/other.bin",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "70381c000000c3010000000000000000"
+            }
+          },
+          {
+            "relative_path": "private/selected.bin",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "338f1b0000002b020000000000000000"
+            }
+          }
+        ],
+        "first_error": null
+      }
+    },
+    {
+      "action": "read",
+      "run_id": "production-read",
+      "stage": "wait",
+      "phase": "finished",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "result": {
+        "schema_version": 1,
+        "operation_id": "production-read",
+        "status": "verified",
+        "phase": "complete",
+        "inspected": 2,
+        "changed": [
+          {
+            "relative_path": "private/selected.bin",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "338f1b0000002b020000000000000000"
+            }
+          }
+        ],
+        "first_error": null
+      }
+    },
+    {
+      "action": "delete",
+      "run_id": "production-delete",
+      "stage": "wait",
+      "phase": "finished",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "dropped_bytes": 0,
+      "result": {
+        "schema_version": 1,
+        "operation_id": "production-delete",
+        "status": "verified",
+        "phase": "complete",
+        "inspected": 3,
+        "changed": [
+          {
+            "relative_path": "private",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "c08e1b000000cc000000000000000000"
+            }
+          },
+          {
+            "relative_path": "private/other.bin",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "70381c000000c3010000000000000000"
+            }
+          },
+          {
+            "relative_path": "private/selected.bin",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "338f1b0000002b020000000000000000"
+            }
+          }
+        ],
+        "first_error": null
+      }
+    }
+  ],
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "remaining_gates": [
+    "online_identity",
+    "untrusted_writers_and_descendants",
+    "native_adversarial_objects",
+    "historical_admin_trust",
+    "consumer_integration"
+  ],
+  "source_files": {
+    "probe.py": "ec19cd15d382d0cca7a27cd35affcafc20c6cd8a0f025c61bacb56962298f89b",
+    "run.py": "c7669915479b0a244f73e75760c7fcc0244c133cdc7a7698e2580fafa7f9720a",
+    "production.py": "62c8015dc45cbe64f25bcd3587c807daff0ce180cd70071270e4fe36a170fda5",
+    "production_fixture.py": "6ab88df5317799c6ec642b11bf67c6f52d414a1768db75398b863bb9110a9f57",
+    "types.py": "acc3efe16810aef2feec526b54135821c0c5fa553980e9ca5bf42cfcd6ba3e5b",
+    "native.py": "56905a275ac5d55ea9d6a1483548ac69afe37bfbe6e22d882ab502b11fe530db",
+    "maintenance_worker.py": "6c883e32b764fb2b76cff45a20b37505537e86f01c40835db7dd02d0880237b6",
+    "usage.py": "d1e2d1cd4c556c6c22f4246082d481118efd7afce3c70c478983469d289e163e",
+    "safe_cleanup.py": "2885d11e2824a4e463e70303be670134c3cf3e10ae25722108037b06e28869ac"
+  },
+  "source_archive_sha256": "5e840712bdcb9767ffafe386c9b181fe4d4dd12dbde0b3053ea306453428ef44",
+  "host_cost_metadata_network_disabled": true,
+  "host_sid": "host",
+  "fixture_root": "fixtureROOT",
+  "worker_sha256": "6c883e32b764fb2b76cff45a20b37505537e86f01c40835db7dd02d0880237b6",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "production": {
+    "workspace_binding": {
+      "volume": 1882507286182775401,
+      "file_id": "465b1900000053000000000000000000"
+    },
+    "initial_usage": {
+      "status": "unknown",
+      "files": 0,
+      "bytes": 0,
+      "failure": {
+        "kind": "access_denied",
+        "relative_path": "private",
+        "winerror": 5,
+        "errno": 13
+      }
+    },
+    "after_count": {
+      "usage": {
+        "status": "compliant",
+        "files": 2,
+        "bytes": 57,
+        "failure": null
+      },
+      "file_reads_denied": true
+    },
+    "after_read": {
+      "selected_matches": true,
+      "unselected_denied": true
+    },
+    "cleanup": {
+      "status": "complete",
+      "removed": [
+        {
+          "relative_path": "private/selected.bin",
+          "binding": {
+            "volume": 1882507286182775401,
+            "file_id": "338f1b0000002b020000000000000000"
+          }
+        },
+        {
+          "relative_path": "private/other.bin",
+          "binding": {
+            "volume": 1882507286182775401,
+            "file_id": "70381c000000c3010000000000000000"
+          }
+        },
+        {
+          "relative_path": "private",
+          "binding": {
+            "volume": 1882507286182775401,
+            "file_id": "c08e1b000000cc000000000000000000"
+          }
+        },
+        {
+          "relative_path": ".",
+          "binding": {
+            "volume": 1882507286182775401,
+            "file_id": "465b1900000053000000000000000000"
+          }
+        }
+      ],
+      "failure": null,
+      "pending": null
+    }
+  }
+}

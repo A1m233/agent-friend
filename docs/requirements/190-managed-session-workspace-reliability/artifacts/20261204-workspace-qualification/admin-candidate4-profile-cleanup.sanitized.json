@@ -1,0 +1,35 @@
+{
+  "sources": [
+    {
+      "file": "cleanup-profile.json",
+      "sha256": "63010aa8bac9d7b5079c73548611493a91e247f44864002268f08b8d2015ac4e"
+    },
+    {
+      "file": "cleanup_profile.py",
+      "sha256": "2cd20b7c7ab624e8467e4d27125ff2628834c5231aa814bfe11b3f07516cf0f7"
+    }
+  ],
+  "candidate_build": "20261205T050123Z-36a0f613f8b3-66af33c6",
+  "release_sha256": "c0dfa674a0ae55c4f4694783b1e41c5e447a6ba137a6aedee6724f4d70fddfd8",
+  "preceding_fixture_dry_run_sha256": "72b8519e0f4098a3e02c1ab1f09010fcda1e7ab965cc294319f0fe6514d783c9",
+  "preceding_fixture_apply_sha256": "abef72f7372f3c23663a6e1cbe2313a16b1ba58b01b9231a2ae497d282ec72de",
+  "status": "cleaned_candidate4_qualification_profile",
+  "exit_code": 0,
+  "verified_before_removal": "Payload and seed manifests, prior reclamation of the three native-bound fixture roots, nine separate evidence copies, physical bindings and B4 helper digest for two residual helper code images, and absence of owned processes were checked. The existing cleanup_smoke_state routine performed the bounded cleanup after pins were closed.",
+  "process_inventory": {
+    "enumerated": 443,
+    "same_basename": 0,
+    "exact_matches": 0,
+    "query_gaps": 0
+  },
+  "original_private_copies_reverified": 9,
+  "install_root_not_found_winerror": 2,
+  "data_root_not_found_winerror": 2,
+  "original_receipts": "The two original unsettled outcomes remain unchanged. Fixture/profile cleanup is not evidence of the success of the product deletion branch.",
+  "build5_at_cutoff": {
+    "source_log": "af-190-admin-installer-smoke-build5.log",
+    "runtime_stage_and_smoke_seconds": 682.8,
+    "frontend_stage_entered": true,
+    "whole_standard_build": "No terminal result asserted."
+  }
+}

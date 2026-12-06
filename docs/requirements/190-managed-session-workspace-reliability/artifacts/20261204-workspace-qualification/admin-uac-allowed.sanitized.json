@@ -1,0 +1,61 @@
+{
+  "source_reports": [
+    {
+      "file": "count-decline-uac-prepare-r2.json",
+      "sha256": "4a624bf1ccee9dacbeafef7f5e8a01decce5e50ea132aaf77388faf62eecf587"
+    },
+    {
+      "file": "count-decline-uac-run.json",
+      "sha256": "aad608b036c2edeb5ab9b713a2f7167023739251a99335c90d15cf46085630d6"
+    }
+  ],
+  "private_sources": [
+    {
+      "original_private_copy_group": "native-records",
+      "file_suffix": "-admin-qualification.json",
+      "sha256": "1eafde00ba6efbff07091a0434f7bf63c6fc621bbf4b0e02c38437ddec4b2d75"
+    },
+    {
+      "original_private_copy_group": "native-records",
+      "file_suffix": "-admin-requests.json",
+      "sha256": "adbcfc5420ada1818a7688fb818286982ef37b39b735f6beb20f68047b24286f"
+    },
+    {
+      "original_private_copy_group": "native-records",
+      "file_suffix": "-admin-results.jsonl",
+      "sha256": "4a3436620a1b33b112d2201d50e494ce34373baa44cb1733cd8819eae12f2f3a"
+    }
+  ],
+  "private_copy_policy": "Only hashes and role suffixes of the independent evidence copies are retained here. Host authority, ticket and journal contents are private.",
+  "build_id": "20261204T142603Z-66cc3c104a91-31814c63",
+  "fixture": "distinct isolated workspace",
+  "fixture_creator_resources": "closed",
+  "run_observed_at": "2026-12-04T16:03:48.052354+00:00",
+  "test_harness_expected": "declined-elevation",
+  "actual_windows_prompt_answer": "allowed",
+  "answer_provenance": "user confirmation and native lifecycle",
+  "harness_status": "failed",
+  "harness_exit_code": 1,
+  "host_process_exited": true,
+  "host_process_exit_code": 1,
+  "events": [
+    "broker_ready",
+    "awaiting_elevation",
+    "planning",
+    "finished"
+  ],
+  "host_reply": {
+    "status": "failed",
+    "error_code": "workspace_native_io"
+  },
+  "terminal": {
+    "worker_state": "closed",
+    "broker_closed": true,
+    "status": "failed",
+    "code": "workspace_native_io",
+    "winerror": 109,
+    "changed_count": 0
+  },
+  "cleanup_at_observation": "Fixture retained. No cleanup result for this workspace was recorded.",
+  "boundary": "User confirmed elevation; the newly created worker reached planning then exited before plan confirmation. The pipe error is observed; the cause of the early worker exit is undetermined."
+}

@@ -1,0 +1,273 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "034d06645b5ca5182f8203e502a0922e93cca18a9781dad8e33370fc933f7655",
+  "source_report_last_write_at": "2026-12-03T22:32:42+08:00",
+  "product_source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "status": "completed",
+  "qualification": "offline_original_identity_read_and_cleanup_passed",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "case": "artifact",
+  "commands": [
+    {
+      "action": "create",
+      "phase": "finished",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "dropped_bytes": 0,
+      "result": {
+        "ok": true,
+        "action": "create",
+        "stage": "complete",
+        "actor": {
+          "sid": "sandbox-offline",
+          "restricted": true,
+          "elevated": false
+        },
+        "root": "fixtureROOT/workspace",
+        "staging": "fixtureROOT/workspace/probe-staging-hvp7ssoi",
+        "pre_move": {
+          "private": {
+            "volume": 1882507286182775401,
+            "file_id": "0e8c3b00000025000000000000000000"
+          },
+          "payload": {
+            "volume": 1882507286182775401,
+            "file_id": "118c3b0000002f000000000000000000"
+          }
+        },
+        "binding": {
+          "root": {
+            "volume": 1882507286182775401,
+            "file_id": "dd8b3b0000003f000000000000000000"
+          },
+          "private": {
+            "volume": 1882507286182775401,
+            "file_id": "0e8c3b00000025000000000000000000"
+          },
+          "payload": {
+            "volume": 1882507286182775401,
+            "file_id": "118c3b0000002f000000000000000000"
+          }
+        },
+        "before": {
+          "root": {
+            "owner": "host",
+            "control": 33796,
+            "protected": false,
+            "aces_sha256": "5ffdbb5b1e6b4046d4417f4c60cd205371397bedf71f300471f03956900ec678"
+          },
+          "private": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "87bc4dfa4765e98dbf6437ca751873b1571f148cd0994ffc7114d8a056d99b19"
+          },
+          "payload": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "44a4156c09c1e23f4d2b0432c5fbad57f0bb1d67c59cda1a043290baa3f2cf6d"
+          }
+        },
+        "status": "ok"
+      }
+    },
+    {
+      "action": "grant_read",
+      "phase": "finished",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "dropped_bytes": 0,
+      "result": {
+        "ok": true,
+        "action": "grant_read",
+        "stage": "complete",
+        "actor": {
+          "sid": "sandbox-offline",
+          "restricted": true,
+          "elevated": false
+        },
+        "root": "fixtureROOT/workspace",
+        "binding": {
+          "root": {
+            "volume": 1882507286182775401,
+            "file_id": "dd8b3b0000003f000000000000000000"
+          },
+          "private": {
+            "volume": 1882507286182775401,
+            "file_id": "0e8c3b00000025000000000000000000"
+          },
+          "payload": {
+            "volume": 1882507286182775401,
+            "file_id": "118c3b0000002f000000000000000000"
+          }
+        },
+        "before": {
+          "root": {
+            "owner": "host",
+            "control": 33796,
+            "protected": false,
+            "aces_sha256": "5ffdbb5b1e6b4046d4417f4c60cd205371397bedf71f300471f03956900ec678"
+          },
+          "private": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "87bc4dfa4765e98dbf6437ca751873b1571f148cd0994ffc7114d8a056d99b19"
+          },
+          "payload": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "44a4156c09c1e23f4d2b0432c5fbad57f0bb1d67c59cda1a043290baa3f2cf6d"
+          }
+        },
+        "changed": [
+          "private",
+          "payload"
+        ],
+        "after": {
+          "private": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "3572dd883f740ccc659dc700b0212907cc9d92e2ccfba8522672873887cbca4c"
+          },
+          "payload": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "c3b2b889fa748930917f59f631cae2bbef3e3ee6e1b14c5eb9ebc3a0bdce1ee5"
+          }
+        },
+        "status": "ok"
+      }
+    },
+    {
+      "action": "grant_delete",
+      "phase": "finished",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "dropped_bytes": 0,
+      "result": {
+        "ok": true,
+        "action": "grant_delete",
+        "stage": "complete",
+        "actor": {
+          "sid": "sandbox-offline",
+          "restricted": true,
+          "elevated": false
+        },
+        "root": "fixtureROOT/workspace",
+        "binding": {
+          "root": {
+            "volume": 1882507286182775401,
+            "file_id": "dd8b3b0000003f000000000000000000"
+          },
+          "private": {
+            "volume": 1882507286182775401,
+            "file_id": "0e8c3b00000025000000000000000000"
+          },
+          "payload": {
+            "volume": 1882507286182775401,
+            "file_id": "118c3b0000002f000000000000000000"
+          }
+        },
+        "before": {
+          "root": {
+            "owner": "host",
+            "control": 33796,
+            "protected": false,
+            "aces_sha256": "5ffdbb5b1e6b4046d4417f4c60cd205371397bedf71f300471f03956900ec678"
+          },
+          "private": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "3572dd883f740ccc659dc700b0212907cc9d92e2ccfba8522672873887cbca4c"
+          },
+          "payload": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "c3b2b889fa748930917f59f631cae2bbef3e3ee6e1b14c5eb9ebc3a0bdce1ee5"
+          }
+        },
+        "changed": [
+          "private",
+          "payload"
+        ],
+        "after": {
+          "private": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "ebba70b7331c51776ed31f0da1ae88300336fd08cb75030153140d614a9a2452"
+          },
+          "payload": {
+            "owner": "sandbox-offline",
+            "control": 32772,
+            "protected": false,
+            "aces_sha256": "06086d72131304ada574855b37668de97c10a7fa275cf3605868e0762e2004d7"
+          }
+        },
+        "status": "ok"
+      }
+    }
+  ],
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "remaining_gates": [
+    "online_identity",
+    "untrusted_writers_and_descendants",
+    "native_adversarial_objects",
+    "historical_admin_trust",
+    "consumer_integration"
+  ],
+  "source_files": {
+    "probe.py": "42b0437aaf454e52f569ebaaa4b0d8c210adbc30260f2038eef7009bfab3b03f",
+    "worker.py": "1baf4f99454b499d5f1373cb9d695d38d804e73cd455bd43cc6b848ba9421ef4",
+    "descendant.py": "db137efcd415d6cd9b64b51b5bc6dbbecb707c4b9bacf4539d8ecfd724d8def7",
+    "run.py": "8079b185a246a17cbfb53029b84fac5815127867db16ce04ec33e9692228ca4b"
+  },
+  "source_archive_sha256": "15694748ccbdc50edb6530c77b9fcc7154d44dd8c2c050f599fb3be47c83fdbe",
+  "host_cost_metadata_network_disabled": true,
+  "host_sid": "host",
+  "fixture_root": "fixtureROOT",
+  "worker_sha256": "1baf4f99454b499d5f1373cb9d695d38d804e73cd455bd43cc6b848ba9421ef4",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "binding": {
+    "root": {
+      "volume": 1882507286182775401,
+      "file_id": "dd8b3b0000003f000000000000000000"
+    },
+    "private": {
+      "volume": 1882507286182775401,
+      "file_id": "0e8c3b00000025000000000000000000"
+    },
+    "payload": {
+      "volume": 1882507286182775401,
+      "file_id": "118c3b0000002f000000000000000000"
+    }
+  },
+  "host_before": {
+    "access": "denied",
+    "winerror": 5
+  },
+  "host_binding_verified": true,
+  "host_after": {
+    "read_verified": true,
+    "budget_complete": true,
+    "file_count": 1,
+    "total_bytes": 26
+  },
+  "cleanup": "fixed_payload_removed_by_host"
+}

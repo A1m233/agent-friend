@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "record_type": "read_only_desktop_preflight_and_post_run_check",
+  "source_report_sha256": "07ba86c94e503b0df4ee64c77f10312e445c385001977755008c636925701dc0",
+  "source_archive_sha256": "cd6bf560e01aa59a1ee49ebcf0da9d5795299840c9f6c60767a06f06a43b3f75",
+  "desktop_before_run": {
+    "observed_at_local": "2026-12-04T11:48:01+08:00",
+    "agent_session": 1,
+    "active_console": 1,
+    "os_build": 26300,
+    "connect_state": 0,
+    "lock_flag": 1,
+    "station": "Console",
+    "thread_desktop": "Default",
+    "input_desktop": "Default",
+    "monitor_count": 2,
+    "virtual_screen_dimensions": [
+      4096,
+      1152
+    ]
+  },
+  "source_inputs_equal_before_report_archive_after": 42,
+  "source_inputs_identical_to_consumer11": true,
+  "original_report_status": "completed",
+  "closed_lifecycle_records_after_cleanup": 16,
+  "open_workspace_records_after_cleanup": {
+    "uses": 0,
+    "unbounded_host_uses": 0,
+    "count_attempts": 0,
+    "operation_intents": 0
+  },
+  "retained_delivered_assets_verified": true,
+  "screenshot": {
+    "sha256": "ba0551a90c2f84dbea34e1476752c983628c7bbacd0f97c498dd0d88722981ca",
+    "width": 64,
+    "height": 64,
+    "bytes": 3416,
+    "verified": true
+  }
+}

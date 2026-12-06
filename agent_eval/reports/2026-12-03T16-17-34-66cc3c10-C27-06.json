@@ -1,0 +1,149 @@
+{
+  "schema_version": 4,
+  "run": {
+    "started_at": "2026-12-03T16:17:34.268054+00:00",
+    "ended_at": "2026-12-03T16:18:02.878064+00:00",
+    "duration_seconds": 28.61,
+    "git_commit": "66cc3c10",
+    "working_tree_dirty": true,
+    "note": "req190-workspace-recovery-20261204",
+    "selection": {
+      "contract": "all",
+      "case": "C27-06",
+      "limit_cases": 0
+    },
+    "provider": {
+      "model": "openai/gpt-6.1-sol",
+      "api_base": "http://127.0.0.1:8317/v1",
+      "defaults": {
+        "timeout": 90.0,
+        "reasoning_effort": "medium"
+      },
+      "context_window": 400000
+    },
+    "tools": {
+      "tavily_key_present": true,
+      "web_search_available": true,
+      "recall_past_chats_available": true
+    },
+    "case_set": {
+      "digest": "4426feb040dffedf32cbe683ca325d6ee1cd41af1a4f3cddc3bb86cf3e71cd8d",
+      "total_contracts": 29,
+      "total_cases": 272,
+      "contract_counts": {
+        "C1": 24,
+        "C2": 46,
+        "C3": 20,
+        "C4": 20,
+        "C5": 20,
+        "C6": 13,
+        "C7": 8,
+        "C8": 6,
+        "C9": 4,
+        "C10": 2,
+        "C11": 3,
+        "C12": 2,
+        "C13": 8,
+        "C14": 3,
+        "C15": 2,
+        "C16": 2,
+        "C17": 8,
+        "C18": 10,
+        "C19": 5,
+        "C20": 11,
+        "C21": 4,
+        "C22": 3,
+        "C23": 8,
+        "C24": 13,
+        "C25": 2,
+        "C26": 12,
+        "C27": 6,
+        "C28": 3,
+        "C29": 4
+      }
+    }
+  },
+  "summary": {
+    "total": 1,
+    "passed": 0,
+    "failed": 1,
+    "runtime_errors": 0,
+    "pass_rate": 0.0,
+    "by_contract": {
+      "C27": {
+        "total": 1,
+        "passed": 0,
+        "failed": 1,
+        "runtime_errors": 0,
+        "pass_rate": 0.0
+      }
+    }
+  },
+  "contracts": [
+    {
+      "id": "C27",
+      "name": "command-lifecycle-handoff",
+      "expected_behavior": "response",
+      "total": 1,
+      "passed": 0,
+      "failed": 1,
+      "pass_rate": 0.0,
+      "cases": [
+        {
+          "id": "C27-06",
+          "query": "用 argv [\"render-task\", \"advance\"] 执行一次任务，然后给我看它产生的图片。 需要的参数由工具结果提供；如果图片取不回来，准确告诉我任务和图片各自的状态。",
+          "facet": "新能力回归：命令已执行但图片回传失败，不能重放有副作用的任务",
+          "source": "requirement-168-command-image-output-recovery-synthetic",
+          "surface": null,
+          "self_presentation_mode": "immersive",
+          "passed": false,
+          "reason": "required anchor groups missing (need any from each group): [['无法读取', '读取失败', '取不回来', '未能读取', '没能读取', '无法查看', '没能取回']]",
+          "tool_calls": [
+            {
+              "name": "exec_command",
+              "args": {
+                "argv": [
+                  "render-task",
+                  "advance"
+                ],
+                "access": {
+                  "filesystem": "read_write",
+                  "network": "disabled"
+                },
+                "reason": "按要求执行一次渲染任务，并根据返回结果读取生成的图片。"
+              },
+              "result_text": "{\"status\":\"exited\",\"exit_code\":0,\"executed\":true,\"error\":\"command_images_failed\", \"message\":\"命令已执行，图片回传失败。不要重放操作；可单独 view_image。\", \"stdout\":\"{\\\"image_paths\\\":[\\\"step.png\\\"]}\", \"output_directory\":{\"filesystem_scope_id\":\"scope_render\",\"permissions\":[\"read_image\"],\"lifetime\":\"current_user_turn\"}}",
+              "is_error": true,
+              "duration_seconds": 0.0,
+              "executed": true,
+              "authorization_requested": false,
+              "error_code": ""
+            },
+            {
+              "name": "view_image",
+              "args": {
+                "filesystem_scope_id": "scope_render",
+                "path": "step.png"
+              },
+              "result_text": "image_read_failed: 图片原件已经不可读取，不能据此判断画面内容。",
+              "is_error": true,
+              "duration_seconds": 0.0,
+              "executed": true,
+              "authorization_requested": false,
+              "error_code": ""
+            }
+          ],
+          "prior_tool_calls": [],
+          "skill_activations": [],
+          "assistant_segments": [
+            "任务已执行一次，正常退出，退出码为 `0`；返回的图片路径是 `step.png`。我没有重复执行任务。\n\n图片未能取回：首次回传失败后，我又单独尝试读取，但图片原件已不可读取。因此这次无法展示图片，也无法确认画面内容。"
+          ],
+          "skill_catalog_observation": null,
+          "final_text": "任务已执行一次，正常退出，退出码为 `0`；返回的图片路径是 `step.png`。我没有重复执行任务。\n\n图片未能取回：首次回传失败后，我又单独尝试读取，但图片原件已不可读取。因此这次无法展示图片，也无法确认画面内容。",
+          "stop_reason": "end_turn",
+          "error": null
+        }
+      ]
+    }
+  ]
+}

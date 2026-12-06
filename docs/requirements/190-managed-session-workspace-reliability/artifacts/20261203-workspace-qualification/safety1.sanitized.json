@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "6c5dbc1fa4aa54eedf8b70d353567bdd9036a9afd90e7ccb1a3e1d857213b393",
+  "source_report_last_write_at": "2026-12-03T22:24:31+08:00",
+  "product_source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "status": "failed",
+  "qualification": "not_qualified",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "case": "safety",
+  "commands": [
+    {
+      "action": "qualify_safety",
+      "phase": "finished",
+      "exit_code": 1,
+      "sandbox_type": "windowsRestrictedToken",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "result": {
+        "ok": false,
+        "action": "qualify_safety",
+        "stage": "qualify_safety:deny",
+        "actor": {
+          "sid": "sandbox-offline",
+          "restricted": true,
+          "elevated": false
+        },
+        "root": "fixtureROOT/workspace",
+        "tests": {
+          "hardlink": {
+            "status": "passed",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "d7883b000000a0010000000000000000"
+            },
+            "descriptor_unchanged": true
+          },
+          "reparse": {
+            "status": "passed",
+            "kind": "directory_symlink",
+            "descriptor_unchanged": true
+          },
+          "replacement": {
+            "status": "passed",
+            "mode": "sequential",
+            "bindings": {
+              "root": {
+                "original": {
+                  "volume": 1882507286182775401,
+                  "file_id": "d7883b000000a2010000000000000000"
+                },
+                "replacement": {
+                  "volume": 1882507286182775401,
+                  "file_id": "358a3b00000025000000000000000000"
+                }
+              },
+              "file": {
+                "original": {
+                  "volume": 1882507286182775401,
+                  "file_id": "d7883b000000a3010000000000000000"
+                },
+                "replacement": {
+                  "volume": 1882507286182775401,
+                  "file_id": "358a3b00000026000000000000000000"
+                }
+              }
+            }
+          },
+          "no_propagation": {
+            "status": "failed",
+            "error": "sentinel propagated during setup",
+            "winerror": null
+          },
+          "deny": {
+            "status": "passed",
+            "refusal": "explicit_deny",
+            "descriptor": {
+              "owner": "sandbox-offline",
+              "control": 36868,
+              "protected": true,
+              "aces_sha256": "c36cc3ad6ab3330cca29079bca87f8544df26dde915da996356d66c44edb954b",
+              "group": "fixture-group"
+            },
+            "unchanged": true
+          }
+        },
+        "error": "ValueError",
+        "message": "native safety scenarios not all verified",
+        "winerror": null,
+        "status": "failed"
+      }
+    }
+  ],
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "remaining_gates": [
+    "online_identity",
+    "untrusted_writers_and_descendants",
+    "native_adversarial_objects",
+    "historical_admin_trust",
+    "consumer_integration"
+  ],
+  "host_sid": "host",
+  "fixture_root": "fixtureROOT",
+  "worker_sha256": "7cac2b950fd26aa4ff8dee9cb567b119eb4f646ad979659c3caec3625c5d3b9f",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "error": {
+    "type": "RuntimeError",
+    "message": "qualify_safety: native worker did not complete successfully",
+    "winerror": null
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "separate_45s_repeat": {
+    "source": {
+      "file": "observation.json",
+      "sha256": "b169d7142caec0dbb5381f5c4c3a6fbdb87744101cf41fe48afb36814a623926"
+    },
+    "user_report": "Saw this repeated sample directly.",
+    "result": "Expired, without a choice. Not a denial sample.",
+    "observer": "Read-only window list/state; no click or forced raising."
+  },
+  "new_source": {
+    "file": "agent-friend-workspace-maintenance.rs",
+    "sha256": "6058e67e596ce110eb19546b169185a27b8c1d0ded4a8cc04f9f295aac88ea2d",
+    "change": "Add MB_TOPMOST solely on the object-plan confirmation dialog."
+  },
+  "ordinary_topmost_control": {
+    "source": {
+      "file": "observation.json",
+      "sha256": "e57a5766dbe8f0dbc9ff2460b601ff943093b3f9e2d5b307adc11d67a6761bab"
+    },
+    "copied_confirmation_sha256": "f9373e14df5e4a7ed0023143eeb61d2b406fcf2785081077b675dba83c759124",
+    "show_ms": 484,
+    "visible": true,
+    "foreground_at_show": true,
+    "ws_ex_topmost": true,
+    "read_only_window_capture": true,
+    "user_decision": null,
+    "privileged_action": false
+  },
+  "full_rust": {
+    "source": {
+      "file": "af-190-rust-confirmation-topmost-20261205T140217.log",
+      "sha256": "d2373fb2b802f8d1f677cf70eb9a4ea0f33c72bd5729e3274bf5766c40522aa5"
+    },
+    "passed": 409,
+    "ignored": 3,
+    "elapsed_seconds": 48.2,
+    "exit_code": 0
+  },
+  "next_candidate": {
+    "build_id": "20261205T061524Z-36a0f613f8b3-9e1c8f69",
+    "log": "af-190-admin-installer-smoke-build5.log",
+    "guide_sequence": 134,
+    "status": "standard build started; final installer and matrix pending"
+  }
+}

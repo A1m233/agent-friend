@@ -1,0 +1,52 @@
+{
+  "evidence": "E-097",
+  "case": "ordinary user-initiated foreground launch, no explicit foreground grant",
+  "original": {
+    "run": "17a96034ce1c41449895a6e650e8a7a6",
+    "relative_report": "af-190-foreground-handoff45-88lxqetc/runs/17a96034ce1c41449895a6e650e8a7a6/observation.json",
+    "sha256": "cd0192400e6498bd5d6e5759d6e319cd5d7506313bcc701cf24f455bcdf8a5dd",
+    "observation_started_utc": "2026-12-05T07:25:17.744411+00:00"
+  },
+  "source": {
+    "copied_confirm_plan_sha256": "f9373e14df5e4a7ed0023143eeb61d2b406fcf2785081077b675dba83c759124",
+    "ordinary_child_exe_sha256": "0627d1640cdddd3f568246cf50576a029e0f0302cc42a885b316bda86cac9662",
+    "subsystem": "Windows CUI"
+  },
+  "start": {
+    "user_pressed_start_ok": true,
+    "parent_observed_in_foreground_before_return": true,
+    "parent_foreground_when_start_dialog_returned": false,
+    "parent_foreground_at_child_started_sample": false,
+    "explicit_foreground_grant_attempted": false
+  },
+  "observation": {
+    "sample_count": 433,
+    "reported_gaps": [],
+    "dialog_events": [
+      {
+        "callback": "CREATE",
+        "observed_ms_from_observer_start": 29703,
+        "visible": false,
+        "foreground": true,
+        "topmost": true
+      },
+      {
+        "callback": "SHOW",
+        "observed_ms_from_observer_start": 29843,
+        "visible": true,
+        "foreground": true,
+        "topmost": true
+      }
+    ],
+    "first_sample_visible_and_topmost_after_focus_lost_ms": 31750,
+    "confirmation_budget_ms": 45000,
+    "return_code": "workspace_confirmation_expired",
+    "user_confirmation_decision": null,
+    "observer_exit_code": 0
+  },
+  "scope": [
+    "The ordinary process observed its parent in the foreground before launch and then observed a topmost child. The parent had already lost foreground at both later launcher samples.",
+    "Only the start window received a user decision. No UAC, workspace maintenance or explicit foreground grant was exercised. Event times are asynchronous samples relative to observer start.",
+    "The production B5 desktop recovery flow and the separate explicit grant arm were not exercised in this control."
+  ]
+}

@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "bb4a7f9c60c597e15de058fbd0ebde18b15b70cdb178168ab07b851cb0dd3c77",
+  "source_archive_sha256": "2a5d1f01c6b68df6694f9eb32afca46e869117f62ee6f04c2cdfdb2b28a05295",
+  "scope": "only_three_disposable_managed_roots_and_their_logical_sessions",
+  "started_at": "2026-12-04T11:13:22+08:00",
+  "status": "complete",
+  "operations": [
+    {
+      "session": "qualification-190-historical",
+      "before": {
+        "lifecycle_settled": 13,
+        "active_use_or_intent_counts": {
+          "uses": 0,
+          "unbounded_host_uses": 0,
+          "operation_intents": 0,
+          "count_attempts": 0
+        }
+      },
+      "status": "complete",
+      "receipt": {
+        "status": "complete",
+        "error": null,
+        "removed_count": 11,
+        "native_error": null,
+        "pending_object": false,
+        "reconciliation_required": false,
+        "grant_status": "verified",
+        "grant_error": null,
+        "first_error": "workspace_cleanup_access_denied",
+        "first_native_error": 5
+      },
+      "logical_session_exists": false,
+      "root_exists": false
+    },
+    {
+      "session": "qualification-190-new-output",
+      "before": {
+        "lifecycle_settled": 14,
+        "active_use_or_intent_counts": {
+          "uses": 0,
+          "unbounded_host_uses": 0,
+          "operation_intents": 0,
+          "count_attempts": 0
+        }
+      },
+      "status": "complete",
+      "receipt": {
+        "status": "complete",
+        "error": null,
+        "removed_count": 4,
+        "native_error": null,
+        "pending_object": false,
+        "reconciliation_required": false,
+        "grant_status": "verified",
+        "grant_error": null,
+        "first_error": "workspace_cleanup_access_denied",
+        "first_native_error": 5
+      },
+      "logical_session_exists": false,
+      "root_exists": false
+    },
+    {
+      "session": "qualification-190-consumer-staging",
+      "before": {
+        "lifecycle_settled": 15,
+        "active_use_or_intent_counts": {
+          "uses": 0,
+          "unbounded_host_uses": 0,
+          "operation_intents": 0,
+          "count_attempts": 0
+        }
+      },
+      "status": "complete",
+      "receipt": {
+        "status": "complete",
+        "error": null,
+        "removed_count": 1,
+        "native_error": null,
+        "pending_object": false,
+        "reconciliation_required": false
+      },
+      "logical_session_exists": false,
+      "root_exists": false
+    }
+  ],
+  "original_run_status": "failed",
+  "outer_fixture_retained": true,
+  "desktop_or_business_replay": false,
+  "elevation_or_setup_attempted": false,
+  "asset_sha256_before": [
+    "4198c8ffd9313fbb32172fbe8c5937e43c71483416fa01e9e6ff2315ee887e49",
+    "4aa84276a014c44690507ec04ee57a2569d07e0310ad1fc6b09f0e71db48495c"
+  ],
+  "asset_sha256_after": [
+    "4198c8ffd9313fbb32172fbe8c5937e43c71483416fa01e9e6ff2315ee887e49",
+    "4aa84276a014c44690507ec04ee57a2569d07e0310ad1fc6b09f0e71db48495c"
+  ],
+  "fixed_uploaded_asset_count": 2,
+  "screenshot_asset_delivered_in_original": false,
+  "final_runtime": {
+    "lifecycle_settled": 15,
+    "active_use_or_intent_counts": {
+      "uses": 0,
+      "unbounded_host_uses": 0,
+      "operation_intents": 0,
+      "count_attempts": 0
+    }
+  },
+  "finished_at": "2026-12-04T11:13:23+08:00",
+  "source_cleanup_sha256": "a972281fc9fcbb8573b84e4daa275a2ee916c8cd920e655833e56a2445e93ce7"
+}

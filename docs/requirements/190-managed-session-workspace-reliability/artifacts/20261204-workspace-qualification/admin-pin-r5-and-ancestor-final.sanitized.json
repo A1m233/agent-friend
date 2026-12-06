@@ -1,0 +1,67 @@
+{
+  "pins": {
+    "source": {
+      "file": "af-190-admin-pins-r5-20261204-220250221.json",
+      "sha256": "4c58bfaf943fd1f8d521c00bf8c8c8153a8503a9c86a8b802a97bde84d2992d3"
+    },
+    "observed_at": "2026-12-04T14:02:50.576102+00:00",
+    "entry": "agent.session_workspaces.native.pin_relative",
+    "source_sha256": {
+      "pin_fixture.py": "5976ff529ecdda026f5ed377e36d397982f8aebdf32f822071b50cf39f3bd9db",
+      "worker.py": "1baf4f99454b499d5f1373cb9d695d38d804e73cd455bd43cc6b848ba9421ef4"
+    },
+    "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+    "pinned_renames": {
+      "parent_winerror": 32,
+      "leaf_winerror": 32,
+      "independent_sibling_rename": true
+    },
+    "released_renames": "succeeded",
+    "concurrent_writer": {
+      "host_open_winerror": 32,
+      "released_pin": "succeeded"
+    },
+    "concurrent_delete_handle": {
+      "host_open_winerror": 32,
+      "released_pin": "succeeded"
+    },
+    "command_lifecycles": [
+      {
+        "sandbox": "windowsRestrictedToken",
+        "exit_code": 0,
+        "resources": "closed"
+      },
+      {
+        "sandbox": "windowsRestrictedToken",
+        "exit_code": 0,
+        "resources": "closed"
+      },
+      {
+        "sandbox": "windowsRestrictedToken",
+        "exit_code": 0,
+        "resources": "closed"
+      },
+      {
+        "sandbox": "windowsRestrictedToken",
+        "exit_code": 0,
+        "resources": "closed"
+      },
+      {
+        "sandbox": "windowsRestrictedToken",
+        "exit_code": 0,
+        "resources": "closed"
+      }
+    ]
+  },
+  "ancestor_preflight": {
+    "source": {
+      "file": "af-190-admin-preflight-final-20261204-220435939.json",
+      "sha256": "7d5c09c7086764184901f2d14bc77ec5b48d3f3ade8acdd47d9e7244d61a2912"
+    },
+    "observed_at": "2026-12-04T14:04:36.260123+00:00",
+    "existing_ancestors": 6,
+    "qualified_existing": 6,
+    "absent_target_roots": 2
+  },
+  "scope": "Non-elevated Windows qualification of sharing and ancestor conditions. No installed target root or user elevation was exercised."
+}

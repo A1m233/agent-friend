@@ -1,0 +1,41 @@
+{
+  "sources": [
+    {
+      "file": "dry-run-env.json",
+      "sha256": "89ce01f1e6d5ac0723145dec97ce9aea723ccc73f3d8805587817a8a190de072"
+    },
+    {
+      "file": "apply-env.json",
+      "sha256": "62a69bd4ae3b7eb759823c68d9a030f62dfa6882517c2ba96e30ee2a84033230"
+    },
+    {
+      "file": "cleanup-old-profile.json",
+      "sha256": "993718aad17677f96603fa524ae41f0489b3b28c87d3ae8f219904245ad3d685"
+    },
+    {
+      "file": "cleanup_fixture.py",
+      "sha256": "da5f93d5b48fee080db4c058226faa37d90c3666eae067530173291867a53c44"
+    }
+  ],
+  "third_fixture_cleanup": {
+    "dry_run": "dry_run_verified",
+    "apply": "applied",
+    "removed_children": 3,
+    "removed_root": 1,
+    "resources_closed": true,
+    "remaining_at_original_root": false,
+    "not_found_winerror": 3
+  },
+  "isolated_profile_cleanup": {
+    "profile": "installer-smoke",
+    "old_build_id": "20261204T142603Z-66cc3c104a91-31814c63",
+    "status": "cleaned_old_qualification_profile",
+    "before": "Matched both original native root IDs, the archived and installed shell, absence of active processes, and all nine native evidence copies. Three workspace roots were empty after fixture cleanup. Two cache side products were identified using file metadata only.",
+    "native_copies_reverified": 9,
+    "cache_database_contents_read": false,
+    "installation_root_not_found_winerror": 2,
+    "data_root_not_found_winerror": 2,
+    "post_build_storage": "Prior staging object unpinned. No manual cache deletion."
+  },
+  "cleanup_used_elevation": false
+}
