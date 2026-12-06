@@ -201,6 +201,8 @@ Python通知代码调整后可显式执行 `restart-bridge`，复用前端的 `r
 
 > `version-status` 仅报告本地预检结果（`formal.ordinary.main_check=not-checked`）。新发布或替换已有稳定版二进制前，运行 `./scripts/package/run.sh release-verify --path <制品目录> [--releases-dir <制品根>]` 或 `.\scripts\package\run.ps1 release-verify --path <制品目录> [--releases-dir <制品根>]`。该命令只读核对安装器、校验文件、符号归档和 `release.json` 的 `source.main_at_build` 与 `source.commit`，复核构建时保存的 `installer_smoke` 矩阵摘要与验证输入，输出版本、构建 ID、来源及安装器信息。发布标签须指向该提交。历史制品仍可查询并占用版本，缺少构建时主干记录或矩阵证据的制品不能新发布。
 
+> `installer-smoke` 逐项输出场景开始、结果和耗时。常规单次安装器进程最多等待 600 秒，覆盖旧载荷核验、新载荷解压和安装校验；超时仍判失败并阻止矩阵通过。中断注入的 90 秒等待和进程退出的 10 秒断言独立执行。
+
 > frozen runtime 的 doctor/capability smoke 包含 Scheduled Task 的 Agent 工具、SQLite 到期生成和提交后中断恢复路径；该 smoke 使用确定性本地数据，不调用 LLM 或外部服务。
 
 > frozen runtime 的 doctor 还覆盖 QQ 授权详情/按钮序列化、可信 run、单次审批回调与旧按钮拒绝。它使用本地假传输，不发送 QQ 消息、不调用 LLM，也不替代真实 QQ 客户端联合验收。

@@ -29,6 +29,9 @@ from windows_shell_paths import shell_paths, verify_smoke_environment
 
 SMOKE_REPORT_SCHEMA = 4
 SMOKE_DISK_MARGIN_BYTES = 512 * 1024 * 1024
+# One upgrade can verify the old payload, extract the new one and verify it again.
+# This bounds the entire installer, independently of the process-exit assertions.
+INSTALLER_TIMEOUT_SECONDS = 600
 REQUIRED_SCENARIOS = {
     "collision_preflight",
     "fresh_install",
@@ -548,7 +551,7 @@ def _run_installer(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=180,
+        timeout=INSTALLER_TIMEOUT_SECONDS,
         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     )
 
@@ -610,6 +613,7 @@ def _exclusive_file_lock(path: Path) -> Iterator[None]:
 
 def _scenario(name: str, action: Any) -> dict[str, Any]:
     started = datetime.now(UTC)
+    print(f"installer-smoke: {name} started", flush=True)
     try:
         details = action() or {}
         result = "passed"
@@ -620,6 +624,9 @@ def _scenario(name: str, action: Any) -> dict[str, Any]:
         message = str(error).replace(str(Path.home()), "<USER_HOME>")
         failure = f"{type(error).__name__}: {message}"
     ended = datetime.now(UTC)
+    print(
+        f"installer-smoke: {name} {result} ({(ended - started).total_seconds():.1f}s)", flush=True
+    )
     return {
         "name": name,
         "result": result,

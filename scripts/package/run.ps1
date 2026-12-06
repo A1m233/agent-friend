@@ -10,6 +10,7 @@ $ErrorActionPreference = "Stop"
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Set-Location (Join-Path $PSScriptRoot "..\..")
 # Local-test builds and installer smoke use a private source checkout.
+# Installer smoke reports scenario progress and fails any normal installer run exceeding 600s.
 # Stable builds pin freshly fetched origin/main. release-verify checks existing artifacts offline.
 # Package writes preflight shell paths and relay through same-user Explorer if redirected.
 # The normal host repeats all checks; AppData overrides remain rejected.
