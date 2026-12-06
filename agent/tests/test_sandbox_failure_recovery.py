@@ -280,6 +280,78 @@ def test_cancellation_before_launcher_creation_leaves_no_blocker(
         assert not runtime._lifecycle.blockers(maintenance=True)
 
 
+@pytest.mark.parametrize("order", ["caller_first", "finalizing", "disconnect_first"])
+def test_start_eof_preserves_unknown_dispatch_across_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Release the RPC caller before, during or after the reader finalizes the lost connection."""
+    with closing(_runtime(tmp_path)) as runtime:
+        client = runtime._ensure_client()
+        actual_request, actual_notify = client.request, client._notification
+        caller_ready = threading.Event()
+        resume_reader = threading.Event()
+        disconnected = threading.Event()
+        starts = []
+        timed_out = threading.Event()
+
+        def pause_reader() -> None:
+            caller_ready.set()
+            if not resume_reader.wait(5):
+                timed_out.set()
+
+        def notify(method: str, params: dict[str, Any]) -> None:
+            if method != "connection/lost":
+                actual_notify(method, params)
+                return
+            if order == "caller_first":
+                pause_reader()
+            actual_notify(method, params)
+            disconnected.set()
+            if order == "disconnect_first":
+                caller_ready.set()
+
+        def evidence(snapshot: Any) -> None:
+            # The journal is sealed here, before _finish publishes its terminal snapshot.
+            if order == "finalizing" and snapshot.terminal_reason == "exec_server_eof":
+                pause_reader()
+
+        def request(method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+            if method != "process/start":
+                return actual_request(method, params, **kwargs)
+            starts.append(params["processId"])
+            try:
+                return actual_request(method, params, **kwargs)
+            except ExecServerError as exc:
+                assert "exec_server_eof" in str(exc)
+                assert caller_ready.wait(5)
+                raise
+
+        runtime.add_evidence_listener(evidence)
+        monkeypatch.setattr(client, "_notification", notify)
+        monkeypatch.setattr(client, "request", request)
+        try:
+            with pytest.raises(CommandRuntimeError) as error:
+                _start(runtime, tmp_path, "proc_disconnect", "fake:disconnect")
+            assert error.value.code == "process_start_outcome_unknown"
+            assert not error.value.safe_to_retry
+        finally:
+            resume_reader.set()
+            assert disconnected.wait(5)
+        assert not timed_out.is_set()
+        assert starts == ["proc_disconnect"]
+        (snapshot,) = runtime.snapshots()
+        assert snapshot.status == "runtime_lost" and snapshot.phase == "finished"
+        assert snapshot.execution_result == "unknown" and snapshot.resource_state == "unverified"
+        (record,) = runtime._lifecycle.blockers(maintenance=True)
+        assert record.phase == "finished" and record.reconciliation_required
+        assert record.dispatch_sealed and record.start_disposition == "may_have_started"
+        assert record.first_failure == "start_unconfirmed"
+    with closing(_runtime(tmp_path)) as reopened:
+        (blocker,) = reopened._lifecycle.blockers(maintenance=True)
+        assert blocker.operation_id == "proc_disconnect" and blocker.execution_result == "unknown"
+        assert blocker.resource_state == "unverified" and not reopened.snapshots()
+
+
 @pytest.mark.parametrize("case", ["start_rejected", "start_acknowledged", "metadata_rejected"])
 def test_peer_reply_between_caller_timeout_and_error_handling_is_not_lost(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str

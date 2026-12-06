@@ -991,14 +991,13 @@ class CommandRuntime:
     ) -> tuple[bool, bool]:
         # Serialize a deadline/cancel handler with a simultaneously arriving reply.
         # The peer fact wins; a caller timeout cannot undo acknowledgement/closure.
-        with self._lock:
+        with self._lock, state.condition:
             self._persist_start_reply(state)
-            with state.condition:
-                observed = (
-                    state.snapshot.output_seq > 0
-                    or state.snapshot.exit_code is not None
-                    or state.root_closed
-                )
+            observed = (
+                state.snapshot.output_seq > 0
+                or state.snapshot.exit_code is not None
+                or state.root_closed
+            )
             current = self._lifecycle.get(state.snapshot.process_id)
             assert current is not None
             acknowledged = current.start_disposition == "acknowledged"
@@ -1013,24 +1012,33 @@ class CommandRuntime:
             not_started = rejected or (
                 exc.request_sent is False and not observed and not acknowledged
             )
-            disposition = current.start_disposition
             if not_started:
-                disposition = "rejected_before_start" if rejected else "not_submitted"
-            self._lifecycle.change(
-                current.operation_id,
-                phase="finished" if not_started else "reconciling",
-                execution_result="not_started" if not_started else "unknown",
-                start_disposition=disposition,
-                dispatch_sealed=True,
-                resource_state="not_created" if not_started else "unverified",
-                resource_evidence="explicit_start_rejection"
-                if rejected
-                else "not_submitted"
-                if not_started
-                else "start_unconfirmed",
-                reconciliation_required=not not_started,
-                failure="start_rejected" if rejected else "start_unconfirmed",
-            )
+                self._lifecycle.change(
+                    current.operation_id,
+                    phase="finished",
+                    execution_result="not_started",
+                    start_disposition="rejected_before_start" if rejected else "not_submitted",
+                    dispatch_sealed=True,
+                    resource_state="not_created",
+                    resource_evidence="explicit_start_rejection" if rejected else "not_submitted",
+                    reconciliation_required=False,
+                    failure="start_rejected" if rejected else "start_unconfirmed",
+                )
+            elif state.finalizing or state.snapshot.terminal() or current.phase == "finished":
+                # Disconnect can finalize the process before the RPC waiter handles EOF.
+                # Keep its terminal facts and never resubmit a sealed dispatch disposition.
+                self._lifecycle.change(current.operation_id, failure="start_unconfirmed")
+            else:
+                self._lifecycle.change(
+                    current.operation_id,
+                    phase="reconciling",
+                    execution_result="unknown",
+                    dispatch_sealed=True,
+                    resource_state="unverified",
+                    resource_evidence="start_unconfirmed",
+                    reconciliation_required=True,
+                    failure="start_unconfirmed",
+                )
             return not_started, rejected
 
     def _observe_executor_resources(self) -> None:
