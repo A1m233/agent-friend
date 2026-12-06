@@ -1,0 +1,86 @@
+{
+  "attempts": [
+    {
+      "attempt": 1,
+      "doctor_ok": false,
+      "capability": "governed_command_runtime",
+      "build_exit": 1,
+      "buildId": "20261203T170520Z-66cc3c104a91-00f94b95",
+      "guideOverlayPackageInput": "34d985cb134243cd82287c68632146e75f5a77fa937354f89568076ef5d58633",
+      "ownerWorktreePackageInput": "1f9360c59a29de7c83cd28110652df83bd7c64a1fc29dfc1079020fa6df5159b",
+      "executable_sha256": "0b01ba5e75cb09c4acf37ece3b9b8116078f7454cd9d1726c5f3b87669a35d86",
+      "bytes": 32601422,
+      "raw_sha256": {
+        "build-checkout-contract.json": "50fd5e0d9e8dfe5bde412a267436671011bcc14db219d1ff0ea72ecbf9ba3a54",
+        "doctor.json": "abbc07b06501132656e60db146b23714c71c66a1326a00b4a484bf163fc332b5",
+        "input-comparison.json": "186a69159a746d215fde53c1328a419547ae25c48431bd88d24eff7d499b17b8",
+        "runtime-verify.utf8.log": "af71c8bbb9121b7dc20a73ea239c4d480595f9b125b37f0564aab33fc9fd0e32",
+        "staged-exe.json": "f0ae04c73b28e103ff7f2158d196073e3948064cad2b3151668e8ab7f9cda3b2",
+        "worktree-contract.json": "bd35e518c7bd29a76caaabec655e450cc91c23d7e9ba203abcabb5645e780d02"
+      },
+      "stage": "fixture_preparation_before_managed_interpreter_ready",
+      "error": "CreateProcessAsUserW",
+      "winerror": 5,
+      "worker_started": false
+    },
+    {
+      "attempt": 2,
+      "doctor_ok": false,
+      "capability": "governed_command_runtime",
+      "build_exit": 1,
+      "buildId": "20261203T171852Z-66cc3c104a91-61166e02",
+      "guideOverlayPackageInput": "fd84d22e3c69b5041d038b90ce601f3009d79cdd95dc9df08db1c07e25f0c7d4",
+      "ownerWorktreePackageInput": "28ca9860f255ef8ec39cfac6d1020dd33aa9e2c8117d0c14066fda9bd68f712e",
+      "executable_sha256": "70ee3cd56bad3aab6f4af2d42d434d7be9cbc9570940d39f4b4220a1d26fb367",
+      "bytes": 32601423,
+      "raw_sha256": {
+        "backend-qualified-events.log": "6c98f23c4595eebc05676873b4ead80ffd2c2b2a362856d4ea8161ac30be07ed",
+        "build-checkout-contract.json": "87a7a84462ca3389e7334f21616d979f131372ce5bd2ffdf1e5178a5f6604b3d",
+        "doctor.json": "d059f244df9889422d61340c4c8d0cc0183401231dea0a5e9222dddf7d38065a",
+        "input-comparison.json": "f098ed1aa0454748396d8862f8d3cc67614f1eeb1b283d4b6c14e94eeab6d600",
+        "qualification-lifecycle.json": "94db0e9c0fc97ff8052267ba50843ab5c06c41aa637ec7b42fe7e096532dcc72",
+        "runtime-verify.utf8.log": "1ed75fe601864d302dfebfe362708638f35379f5ccbe42f8595a38ea7b1c2c0b",
+        "staged-exe.json": "513d7187b87b407500712df7ff6656bfde1c7cf2f3336732e7fbecae2f0336ce",
+        "warm-loader-diagnostic.json": "41af08b1e671f62c9564cac2c01152e4fef3c6dceb257132f532e1213c9bd8c0",
+        "worktree-contract.json": "88811d86ca148a837d35e8bb2597fae9b5097d234506490c13cad18c27af522f"
+      },
+      "lifecycle": [
+        {
+          "role": "fixture_creator",
+          "phase": "finished",
+          "execution_result": "exited",
+          "resource_state": "closed",
+          "resource_evidence": "owned_scope_closed",
+          "exit_code": 0
+        },
+        {
+          "role": "count_worker",
+          "phase": "finished",
+          "execution_result": "exited",
+          "resource_state": "closed",
+          "resource_evidence": "owned_scope_closed",
+          "exit_code": -1
+        }
+      ],
+      "worker_result": "partial",
+      "worker_phase": "worker_exited",
+      "error": "workspace_worker_evidence_incomplete",
+      "read_verified": false,
+      "delete_verified": false,
+      "warm_identity_diagnostic": {
+        "phase": "finished",
+        "execution_result": "exited",
+        "resource_state": "closed",
+        "exit_code": 0,
+        "sandbox_type": "windowsRestrictedToken",
+        "stderr_empty": true
+      }
+    }
+  ],
+  "followup_source_sha256": {
+    "agent/src/agent/command_runtime/runtime.py": "9b3c1f1f42aba11e692623911237d6d5d539da4d99b8e169dc39af695ac40e8f",
+    "agent/src/agent/command_runtime/recovery.py": "13a5b5556f2500ff1addb8dd46a57f06210cd5568bf22abff4a2bbc042a8d898",
+    "agent/src/agent/session_workspaces/recovery.py": "50485cc94618399490bd8bbc554aae27733647839ca9506f2b97af596029bb82"
+  },
+  "followup_validation": "Source tests only, no successful frozen maintenance qualification at this snapshot."
+}

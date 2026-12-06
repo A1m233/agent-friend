@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "3091a3d137d9cb8387b31b29eabd44e7ee43d6789d94e2d7ec928d4d21c15aab",
+  "source_report_last_write_at": "2026-12-03T22:15:20+08:00",
+  "product_source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "worker_sha256": "f77b66706d20b03615a31bcbb1503399c17112605104e183d77e20b1ce4bbdc9",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "status": "failed",
+  "qualification": "not_qualified",
+  "host_sid": "host",
+  "fixture_root": "fixtureROOT",
+  "commands": [
+    {
+      "action": "create",
+      "phase": "finished",
+      "exit_code": 1,
+      "sandbox_type": "windowsRestrictedToken",
+      "result": {
+        "ok": false,
+        "action": "create",
+        "stage": "request",
+        "actor": {
+          "sid": "sandbox-offline",
+          "restricted": true,
+          "elevated": false
+        },
+        "error": "PermissionError",
+        "winerror": 5,
+        "status": "error"
+      }
+    }
+  ],
+  "error": {
+    "type": "RuntimeError",
+    "message": "create: native worker did not complete successfully",
+    "winerror": null
+  },
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "remaining_gates": [
+    "online_identity",
+    "untrusted_writers_and_descendants",
+    "native_adversarial_objects",
+    "historical_admin_trust",
+    "consumer_integration"
+  ]
+}

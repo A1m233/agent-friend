@@ -1,0 +1,29 @@
+{
+  "source": {
+    "file": "af-190-admin-installer-smoke-build3-retry.log",
+    "sha256": "1601e1b8f42b5ad036e392594562bdfe2547df76bedc1bf8b036c770177f48f7"
+  },
+  "build_id": "20261204T175403Z-36a0f613f8b3-8143e023",
+  "terminal_process_exit_code": 1073807364,
+  "exit_code_hex": "0x40010004",
+  "exit_code_source": "Original process session terminal result recorded by the parent investigator. The numeric exit status is absent from the build log.",
+  "pyinstaller": "completed in 226.4 seconds",
+  "last_stage_started": "runtime-stage-and-smoke",
+  "last_compiler_progress": "Compiling tauri v2.11.2",
+  "runtime_stage_completion": "not recorded",
+  "final_installable_candidate_verified": false,
+  "system_boot_observed_local": "2026-12-05T12:38:19+08:00",
+  "boundary": "Boot time confirms prior processes are gone at the later check. It does not establish the cause or time of the earlier build or pytest exit.",
+  "build_storage_reconciliation": {
+    "build_storage_operation": "c619d990d41941e18c143858008c460b",
+    "recorded_outcome": "failed",
+    "reservation_objects_released": [
+      "3c42ed87f985282d33e34b42",
+      "50cd0d574c4376c67690373d"
+    ],
+    "file_deletions": 0,
+    "processes_killed": 0,
+    "source": "Standard build-storage reconcile, parent investigator operation report."
+  },
+  "next_build": "After the complete pytest run, start the standard build with a new identity using the existing cache. No stage-level resume."
+}

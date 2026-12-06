@@ -1,0 +1,26 @@
+{
+  "source": {
+    "file": "af-190-backend-admin-final-r3.log",
+    "sha256": "1271b81ff0abe7fbc6e1c45cdb4800e18431bfdb98d7c5a838a41f8b5575b618"
+  },
+  "backend_r3": {
+    "ruff_format_files": 1309,
+    "mypy_files": 1056,
+    "pytest_collected": 5432,
+    "last_visible_progress_percent": 89,
+    "wrapper_result": "failed",
+    "wrapper_elapsed_seconds": 844.1,
+    "pytest_final_summary": "absent",
+    "pytest_exit_code": "not retained",
+    "individual_failure_or_traceback_identified": false,
+    "reason": "undetermined"
+  },
+  "rerun": {
+    "command": "scripts/test/run.ps1",
+    "log": "af-190-backend-admin-final-r4-pytest.log",
+    "scope": "All pytest tests; earlier successful Ruff and mypy checks remain bound to the unchanged inputs.",
+    "collected": 5432,
+    "status_at_observation": "running, no final result"
+  },
+  "source_baseline": "36a0f613f8b336eaa589a1a180bf7478232095df"
+}

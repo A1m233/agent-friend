@@ -287,6 +287,21 @@ class SandboxRecovery:
         finally:
             self._local.bypass = previous
 
+    @contextmanager
+    def ready_only(self) -> Iterator[None]:
+        """Reserve a ready backend for one internal dispatch without setup or retry."""
+        with self._condition:
+            if self._closed or self._flight is not None or not self._ready():
+                raise RecoveryUnavailable("sandbox is unavailable for this operation")
+            self._active += 1
+        try:
+            with self.bypass():
+                yield
+        finally:
+            with self._condition:
+                self._active -= 1
+                self._condition.notify_all()
+
     def run(self, action: Callable[[], T]) -> T:
         if getattr(self._local, "bypass", False):
             return action()

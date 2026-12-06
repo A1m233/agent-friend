@@ -1,0 +1,40 @@
+{
+  "source": {
+    "file": "af-190-worker-early-exit-full-rust-20261205.log",
+    "sha256": "eb2fd3228fb63d766b550fe44b3fe6cdb78ac4b4b18bcd9a817f10971e910326"
+  },
+  "final_source_sha256": {
+    "frontend/src-tauri/src/bin/agent-friend-workspace-maintenance.rs": "2b32a6df292af7587fdf7600605c8cc8975fe59c46666d4cc094ca2c2374bd77",
+    "frontend/src-tauri/src/bin/workspace_maintenance/identity.rs": "965fdd8fcd9c174705b911b669bd6a018071694dd2829ad73059562ecfe1d7f0",
+    "frontend/src-tauri/src/bin/workspace_maintenance/transport.rs": "2ee5a032cfaeecfaad7cd6de0aa227cdf48991e57fb942a1cab7fcd84e7cd973",
+    "frontend/src-tauri/src/bin/workspace_maintenance/worker_exit.rs": "1d9f176ba98d1aea3c60225738cb14a6b7bbc1f37eb08bbb4dad368da3539a95"
+  },
+  "behavior": "Preserve the earliest available worker-stage diagnostic, bounded error class and applicable WinError on early exit; access policy unchanged. The earlier failure remains undiagnosed.",
+  "tests": {
+    "command": "scripts/check/run.ps1 --stage rust",
+    "passed_groups": [
+      379,
+      1,
+      9,
+      19
+    ],
+    "total_passed": 408,
+    "ignored": 3,
+    "exit_code": 0,
+    "release_check": "passed",
+    "elapsed_seconds": 25.6,
+    "native_helper_tests_included": 19
+  },
+  "second_build_at_start": {
+    "id": "20261204T162017Z-66cc3c104a91-475405bb",
+    "profile": "installer-smoke",
+    "log": "af-190-admin-installer-smoke-build2.log",
+    "prebuild_input_without_guide_overlay": "c3883f61f47e6a6b9afe62979c6bb44384b0b9587efff6a57faeb6fae0dda4dd",
+    "file_count": 1753,
+    "admission": "allowed",
+    "minimum_verification": "full-matrix",
+    "guide_sequence": 134,
+    "guide_commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d",
+    "scope": "Native diagnostic and non-product harness changes since prior candidate. Same 0.4.2 compatible Guide release and public content review scope. Final build input requires the standard report."
+  }
+}

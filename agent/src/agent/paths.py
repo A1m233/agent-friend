@@ -61,9 +61,14 @@ def product_release_cache_path() -> Path:
     return user_data_dir() / "product-info" / "releases.json"
 
 
-def command_workspaces_dir() -> Path:
+def command_workspaces_dir(data_root: Path | None = None) -> Path:
     """会话级命令目录根：``<user_data_dir>/command-workspaces``。"""
-    return user_data_dir() / "command-workspaces"
+    return (data_root or user_data_dir()) / "command-workspaces"
+
+
+def workspace_state_dir(data_root: Path | None = None) -> Path:
+    """Private host records, outside the command workspaces they govern."""
+    return (data_root or user_data_dir()) / "workspace-state"
 
 
 def tool_execution_evidence_dir(data_root: Path | None = None) -> Path:
@@ -180,4 +185,5 @@ __all__ = [
     "todos_db_path",
     "tool_execution_evidence_dir",
     "user_data_dir",
+    "workspace_state_dir",
 ]

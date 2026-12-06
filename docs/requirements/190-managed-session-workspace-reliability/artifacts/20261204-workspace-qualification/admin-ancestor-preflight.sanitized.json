@@ -1,0 +1,31 @@
+{
+  "observed_at": "2026-12-04T21:44:23.3351383+08:00",
+  "source": {
+    "file": "af-190-admin-knownfolders-20261204-214423335.json",
+    "sha256": "3930e9566c549363418ec05f3f79686e72c589798fd6a281c4e3873b5c3cf163",
+    "method": "Windows Get-Acl, read-only",
+    "redactions": [
+      "absolute paths",
+      "security identifiers",
+      "raw security descriptors"
+    ]
+  },
+  "locations_examined": 8,
+  "existing_locations": 6,
+  "absent_fixture_locations": [
+    "isolated smoke installation root",
+    "isolated roaming data root"
+  ],
+  "observations": [
+    "The volume root included write permissions for authenticated users.",
+    "Existing ancestors of the isolated fixture locations included write permissions for a principal other than the ordinary host."
+  ],
+  "qualification": {
+    "status": "preflight_only",
+    "admin_entry_invoked": false,
+    "elevation_requested": false,
+    "acl_changed": false,
+    "file_replacement_tested": false,
+    "result_on_this_deployment": "unverified"
+  }
+}

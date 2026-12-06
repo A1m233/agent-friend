@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event as ThreadEvent
 from typing import Any, ClassVar
+from unittest.mock import Mock
 
 import pytest
 from agent.scheduled_tasks import ScheduledTaskService, ScheduledTaskStatus, ScheduledTaskStore
@@ -404,7 +405,11 @@ class TestDeleteSessionEndpoint:
         sid = client.post("/v1/sessions", json={}).json()["session_id"]
         resp = client.delete(f"/v1/sessions/{sid}")
         assert resp.status_code == 200
-        assert resp.json() == {"session_id": sid, "deleted": True}
+        assert resp.json() == {
+            "session_id": sid,
+            "deleted": True,
+            "workspace_cleanup": {"status": "not_managed"},
+        }
 
         with pytest.raises(SessionNotFoundError, match="会话不存在"):
             runtime.persistent_session_manager.open(sid)
@@ -412,6 +417,56 @@ class TestDeleteSessionEndpoint:
     def test_delete_unknown_session_returns_404(self, client: TestClient) -> None:
         resp = client.delete("/v1/sessions/nonexistent-uuid")
         assert resp.status_code == 404
+
+    def test_retained_cleanup_can_be_observed_after_session_deletion_without_replaying(
+        self,
+        client: TestClient,
+        runtime: BridgeRuntime,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent.session_workspaces.coordination import CleanupObservation
+        from agent.session_workspaces.manager import WorkspaceManager
+
+        sid = client.post("/v1/sessions", json={}).json()["session_id"]
+        manager = runtime.persistent_session_manager
+        workspaces = WorkspaceManager(tmp_path / "workspaces")
+        manager._workspace_manager = workspaces
+        recovery = Mock(spec=["reconcile_cleanup", "grant_for_cleanup"])
+        manager._workspace_recovery = recovery
+        scope = workspaces.ensure(workspaces.plan(sid))
+        retained = scope.path / "retained.txt"
+        retained.write_text("preserve this asset", encoding="utf-8")
+        removal = Mock(return_value=(CleanupObservation("partial", 1), "fixture_partial"))
+        monkeypatch.setattr(workspaces, "_remove_workspace", removal)
+
+        response = client.delete(f"/v1/sessions/{sid}")
+        assert response.status_code == 200
+        expected = response.json()["workspace_cleanup"]
+        assert expected["status"] == "partial" and expected["removed_count"] == 1
+        assert not runtime.persistent_store.exists(sid)
+        removal.assert_called_once_with(scope)
+
+        for _ in range(2):
+            observed = client.get(f"/v1/sessions/{sid}/workspace-cleanup")
+            assert observed.status_code == 200
+            assert observed.json() == {"session_id": sid, "workspace_cleanup": expected}
+        assert recovery.reconcile_cleanup.call_count == 3
+        recovery.reconcile_cleanup.assert_called_with(sid)
+        recovery.grant_for_cleanup.assert_not_called()
+        removal.assert_called_once_with(scope)
+        assert retained.read_text(encoding="utf-8") == "preserve this asset"
+        assert client.get("/v1/sessions/other/workspace-cleanup").status_code == 404
+
+    def test_cleanup_query_reports_unavailable_state(
+        self, client: TestClient, runtime: BridgeRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            runtime.persistent_session_manager,
+            "workspace_cleanup_status",
+            lambda _: {"status": "unavailable", "error": "workspace_state_unavailable"},
+        )
+        assert client.get("/v1/sessions/retained/workspace-cleanup").status_code == 503
 
 
 # ===== PATCH /v1/sessions/{id} + archived listing/deletion =====

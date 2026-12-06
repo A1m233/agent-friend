@@ -1,0 +1,26 @@
+{
+  "source": {
+    "file": "af-190-backend-admin-final-r2.log",
+    "sha256": "767db480d2292cf7ec92e50719de70871297a3bb9f45065dc8bb915e03a4d65b"
+  },
+  "backend_stage": {
+    "ruff_format_files": 1308,
+    "mypy_files": 1056,
+    "collected": 5429,
+    "passed": 5421,
+    "skipped": 8,
+    "warnings": 23,
+    "pytest_seconds": 1231.18,
+    "stage_seconds": 1250.8,
+    "exit_code": 0
+  },
+  "input_boundary": "The qualification host environment and its tests changed during this run. Their final state passed seven focused tests and Ruff independently; the full run cannot be assigned to one frozen final harness snapshot.",
+  "second_build_at_observation": {
+    "build_id": "20261204T162017Z-66cc3c104a91-475405bb",
+    "source_log": "af-190-admin-installer-smoke-build2.log",
+    "runtime_stage_and_smoke_seconds": 802.9,
+    "frontend_seconds": 81.6,
+    "installer_helper_stage_entered": true,
+    "scope": "The isolated source checkout predates the host environment change. Only the two completed stages are asserted here. It carries the worker early-exit diagnostic; it does not qualify the final harness or final-tree installation matrix."
+  }
+}

@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "0a83417d0ae5ce75a1d13a6063da83323f9a31dfc1adecc3c3191b87a0bc4483",
+  "source_report_last_write_at": "2026-12-03T22:32:21+08:00",
+  "product_source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "status": "completed",
+  "qualification": "fixed_native_safety_cases_passed",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "case": "safety",
+  "commands": [
+    {
+      "action": "qualify_safety",
+      "phase": "finished",
+      "exit_code": 0,
+      "sandbox_type": "windowsRestrictedToken",
+      "execution_result": "exited",
+      "resource_state": "unverified",
+      "dropped_bytes": 0,
+      "result": {
+        "ok": true,
+        "action": "qualify_safety",
+        "stage": "complete",
+        "actor": {
+          "sid": "sandbox-offline",
+          "restricted": true,
+          "elevated": false
+        },
+        "root": "fixtureROOT/workspace",
+        "tests": {
+          "hardlink": {
+            "status": "passed",
+            "binding": {
+              "volume": 1882507286182775401,
+              "file_id": "b98b3b00000054000000000000000000"
+            },
+            "descriptor_unchanged": true
+          },
+          "reparse": {
+            "status": "passed",
+            "kind": "directory_symlink",
+            "descriptor_unchanged": true
+          },
+          "replacement": {
+            "status": "passed",
+            "mode": "sequential",
+            "bindings": {
+              "root": {
+                "original": {
+                  "volume": 1882507286182775401,
+                  "file_id": "b98b3b00000056000000000000000000"
+                },
+                "replacement": {
+                  "volume": 1882507286182775401,
+                  "file_id": "f08b3b0000002b000000000000000000"
+                }
+              },
+              "file": {
+                "original": {
+                  "volume": 1882507286182775401,
+                  "file_id": "b98b3b00000057000000000000000000"
+                },
+                "replacement": {
+                  "volume": 1882507286182775401,
+                  "file_id": "f08b3b0000002c000000000000000000"
+                }
+              }
+            }
+          },
+          "no_propagation": {
+            "status": "passed",
+            "parent_before": {
+              "owner": "sandbox-offline",
+              "group": "fixture-group",
+              "control": 36868,
+              "protected": true,
+              "aces_sha256": "9b0200d2585c6ac708f958e714f679aa2d234dc3892fbf6b500239bc111efff5"
+            },
+            "parent_after": {
+              "owner": "sandbox-offline",
+              "group": "fixture-group",
+              "control": 36868,
+              "protected": true,
+              "aces_sha256": "701865dfda50ab604dca4bdbf3ebe93c469897494560d1657e26f4f49e46491f"
+            },
+            "unprotected_witness": {
+              "owner": "sandbox-offline",
+              "group": "fixture-group",
+              "control": 32772,
+              "protected": false,
+              "aces_sha256": "44a4156c09c1e23f4d2b0432c5fbad57f0bb1d67c59cda1a043290baa3f2cf6d"
+            },
+            "witness_unchanged": true,
+            "evidence": {
+              "states": [
+                {
+                  "owner": "sandbox-offline",
+                  "group": "fixture-group",
+                  "control": 32772,
+                  "acl_revision": 2,
+                  "ace_bytes_sid_redacted": [
+                    "00001400ff011f00<SYSTEM>",
+                    "00001800ff011f00<ADMINISTRATORS>",
+                    "00001400ff011f00<OWNER_RIGHTS>"
+                  ],
+                  "aces_sha256": "44a4156c09c1e23f4d2b0432c5fbad57f0bb1d67c59cda1a043290baa3f2cf6d",
+                  "identity": {
+                    "volume": 1882507286182775401,
+                    "file_id": "f08b3b0000002d000000000000000000"
+                  }
+                },
+                {
+                  "owner": "sandbox-offline",
+                  "group": "fixture-group",
+                  "control": 32772,
+                  "acl_revision": 2,
+                  "ace_bytes_sid_redacted": [
+                    "00101400ff011f00<SYSTEM>",
+                    "00101800ff011f00<ADMINISTRATORS>",
+                    "00101400ff011f00<OWNER_RIGHTS>"
+                  ],
+                  "aces_sha256": "b051a0ebf49c566b37571eb327923f32d3ccadeed47f11f718c2c8347ee172b6",
+                  "identity": {
+                    "volume": 1882507286182775401,
+                    "file_id": "f08b3b0000002d000000000000000000"
+                  }
+                },
+                {
+                  "owner": "sandbox-offline",
+                  "group": "fixture-group",
+                  "control": 36868,
+                  "acl_revision": 2,
+                  "ace_bytes_sid_redacted": [
+                    "00031400ff011f00<SYSTEM>",
+                    "00031800ff011f00<ADMINISTRATORS>",
+                    "00031400ff011f00<OWNER_RIGHTS>"
+                  ],
+                  "aces_sha256": "87bc4dfa4765e98dbf6437ca751873b1571f148cd0994ffc7114d8a056d99b19",
+                  "identity": {
+                    "volume": 1882507286182775401,
+                    "file_id": "b98b3b00000058000000000000000000"
+                  }
+                },
+                {
+                  "owner": "sandbox-offline",
+                  "group": "fixture-group",
+                  "control": 36868,
+                  "acl_revision": 2,
+                  "ace_bytes_sid_redacted": [
+                    "00001400ff011f00<SYSTEM>",
+                    "00001800ff011f00<ADMINISTRATORS>",
+                    "00001400ff011f00<OWNER_RIGHTS>"
+                  ],
+                  "aces_sha256": "44a4156c09c1e23f4d2b0432c5fbad57f0bb1d67c59cda1a043290baa3f2cf6d",
+                  "identity": {
+                    "volume": 1882507286182775401,
+                    "file_id": "f08b3b0000002d000000000000000000"
+                  }
+                },
+                {
+                  "owner": "sandbox-offline",
+                  "group": "fixture-group",
+                  "control": 36868,
+                  "acl_revision": 2,
+                  "ace_bytes_sid_redacted": [
+                    "00031400ff011f00<SYSTEM>",
+                    "00031800ff011f00<ADMINISTRATORS>",
+                    "00031400ff011f00<OWNER_RIGHTS>",
+                    "0003240080000000<HOST>"
+                  ],
+                  "aces_sha256": "9b0200d2585c6ac708f958e714f679aa2d234dc3892fbf6b500239bc111efff5",
+                  "identity": {
+                    "volume": 1882507286182775401,
+                    "file_id": "b98b3b00000058000000000000000000"
+                  }
+                },
+                {
+                  "owner": "sandbox-offline",
+                  "group": "fixture-group",
+                  "control": 36868,
+                  "acl_revision": 2,
+                  "ace_bytes_sid_redacted": [
+                    "00031400ff011f00<SYSTEM>",
+                    "00031800ff011f00<ADMINISTRATORS>",
+                    "00031400ff011f00<OWNER_RIGHTS>",
+                    "0003240080000000<HOST>",
+                    "00002400a9001200<HOST>"
+                  ],
+                  "aces_sha256": "701865dfda50ab604dca4bdbf3ebe93c469897494560d1657e26f4f49e46491f",
+                  "identity": {
+                    "volume": 1882507286182775401,
+                    "file_id": "b98b3b00000058000000000000000000"
+                  }
+                }
+              ],
+              "samples": {
+                "before_sentinel:held:nt_first": 0,
+                "before_sentinel:held:win32": 1,
+                "before_sentinel:held:nt_after_win32": 0,
+                "before_sentinel:reopened:nt_first": 0,
+                "before_sentinel:reopened:win32": 1,
+                "parent:before_sentinel:nt": 2,
+                "sentinel_write_returned:held:nt_first": 0,
+                "sentinel_write_returned:held:win32": 3,
+                "sentinel_write_returned:held:nt_after_win32": 0,
+                "after_sentinel:reopened:nt_first": 0,
+                "after_sentinel:reopened:win32": 3,
+                "parent:after_sentinel:nt": 4,
+                "normal_write_returned:held:nt_first": 0,
+                "normal_write_returned:held:win32": 3,
+                "normal_write_returned:held:nt_after_win32": 0,
+                "after_normal_write:reopened:nt_first": 0,
+                "after_normal_write:reopened:win32": 3,
+                "parent:after_normal_write:nt": 5
+              },
+              "setup_gate_changed_fields": []
+            }
+          },
+          "deny": {
+            "status": "passed",
+            "refusal": "explicit_deny",
+            "descriptor": {
+              "owner": "sandbox-offline",
+              "group": "fixture-group",
+              "control": 36868,
+              "protected": true,
+              "aces_sha256": "c36cc3ad6ab3330cca29079bca87f8544df26dde915da996356d66c44edb954b"
+            },
+            "unchanged": true
+          }
+        },
+        "status": "ok"
+      }
+    }
+  ],
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "remaining_gates": [
+    "online_identity",
+    "untrusted_writers_and_descendants",
+    "native_adversarial_objects",
+    "historical_admin_trust",
+    "consumer_integration"
+  ],
+  "source_files": {
+    "probe.py": "42b0437aaf454e52f569ebaaa4b0d8c210adbc30260f2038eef7009bfab3b03f",
+    "worker.py": "1baf4f99454b499d5f1373cb9d695d38d804e73cd455bd43cc6b848ba9421ef4",
+    "descendant.py": "db137efcd415d6cd9b64b51b5bc6dbbecb707c4b9bacf4539d8ecfd724d8def7",
+    "run.py": "8079b185a246a17cbfb53029b84fac5815127867db16ce04ec33e9692228ca4b"
+  },
+  "source_archive_sha256": "ac456807eedfd3b35572747a61d55d65f0ec7602377b760e2d4a6f8179de211d",
+  "host_cost_metadata_network_disabled": true,
+  "host_sid": "host",
+  "fixture_root": "fixtureROOT",
+  "worker_sha256": "1baf4f99454b499d5f1373cb9d695d38d804e73cd455bd43cc6b848ba9421ef4",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]"
+}

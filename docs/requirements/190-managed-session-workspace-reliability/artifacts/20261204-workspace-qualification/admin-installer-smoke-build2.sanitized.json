@@ -1,0 +1,45 @@
+{
+  "sources": [
+    {
+      "file": "af-190-admin-installer-smoke-build2.log",
+      "sha256": "303c95a1968b7e1a2bdb585f4327729f4a6409bbd126587a2c9b0b1b99d0c8fc"
+    },
+    {
+      "file": "build-20261204T162017Z-66cc3c104a91-475405bb.json",
+      "sha256": "fa1bcb3f18700a3d6976f85c2055113c0b19d941785d8c3e6bd3685623efa2d3"
+    },
+    {
+      "file": "release.json",
+      "sha256": "0a64dfe51743cdb2db34f0ade9c6a1bd3cb8ccf3afe7f8792629ac6bfe25b169"
+    },
+    {
+      "file": "symbols.json",
+      "sha256": "655442c0434d6a2341c8bb6eab9cf08183df236461ab3e65782b34c35f688aa1"
+    }
+  ],
+  "build_id": "20261204T162017Z-66cc3c104a91-475405bb",
+  "created_at": "2026-12-04T16:53:59.010922+00:00",
+  "profile": "installer-smoke",
+  "build_mode": "local-test",
+  "publishable": false,
+  "source_commit": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "source_tree_sha256": "ca741dc5433f116851f6f6f672d756332b7e3892322bd6369275b2b4caae5740",
+  "guide_commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d",
+  "guide_snapshot_sha256": "c18c3cbd777ab99d3b6fe88083a981ef3f71eb8a869d39a6078f5015fd1ca314",
+  "guide_sequence": 134,
+  "package_input_sha256": "a433b2b02453516a8c012dd2449a7567a9146c87aff0c29706f06cfa3be3f834",
+  "package_input_files": 1753,
+  "disk_installer": {
+    "name": "agent-friend_0.4.2_windows_x64-local-test-NOT-FOR-DISTRIBUTION-setup.exe",
+    "size": 451504049,
+    "sha256": "48db31118397378cd105eecf6939265ffefeb4730ae7b7a8972ee38c855e9136"
+  },
+  "stage_seconds": {
+    "pyinstaller": 298.4,
+    "runtime_stage_and_smoke": 802.9,
+    "frontend": 81.6,
+    "tauri_and_nsis": 719.0
+  },
+  "exit_code": 0,
+  "scope": "Isolated local-test candidate with worker diagnostic and Guide r134. The snapshot precedes the later qualification host environment change. This build does not establish the current final tree full-matrix result."
+}

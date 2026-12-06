@@ -1,0 +1,48 @@
+{
+  "sources": [
+    {
+      "file": "af-190-ordinary-shell-module-qualification-6a5eae84a651401996c70e0c6aced5d8.json",
+      "sha256": "57b176613ef961ad569ea0e954ff635d74c163d8f8de684a2cd7632a6af0bee5"
+    },
+    {
+      "file": "af-190-legacy-extension-native-final-20261205.log",
+      "sha256": "d3513c0e96fdf6279f9810a4d72945786a0db9553157fdb31744b9c28f543280"
+    },
+    {
+      "file": "af-190-legacy-extension-full-rust-20261205.log",
+      "sha256": "9ace73824389e3bf0b6cda37d36de1ab7be600eb09808b80ff8a6742fe4d0d07"
+    }
+  ],
+  "observed_utc": "2026-12-04T17:30:27.660647+00:00",
+  "ordinary_shell_comparison": {
+    "uac": false,
+    "descriptive_samples": 6,
+    "unchanged_verifier": true,
+    "baseline": {
+      "ordinary_exit": 0,
+      "new_modules": 25,
+      "rejected_modules": 1,
+      "rejected_module_in_this_control_only": "AudioDevProps2.dll"
+    },
+    "protected": {
+      "ordinary_exit": 0,
+      "new_modules": 22,
+      "rejected_modules": 0
+    }
+  },
+  "local_change": "Only the dedicated repair broker and worker set and read back the Windows legacy extension-point disable process policy. Image verification remains in force.",
+  "native_source_sha256": {
+    "frontend/src-tauri/src/bin/agent-friend-workspace-maintenance.rs": "57df572d820929a0cc560afe1b324eb245bfd99a69da04e5c09af686fbabc22d",
+    "frontend/src-tauri/src/bin/workspace_maintenance/worker_exit.rs": "8e4aecdc115c0d8e454059346ce074a2b511ca056ae21f0e91ef7bf3e300b470",
+    "frontend/src-tauri/src/bin/workspace_maintenance/extension_tests.rs": "cbb92f22afbd1e70cd6a578ec06f8916c80812b897a56e19355847382955b263"
+  },
+  "native_tests_passed": 20,
+  "full_rust": {
+    "passed": 409,
+    "ignored": 3,
+    "exit_code": 0,
+    "seconds": 16.5,
+    "release_check": "passed"
+  },
+  "scope": "Both controlled launches were ordinary, non-elevated Shell operations. Candidate 2 lacked a broker module capture. The rejected DLL in this control is not attributed to the historical elevated run."
+}

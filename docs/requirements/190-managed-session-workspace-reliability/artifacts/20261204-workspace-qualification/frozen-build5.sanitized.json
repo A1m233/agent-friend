@@ -1,0 +1,97 @@
+{
+  "buildId": "20261204T031451Z-66cc3c104a91-ea4e1658",
+  "runnerExitCode": 0,
+  "archivedOutcome": "succeeded",
+  "archiveSha256": "bb7afc8be96e0638237449bb169730c693d91af69bfd64b7717d2357da842533",
+  "runtimeVerificationSha256": "b7f2349657ee9badd80047446be25f82f614448f8fd4c29cb1395fae4c868abc",
+  "doctorSha256": "4531511d1f5fafe153277a64c0fde40a995cf6006712d848dac4a1f2ce872486",
+  "inventorySha256": "4b66bc830316a8b0e8fbf37676525bd2038bc09450abcda15fa8ff46e9cc47c1",
+  "logSha256": "dc36a736637ce44c6a83ff8944319b28438c573ec15f9bdb89b5721b6ebf5758",
+  "inputs": {
+    "buildId": "20261204T031451Z-66cc3c104a91-ea4e1658",
+    "changedInputPaths": [
+      "agent/src/agent/skills/builtin_assets/agent-friend-guide/metadata/source.json",
+      "agent/src/agent/skills/builtin_assets/agent-friend-guide/references/troubleshooting.md",
+      "agent/src/agent/skills/builtin_assets/agent-friend-guide/references/using-agent-friend.md",
+      "agent/src/agent/skills/builtin_assets/manifest.json"
+    ],
+    "guideOverlayPackageInput": "83e4736e5d8ee7c444db42527780476af6ba46ececde5b5847933eccba9954e1",
+    "ownerWorktreePackageInput": "4aa286c1f74888376b677f015df6c0cce592eaa23dafb3abafdd52193807820e"
+  },
+  "guide": {
+    "lifecycle": "transient",
+    "snapshot_sha256": "c18c3cbd777ab99d3b6fe88083a981ef3f71eb8a869d39a6078f5015fd1ca314",
+    "source_commit": "161a7362b5ad986f65bee2a4e6989357c3e5956d"
+  },
+  "verifiedStagingRemoved": true,
+  "source_completion_sha256": "652ee036ea09482576907232de968871234f3f2a05a34b7e6682b2792fb9fa55",
+  "official_archive_under_build_control": "reports/4aa1f81a61648489128b75ae/eddcc42e48938221bce06f0f-3dd9fbda7cb2460ba6b42f2da22e7a41.json",
+  "doctor_checks": 34,
+  "inventory_files": 12195,
+  "frozen_services": {
+    "bridge": "passed",
+    "voice": "passed"
+  },
+  "runtime_identity": {
+    "buildId": "20261204T031451Z-66cc3c104a91-ea4e1658",
+    "buildMode": "local-test",
+    "dirty": true,
+    "distribution": "ordinary",
+    "productVersion": "0.4.2",
+    "profileId": "production",
+    "schemaVersion": 1,
+    "sourceCommit": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+    "sourceTreeSha256": "faec4c39b4fdf59081e9284f5d174635b0e42825cfd993ce4aba813ec23d7c48"
+  },
+  "pre_doctor_acl_sample": {
+    "observedUtc": "2026-12-04T03:18:28.4044354Z",
+    "buildId": "20261204T031451Z-66cc3c104a91-ea4e1658",
+    "entries": [
+      {
+        "item": ".",
+        "productSandboxGroupRules": 0
+      },
+      {
+        "item": "agent-friend-runtime.exe",
+        "productSandboxGroupRules": 0
+      },
+      {
+        "item": "_internal/python312.dll",
+        "productSandboxGroupRules": 0
+      }
+    ]
+  },
+  "workspace_positive_check": {
+    "status": "verified",
+    "stagedExeSha256": "fd4b78809d4d0b8f85504c31f7dedcc7f6a30b3f0e43abee07aab0744a5f3d97",
+    "creatorSandbox": "windowsRestrictedToken",
+    "creatorResources": "closed",
+    "initialHostFailure": "access_denied",
+    "count": {
+      "files": 2,
+      "bytes": 57,
+      "contentAccess": "denied"
+    },
+    "read": {
+      "selectedContent": "verified",
+      "unselectedContent": "denied"
+    },
+    "cleanup": {
+      "status": "complete",
+      "error": null,
+      "removed_count": 4,
+      "native_error": null,
+      "pending_object": false,
+      "reconciliation_required": false,
+      "grant_status": "verified",
+      "grant_error": null,
+      "first_error": "workspace_cleanup_access_denied",
+      "first_native_error": 5
+    },
+    "worker_resource_states": {
+      "count": "closed",
+      "read": "closed",
+      "delete": "closed"
+    }
+  }
+}

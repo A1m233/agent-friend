@@ -1,0 +1,94 @@
+{
+  "sources": [
+    {
+      "file": "candidate5-window-count2-prepare.json",
+      "sha256": "f1a5e324f6d721c377ebc725f8053060b850ffccca5fd5447794d9907acac9c0"
+    },
+    {
+      "file": "candidate5-window-count2-run.json",
+      "sha256": "ebdda2f72c0bc2be62b1b573597243032e08de52f238cbb8463e071ced7afeda"
+    },
+    {
+      "file": "observation.json",
+      "sha256": "69c0c96f034df6418fa6f612838aa20a5bed601f39110540ea517145b8e02074"
+    }
+  ],
+  "journal_sha256": "e01dc8595f09ed055f72e141a31bb849fb21b271b90d1ba308f160e20eaa8568",
+  "candidate_build": "20261205T061524Z-36a0f613f8b3-9e1c8f69",
+  "actual_outcome": "Objects plan declined after elevation; distinct from rejecting the UAC prompt.",
+  "harness_status": "cancellation_verified",
+  "observer_exit_code": 0,
+  "harness_exit_code": 0,
+  "host_result": {
+    "status": "cancelled",
+    "error_code": "workspace_cancelled",
+    "broker_closed": true,
+    "worker_state": "closed"
+  },
+  "phases": [
+    "broker_ready",
+    "awaiting_elevation",
+    "planning",
+    "awaiting_confirmation",
+    "finished"
+  ],
+  "changed_count": 0,
+  "window_evidence": {
+    "observer": "passive native event and periodic window observation only",
+    "samples": 342,
+    "event_records": 44,
+    "gaps": 0,
+    "same_dialog_callback_snapshots": {
+      "create": {
+        "event_delivery_age_ms": 32,
+        "observer_elapsed_ms": 32985,
+        "visible_at_read": false,
+        "foreground_at_read": false,
+        "topmost_at_read": false
+      },
+      "foreground": {
+        "event_delivery_age_ms": 16,
+        "observer_elapsed_ms": 32985,
+        "visible_at_read": false,
+        "foreground_at_read": false,
+        "topmost_at_read": false
+      },
+      "show": {
+        "event_delivery_age_ms": 94,
+        "observer_elapsed_ms": 33094,
+        "visible_at_read": true,
+        "foreground_at_read": false,
+        "topmost_at_read": false
+      }
+    },
+    "show_rect_intersections_above": 2,
+    "later_same_dialog_foreground_at_observer_ms": 63719,
+    "later_same_dialog_visible": true,
+    "later_same_dialog_topmost": false
+  },
+  "bounds": "Win32 style reads occur in observer callbacks, not atomically at event creation. Foreground event notification and a later foreground-state reading need not match. The window did become foreground in a later sample without being topmost. No confirmed cause; ordinary comparison and actual broker use different executable subsystems.",
+  "independent_private_archive": {
+    "observation_file": "observation.json",
+    "observation_sha256": "2d6e54efe5b6a98b398005b781c993a1ecd2eb196ea05a990e5954d0eccf47d6",
+    "separately_held_copies": [
+      {
+        "file": "admin-qualification.json",
+        "bytes": 782,
+        "sha256": "c2a2f1f47b4900b3e16de67e1570fbe4d88c9447e8cb69961d42622b193a06ca"
+      },
+      {
+        "file": "admin-requests.json",
+        "bytes": 448,
+        "sha256": "78bea8d95182941d2fbd5775f672e324e7b426ef4cf3b52ff5abe939d0c35edf"
+      },
+      {
+        "file": "admin-results.jsonl",
+        "bytes": 2264,
+        "sha256": "e01dc8595f09ed055f72e141a31bb849fb21b271b90d1ba308f160e20eaa8568"
+      }
+    ],
+    "later_resource_check_utc": "2026-12-05T07:13:39.526716+00:00",
+    "host_broker_worker_exited_by_original_identity": true,
+    "original_receipt_unchanged": true
+  }
+}

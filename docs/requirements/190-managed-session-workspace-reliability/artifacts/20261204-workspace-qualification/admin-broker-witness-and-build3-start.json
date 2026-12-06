@@ -1,0 +1,38 @@
+{
+  "observer_source_sha256": {
+    "broker_modules.py": "552fae05517c42f5b11e93e360e141a6bb4efe1f6aee08dd3fa0266cda09f076",
+    "scenario.py": "307ff2e7fbfc5711174e02b971e17305a340579215c8ae119507d81736a6732c",
+    "test_workspace_admin_probe.py": "b875c2bab84a3730c71742deef56ac2fc28ab1f0f1e71662f7eeadba7eb7378e"
+  },
+  "focused_validation": {
+    "source": {
+      "file": "checks.utf8.log",
+      "sha256": "db9c1dfa0dd264cda044013a044ded2d9f5dac58b5d1e4ff012150ca85049d90"
+    },
+    "tests_passed": 9,
+    "seconds": 5.31,
+    "ruff_and_format": "passed",
+    "scope": "Read-only observation of a real ordinary child process, identity/creation and retained-parent checks, and coverage of missing observation evidence. No real broker or elevation was exercised by this test."
+  },
+  "history": "No earlier broker module evidence was retroactively created.",
+  "source_baseline": {
+    "before": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+    "after": "36a0f613f8b336eaa589a1a180bf7478232095df",
+    "upstream_changed_files": [
+      "README.md"
+    ],
+    "feature_overlay_retained": true
+  },
+  "backend_r3_at_observation": {
+    "file": "af-190-backend-admin-final-r3.log",
+    "ruff_format_files": 1309,
+    "mypy_files": 1056,
+    "pytest_collected": 5432,
+    "final_result": "pending at this observation"
+  },
+  "third_candidate_at_observation": {
+    "file": "af-190-admin-installer-smoke-build3.log",
+    "status": "standard installer-smoke build invoked",
+    "artifact_or_matrix_result": "pending"
+  }
+}

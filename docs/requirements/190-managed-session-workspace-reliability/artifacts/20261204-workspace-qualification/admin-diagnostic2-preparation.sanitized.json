@@ -1,0 +1,34 @@
+{
+  "sources": [
+    {
+      "file": "diagnostic2-prepare-install.json",
+      "sha256": "5fa91c0e9bb324305dac6ed28a24a97f860f3c75620cb05f91ff7805008a0f5c"
+    },
+    {
+      "file": "diagnostic2-count-prepare.json",
+      "sha256": "16fc6f2446a5ffa918a18a7d4624ae1d6ff422fd46aa46792915cac753438ff7"
+    }
+  ],
+  "build_id": "20261204T162017Z-66cc3c104a91-475405bb",
+  "isolated_install": {
+    "observed_at": "2026-12-04T16:56:13.842044+00:00",
+    "result": 0,
+    "status": "candidate_preflight_passed",
+    "shell_file_acl_qualified": true,
+    "installed_shell_sha256": "65c4e5c07957e098be8d7855de598ed76c3e8c1e1dda7ede4e728d8dd0d64440",
+    "archived_shell_sha256": "9ad4bf329133b316c0d10c7dd729c7779bfc52c2c9c50e1c217ddfbcfcb1bdc8",
+    "helper_sha256": "1430f787abc29f58adbaeff5caa19a7ebfb47495829d33c4d0cf7fef314ed368",
+    "installed_shell_rehashed": true
+  },
+  "new_fixture": {
+    "observed_at": "2026-12-04T16:57:47.274788+00:00",
+    "prepared": "fixture_prepared",
+    "creator_resources": "closed",
+    "initial_usage": "unknown",
+    "initial_failure": "access_denied",
+    "initial_winerror": 5,
+    "static_imports_qualified": 29,
+    "elevation_requested": false
+  },
+  "scope": "Fresh installer-smoke profile and separate count fixture. No new UAC run or post-elevation result at this observation."
+}

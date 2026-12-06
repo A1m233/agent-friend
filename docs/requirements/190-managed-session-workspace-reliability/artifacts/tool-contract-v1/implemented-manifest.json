@@ -1,0 +1,37 @@
+{
+  "fixture": "Original tool-contract-v1 capture constants, scripted Recorder, default registry and fixed QQ turn.",
+  "boundary": "Two complete Conversation ModelRequests and Responses prepare_request bodies. No SDK, transport or external model.",
+  "injections": "Fixed clock, scripted model, PermissionError only when scanning fixture/private. Test exec server configured for availability and never started. No tool result projection replaced.",
+  "production_path": "ExecCommandTool preflight -> WorkspaceManager scan -> WorkspaceRecoveryService.note_failure -> persisted bound fault -> tool result -> Conversation.stream -> Responses prepare_request.",
+  "platform": "Windows",
+  "python": "3.12.6",
+  "observed": {
+    "scandir_permission_errors": 2,
+    "registered_bound_faults": 1,
+    "approval_requests": 0,
+    "command_starts": 0,
+    "recovery_operations": 0,
+    "model_requests": 2
+  },
+  "approved_candidate_sha256": "ddc11b369703f8159c006cec7f550b6cdad17593af27574893ea2dd114743700",
+  "baseline_to_implementation_is_approved_diff": true,
+  "candidate_to_implementation_diff_bytes": 0,
+  "sha256": {
+    "implemented.json": "ddc11b369703f8159c006cec7f550b6cdad17593af27574893ea2dd114743700",
+    "candidate-to-implemented.diff": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "source_sha256": {
+    "docs/requirements/190-managed-session-workspace-reliability/artifacts/tool-contract-v1/implemented_capture.py": "3fc938d0b4a4d1705369866af7af264fd6d36560f66bdacd623f5d57ee68bf16",
+    "docs/requirements/190-managed-session-workspace-reliability/artifacts/tool-contract-v1/capture.py": "058b64749932ccfc250de4f56acf9ef4d30150faf59ab58669a23ecde21d7ad3",
+    "agent/src/agent/conversation.py": "7e6635a04aeeb801042891675a2c7c5755d2f7f5cbcbc3f1c89ec6b72d406efe",
+    "agent/src/agent/tools/factory.py": "9defb89957a22ae304ce32902d6ac751301cff4ed880160a959ce58d7c09efb1",
+    "agent/src/agent/command_runtime/tools.py": "94e856c9439f1fbb099a6c4bc931ef759e1065affe2d3e9e3347117f3a9461f1",
+    "agent/src/agent/command_runtime/runtime.py": "9b3c1f1f42aba11e692623911237d6d5d539da4d99b8e169dc39af695ac40e8f",
+    "agent/src/agent/session_workspaces/coordination.py": "57934d9786d738d2bd94f2cb015102259c73e1493a88e6e65bc2570f54d979be",
+    "agent/src/agent/session_workspaces/manager.py": "34ab8c61396fbb76fcc3dd5c8d4fbef9e5af443b6f408c898332b6c127181832",
+    "agent/src/agent/session_workspaces/recovery.py": "c2dbafb040f70c1a094d84682485fbce03b1c38491bc38522be5453314de69c2",
+    "agent/src/agent/session_workspaces/usage.py": "a3ef4da475d1463b8eb45e12fa38d643c1571534993c51c9b2fa7a6392e6eca4",
+    "agent/src/agent/session_workspaces/types.py": "3e6076220f90eaf4ae02033d81d24c47671f8efa6d6c1484428528a736c61c0a",
+    "llm_providers/src/llm_providers/responses/request.py": "99b62ef2b975c4d7423aa2596395d076ddc60cf739b2652cb278ef5f269894bf"
+  }
+}

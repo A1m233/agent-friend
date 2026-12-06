@@ -1,0 +1,42 @@
+{
+  "case": "frozen_qualification_build3",
+  "inputs": {
+    "buildId": "20261203T174318Z-66cc3c104a91-e56577b1",
+    "ownerWorktreePackageInput": "2575afaaf9191964a08b11d5ea8e29dc0612b53e5affdeeaaf4624206de70099",
+    "guideOverlayPackageInput": "a3eba1c1ad3a25f0c3194df97e50985e561ff0f6c5b24d02a76c415094e42fd0"
+  },
+  "staged_exe": {
+    "sha256": "5a5dd718a29392d3872368acd77a7db4750603f54e45e9413569135e420920ff",
+    "size": 32605647
+  },
+  "doctor_ok": false,
+  "count": {
+    "capability": "count",
+    "status": "verified",
+    "phase": "complete",
+    "worker_execution": "exited",
+    "worker_exit_code": 0,
+    "worker_phase": "complete",
+    "usage_status": "compliant",
+    "files": 2,
+    "bytes": 57
+  },
+  "host_read_negative_control": {
+    "exception": "PermissionError",
+    "errno": 13,
+    "winerror": null
+  },
+  "scope": "Cold frozen count verified. Expected host content denial had errno 13 and no Win32 error; the smoke treated that as unexpected and stopped before its selected-read and delete checks.",
+  "raw_sha256": {
+    "build-checkout-contract.json": "e338faf1aaaa05546fe30748bb2d77550112208df3216dd40c354b6a90cb0410",
+    "doctor.json": "00421f6bca42eb509d7af903c1a07a5574e4e77991e9d67801198d0974718073",
+    "host-content-denial.json": "107783475a4d0c4af775305a4dc76df22a5bfdbc18538fc0937cbbfc65de692a",
+    "input-comparison.json": "1d540bf5d7df45606492cf5cd54b9851b58372809bd0e6cec7d5175cbb406107",
+    "qualification-lifecycle.json": "658d7f8d15f6ec220ad83850e39e8f8d73d876592d2d5ef0fe2c87b71bfe2b93",
+    "runtime-verify.utf8.log": "8336d5ecff19210f801a3c8a822dd913a668381403dd4170089a834af471c13a",
+    "staged-before-doctor-acl.json": "1fbfef6c07c9e22ffbad3736f7d2e09eae2b2a41c341d971c2090becaba62163",
+    "staged-exe.json": "66f8b7e0f79cba258e78c5dab186af0f0ded57a010d1ac083c3a475454d45d0c",
+    "workspace-count-audit.json": "5e16dd365daa75bdf740e20bc0826fae0db435f105066b12ac6e39c306e5036d",
+    "worktree-contract.json": "f83c59e7feca4f85b2a165fc11e809929da3a44b984f38c61178ae6356973b64"
+  }
+}

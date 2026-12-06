@@ -35,7 +35,12 @@ class CommandImageOutput:
         return scope_id
 
     def collect(
-        self, payload: dict[str, object], context: ToolRunContext, scope_id: str
+        self,
+        payload: dict[str, object],
+        context: ToolRunContext,
+        scope_id: str,
+        *,
+        session_id: str | None = None,
     ) -> tuple[AttachmentRef, ...]:
         if payload.get("dropped_bytes"):
             raise ValueError("图片声明被截断；命令已执行，不要重放操作。")
@@ -54,6 +59,7 @@ class CommandImageOutput:
                 scope_id=scope_id,
                 relative_path=path,
                 max_bytes=TOOL_IMAGE_MAX_BYTES,
+                session_id=session_id,
             )
             for path in paths
         ]

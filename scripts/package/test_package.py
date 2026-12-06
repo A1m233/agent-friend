@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import io
@@ -49,6 +50,26 @@ def test_package_version_is_consistent() -> None:
         )
     )
     assert package._project_version() == tauri["version"]
+
+
+@pytest.mark.parametrize("profile_id", ["production", "installer-smoke"])
+def test_frozen_build_identity_includes_its_exact_install_profile(tmp_path, profile_id) -> None:
+    package = _load("frozen_identity_builder", PACKAGE_DIR / "run.py")
+    profile = package.resolve_install_profile(profile_id)
+    identity = package.build_identity(
+        product_version="1.2.3",
+        build_id="profile-binding",
+        source={"commit": "a" * 40, "dirty": False, "tree_sha256": "b" * 64},
+        local_test=True,
+        trusted_beta=False,
+        profile=profile,
+    )
+    module_path = package._write_runtime_identity_module(
+        SimpleNamespace(generated_config_dir=tmp_path), identity
+    )
+    generated = _load("qualified_runtime_identity", module_path)
+    assert json.loads(generated.BUILD_IDENTITY_JSON) == identity.to_json_dict()
+    assert json.loads(generated.INSTALL_PROFILE_JSON) == profile.to_json_dict()
 
 
 @pytest.mark.parametrize(
@@ -996,9 +1017,100 @@ def test_runtime_session_files_smoke() -> None:
     }
 
 
+def test_runtime_workspace_maintenance_capability_smoke() -> None:
+    entry = _load("workspace_maintenance_doctor", PACKAGE_DIR / "runtime_entry.py")
+    result = entry._smoke_workspace_maintenance()
+    if os.name == "nt":
+        assert result == {
+            "status": "verified",
+            "scope": "single_host_identity",
+            "standalone_dispatch": "ordinary_identity_rejected",
+            "raw_descriptor": True,
+            "count_grant_idempotent": True,
+            "usage_complete": True,
+            "bound_cleanup": True,
+        }
+    else:
+        assert result == {"status": "not_applicable"}
+
+
+def test_workspace_smoke_verifies_host_content_denial(tmp_path, monkeypatch) -> None:
+    from capability_smoke.workspace_maintenance import _require_access_denied
+
+    path = tmp_path / "selected.bin"
+    with pytest.raises(FileNotFoundError):
+        _require_access_denied(path)
+    path.write_bytes(b"unexpectedly readable")
+    with pytest.raises(RuntimeError, match="unexpectedly read"):
+        _require_access_denied(path)
+
+    def denied(file_path: Path) -> bytes:
+        raise PermissionError(errno.EACCES, "Permission denied", str(file_path))
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    _require_access_denied(path)
+
+
+def test_frozen_workspace_fixture_creates_only_the_fixed_pair(tmp_path) -> None:
+    from capability_smoke.workspace_maintenance import _CREATE_FIXTURE
+
+    workspace = tmp_path / "command-workspaces" / "session-fixture"
+    workspace.mkdir(parents=True)
+    command = [sys.executable, "-I", "-B", "-c", _CREATE_FIXTURE]
+    created = subprocess.run(command, cwd=workspace, check=True, capture_output=True)
+    assert created.stdout.strip() == b"created-private-pair"
+    assert {
+        path.relative_to(workspace).as_posix(): path.read_bytes()
+        for path in workspace.rglob("*")
+        if path.is_file()
+    } == {
+        "private/selected.bin": b"AF managed workspace selected\n",
+        "private/other.bin": b"AF managed workspace other\n",
+    }
+    assert subprocess.run(command, cwd=workspace, capture_output=True).returncode != 0
+
+
+def test_frozen_workspace_smoke_requires_real_worker_and_ready_environment(
+    tmp_path, monkeypatch
+) -> None:
+    from capability_smoke.workspace_maintenance import _require_worker, run_workspace_smoke
+
+    for status, execution, code in [
+        ("verified", "not_started", None),
+        ("partial", "exited", 0),
+        ("verified", "exited", 1),
+    ]:
+        with pytest.raises(RuntimeError, match="count worker failed"):
+            _require_worker(
+                "count", {"status": status, "worker_execution": execution, "worker_exit_code": code}
+            )
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    with pytest.raises(RuntimeError, match="requires a frozen runtime"):
+        run_workspace_smoke(
+            tmp_path / "codex.exe", tmp_path / "codex-home", tmp_path / "python.exe", {}
+        )
+
+
+def test_runtime_workspace_maintenance_dispatch_rejects_ordinary_caller(
+    tmp_path: Path, capsys
+) -> None:
+    entry = _load("workspace_maintenance_dispatch", PACKAGE_DIR / "runtime_entry.py")
+    assert entry.main(["workspace-maintenance", "--request", str(tmp_path / "request.json")]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "failed" and result["changed"] == []
+    assert result["first_error"]["code"] in {
+        "workspace_original_identity_required",
+        "workspace_native_unsupported",
+    }
+
+
 def test_runtime_entry_parser_requires_explicit_subcommand() -> None:
     runtime_entry = _load("runtime_entry", PACKAGE_DIR / "runtime_entry.py")
     assert runtime_entry._parse_args(["doctor"]).command == "doctor"
+    maintenance = runtime_entry._parse_args(["workspace-maintenance", "--request", "ticket.json"])
+    assert maintenance.command == "workspace-maintenance" and maintenance.request == Path(
+        "ticket.json"
+    )
     bridge = runtime_entry._parse_args(["bridge", "--config-mode", "desktop"])
     assert bridge.command == "bridge"
     assert bridge.args == ["--config-mode", "desktop"]
@@ -1022,6 +1134,7 @@ def test_doctor_without_configured_model_checks_static_html_extraction(monkeypat
     assert runtime_entry._doctor() == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["checks"]["capability:web_fetch_static_html"]["ok"] is True
+    assert payload["checks"]["capability:workspace_maintenance"]["ok"] is True
     assert payload["checks"]["capability:sandbox_recovery"] == {
         "ok": True,
         "safe_continuation": True,
@@ -1762,6 +1875,17 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
     build_paths = package.create_build_paths(roots, build_id="external-build")
     build_paths.payload_stage.mkdir(parents=True)
     (build_paths.payload_stage / "payload-manifest.json").write_text("{}", encoding="utf-8")
+    staged_helper = (
+        build_paths.payload_stage
+        / "runtime/workspace-maintenance/agent-friend-workspace-maintenance.exe"
+    )
+    verified_image = b"qualified-maintenance-fixture"
+    monkeypatch.setattr(
+        package,
+        "workspace_maintenance_for_host",
+        lambda payload, identity: (staged_helper, verified_image),
+    )
+    monkeypatch.setenv(package.WORKSPACE_MAINTENANCE_HOST_ENV, str(tmp_path / "unrelated.exe"))
     build_paths.cargo_target_dir.mkdir(parents=True)
     stale_marker = build_paths.cargo_target_dir / "stale-frontend-embedding"
     stale_marker.write_text("must be removed", encoding="utf-8")
@@ -1797,6 +1921,7 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
     def fake_run(command, *, cwd=package.REPO_ROOT, env=None) -> None:
         assert env is not None
         if command[1:3] == ["run", "build"]:
+            assert package.WORKSPACE_MAINTENANCE_HOST_ENV not in env
             assert env["AGENT_FRIEND_PRODUCT_VERSION"] == "1.2.3"
             assert env["CARGO_TARGET_DIR"] == str(build_paths.cargo_target_dir)
             assert command[3] == "--outDir"
@@ -1810,6 +1935,7 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
             assert stale_marker.exists()
             return
         assert env["AGENT_FRIEND_PRODUCT_VERSION"] == "1.2.3"
+        assert env[package.WORKSPACE_MAINTENANCE_HOST_ENV] == str(staged_helper)
         assert stale_marker.exists()
         config_path = Path(command[command.index("--config") + 1])
         config = json.loads(config_path.read_text("utf-8"))
@@ -1840,7 +1966,9 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
                 (codegen / f"{index:064x}{path.suffix}").write_bytes(
                     brotli.compress(path.read_bytes())
                 )
-        executable.write_bytes(package.DESKTOP_SHELL_ROLE_MARKER + b"-with-compressed-assets")
+        executable.write_bytes(
+            package.DESKTOP_SHELL_ROLE_MARKER + b"-with-compressed-assets" + verified_image
+        )
 
     def fake_publish(candidate, *, releases_root, manifest, local_test):
         published.update(

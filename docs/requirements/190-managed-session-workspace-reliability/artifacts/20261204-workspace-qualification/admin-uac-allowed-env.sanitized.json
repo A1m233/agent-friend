@@ -1,0 +1,67 @@
+{
+  "source_reports": [
+    {
+      "file": "count-env-prepare.json",
+      "sha256": "558710cc4f5d37b32eee11db4a0a076dc725e49d609ddfdc0b531c6bac234616"
+    },
+    {
+      "file": "count-env-run.json",
+      "sha256": "133fc35e5fd23613707083e438352d7df079aa0422f39675b864a432e1fff0e9"
+    }
+  ],
+  "private_record_copies": [
+    {
+      "group": "native-records",
+      "original_suffix": "-admin-qualification.json",
+      "sha256": "38e391f799db7f881030d4ec68cdc673b9b920bf1e90be565ee2b6750bfc9d76"
+    },
+    {
+      "group": "native-records",
+      "original_suffix": "-admin-requests.json",
+      "sha256": "b11036887fea88419943d3e833d543e2ce06d7290f18a876756221e3f88533cf"
+    },
+    {
+      "group": "native-records",
+      "original_suffix": "-admin-results.jsonl",
+      "sha256": "335c2ab74009fd798a1febedcedd6cd79d2163efc9671c05f5d13224935bf890"
+    }
+  ],
+  "record_copy_note": "Independent copies only; no private contents are included.",
+  "harness_source": {
+    "file": "scenario.py",
+    "sha256": "00f99af8a1c09361d0d4c382acb0a1ce9dfa01efeba9777d2ea7f5eeac3c0197"
+  },
+  "harness_test": {
+    "file": "test_workspace_admin_probe.py",
+    "sha256": "74fdd21df86b15915bc657ff75485081f8b94a9afef21aa2266d31fbeded6141"
+  },
+  "harness_test_log": {
+    "file": "checks.utf8.log",
+    "sha256": "48f60bb90c33c80a27747e36d519ae4d8664d3f2c625678b06f72bd4d76b5d69"
+  },
+  "harness_validation": {
+    "focused_tests_passed": 7,
+    "seconds": 8.54,
+    "ruff": "passed",
+    "change": "Adds SYSTEMDRIVE and PROGRAMDATA to the existing allowlist of the qualification host. PATH remains System32, unexpected variables remain excluded."
+  },
+  "previous_cache_observation": "Investigator saw two unintended relative cache directories when the earlier ordinary broker started. Missing system-drive environment was a candidate explanation for this cache location. No database contents were inspected. The new run did not create the relative cache directory.",
+  "actual_build": "20261204T142603Z-66cc3c104a91-31814c63",
+  "actual_windows_prompt_answer": "allowed",
+  "capability": "count",
+  "observed_at": "2026-12-04T16:32:42.093542+00:00",
+  "phases": [
+    "broker_ready",
+    "awaiting_elevation",
+    "planning",
+    "finished"
+  ],
+  "result": "failed",
+  "host_exited": true,
+  "broker_closed": true,
+  "worker_state": "closed",
+  "error_code": "workspace_native_io",
+  "winerror": 109,
+  "changed_count": 0,
+  "boundary": "Supplying the two environment variables did not eliminate this visible planning failure. The internal causes of this failure and the prior 109 failure remain undetermined."
+}

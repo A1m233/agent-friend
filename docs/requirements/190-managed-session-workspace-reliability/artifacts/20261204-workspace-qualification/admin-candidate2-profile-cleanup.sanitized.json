@@ -1,0 +1,46 @@
+{
+  "sources": [
+    {
+      "file": "cleanup_fixture.py",
+      "sha256": "98bbd24a08f0b2190cb800b8b3323db55cad8b34852afd217db67530e68e3ba4"
+    },
+    {
+      "file": "dry-run.json",
+      "sha256": "27378587635d9b0800e3f93a62b0a016bc4f5910909b014bfb98c4098aaf1937"
+    },
+    {
+      "file": "apply.json",
+      "sha256": "c83929c772b556f378ee1c0ba5072d6e11e3db53f9c77446374b338f6019dc55"
+    },
+    {
+      "file": "cleanup_profile.py",
+      "sha256": "b635e5a8f1679619f61118bbd89c98ad78398e8d35142ce6a4bddfd0e9b73c9c"
+    },
+    {
+      "file": "cleanup-candidate2-profile.json",
+      "sha256": "695998c9d20b4aa60616797b39555ba4b890feaf5b70f58fc09663fb5aca3847"
+    }
+  ],
+  "candidate_build_id": "20261204T162017Z-66cc3c104a91-475405bb",
+  "dry_run": {
+    "status": "dry_run_verified",
+    "closed_calls": 1
+  },
+  "apply": {
+    "status": "applied",
+    "closed_calls": 2,
+    "removed_by_original_actor": 3,
+    "removed_empty_root_by_host": 1,
+    "original_fixture_root_not_found_winerror": 3
+  },
+  "profile_cleanup": {
+    "status": "cleaned_candidate2_qualification_profile",
+    "script_exit_code": 0,
+    "install_and_data_roots_bound": 2,
+    "candidate_original_evidence_copies_reverified": 3,
+    "host_broker_worker_closed": true,
+    "install_root_not_found_winerror": 2,
+    "data_root_not_found_winerror": 2,
+    "scope": "Only the candidate 2 test fixture and isolated installer-smoke profile. Production not touched. The independent private evidence copies remain."
+  }
+}

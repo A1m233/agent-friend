@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "99a4ed16379a7476f2e91206e9a93235f64e07e44df131f4b1366502f1193515",
+  "source_report_last_write_at": "2026-12-03T22:24:53+08:00",
+  "product_source_base": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "status": "completed",
+  "qualification": "ordinary_subprocess_lifetime_consistent",
+  "scope": "offline_original_identity_fixed_fixture_only",
+  "case": "descendant",
+  "commands": [],
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "remaining_gates": [
+    "online_identity",
+    "untrusted_writers_and_descendants",
+    "native_adversarial_objects",
+    "historical_admin_trust",
+    "consumer_integration"
+  ],
+  "host_sid": "host",
+  "fixture_root": "fixtureROOT",
+  "worker_sha256": "7cac2b950fd26aa4ff8dee9cb567b119eb4f646ad979659c3caec3625c5d3b9f",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "descendant_sha256": "db137efcd415d6cd9b64b51b5bc6dbbecb707c4b9bacf4539d8ecfd724d8def7",
+  "lifecycle": {
+    "status": "active_descendant_retains_resources",
+    "observations": [
+      {
+        "child_native_wait": 258,
+        "phase": "finished",
+        "execution_result": "exited",
+        "exit_code": 0,
+        "resource_state": "unverified",
+        "resource_evidence": "root_closed",
+        "sandbox_type": "windowsRestrictedToken",
+        "number_of_observations": 21
+      }
+    ],
+    "parent": {
+      "phase": "finished",
+      "execution_result": "exited",
+      "exit_code": 0,
+      "resource_state": "unverified",
+      "resource_evidence": "root_closed",
+      "sandbox_type": "windowsRestrictedToken",
+      "started_at": "2026-12-03T14:24:51.340778+00:00",
+      "finished_at": "2026-12-03T14:24:51.628690+00:00"
+    },
+    "released_child_wait": 0
+  }
+}

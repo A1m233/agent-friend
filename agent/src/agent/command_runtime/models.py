@@ -6,6 +6,7 @@ import locale
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from ..approvals.models import (
 
 if TYPE_CHECKING:
     from ..execution_environment import ResolvedManagedCommand
+    from ..session_workspaces.manager import WorkspacePlan, WorkspaceScope
 
 CommandMode = Literal["buffered", "streaming"]
 CommandExecution = Literal["sandboxed", "host_user"]
@@ -102,6 +104,9 @@ class CommandApprovalDetails:
     launch_workdir: str | None = field(default=None, repr=False, compare=False)
     environment_overrides: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     managed_command: ResolvedManagedCommand | None = field(default=None, repr=False, compare=False)
+    workspace_plan: WorkspacePlan | None = field(default=None, repr=False, compare=False)
+    workspace_scopes: tuple[WorkspaceScope, ...] = field(default=(), repr=False, compare=False)
+    workspace_directories: tuple[Path, ...] = field(default=(), repr=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         result: dict[str, object] = {

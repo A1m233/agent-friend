@@ -1,0 +1,333 @@
+{
+  "schema_version": 1,
+  "source_report_sha256": "33e0f99bda0cc1663585cc5c57711e9fff705c55c348a6e4e23e1e6da9b14b71",
+  "source_report_last_write_at": "2026-12-04T00:36:27+08:00",
+  "status": "completed",
+  "scope": "controlled_offline_consumers_and_managed_network_whoami_only",
+  "case": "workflow",
+  "qualification": "native_workspace_command_and_consumer_results_observed",
+  "backend_sha256": "935a1911ed2556e4ffcec995f4886ac2ac425863ba26fed264df62e30272ad9d",
+  "worker_sha256": "338ff05e178c58d46b673b1bea5ce049f54224ec2155974775e8fb54b39ea9b9",
+  "host_python": "3.12.6 (tags/v3.12.6:a4a2d2b, Sep  6 2024, 20:11:23) [MSC v.1940 64 bit (AMD64)]",
+  "elevation_attempted": false,
+  "provisioning_attempted": false,
+  "production_workspace_modified": false,
+  "source_archive_sha256": "bb9a2e02b9368088e041fb9ff31a0afed2f0747dae932c698f2615b5c845b719",
+  "source_member_sha256": {
+    "probe.py": "f2668a507b2aa39e73b11b745b365bd552a0ec1e62f1bfabea66b92176333565",
+    "run.py": "32e2d20e2bc5515c6df0d28c521931c32a9df785c870e84e9dae5d856d967760",
+    "workflow.py": "6a1aba6bad19fb38c80d69da6c73edd6799be846cbdae59ac77dd3700dc49a73",
+    "production.py": "f72d9a3a1b52c9199132d10ea5840a63f4fff4bf8332f572594ad65e2ecf8795",
+    "production_fixture.py": "6ab88df5317799c6ec642b11bf67c6f52d414a1768db75398b863bb9110a9f57",
+    "types.py": "3e6076220f90eaf4ae02033d81d24c47671f8efa6d6c1484428528a736c61c0a",
+    "native.py": "460db0ba00ea92edfe7db68a66fc9c97efae279f9bda8d8e43445a7fef54bd1a",
+    "maintenance_worker.py": "338ff05e178c58d46b673b1bea5ce049f54224ec2155974775e8fb54b39ea9b9",
+    "usage.py": "a3ef4da475d1463b8eb45e12fa38d643c1571534993c51c9b2fa7a6392e6eca4",
+    "safe_cleanup.py": "a6f3eab46a57c96f654f37763f79a564de3a1c8259c8babf6ab836d00544054e",
+    "host_inspection.py": "1b7ed5367fc162f6e87cb195c36787b54d15fc65c72aff38f6500ffae53f0d1a",
+    "manager.py": "40503b413ffd8095e57c632ed2af2ec6ee22cf9c365127fe13c996f627b332e4",
+    "coordination.py": "4d17111f7ae34de1757eae0d3b7efc24a2e688c86331555f21d584c3f5e78000",
+    "count_reconciliation.py": "0bd48e0934f8aad321263baab42a11074fc5d58e287fc8fe2d1ecff80d39597b",
+    "recovery.py": "8d8e1514b79fe27a7b3308304a08dd6af0878955d8ce2bc2132c925a6a5201c3",
+    "tools.py": "94e856c9439f1fbb099a6c4bc931ef759e1065affe2d3e9e3347117f3a9461f1",
+    "runtime.py": "d5df0d355a7abb6545e098770c9f1ff447849fe5cae63b2ca229b167f491ff23",
+    "models.py": "a3f4fc09be93953111efec965cf156115cc2274598de5243e9a3df93ab47295d",
+    "exec_server.py": "33ceab7dec2fbc446efd06773f744a4541661de753ce7ed47a4ec6e10954ce0a",
+    "store.py": "a8bda03e0f23d01f9329c5e65198465caa998742ae7f9e981d47d9db35bb58f6",
+    "process.py": "45badd65301780981c3a8eded1020b7b749a342d0bec92d9d60ab692a5293731",
+    "windows.py": "a5a81c64726a8f76009878a27c88df9c46d016b752ec8b590ddbe5f9afa9801c",
+    "broker.py": "08c86a1e017b8e2b1272e132e8b716bd8107e75543fab531a3cea5a969a907ce",
+    "paths.py": "9e723da092ce3af4707395854477ca02a0fd481578bf1df640b8f2ed346e8228",
+    "context.py": "310d58633b2e1b32a856a508579f6656cf3b5db659840c3cd73cdf8d96ed84c7",
+    "session.py": "a1f82bbc3bf83dbb23ae616aec69b10904960e2db3c4afbec19b95c4bd3763d8",
+    "consumer.py": "3d5024bad3174a169c9f36b87da633b07477f2884531844b061ac44a11a0d841",
+    "agent/src/agent/session_files/service.py": "a531329664b7234b82746c9eca284015d6f65e28dca5ddc0d3acf4391897d079",
+    "agent/src/agent/attachments/store.py": "d9133dbe7c32602932e616d726ca5c60013eb1aa2cc4f7a10152583d49455ea4",
+    "agent/src/agent/image_reading/service.py": "3ce558dd9cfc4e64dfccbd84f6cc3c13997e98b82004041ea997f2e98b1f6f16",
+    "agent/src/agent/filesystem/service.py": "bae0159a2e8604f49de6480fbd00c4144feb59c5a56f5f3f5f78f561ec215e4f",
+    "agent/src/agent/filesystem/models.py": "1e886b6b5a813457cb2b8721aecfb386e1b2c7a978e2910f9caa8e292a810098",
+    "agent/src/agent/filesystem/policy.py": "630f5f4b23eafdcc1036531b19d457045cf560d14f73c2009516a031fb052bbd",
+    "agent/src/agent/command_runtime/screenshot_output.py": "bd5e9a93a5781c8798c98a09d98bbaf9cc316d2869cac50a922a131cf43b0030",
+    "agent/src/agent/command_runtime/image_output.py": "316f493633ba54bb0eaa4c7208bf621fe9c5885f1ece293b4fd9e9bfe7c920f4",
+    "agent/src/agent/tools/builtin/view_image/tool.py": "75733a48cd2b1e446baafbf89ba27d11543213eac3f48f8bca959c909cf04848",
+    "agent/src/agent/skills/service.py": "b08a3f0351af006f8372722849518881e89b187a886697b85cff76c3f96389e1",
+    "agent/src/agent/skills/builtin_assets/screenshot/scripts/take_screenshot.ps1": "c6b1ee3155de53b2f90e6da43b7f6e5a4f42df18736424f092c44a8ab549cd6a"
+  },
+  "source_member_count": 38,
+  "all_source_members_match_frozen_worktree": true,
+  "changed_sources_during_run": [],
+  "source_paths": {
+    "workflow.py": "scripts/command-runtime/workspace_probe/workflow.py",
+    "production.py": "scripts/command-runtime/workspace_probe/production.py",
+    "production_fixture.py": "scripts/command-runtime/workspace_probe/production_fixture.py",
+    "types.py": "agent/src/agent/session_workspaces/types.py",
+    "native.py": "agent/src/agent/session_workspaces/native.py",
+    "maintenance_worker.py": "agent/src/agent/session_workspaces/maintenance_worker.py",
+    "usage.py": "agent/src/agent/session_workspaces/usage.py",
+    "safe_cleanup.py": "agent/src/agent/session_workspaces/safe_cleanup.py",
+    "host_inspection.py": "agent/src/agent/session_workspaces/host_inspection.py",
+    "manager.py": "agent/src/agent/session_workspaces/manager.py",
+    "coordination.py": "agent/src/agent/session_workspaces/coordination.py",
+    "count_reconciliation.py": "agent/src/agent/session_workspaces/count_reconciliation.py",
+    "recovery.py": "agent/src/agent/session_workspaces/recovery.py",
+    "tools.py": "agent/src/agent/command_runtime/tools.py",
+    "runtime.py": "agent/src/agent/command_runtime/runtime.py",
+    "models.py": "agent/src/agent/command_runtime/models.py",
+    "exec_server.py": "agent/src/agent/command_runtime/exec_server.py",
+    "store.py": "agent/src/agent/command_runtime/lifecycle/store.py",
+    "process.py": "agent/src/agent/command_runtime/lifecycle/process.py",
+    "windows.py": "agent/src/agent/command_runtime/lifecycle/windows.py",
+    "broker.py": "agent/src/agent/approvals/broker.py",
+    "paths.py": "agent/src/agent/paths.py",
+    "context.py": "agent/src/agent/tool_runtime/context.py",
+    "session.py": "agent/src/agent/sessions/session.py",
+    "consumer.py": "scripts/command-runtime/workspace_probe/consumer.py",
+    "agent/src/agent/session_files/service.py": "agent/src/agent/session_files/service.py",
+    "agent/src/agent/attachments/store.py": "agent/src/agent/attachments/store.py",
+    "agent/src/agent/image_reading/service.py": "agent/src/agent/image_reading/service.py",
+    "agent/src/agent/filesystem/service.py": "agent/src/agent/filesystem/service.py",
+    "agent/src/agent/filesystem/models.py": "agent/src/agent/filesystem/models.py",
+    "agent/src/agent/filesystem/policy.py": "agent/src/agent/filesystem/policy.py",
+    "agent/src/agent/command_runtime/screenshot_output.py": "agent/src/agent/command_runtime/screenshot_output.py",
+    "agent/src/agent/command_runtime/image_output.py": "agent/src/agent/command_runtime/image_output.py",
+    "agent/src/agent/tools/builtin/view_image/tool.py": "agent/src/agent/tools/builtin/view_image/tool.py",
+    "agent/src/agent/skills/service.py": "agent/src/agent/skills/service.py",
+    "agent/src/agent/skills/builtin_assets/screenshot/scripts/take_screenshot.ps1": "agent/src/agent/skills/builtin_assets/screenshot/scripts/take_screenshot.ps1",
+    "probe.py": "scripts/command-runtime/workspace_probe/probe.py",
+    "run.py": "scripts/command-runtime/run.py"
+  },
+  "fault_source": "restricted_identity_private_directory_same_volume_move",
+  "initial_usage": {
+    "status": "unknown",
+    "files": 0,
+    "bytes": 0,
+    "failure": {
+      "kind": "access_denied",
+      "relative_path": "private",
+      "winerror": 5,
+      "errno": 13
+    },
+    "limit_exceeded": false
+  },
+  "historical_recovery": {
+    "status": "verified",
+    "phase": "complete",
+    "usage_status": "compliant",
+    "version": 3
+  },
+  "counter_after_maintenance": 0,
+  "identity_comparison": {
+    "network_enabled": true,
+    "enforceManagedNetwork": true,
+    "same_sid_as_offline_fixture": true,
+    "same_sid_as_host": false,
+    "network_workload_invoked": false
+  },
+  "operations": [
+    {
+      "action": "blocked-write",
+      "business_start_count": 0,
+      "counter": 0,
+      "result": {
+        "error": "session_workspace_usage_unavailable",
+        "process_status": "not_started",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "screenshot-blocked",
+      "business_start_count": 0,
+      "counter": 0,
+      "result": {
+        "error": "session_workspace_usage_unavailable",
+        "process_status": "not_started",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "maa-blocked",
+      "business_start_count": 0,
+      "counter": 0,
+      "result": {
+        "error": "session_workspace_usage_unavailable",
+        "process_status": "not_started",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "confirmed-write",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "exit_code": 0,
+        "resource_state": "unverified",
+        "sandbox_type": "windowsRestrictedToken",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "maa-restored",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "error": "command_failed",
+        "process_status": "exited",
+        "execution_result": "exited",
+        "exit_code": 1,
+        "resource_state": "unverified",
+        "sandbox_type": "windowsRestrictedToken",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "read-working-copy",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "exit_code": 0,
+        "resource_state": "unverified",
+        "sandbox_type": "windowsRestrictedToken",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "new-output",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "exit_code": 0,
+        "resource_state": "unverified",
+        "sandbox_type": "windowsRestrictedToken",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "next-command",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "exit_code": 0,
+        "resource_state": "unverified",
+        "sandbox_type": "windowsRestrictedToken",
+        "semantic_status": "not_evaluated"
+      }
+    },
+    {
+      "action": "screenshot-restored",
+      "business_start_count": 1,
+      "counter": 1,
+      "final_resource_evidence": "observed_exit_owned_scope_empty",
+      "result": {
+        "process_status": "exited",
+        "execution_result": "exited",
+        "exit_code": 0,
+        "resource_state": "unverified",
+        "sandbox_type": "windowsRestrictedToken",
+        "semantic_status": "not_evaluated"
+      }
+    }
+  ],
+  "consumers": {
+    "scope": "mixed live root; host cache remains in place throughout",
+    "attachments_while_blocked": {
+      "listed": 2,
+      "original_image_verified": true,
+      "cache_reused": true,
+      "new_copy_error": "session_file_io_error"
+    },
+    "attachment_after_recovery": {
+      "business_sha256": "4aa84276a014c44690507ec04ee57a2569d07e0310ad1fc6b09f0e71db48495c"
+    },
+    "screenshot-restored": {
+      "actual_read": "verified",
+      "decoded_dimensions": [
+        64,
+        64
+      ],
+      "sha256": "7d781d57b556beac76f88e6a7bf4360b513ff577952a41947f9ef9eb450ca633",
+      "byte_count": 1522
+    },
+    "assets_after_workspace_cleanup": true,
+    "maa_dry_run": {
+      "exit_code": 1,
+      "program_result": "maa_network_denied",
+      "task_plan_verified": false,
+      "output_length": 84,
+      "output_sha256": "d146f2cdb5778347ad5bebe4d04b87a56986c0dd5a3e9cdb6d8c68b47ab216be",
+      "executable_sha256": "87d777747b13d638301d6dc76c213f00277e3ac2bfb0f94b5198611e9cf7e8b9",
+      "os_error": 10013
+    }
+  },
+  "cleanup": {
+    "qualification-190-historical": {
+      "status": "complete",
+      "error": null,
+      "removed_count": 12,
+      "native_error": null,
+      "pending_object": false,
+      "reconciliation_required": false,
+      "grant_status": "verified",
+      "grant_error": null,
+      "first_error": "workspace_cleanup_access_denied",
+      "first_native_error": 5
+    },
+    "qualification-190-new-output": {
+      "status": "complete",
+      "error": null,
+      "removed_count": 4,
+      "native_error": null,
+      "pending_object": false,
+      "reconciliation_required": false,
+      "grant_status": "verified",
+      "grant_error": null,
+      "first_error": "workspace_cleanup_access_denied",
+      "first_native_error": 5
+    },
+    "qualification-190-consumer-staging": {
+      "status": "complete",
+      "error": null,
+      "removed_count": 1,
+      "native_error": null,
+      "pending_object": false,
+      "reconciliation_required": false
+    }
+  },
+  "new_output": {
+    "initial_observation": {
+      "usage_status": "unknown",
+      "files": 0,
+      "bytes": 0,
+      "failure": {
+        "kind": "access_denied",
+        "relative_path": "private",
+        "winerror": 5,
+        "errno": 13
+      }
+    },
+    "maintenance": {
+      "phase": "complete",
+      "status": "verified",
+      "usage_status": "compliant"
+    },
+    "final_usage": {
+      "status": "compliant",
+      "files": 2,
+      "bytes": 57,
+      "failure": null,
+      "limit_exceeded": false
+    }
+  }
+}

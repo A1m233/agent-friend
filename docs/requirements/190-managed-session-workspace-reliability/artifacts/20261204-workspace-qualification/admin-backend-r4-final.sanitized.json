@@ -1,0 +1,41 @@
+{
+  "pytest_r4": {
+    "source": {
+      "file": "af-190-backend-admin-final-r4-pytest.log",
+      "sha256": "3685db17ff7eb502b722730678ab64d24ad7508b9dcab661d52f04ec64577f12"
+    },
+    "command": "scripts/test/run.ps1",
+    "collected": 5432,
+    "passed": 5424,
+    "skipped": 8,
+    "warnings": 23,
+    "seconds": 977.02,
+    "exit_code": 0,
+    "post_run_diagnostics": "The existing bilibili_api atexit event-loop-closed diagnostic remained present; the process returned 0."
+  },
+  "reused_static_stages": {
+    "source": {
+      "file": "af-190-backend-admin-final-r3.log",
+      "sha256": "1271b81ff0abe7fbc6e1c45cdb4800e18431bfdb98d7c5a838a41f8b5575b618"
+    },
+    "ruff_format_files": 1309,
+    "mypy_files": 1056,
+    "scope": "Passed in R3. The interrupted R3 pytest status is retained separately."
+  },
+  "frozen_files_rehashed": {
+    "frontend/src-tauri/src/bin/agent-friend-workspace-maintenance.rs": "57df572d820929a0cc560afe1b324eb245bfd99a69da04e5c09af686fbabc22d",
+    "frontend/src-tauri/src/bin/workspace_maintenance/worker_exit.rs": "8e4aecdc115c0d8e454059346ce074a2b511ca056ae21f0e91ef7bf3e300b470",
+    "frontend/src-tauri/src/bin/workspace_maintenance/extension_tests.rs": "cbb92f22afbd1e70cd6a578ec06f8916c80812b897a56e19355847382955b263",
+    "scripts/command-runtime/admin_probe/broker_modules.py": "552fae05517c42f5b11e93e360e141a6bb4efe1f6aee08dd3fa0266cda09f076",
+    "scripts/command-runtime/admin_probe/scenario.py": "307ff2e7fbfc5711174e02b971e17305a340579215c8ae119507d81736a6732c",
+    "scripts/check/test_workspace_admin_probe.py": "b875c2bab84a3730c71742deef56ac2fc28ab1f0f1e71662f7eeadba7eb7378e"
+  },
+  "outcome": "The R3 static results and R4 complete pytest run establish the current backend gate.",
+  "next_standard_build": {
+    "source_log": "af-190-admin-installer-smoke-build4.log",
+    "guide_sequence": 134,
+    "status_at_observation": "Passed storage admission; build identity assigned and PyInstaller started. No final result or installer matrix for this run.",
+    "prior_interrupted_temp_checkout": "retained",
+    "build_id": "20261205T050123Z-36a0f613f8b3-66af33c6"
+  }
+}

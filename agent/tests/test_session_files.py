@@ -13,8 +13,9 @@ import pytest
 from agent.attachments import AttachmentStore
 from agent.command_runtime.workspace import check_workspace_budget, session_workspace_path
 from agent.context.summary_prompt import render_transcript
-from agent.session_files import SessionFileService
+from agent.session_files import SessionFileError, SessionFileService
 from agent.session_files.service import safe_filename
+from agent.session_workspaces.usage import scan_usage
 from agent.sessions import Event, JsonlSessionStore, Session, SessionManager
 from agent.tools import ToolRegistry, make_default_registry
 from agent.tools.builtin.session_files import SessionFilesTool
@@ -252,11 +253,179 @@ def test_cached_verified_copy_is_readable_even_when_new_writes_exceed_quota(
     ref = service.files("one")[0].file_ref
     first = service.prepare("one", ref)
 
-    def deny(*args: object, **kwargs: object) -> None:
-        raise ValueError("session_workspace_quota_exceeded")
+    from functools import partial
 
-    monkeypatch.setattr("agent.session_files.service.check_workspace_budget", deny)
+    monkeypatch.setattr(
+        "agent.session_workspaces.manager.scan_usage", partial(scan_usage, max_files=1)
+    )
+    upload(sessions, assets, "one", b"%PDF-1.7\nother")
+    with pytest.raises(SessionFileError, match="session_workspace_quota_exceeded"):
+        service.prepare("one", service.files("one")[1].file_ref)
     assert service.prepare("one", ref) == first
+
+
+def test_removed_registered_root_is_not_recreated_for_an_attachment(
+    environment: Environment,
+) -> None:
+    sessions, assets, service, _ = environment
+    upload(sessions, assets, "one", b"%PDF-1.7\noriginal")
+    manager = service.workspace_manager
+    scope = manager.ensure(manager.plan("one"))
+    scope.path.rename(scope.path.with_name("original-root"))
+    with pytest.raises(SessionFileError, match="session_file_io_error"):
+        service.prepare("one", service.files("one")[0].file_ref)
+    assert not scope.path.exists()
+
+
+def test_two_services_recheck_shared_quota_at_publication(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from functools import partial
+
+    from agent.session_workspaces.manager import WorkspaceScope
+
+    sessions, assets, first, _ = environment
+    second = SessionFileService(sessions, assets, first.root)
+    for name in ("a", "b"):
+        upload(sessions, assets, "one", f"%PDF-1.7\n{name}".encode())
+    refs = first.files("one")
+    scope = first.workspace_manager.ensure(first.workspace_manager.plan("one"))
+    monkeypatch.setattr(
+        "agent.session_workspaces.manager.scan_usage", partial(scan_usage, max_files=1)
+    )
+    publish = first.workspace_manager.materialization
+
+    @contextmanager
+    def second_copy_wins(
+        target: WorkspaceScope,
+        *,
+        added_bytes: int,
+        added_files: int,
+        replacing: Path,
+    ) -> Iterator[None]:
+        # Interleave the independent writer after the first writer's successful
+        # preflight and before it acquires the publication lock.
+        second.prepare("one", refs[1].file_ref)
+        with publish(target, added_bytes=added_bytes, added_files=added_files, replacing=replacing):
+            yield
+
+    monkeypatch.setattr(first.workspace_manager, "materialization", second_copy_wins)
+    with pytest.raises(SessionFileError, match="session_workspace_quota_exceeded"):
+        first.prepare("one", refs[0].file_ref)
+    assert scan_usage(scope.path).files == 1
+    assert (scope.path / "inputs" / refs[1].file_ref).is_dir()
+    assert not (scope.path / "inputs" / refs[0].file_ref).exists()
+    assert all(assets.verify(item.attachment.asset_id).is_file() for item in refs)
+
+
+def test_cache_and_original_survive_unknown_writer_and_other_session_can_publish(
+    environment: Environment,
+) -> None:
+    sessions, assets, service, _ = environment
+    original = b"%PDF-1.7\nfirst"
+    upload(sessions, assets, "one", original)
+    cached_ref = service.files("one")[0].file_ref
+    cached = service.prepare("one", cached_ref)
+    upload(sessions, assets, "one", b"%PDF-1.7\nsecond")
+    fresh_ref = service.files("one")[1].file_ref
+    manager = service.workspace_manager
+    with manager.bound_scope("one") as scope:
+        manager.use(scope, "fixture", "host", ["."])
+        manager.finish_use(scope, "fixture", "unverified")
+    assert service.prepare("one", cached_ref) == cached
+    assert service.read_bytes("one", cached_ref, max_bytes=1024)[0] == original
+    with pytest.raises(SessionFileError, match="session_file_io_error"):
+        service.prepare("one", fresh_ref)
+    assert not (scope.path / "inputs" / fresh_ref).exists()
+    upload(sessions, assets, "two", b"%PDF-1.7\nunrelated")
+    assert (
+        service.prepare("two", service.files("two")[0].file_ref)["integrity"] == "sha256_verified"
+    )
+
+
+def test_replacement_which_brings_an_oversized_copy_back_within_quota(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from functools import partial
+
+    sessions, assets, service, _ = environment
+    expected = b"%PDF-1.7\noriginal"
+    upload(sessions, assets, "one", expected)
+    ref = service.files("one")[0].file_ref
+    prepared = service.prepare("one", ref)
+    copy = Path(prepared["workspace"]) / prepared["relative_path"]
+    copy.chmod(stat.S_IREAD | stat.S_IWRITE)
+    copy.write_bytes(expected * 3)
+    monkeypatch.setattr(
+        "agent.session_workspaces.manager.scan_usage", partial(scan_usage, max_bytes=len(expected))
+    )
+    assert service.prepare("one", ref) == prepared
+    assert copy.read_bytes() == expected and not copy.stat().st_mode & 0o222
+
+
+def test_unreadable_unrelated_directory_does_not_hide_existing_assets(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from collections.abc import Iterator
+    from contextlib import AbstractContextManager
+
+    sessions, assets, service, _ = environment
+    original = b"%PDF-1.7\npublic"
+    upload(sessions, assets, "one", original)
+    ref = service.files("one")[0].file_ref
+    cached = service.prepare("one", ref)
+    blocked = Path(cached["workspace"]) / "private-deps"
+    blocked.mkdir()
+    upload(sessions, assets, "one", b"%PDF-1.7\nnew")
+    scandir = os.scandir
+
+    def restricted(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        if path == blocked:
+            raise PermissionError(13, "access denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", restricted)
+    assert service.prepare("one", ref) == cached
+    assert service.read_bytes("one", ref, max_bytes=100)[0] == original
+    with pytest.raises(SessionFileError, match="session_file_io_error"):
+        service.prepare("one", service.files("one")[1].file_ref)
+
+
+def test_unavailable_private_state_keeps_verified_reads_but_refuses_new_capabilities(
+    environment: Environment, tmp_path: Path
+) -> None:
+    from agent.session_workspaces.coordination import WorkspaceConflict
+    from agent.session_workspaces.manager import WorkspaceManager
+
+    sessions, assets, healthy, _ = environment
+    original = b"%PDF-1.7\nexisting"
+    upload(sessions, assets, "one", original)
+    ref = healthy.files("one")[0].file_ref
+    cached = healthy.prepare("one", ref)
+    upload(sessions, assets, "one", b"%PDF-1.7\nnext")
+    unhealthy_state = tmp_path / "not-a-directory"
+    unhealthy_state.write_text("retain", encoding="utf-8")
+    unavailable = WorkspaceManager(healthy.root, unhealthy_state)
+    assert not unavailable.state_available
+    service = SessionFileService(sessions, assets, healthy.root, workspace_manager=unavailable)
+    mgr = SessionManager(sessions, workspace_manager=unavailable)
+    assert mgr.exists("one") and service.files("one")
+    assert service.read_bytes("one", ref, max_bytes=100)[0] == original
+    assert service.prepare("one", ref) == cached
+    with pytest.raises(SessionFileError, match="session_file_io_error") as exc:
+        service.prepare("one", service.files("one")[1].file_ref)
+    assert isinstance(exc.value.__cause__, WorkspaceConflict)
+    assert exc.value.__cause__.code == "workspace_state_unavailable"
+    with pytest.raises(WorkspaceConflict, match="workspace_state_unavailable"):
+        mgr.delete("one")
+    assert mgr.exists("one") and mgr.workspace_cleanup_status("one")["status"] == "unavailable"
+    missing = unavailable.plan("two")
+    with pytest.raises(WorkspaceConflict, match="workspace_state_unavailable"):
+        unavailable.ensure(missing)
+    assert not missing.path.exists() and unhealthy_state.read_text(encoding="utf-8") == "retain"
 
 
 def test_large_pdf_above_old_25_mib_limit_is_materialized_without_model_payload(

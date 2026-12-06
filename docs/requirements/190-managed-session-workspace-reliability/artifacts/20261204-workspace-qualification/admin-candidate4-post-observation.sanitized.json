@@ -1,0 +1,40 @@
+{
+  "source": {
+    "file": "observation.json",
+    "sha256": "21248dbff59e886356214c525d1388eb1b6f87bd3b10d3fd39dd1e329e0c7185"
+  },
+  "independent_observation_at": "2026-12-05T05:40:54.899771+00:00",
+  "matched_original_process_identity_by": "previously recorded process ID and creation time, checked separately for host, broker and worker",
+  "later_process_check": {
+    "host": {
+      "exited": true,
+      "open_error": 87
+    },
+    "broker": {
+      "exited": true,
+      "open_error": 87
+    },
+    "worker": {
+      "exited": true,
+      "open_error": 87
+    }
+  },
+  "does_not_overwrite_run_terminal": true,
+  "broker_module_observation_during_run": {
+    "attempts": 318,
+    "distinct_gaps": 0,
+    "retained_changes": 6,
+    "distinct_paths": 67,
+    "target_audio_extension_seen": false,
+    "limit_reached": false
+  },
+  "window_observation": "No window enumeration. Module sampling does not establish window visibility.",
+  "current_exec_desktop": {
+    "provenance": "Parent investigator read-only observation; a distinct observation of the current exec host.",
+    "window_station": "WinSta0",
+    "desktop": "Default",
+    "input_desktop": "Default",
+    "boundary": "Current host desktop only. Does not identify the historical worker desktop or the reason the user saw no second dialog."
+  },
+  "fixture_and_isolated_installation": "retained at this observation"
+}

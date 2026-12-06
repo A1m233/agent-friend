@@ -939,7 +939,28 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                         "execution environment cleanup failed for deleted archived session",
                         exc_info=True,
                     )
-        return {"deleted": len(deleted), "session_ids": deleted}
+        return {
+            "deleted": len(deleted),
+            "session_ids": deleted,
+            "workspace_cleanup": {sid: mgr.workspace_cleanup_status(sid) for sid in deleted},
+        }
+
+    @router.get("/sessions/{session_id}/workspace-cleanup")
+    def workspace_cleanup_status(session_id: str) -> Any:
+        """Read retained cleanup evidence even after the session transcript is deleted."""
+        try:
+            cleanup = mgr.workspace_cleanup_status(session_id)
+        except Exception as exc:
+            error = map_exception(exc)
+            return JSONResponse(
+                status_code=error.http_status,
+                content=build_openai_error_envelope(error),
+            )
+        if cleanup["status"] in {"not_managed", "not_requested"}:
+            raise HTTPException(status_code=404, detail="Workspace cleanup record not found")
+        if cleanup["status"] == "unavailable":
+            raise HTTPException(status_code=503, detail="Workspace cleanup state is unavailable")
+        return {"session_id": session_id, "workspace_cleanup": cleanup}
 
     @router.delete("/sessions/{session_id}")
     def delete_session(session_id: str) -> Any:
@@ -991,7 +1012,11 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     "execution environment cleanup failed for deleted session",
                     exc_info=True,
                 )
-        return {"session_id": session_id, "deleted": True}
+        return {
+            "session_id": session_id,
+            "deleted": True,
+            "workspace_cleanup": mgr.workspace_cleanup_status(session_id),
+        }
 
     @router.post("/sessions/{session_id}/persona")
     def switch_persona(session_id: str, body: PersonaSwitchBody) -> Any:

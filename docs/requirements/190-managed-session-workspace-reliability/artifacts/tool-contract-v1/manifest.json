@@ -1,0 +1,15 @@
+{
+  "source_commit": "66cc3c104a9113743d5efc25a91b6e31f87377c7",
+  "surface": "im:qq",
+  "user_turns": 1,
+  "model_requests": 2,
+  "fixture": "Fixed local session, builtin persona, default registry with session store and command tools. No optional service credentials or user history.",
+  "boundary": "Complete Conversation ModelRequest model-visible fields and native Responses prepare_request output. Transport, SDK, API and real model are not invoked.",
+  "injected": "Fixed clock, two scripted model responses, pre-dispatch fixture runtime, PermissionError for fixture/private. Only candidate replaces error text at the tool result projection.",
+  "proposal": "Requires a separately implemented and verified workspace recovery entry. No repair or command ran in either capture.",
+  "sha256": {
+    "baseline.json": "829417fb37473ea909be1f8273933c56677ae039533ee40bc1bf346aa0c13597",
+    "candidate.json": "ddc11b369703f8159c006cec7f550b6cdad17593af27574893ea2dd114743700",
+    "changes.diff": "b62198a37295d699881b8025784ee6095d94cf6f45ab36d20beba26ff74ef358"
+  }
+}

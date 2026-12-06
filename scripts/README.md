@@ -6,6 +6,10 @@ Windows 本地测试包和安装矩阵由 `package/run.*` 在独立源码工作�
 
 `package/run.* runtime-verify` 的自主陪伴 capability smoke 还验证消息展示独立存储、B 站凭据恢复/退出、二维码图像生成，以及固定评论端点与 UID 提及表单；使用假凭据与本地 HTTP transport，不访问平台或调用模型。
 
+Windows 冻结 doctor 在既有受限后端验证会话工作区恢复。打包的 Python 在一次性工作区创建两个私有文件，冻结维护进程负责恢复计量、开通所选文件的读取和处理会话回收授权。doctor 输出的 `capability:governed_command_runtime.restricted_workspace_maintenance` 记录宿主实际计量、相邻文件的拒读、回收结果、冻结 exe 的 SHA-256 与构建身份，可和同次构建归档的 `runtime-verification.json` 核对。
+
+Windows 打包另将单用途原生工作区维护程序放入版本化载荷的 `runtime/workspace-maintenance/`，记录构建身份、映像 SHA-256 和 PE 依赖检查结果。编译桌面宿主前会核对载荷清单，并将该份 exe 交给宿主嵌入。
+
 普通记忆维护 capability smoke 通过正式工具工厂，在临时数据库验证普通层库存、直接会话来源、整批审批、事务改写、重复请求回执、FTS 读回和内置维护 Skill；不访问真实用户记忆或调用模型。
 
 `companionship-smoke/run.* --allow-llm --section exposure --output NEW_JSON` 使用当前 chatModel 对照完整展示、无展示记录、已分享、明确等待四种隔离自主唤醒，最多 20 次请求，无网络探索或真实 IM；仅观察行为，不将展示视为已读。
@@ -207,6 +211,8 @@ Python通知代码调整后可显式执行 `restart-bridge`，复用前端的 `r
 
 | 脚本 | 用途 | mac/linux | windows |
 |---|---|---|---|
+| `command-runtime/` 会话工作区原生验证 | Windows 用已校验的固定后端和已就绪的沙箱身份验证新建隔离样例。默认 `artifact` 验证私有产物的原身份维护；`--case safety` 验证对象和权限边界；`--case descendant` 验证普通子进程存活时的资源状态，不改变沙箱约束。`--case production` 用生产维护进程在受限账户生成的私有目录上验证独立计量、单文件内容授权和普通宿主的按句柄回收。`--case workflow` 串联真实私有目录、公共命令预检、确认恢复、业务计数器和退出后自动核算。已有 Codex home 可能留下正常运行日志和探测记录；不使用生产故障目录，不初始化或修复沙箱账户，不申请 UAC，不调用模型或执行真实业务。宿主禁用可选模型价格联网刷新。报告使用新 JSON 路径，保留夹具路径和未通过项；mac/linux 记录 `not_applicable` | `./scripts/command-runtime/run.sh workspace-probe [--case artifact\|safety\|descendant\|production\|workflow] --report <新JSON路径>` | `.\scripts\command-runtime\run.ps1 workspace-probe [--case artifact\|safety\|descendant\|production\|workflow] --report <新JSON路径>` |
+| `command-runtime/` 管理员工作区恢复资格 | `preflight` 只读检查安装测试身份的路径和可选候选包；`pins` 用现有受限账户验证固定句柄。`prepare-install` 只为明确验证的候选创建全新受保护的隔离安装；`prepare-fixture --capability count\|read\|delete` 创建新样本，按 Bridge 的要求创建并验证状态和票据目录，已有目录权限不合格时停止。这两个准备入口均要求 `--smoke-build-report <报告> --release-sha256 <构建时登记的release.json SHA256>`，报告必须使用新路径。实际管理员恢复须由真实桌面聊天窗口发起。旧 `run-fixture` 入口会先写入一次性票据，但因缺少聊天窗口上下文返回 `workspace_admin_chat_required`，不能用于当前流程的管理员验收。 | `./scripts/command-runtime/run.sh workspace-admin-probe --case preflight --report <新JSON>`（非 Windows 记录不适用） | `.\scripts\command-runtime\run.ps1 workspace-admin-probe --case preflight --report <新JSON>` |
 | `command-runtime/` 原生生命周期资格探针 | `lifecycle-probe` 使用已准备且校验通过的固定 payload、临时 HOME/CODEX_HOME 和独立 Windows Job，实测普通 RPC 长轮询下的终止请求、执行服务丢失和根进程退出后的后代存活；最后确认 Job 内进程归零。仅为宿主进程与协议证据，不初始化沙箱、不提权、不联网、不调用模型，不证明沙箱准备可取消。报告必须用新路径；mac/linux 返回 not_applicable，不运行 Windows 测试 | `./scripts/command-runtime/run.sh lifecycle-probe --report <新JSON路径>` | `.\scripts\command-runtime\run.ps1 lifecycle-probe --report <新JSON路径>` |
 | `build-storage/` | 轻量配置、盘点、缓存回收、保留与中断操作核对；仅需已安装的 Python 3.12，不同步项目依赖 | `./scripts/build-storage/run.sh status\|inventory --scan\|gc [--apply]` | `.\scripts\build-storage\run.ps1 status\|inventory --scan\|gc [--apply]` |
 | `setup/` | 一键环境初始化（检查 uv → `uv sync` → 准备固定命令运行时 → 提示配置系统凭据 → 尽力装前端依赖 → 检查 cargo（桌面开发）和 rustfmt（完整 Rust 检查）；命令运行时失败会阻止 setup，缺 node/pnpm/Rust 只提示不报错） | `./scripts/setup/run.sh [--clean]` | `.\scripts\setup\run.ps1 [--clean]` |

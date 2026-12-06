@@ -1,0 +1,22 @@
+{
+  "buildId": "20261203T175527Z-66cc3c104a91-7c265597",
+  "exitCode": 1073807364,
+  "reason": "Windows restart 2026-12-04 09:50:32+08:00 after 01:55 build, owner and all pre-reboot children stopped",
+  "rawLogSha256": "342e2d3706fe5ed4ec979b3839f4851de4e69c727e71452df39f032b61b6539c",
+  "remainingReservationCount": 0,
+  "doctor": "not-started",
+  "runtimeVerification": "absent",
+  "storage": [
+    {
+      "category": "package-build",
+      "state": "idle",
+      "outcome": "stopped"
+    },
+    {
+      "category": "package-cache",
+      "state": "idle",
+      "outcome": "stopped"
+    }
+  ],
+  "source_report_sha256": "1f86a13f80308dce93df8831a5638ecf6878c548f2000e6a5aee1896c3d3421b"
+}

@@ -1,0 +1,72 @@
+{
+  "record_type": "transcription_of_read_only_local_observation",
+  "observed_local_date": "2026-12-04",
+  "timezone": "Asia/Shanghai",
+  "precise_observation_time_recorded": false,
+  "build_id": "20261130T153326Z-aa6e1ad6b4df-3bcf62aa",
+  "scope": "One running production installation. HKCU registration and the running desktop executable identified the same install root; the running runtime belonged to its active versioned payload.",
+  "source": "Observer report in the delivery chat. No separate original report file was generated.",
+  "files": [
+    {
+      "role": "desktop",
+      "name": "agent-friend.exe",
+      "sha256": "d2af59112a794d63f0cb96bebe2377473eb84cbacce12390e9fea87ff247a0db",
+      "authenticode_status": "NotSigned",
+      "signer_certificate_present": false
+    },
+    {
+      "role": "installer_helper",
+      "name": "agent-friend-installer-helper.exe",
+      "sha256": "df9adbbb69456eedcbb80a3fa95e21afe3819255372e94b0bf0d78cb5365f898",
+      "authenticode_status": "NotSigned",
+      "signer_certificate_present": false
+    },
+    {
+      "role": "active_runtime",
+      "name": "agent-friend-runtime.exe",
+      "sha256": "4ee0f11beda122dc9fe5a953db141218ceb82fda4e5926939c8155c0932df6c6",
+      "authenticode_status": "NotSigned",
+      "signer_certificate_present": false
+    }
+  ],
+  "root_acl": {
+    "target": "per-user installation root only",
+    "owner": "current desktop user",
+    "rules_observed": [
+      {
+        "group": "Authenticated Users",
+        "type": "Allow",
+        "rights": [
+          "Modify",
+          "Synchronize"
+        ],
+        "inheritance": [
+          "ContainerInherit",
+          "ObjectInherit"
+        ]
+      },
+      {
+        "group": "Everyone",
+        "type": "Allow",
+        "rights": [
+          "FullControl"
+        ],
+        "inheritance": [
+          "ContainerInherit",
+          "ObjectInherit"
+        ]
+      }
+    ]
+  },
+  "methods": [
+    "Get-AuthenticodeSignature",
+    "Get-FileHash",
+    "Get-Acl"
+  ],
+  "limitations": [
+    "Per-file DACLs were not read.",
+    "The observer did not test a write, elevation, setup, or repair.",
+    "Product version was not separately queried.",
+    "These observations apply to the identified installation."
+  ]
+}

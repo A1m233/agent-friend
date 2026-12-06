@@ -1,0 +1,75 @@
+{
+  "sources": [
+    {
+      "file": "dry-run.json",
+      "sha256": "72b8519e0f4098a3e02c1ab1f09010fcda1e7ab965cc294319f0fe6514d783c9"
+    },
+    {
+      "file": "apply.json",
+      "sha256": "abef72f7372f3c23663a6e1cbe2313a16b1ba58b01b9231a2ae497d282ec72de"
+    },
+    {
+      "file": "cleanup_fixture.py",
+      "sha256": "ffa314d1ef17821b25d17e492edd2967c6f0520a01df00235cbbe375076f2bd6"
+    },
+    {
+      "file": "b4_guard.py",
+      "sha256": "9ddcf94151ea23f8d399af6099fdbec821cf7f7986b0912fe7bca00d5af6f120"
+    }
+  ],
+  "status": "applied",
+  "original_actor_dry_run_closed": 3,
+  "original_actor_apply_closed": 6,
+  "apply_exit_code": 0,
+  "objects_removed": 12,
+  "fixtures": [
+    {
+      "role": "count first",
+      "same_native_bindings_before_apply": true,
+      "original_actor_children_removed": 3,
+      "host_empty_root_removed": 1,
+      "lstat_original_root_winerror": 2,
+      "dry_closed_calls": 1,
+      "apply_closed_calls": 2,
+      "archived_native_files_rehashed": 3
+    },
+    {
+      "role": "count verified",
+      "same_native_bindings_before_apply": true,
+      "original_actor_children_removed": 3,
+      "host_empty_root_removed": 1,
+      "lstat_original_root_winerror": 2,
+      "dry_closed_calls": 1,
+      "apply_closed_calls": 2,
+      "archived_native_files_rehashed": 3
+    },
+    {
+      "role": "read unsettled",
+      "same_native_bindings_before_apply": true,
+      "original_actor_children_removed": 3,
+      "host_empty_root_removed": 1,
+      "lstat_original_root_winerror": 2,
+      "dry_closed_calls": 1,
+      "apply_closed_calls": 2,
+      "archived_native_files_rehashed": 3
+    }
+  ],
+  "original_unknown_receipts_preserved": true,
+  "qualification_boundary": {
+    "first_count": "Three matching original process identities later confirmed exited. The earlier uncertain receipt remains intact.",
+    "read": "Host and broker identities later exited; ticket expired, full journal contained no planning, complete later process snapshot had no matching helper. This was a fixture-specific cleanup qualification only; no original worker identity was established.",
+    "product_cleanup_policy": "No change to product cleanup rules."
+  },
+  "profile_cleanup_at_cutoff": {
+    "separate_script": {
+      "file": "cleanup_profile.py",
+      "sha256": "2cd20b7c7ab624e8467e4d27125ff2628834c5231aa814bfe11b3f07516cf0f7"
+    },
+    "state": "started separately; no final result included here"
+  },
+  "build5_at_cutoff": {
+    "build_id": "20261205T061524Z-36a0f613f8b3-9e1c8f69",
+    "phase": "runtime native compilation in progress",
+    "source_identity_scope": "The Git-normalized comparison against the earlier interrupted build checkout showed only the two-line MB_TOPMOST code edit. Raw historical checkout hashes may differ due to CRLF. Final package identity requires the build report."
+  }
+}

@@ -16,9 +16,9 @@ from __future__ import annotations
 import builtins
 import dataclasses
 import logging
-import shutil
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -32,17 +32,14 @@ from llm_providers import (
 )
 
 from ..approvals.models import SessionApprovalModeState
-from ..command_runtime.workspace import (
-    reject_linked_path,
-    remove_readonly_file,
-    session_workspace_path,
-)
 from ..errors import AgentError
 from ..prompt_cache_trace import PromptCacheTraceTracker
+from ..session_workspaces.coordination import WorkspaceConflict
+from ..session_workspaces.manager import WorkspaceManager, workspace_name
 from ..time_provider import SystemTimeProvider, TimeProvider
 from .cache_epoch import SessionCacheEpoch
 from .changes import SessionChangeBroker
-from .errors import SessionCorruptError
+from .errors import SessionCorruptError, SessionNotFoundError
 from .events import Event
 from .metadata import SessionMetadataStore
 from .model_context import SessionModelContext
@@ -88,6 +85,7 @@ if TYPE_CHECKING:
     )
     from ..prompts import PromptBuilder
     from ..session_files.service import SessionFileService
+    from ..session_workspaces.recovery import WorkspaceRecoveryService
     from ..skills import SkillCatalogService
     from ..tool_runtime import ToolRunContext, ToolRunPolicy
     from ..tools import ToolRegistry
@@ -206,6 +204,8 @@ class SessionManager:
         session_file_service: SessionFileService | None = None,
         skill_service: SkillCatalogService | None = None,
         command_workspaces_root: Path | None = None,
+        workspace_manager: WorkspaceManager | None = None,
+        workspace_recovery: WorkspaceRecoveryService | None = None,
         time_provider: TimeProvider | None = None,
         transaction_reconciler: ToolTransactionReconciler | None = None,
         tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
@@ -241,9 +241,18 @@ class SessionManager:
         self._tool_execution_evidence_store = tool_execution_evidence_store
         self._runtime_instance_id = runtime_instance_id
         self._runtime_start_reason = runtime_start_reason
-        self._command_workspaces_root = (
-            command_workspaces_root.resolve() if command_workspaces_root is not None else None
+        if (
+            workspace_manager is not None
+            and command_workspaces_root is not None
+            and (workspace_manager.workspaces_root != command_workspaces_root.absolute())
+        ):
+            raise ValueError("session and workspace managers must share one workspace root")
+        self._workspace_manager = workspace_manager or (
+            WorkspaceManager(command_workspaces_root)
+            if command_workspaces_root is not None
+            else None
         )
+        self._workspace_recovery = workspace_recovery
 
     def runtime_state_diagnostics(self, session_id: str) -> dict[str, object] | None:
         """Return content-free process-local state for desktop reattachment."""
@@ -851,22 +860,38 @@ class SessionManager:
     def delete(self, session_id: str) -> None:
         """删除指定会话（hard delete）。"""
         self.cancel_preparation(session_id)
-        state = self._runtime_states.pop(session_id, None)
+        state = self._runtime_states.get(session_id)
         lease = (
             state.writer_lease
             if state is not None
             else acquire_session_writer_lease(self._store, session_id)
         )
         try:
-            if self._memory is not None:
-                self._memory.discard_pending_session(session_id)
-            self._store.delete(session_id)
+            workspaces = self._workspace_manager
+            if workspaces is not None and not self._store.exists(session_id):
+                # Preserve the previous cleanup evidence on a repeated DELETE.
+                raise SessionNotFoundError(f"会话不存在: {session_id}")
+            with (
+                workspaces.deleting_session(
+                    session_id,
+                    session_exists=lambda: self._store.exists(session_id),
+                    grant_for_cleanup=self._workspace_recovery.grant_for_cleanup
+                    if self._workspace_recovery is not None
+                    else None,
+                )
+                if workspaces is not None
+                else nullcontext()
+            ):
+                if self._memory is not None:
+                    self._memory.discard_pending_session(session_id)
+                self._store.delete(session_id)
+                self._runtime_states.pop(session_id, None)
         finally:
-            lease.release()
+            if state is None or self._runtime_states.get(session_id) is not state:
+                lease.release()
         delete_session_writer_lease(self._store, session_id)
         if self._metadata_store is not None:
             self._metadata_store.delete(session_id)
-        self._delete_command_workspace(session_id)
         if self._tool_execution_evidence_store is not None:
             try:
                 self._tool_execution_evidence_store.delete_session(session_id)
@@ -876,24 +901,20 @@ class SessionManager:
                     extra={"session_id": session_id},
                 )
 
-    def _delete_command_workspace(self, session_id: str) -> None:
-        root = self._command_workspaces_root
-        if root is None:
-            return
+    def workspace_cleanup_status(self, session_id: str) -> dict[str, object]:
+        """Reconcile retained facts and report the outcome without starting cleanup."""
+        if self._workspace_manager is None:
+            return {"status": "not_managed"}
         try:
-            target = session_workspace_path(root, session_id)
-        except ValueError:
-            logger.warning("skip empty command workspace session id")
-            return
-        try:
-            if target.exists():
-                reject_linked_path(target)
-                shutil.rmtree(target, onexc=remove_readonly_file)
-        except (OSError, ValueError):
-            logger.exception(
-                "failed to remove deleted session command workspace",
-                extra={"session_id": session_id, "path": str(target)},
-            )
+            if self._workspace_recovery is not None:
+                self._workspace_recovery.reconcile_cleanup(session_id)
+            return self._workspace_manager.store.cleanup_status(workspace_name(session_id)) or {
+                "status": "not_requested"
+            }
+        except WorkspaceConflict as exc:
+            if exc.code != "workspace_state_unavailable":
+                raise
+            return {"status": "unavailable", "error": exc.code}
 
     def delete_archived(self, *, query: str | None = None) -> builtins.list[str]:
         """删除当前已归档会话，返回成功删除的 session ids。"""

@@ -1,0 +1,116 @@
+{
+  "sources": [
+    {
+      "file": "candidate5-count-prepare.json",
+      "sha256": "a3cf0fd1884b709f37cdf62f742465dffaea86d7205fc28a908574ff34d5809f"
+    },
+    {
+      "file": "candidate5-count-run.json",
+      "sha256": "3019daa3f45ace8a0f04916d9cd6a33e51fa46789e807cdd0ec8216ce55d171b"
+    },
+    {
+      "file": "candidate5-window-state-20261205T070337004Z.json",
+      "sha256": "bdf8608d5b271819f3db659ae54cb056b0113451755082164c84adeba71c8546"
+    },
+    {
+      "file": "candidate5-positive-ledger.jsonl",
+      "sha256": "634de6a7756812a5d5086e1daeccf37a90688342577aeb1eb06183c4ecf419ed"
+    },
+    {
+      "file": "candidate5-window-count2-prepare.json",
+      "sha256": "f1a5e324f6d721c377ebc725f8053060b850ffccca5fd5447794d9907acac9c0"
+    }
+  ],
+  "original_live_private_record_hashes": [
+    {
+      "role": "admin-qualification",
+      "original_sha256": "03a9774b1d6a09a9d398a0608cd267b61ca9213bfdb8fdf290086e6f95499321"
+    },
+    {
+      "role": "admin-requests",
+      "original_sha256": "be69500d80648fb054839c3b536f7ff1b0d36e5f7c284f762837d07d8beb318b"
+    },
+    {
+      "role": "admin-results",
+      "original_sha256": "60c7cae136aacb18479238981d6a4a892bf1bc880a8728c9c7261b3440c7c5a5"
+    }
+  ],
+  "originals_at_cutoff": "The earlier 15:05 check initially used live records. All three matching originals were subsequently independently preserved; refer to independent_private_archive.",
+  "build_id": "20261205T061524Z-36a0f613f8b3-9e1c8f69",
+  "run_observed_at": "2026-12-05T07:02:27.097645+00:00",
+  "tested_helper_sha256": "3239847b4c0197e804b36ff9fa97d554a67b2012a3888a46dd05a337759a0197",
+  "installed_helper_static_observation": {
+    "source": "Native investigator read-only terminal observation; no separate inspection file.",
+    "result": "The unique MessageBoxW call for the confirmation in this exact installed helper supplies flags 0x50134, including MB_TOPMOST. This verifies the shipped argument, not the runtime window style."
+  },
+  "window_snapshot": {
+    "observed_at": "2026-12-05T15:03:36.9837325+08:00",
+    "elapsed_after_broker_start_seconds": 61.544,
+    "confirmed_topmost": false,
+    "foreground": false,
+    "z_index": 7,
+    "other_foreground_app": "ChatGPT",
+    "other_foreground_z_index": 5,
+    "user_report": "Confirmation was not on top.",
+    "scope": "One late sample. No CREATE or SHOW observations for this first new run; neither the initial state nor its possible transition is established."
+  },
+  "phases": [
+    "broker_ready",
+    "awaiting_elevation",
+    "planning",
+    "awaiting_confirmation"
+  ],
+  "host_terminal": {
+    "status": "requires_reconciliation",
+    "error_code": "workspace_admin_resources_unverified",
+    "broker_closed": true,
+    "worker_state": "unknown"
+  },
+  "recorded_changes": 0,
+  "user_cancel_evidence": false,
+  "batch": {
+    "exit_code": 1,
+    "stopped_at": "count",
+    "read_started": false,
+    "delete_started": false
+  },
+  "independent_later_observation": {
+    "time": "2026-12-05T15:05:07.574430+08:00",
+    "same_original_identity_exited": {
+      "host": true,
+      "broker": true,
+      "worker": true
+    },
+    "source": "Investigator terminal output with exact process identity and creation time; no separate observation JSON."
+  },
+  "new_distinct_fixture_at_cutoff": {
+    "prepared": true,
+    "creator_resources": "closed",
+    "state": "A new window observation was planned. No execution or observer start is asserted for it here."
+  },
+  "conclusion": "B5 count did not complete. No evidence of cancellation or modification. Cause of the confirmed runtime window style remains undetermined.",
+  "independent_private_archive": {
+    "observation_file": "observation.json",
+    "observation_sha256": "2a438d3a82f0aea7ceaa37e20437d35c035e88dd602712f41505d6a69c4185e5",
+    "separately_held_copies": [
+      {
+        "file": "admin-qualification.json",
+        "bytes": 782,
+        "sha256": "03a9774b1d6a09a9d398a0608cd267b61ca9213bfdb8fdf290086e6f95499321"
+      },
+      {
+        "file": "admin-requests.json",
+        "bytes": 448,
+        "sha256": "be69500d80648fb054839c3b536f7ff1b0d36e5f7c284f762837d07d8beb318b"
+      },
+      {
+        "file": "admin-results.jsonl",
+        "bytes": 1925,
+        "sha256": "60c7cae136aacb18479238981d6a4a892bf1bc880a8728c9c7261b3440c7c5a5"
+      }
+    ],
+    "later_resource_check_utc": "2026-12-05T07:13:39.467475+00:00",
+    "host_broker_worker_exited_by_original_identity": true,
+    "original_receipt_unchanged": true
+  }
+}

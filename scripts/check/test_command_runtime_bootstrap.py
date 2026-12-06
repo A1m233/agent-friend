@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import importlib.util
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,89 @@ assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 VENDOR_CODEX = sys.modules[MODULE.prepare.__module__]
+
+
+@pytest.mark.parametrize("args", [[], ["--home", "unused", "--report", "report.json"]])
+def test_workspace_probe_requires_report_and_rejects_home(args: list[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        MODULE.main(["workspace-probe", *args])
+    assert error.value.code == 2
+
+
+def test_workspace_probe_case_does_not_enable_other_commands() -> None:
+    with pytest.raises(SystemExit) as error:
+        MODULE.main(["setup", "--case", "safety"])
+    assert error.value.code == 2
+
+
+def test_workspace_workflow_archives_recovery_sources_using_repository_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(MODULE_PATH.parent))
+    workflow = importlib.import_module("workspace_probe.workflow")
+    paths = workflow.sources()
+    names = [workflow.archive_name(path) for path in paths]
+    assert len(names) == len(set(names))
+    assert all(
+        (ROOT / name) == path and path.is_file() for name, path in zip(names, paths, strict=True)
+    )
+    # The service can gain another settlement owner while retaining its public entry.
+    recovery = ROOT / "agent/src/agent/session_workspaces/recovery.py"
+    imports = ast.walk(ast.parse(recovery.read_text(encoding="utf-8")))
+    for node in imports:
+        if isinstance(node, ast.ImportFrom) and node.level == 1:
+            siblings = [node.module] if node.module else [alias.name for alias in node.names]
+            assert all(recovery.parent / f"{sibling}.py" in paths for sibling in siblings)
+    assert {
+        "scripts/command-runtime/run.py",
+        "scripts/command-runtime/workspace_probe/probe.py",
+        "agent/src/agent/command_runtime/recovery.py",
+        "agent/src/agent/command_runtime/workspace.py",
+        "agent/src/agent/session_workspaces/recovery.py",
+    } <= set(names)
+
+
+@pytest.mark.parametrize("case", ["safety", "production", "workflow"])
+def test_workspace_probe_passes_selected_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    calls = []
+
+    def probe(binary: Path, target: Path, *, case: str) -> dict[str, str]:
+        calls.append((binary, target, case))
+        return {"status": "not_applicable"}
+
+    monkeypatch.setattr(MODULE, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setitem(sys.modules, "workspace_probe.probe", SimpleNamespace(run=probe))
+    report = tmp_path / "report.json"
+    assert MODULE.main(["workspace-probe", "--report", str(report), "--case", case]) == 0
+    assert calls == [(Path(), report, case)]
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "status", "exit_code"),
+    [("nt", "completed", 0), ("nt", "failed", 1), ("posix", "not_applicable", 0)],
+)
+def test_workspace_probe_uses_verified_payload_only_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform_name: str, status: str, exit_code: int
+) -> None:
+    executable = tmp_path / "codex.exe"
+    report = tmp_path / "report.json"
+    calls: list[tuple[Path, Path]] = []
+
+    def verify(_root: Path) -> Path:
+        assert platform_name == "nt"
+        return executable
+
+    def probe(binary: Path, target: Path) -> dict[str, str]:
+        calls.append((binary, target))
+        return {"status": status}
+
+    monkeypatch.setattr(MODULE, "os", SimpleNamespace(name=platform_name))
+    monkeypatch.setattr(MODULE, "_verify_source_runtime", verify)
+    monkeypatch.setitem(sys.modules, "workspace_probe.probe", SimpleNamespace(run=probe))
+    assert MODULE.main(["workspace-probe", "--report", str(report)]) == exit_code
+    assert calls == [(executable if platform_name == "nt" else Path(), report)]
 
 
 def test_source_cache_is_keyed_by_vendor_lock_content(

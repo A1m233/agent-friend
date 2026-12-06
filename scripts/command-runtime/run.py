@@ -894,6 +894,11 @@ def setup_windows(executable: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["workspace-admin-probe"]:
+        from admin_probe.probe import main as admin_probe
+
+        return admin_probe(arguments[1:], lambda: _verify_source_runtime(ROOT))
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action",
@@ -909,21 +914,42 @@ def main(argv: list[str] | None = None) -> int:
             "skill-install-smoke",
             "home-smoke",
             "lifecycle-probe",
+            "workspace-probe",
         ),
     )
     parser.add_argument("--home", type=Path, help="Existing sandbox home for home-smoke only")
     parser.add_argument(
-        "--report", type=Path, help="New JSON evidence file for home-smoke/lifecycle-probe"
+        "--case",
+        choices=("artifact", "safety", "descendant", "production", "workflow"),
+        help="workspace-probe qualification case",
+    )
+    parser.add_argument(
+        "--report", type=Path, help="New JSON evidence file for home-smoke or a qualification probe"
     )
     args = parser.parse_args(argv)
+    if args.case is not None and args.action != "workspace-probe":
+        parser.error("--case is only accepted by workspace-probe")
     if args.action == "home-smoke" and (args.home is None or args.report is None):
         parser.error("home-smoke requires --home and --report")
-    if args.action == "lifecycle-probe" and (args.report is None or args.home is not None):
-        parser.error("lifecycle-probe requires --report and does not accept --home")
-    if args.action not in {"home-smoke", "lifecycle-probe"} and (
-        args.home is not None or args.report is not None
-    ):
+    if args.action in {"lifecycle-probe", "workspace-probe"}:
+        if args.report is None or args.home is not None:
+            parser.error(f"{args.action} requires --report and does not accept --home")
+    elif args.action != "home-smoke" and (args.home is not None or args.report is not None):
         parser.error("--home/--report are only accepted by the corresponding probe")
+    if args.action == "workspace-probe":
+        from workspace_probe.probe import run
+
+        windows = os.name == "nt"
+        executable = _verify_source_runtime(ROOT) if windows else Path()
+        result = (
+            run(executable, args.report, case=args.case)
+            if args.case
+            else run(executable, args.report)
+        )
+        print(
+            json.dumps({"status": result["status"], "report": str(args.report)}, ensure_ascii=False)
+        )
+        return 0 if result["status"] == ("completed" if windows else "not_applicable") else 1
     if args.action == "lifecycle-probe" and os.name != "nt":
         from lifecycle_probe.probe import run
 

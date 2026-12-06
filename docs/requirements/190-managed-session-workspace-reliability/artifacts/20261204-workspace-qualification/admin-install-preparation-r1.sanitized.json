@@ -1,0 +1,66 @@
+{
+  "sources": [
+    {
+      "file": "prepare-install.json",
+      "sha256": "31ef24934d7b8a0c9b8f59acc9d28a78ea94568280b926ef736ebd0c045225ed"
+    },
+    {
+      "file": "cleanup-failed-install.json",
+      "sha256": "87e01cd1dd57bd8eb5a181d5911f1f20acd4e0b0275cda51170e65f760ededc9"
+    },
+    {
+      "role": "original installer log",
+      "sha256": "f7d2cdbcd51fab8d01cf8615f161130e5036572514be081ab0e99f2281516dab"
+    },
+    {
+      "file": "installation-before.py",
+      "sha256": "5292173f3395c6f956bd383bea8879fea9ebad7818f0fbe8de8102f044a528bd"
+    },
+    {
+      "file": "installation-after.py",
+      "sha256": "936bb05f5fe2844e7d2ee6888b94e1dc17ee3847ccd3d14a42671f29802967b0"
+    },
+    {
+      "file": "test_workspace_admin_probe.py",
+      "sha256": "12c3b99c34068a8f72980b64646b562238efe769cf0122b306b0f23217b2525b"
+    },
+    {
+      "file": "before.utf8.log",
+      "sha256": "0309424440fc24087e7eec862e84b2d177f6fe0e867f48b7bfe273c40fb86986"
+    },
+    {
+      "file": "after.utf8.log",
+      "sha256": "8db5dfab9d71ed605e7be0e83cc1cea81190a760eab537ab63e0b7b1a176cd13"
+    }
+  ],
+  "installer_build": "20261204T142603Z-66cc3c104a91-31814c63",
+  "observed_at": "2026-12-04T15:41:35.908225+00:00",
+  "install_result": 34,
+  "installer_phases": {
+    "verify": 0,
+    "activate": 32,
+    "receipt_replace_error": "0x80070020",
+    "rollback": 0
+  },
+  "cause": "The test harness held the new installation root in a mode that conflicted with the installer atomically publishing its active receipt.",
+  "controlled_comparison": {
+    "before": "First receipt publication returned Windows sharing violation 32.",
+    "after": "Initial publication and replacement succeeded, and moving the pinned root remained denied.",
+    "retained": "Strict leaf ACL checks and denial of root deletion.",
+    "focused_tests_passed": 4,
+    "focused_tests_seconds": 9.43,
+    "static_checks": [
+      "Ruff",
+      "format"
+    ]
+  },
+  "cleanup": {
+    "first_inspection": "Stopped before mutation because the initial handle could not read the descriptor.",
+    "result": "cleaned_exact_failed_install",
+    "verified_against": "Original native object IDs of both isolated roots.",
+    "postcondition": "Both exact roots were absent."
+  },
+  "workspace_fixture_created": false,
+  "elevation_requested": false,
+  "source_boundary": "Only the qualification harness changed. The package input contains the harness. A full installer matrix covering the changed tree requires a new candidate."
+}
