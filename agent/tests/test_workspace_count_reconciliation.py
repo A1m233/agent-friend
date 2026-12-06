@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -10,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 from agent.command_runtime import CommandRuntime
+from agent.command_runtime.lifecycle import store as lifecycle
 from agent.command_runtime.lifecycle.store import LifecycleStore
 from agent.session_workspaces.count_reconciliation import count_owner
 from agent.session_workspaces.manager import WorkspaceManager, WorkspaceScope, WorkspaceUnavailable
@@ -145,11 +148,19 @@ def _lifecycle(root: Path, scope: WorkspaceScope, op: str, proc: str, state: str
             run_id=op,
             tool_call_id=op if state != "wrong_operation" else "different",
             scope="host" if state == "wrong_domain" else "sandbox",
+            executor_instance_id="original-executor",
             uptime_ms=1,
         )
         store.change(
             proc,
             phase="finished",
+            start_disposition="acknowledged",
+            dispatch_sealed=True,
+            resource_evidence=(
+                "closure_unconfirmed"
+                if state == "unknown"
+                else "failed_executor_owned_scope_closed"
+            ),
             resource_state="unverified" if state == "unknown" else "closed",
             execution_result="unknown",
             reconciliation_required=state == "unknown",
@@ -158,18 +169,101 @@ def _lifecycle(root: Path, scope: WorkspaceScope, op: str, proc: str, state: str
         store.close()
 
 
-def _reopen(root: Path) -> CommandRuntime:
+def _reopen(root: Path, instance: str = "replacement") -> CommandRuntime:
     return CommandRuntime(
         None,
         codex_home=root / "home",
         execution_root=root / "exec",
         lifecycle_dir=root / "lifecycle",
-        runtime_instance_id="replacement",
+        runtime_instance_id=instance,
     )
 
 
 def _forbid_launch(*args: Any, **kwargs: Any) -> None:
     pytest.fail("an observation must never dispatch a worker or business command")
+
+
+@pytest.mark.parametrize("schema", [1, 2], ids=["v1-migration", "v2-reopen"])
+def test_interrupted_count_survives_journal_upgrade_until_boot_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schema: int
+) -> None:
+    manager, scope = _setup(tmp_path)
+    op, proc = _interrupted(manager, scope)
+    monkeypatch.setattr(lifecycle, "capture_boot_observation", lambda: "boot-A")
+    monkeypatch.setattr(lifecycle, "uptime_ms", lambda: 5)
+    journal = tmp_path / "lifecycle"
+    LifecycleStore("fixture", journal).close()
+    # Freeze the historical wire shape independently of the current writer.
+    # This is a synthetic worker record, not an installer or user-data fixture.
+    worker: dict[str, Any] = {
+        "operation_id": proc,
+        "runtime_instance_id": "original",
+        "kind": "command",
+        "scope": "sandbox",
+        "parent_operation_id": None,
+        "executor_instance_id": "old-executor",
+        "session_id": scope.key,
+        "run_id": op,
+        "tool_call_id": op,
+        "phase": "finished",
+        "execution_result": "unknown",
+        "resource_state": "unverified",
+        "resource_evidence": "start_unconfirmed",
+        "reconciliation_required": True,
+        "stop_reason": None,
+        "exit_code": None,
+        "first_failure": "start_unconfirmed",
+        "failures": ["start_unconfirmed"],
+        "created_at": 10.0,
+        "updated_at": 11.0,
+        "uptime_ms": 50_000,
+        "version": 3,
+    }
+    if schema == 2:
+        worker.update(
+            start_disposition="may_have_started", dispatch_sealed=True, boot_observation="boot-A"
+        )
+    payload = {"records": [worker], "recoveries": []}
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    state = journal / "state.json"
+    state.write_text(
+        json.dumps({"schemaVersion": schema, "payloadSha256": digest, **payload}), encoding="utf-8"
+    )
+    monkeypatch.setattr(CommandRuntime, "start_process", _forbid_launch)
+    monkeypatch.setattr(OfflineService, "_worker", _forbid_launch)
+    for owner in ("upgraded", "same-boot", "after-reboot"):
+        if owner == "after-reboot":
+            monkeypatch.setattr(lifecycle, "capture_boot_observation", lambda: "boot-B")
+            monkeypatch.setattr(lifecycle, "compare_boot_observations", lambda a, b: "changed")
+        runtime = _reopen(tmp_path, owner)
+        service = OfflineService(manager, runtime)
+        try:
+            service._executor.shutdown(wait=True)
+            record = runtime.command_resource_record(proc)
+            assert record and record.first_failure == "start_unconfirmed"
+            assert record.execution_result == "unknown" and record.boot_observation == "boot-A"
+            assert json.loads(state.read_bytes())["schemaVersion"] == 2
+            current = service.get("test-session", op)
+            assert current and service.start("test-session", "call", "old-request") == current
+            receipt = manager.store.snapshot(scope.key, scope.binding).receipt
+            if owner != "after-reboot":
+                assert current["phase"] == "requires_reconciliation"
+                assert receipt and receipt.status == "running"
+                assert record.reconciliation_required and record.resource_state == "unverified"
+                assert record.start_disposition == (
+                    "legacy_unknown" if schema == 1 else "may_have_started"
+                )
+            else:
+                assert (current["status"], current["usage_status"]) == ("verified", "compliant")
+                assert receipt and receipt.status == "verified"
+                assert record.resource_evidence == "system_restarted"
+                assert not manager.store.count_attempts(op)
+                assert manager.preflight(scope).status == "compliant"
+        finally:
+            service.close()
+            runtime.close()
 
 
 @pytest.mark.parametrize(

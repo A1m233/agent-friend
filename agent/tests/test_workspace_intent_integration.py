@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from agent.command_runtime import CommandRuntime
+from agent.command_runtime.lifecycle import store as lifecycle
 from agent.session_workspaces import native
 from agent.session_workspaces.coordination import (
     CleanupObservation,
@@ -26,6 +27,24 @@ from agent.sessions import JsonlSessionStore, Session
 pytestmark = pytest.mark.skipif(
     sys.platform != "win32", reason="Windows selected-object and cleanup bindings"
 )
+
+
+@pytest.fixture(autouse=True)
+def original_boot(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lifecycle, "capture_boot_observation", lambda: "boot-A")
+
+
+def _reopen_on_boot(monkeypatch: pytest.MonkeyPatch, relation: str) -> None:
+    # A smaller uptime is insufficient even after a crash. A genuine reboot
+    # may have a higher uptime by the time AF is next opened.
+    monkeypatch.setattr(lifecycle, "uptime_ms", lambda: 60_000 if relation == "changed" else 20)
+    monkeypatch.setattr(lifecycle, "capture_boot_observation", lambda: "next-observation")
+
+    def compare(previous: str, current: str) -> str:
+        assert (previous, current) == ("boot-A", "next-observation")
+        return relation
+
+    monkeypatch.setattr(lifecycle, "compare_boot_observations", compare)
 
 
 class FixtureRecovery(WorkspaceRecoveryService):
@@ -86,13 +105,18 @@ def _unknown_worker(manager: WorkspaceManager, runtime: CommandRuntime, calls: l
             run_id=op,
             tool_call_id=op,
             uptime_ms=50_000,
+            executor_instance_id="fixture-executor",
         )
         runtime._lifecycle.change(
             "fixture-worker",
             phase="finished",
+            start_disposition="may_have_started",
+            dispatch_sealed=True,
             resource_state="unverified",
+            resource_evidence="start_unconfirmed",
             execution_result="unknown",
             reconciliation_required=True,
+            failure="start_unconfirmed",
         )
         return {
             "status": "blocked",
@@ -124,6 +148,7 @@ def _set_host_read_denied(monkeypatch: pytest.MonkeyPatch, target: Path) -> list
         "closed",
         "system_restarted",
         "same_boot_unknown",
+        "foreign_boot_unknown",
         "active_owner",
         "changed_file",
         "changed_root",
@@ -135,7 +160,7 @@ def test_interrupted_read_does_not_block_normal_writes_after_settled_resources(
     state: str,
 ) -> None:
     calls: list[str] = []
-    monkeypatch.setattr("agent.command_runtime.lifecycle.store.uptime_ms", lambda: 50_001)
+    unresolved = state in {"same_boot_unknown", "foreign_boot_unknown"}
     with _instance(tmp_path, "original", monkeypatch) as (manager, runtime, service):
         target = manager.ensure(manager.plan("selected"))
         independent = manager.ensure(manager.plan("independent"))
@@ -156,7 +181,7 @@ def test_interrupted_read_does_not_block_normal_writes_after_settled_resources(
         assert calls == ["read"]
         with pytest.raises(WorkspaceConflict):
             manager.store.begin_host_use("external-host")
-        if state not in {"same_boot_unknown", "system_restarted"}:
+        if not unresolved and state != "system_restarted":
             runtime._lifecycle.change(
                 "fixture-worker",
                 resource_state="closed",
@@ -170,8 +195,15 @@ def test_interrupted_read_does_not_block_normal_writes_after_settled_resources(
             target.path.rename(tmp_path / "original-workspace")
             target.path.mkdir()
             selected.write_bytes(b"new")
-    if state == "system_restarted":
-        monkeypatch.setattr("agent.command_runtime.lifecycle.store.uptime_ms", lambda: 20)
+    if unresolved or state == "system_restarted":
+        _reopen_on_boot(
+            monkeypatch,
+            {
+                "system_restarted": "changed",
+                "same_boot_unknown": "same",
+                "foreign_boot_unknown": "unknown",
+            }[state],
+        )
     attempts_before_restart = len(content_reads)
     owner = workspace_owner(manager.store.directory, target.key)
     if state == "active_owner":
@@ -180,19 +212,28 @@ def test_interrupted_read_does_not_block_normal_writes_after_settled_resources(
         with _instance(tmp_path, "reopened", monkeypatch) as (reopened, new_runtime, recovery):
             monkeypatch.setattr(recovery, "_worker", _unexpected)
             recovery.reconcile_read(target.key)
-            if state in {"active_owner", "same_boot_unknown"}:
+            if state == "active_owner" or unresolved:
                 assert len(reopened.store.pending_intents(target.key)) == 1
                 with pytest.raises(WorkspaceConflict):
                     reopened.store.begin_host_use("external-host")
-                if state == "same_boot_unknown":
+                if unresolved:
                     record = new_runtime.command_resource_record("fixture-worker")
-                    assert record and record.resource_evidence == "previous_runtime_unconfirmed"
+                    assert record and record.resource_evidence == "start_unconfirmed"
+                    assert record.resource_state == "unverified" and record.reconciliation_required
+                    assert (
+                        record.execution_result == "unknown" and record.boot_observation == "boot-A"
+                    )
+                    assert len(content_reads) == attempts_before_restart and calls == ["read"]
                     return
                 owner.release()
                 recovery.reconcile_read(target.key)
             if state == "system_restarted":
                 record = new_runtime.command_resource_record("fixture-worker")
                 assert record and record.resource_evidence == "system_restarted"
+                assert (
+                    record.execution_result == "unknown"
+                    and record.first_failure == "start_unconfirmed"
+                )
             recovery.reconcile_read(target.key)
             receipt = reopened.store.snapshot(target.key, target.binding).receipt
             changed = state in {"changed_file", "changed_root"}
@@ -223,11 +264,11 @@ def test_interrupted_read_does_not_block_normal_writes_after_settled_resources(
             owner.release()
 
 
-@pytest.mark.parametrize("rebooted", [False, True])
+@pytest.mark.parametrize("relation", ["same", "unknown", "changed"])
 def test_cleanup_status_after_session_deletion_never_replays_grant_or_removal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    rebooted: bool,
+    relation: str,
 ) -> None:
     from agent.session_workspaces import safe_cleanup
 
@@ -237,7 +278,7 @@ def test_cleanup_status_after_session_deletion_never_replays_grant_or_removal(
     sessions.create(
         Session.new(session_id=sid, title="fixture", persona="default", model="fixture")
     )
-    monkeypatch.setattr("agent.command_runtime.lifecycle.store.uptime_ms", lambda: 50_001)
+    rebooted = relation == "changed"
     with _instance(tmp_path, "original", monkeypatch) as (manager, runtime, service):
         target = manager.ensure(manager.plan(sid))
         retained = target.path / "asset"
@@ -269,16 +310,17 @@ def test_cleanup_status_after_session_deletion_never_replays_grant_or_removal(
             sessions.delete(sid)
         assert not sessions.exists(sid) and calls == ["physical", "delete"]
         assert manager.store.pending_intents(target.key)
-    if rebooted:
-        monkeypatch.setattr("agent.command_runtime.lifecycle.store.uptime_ms", lambda: 20)
+    _reopen_on_boot(monkeypatch, relation)
     # Trap both automatic startup and subsequent explicit status queries.
     monkeypatch.setattr(FixtureRecovery, "_worker", _unexpected)
     monkeypatch.setattr(safe_cleanup, "remove_workspace", _unexpected)
     with _instance(tmp_path, "reopened", monkeypatch) as (reopened, new_runtime, recovery):
         record = new_runtime.command_resource_record("fixture-worker")
         assert record and record.resource_evidence == (
-            "system_restarted" if rebooted else "previous_runtime_unconfirmed"
+            "system_restarted" if rebooted else "start_unconfirmed"
         )
+        assert record.execution_result == "unknown" and record.first_failure == "start_unconfirmed"
+        assert record.reconciliation_required is not rebooted
         recovery.reconcile_cleanup(sid)
         first = reopened.store.cleanup_status(target.key)
         recovery.reconcile_cleanup(sid)

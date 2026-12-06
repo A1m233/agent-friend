@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 
-from .process import OwnedWindowsProcess
+from .process import OwnedWindowsProcess, ProcessCreationEvidence
 
 
 class HelperCleanupUnconfirmed(OSError):
@@ -21,9 +21,16 @@ def run_windows_helper(
     timeout: float,
     check_cancelled: Callable[[], None] = lambda: None,
     env: Mapping[str, str] | None = None,
+    on_not_created: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    check_cancelled()
-    process = OwnedWindowsProcess(command, env=env or os.environ)
+    creation = ProcessCreationEvidence()
+    try:
+        check_cancelled()
+        process = OwnedWindowsProcess(command, env=env or os.environ, creation=creation)
+    except BaseException:
+        if creation.not_created and on_not_created is not None:
+            on_not_created()
+        raise
     output, error = bytearray(), bytearray()
 
     def drain(stream: object, tail: bytearray) -> None:

@@ -45,15 +45,34 @@ def test_desktop_execution_approval_query_contract() -> None:
 def test_command_diagnostics_does_not_launch_setup_or_load_sessions(tmp_path: Path) -> None:
     from agent.command_runtime import CommandRuntime
 
-    runtime = CommandRuntime(None, codex_home=tmp_path / "home", execution_root=tmp_path / "exec")
+    journal = tmp_path / "journal"
+    runtime = CommandRuntime(
+        None,
+        codex_home=tmp_path / "home",
+        execution_root=tmp_path / "exec",
+        lifecycle_dir=journal,
+    )
+    runtime._lifecycle.begin("proc_private", session_id="private-session", phase="preparing")
+    state = (journal / "state.json").read_bytes()
     app = FastAPI()
     register_routes(app, cast(Any, SimpleNamespace(command_runtime=runtime)))
     with TestClient(app) as client:
         response = client.get("/v1/command-runtime/diagnostics")
     assert response.status_code == 200
     assert response.json()["events"] == []
+    lifecycle = response.json()["lifecycle"]
+    assert lifecycle["schemaVersion"] == 2
+    [record] = lifecycle["records"]
+    assert record["startDisposition"] == "not_submitted" and record["dispatchSealed"] is False
+    assert record["bootProof"] in {"same", "unknown"}
+    assert "private" not in response.text
+    private_record = json.loads(state)["records"][0]
+    if private_record["boot_observation"]:
+        assert private_record["boot_observation"] not in response.text
+    assert (journal / "state.json").read_bytes() == state
     assert runtime._client is None
     assert not (tmp_path / "home").exists()
+    runtime.close()
 
 
 def test_application_approval_is_owned_and_does_not_require_command_runtime(tmp_path: Path) -> None:

@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from install_contract import InstallerVerificationInputs
 from native_symbols import validate_release_symbols
+from source_checkout import validate_main_at_build
 from versioning import SemVer
 
 FORMAL_DISTRIBUTIONS = {"ordinary", "trusted-beta"}
@@ -143,6 +147,61 @@ def validate_release_directory(
     return manifest
 
 
+def _require_stable_source(manifest: dict[str, Any]) -> None:
+    from installer_smoke import smoke_evidence
+
+    source = manifest["source"]
+    version = SemVer.parse(str(manifest["version"]))
+    if (
+        manifest["distribution"] != "ordinary"
+        or manifest.get("release_channel") != "stable"
+        or version.prerelease
+        or version.build
+    ):
+        raise RuntimeError("stable-source: a public stable release is required")
+    pin = validate_main_at_build(source.get("main_at_build"), source.get("commit"))
+    if not isinstance(manifest["created_at"], str):
+        raise RuntimeError("stable-source: missing release creation time")
+    created = datetime.fromisoformat(manifest["created_at"])
+    if created.tzinfo is None or created < datetime.fromisoformat(pin["fetched_at"]):
+        raise RuntimeError("stable-source: release predates its origin/main check")
+    guide = source.get("guide_baseline")
+    if (
+        not isinstance(guide, dict)
+        or guide.get("lifecycle") != "committed"
+        or not isinstance(guide.get("source_commit"), str)
+        or not re.fullmatch(r"[0-9a-f]{40}", guide["source_commit"])
+        or not isinstance(guide.get("snapshot_sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", guide["snapshot_sha256"])
+    ):
+        raise RuntimeError("stable-source: invalid committed Guide baseline")
+    verification = manifest.get("installer_verification")
+    smoke = manifest.get("installer_smoke")
+    if not isinstance(verification, dict) or not isinstance(smoke, dict):
+        raise RuntimeError("stable-source: missing installer matrix evidence")
+    smoke_evidence(smoke, InstallerVerificationInputs.from_json_dict(verification))
+
+
+def verify_stable_release(directory: Path, releases_root: Path) -> dict[str, Any]:
+    """Check an existing binary for new publication, even if main has since advanced."""
+    manifest = validate_release_directory(directory, formal=True, releases_root=releases_root)
+    _require_stable_source(manifest)
+    if "native_symbols" not in manifest:
+        raise RuntimeError("native symbols are required before publishing")
+    version = manifest["version"]
+    installer = manifest["installer"]
+    name = installer_name(version, distribution="ordinary", local_test=False)
+    if (
+        directory.resolve() != formal_release_dir(releases_root, version, "ordinary").resolve()
+        or installer["name"] != name
+    ):
+        raise RuntimeError("stable-source: unexpected stable release directory or installer name")
+    checksum = (directory / f"{name}.sha256").read_text(encoding="ascii")
+    if checksum != f"{installer['sha256']}  {name}\n":
+        raise RuntimeError("stable-source: installer checksum file mismatch")
+    return {key: manifest[key] for key in ("version", "build_id", "source", "installer")}
+
+
 def discover_formal_releases(releases_root: Path) -> tuple[list[ReleaseRecord], list[str]]:
     records: list[ReleaseRecord] = []
     warnings: list[str] = []
@@ -196,6 +255,8 @@ def publish_installer(
     validate_release_symbols(releases_root, manifest)
     version = str(manifest["version"])
     distribution = str(manifest["distribution"])
+    if not local_test and distribution == "ordinary":
+        _require_stable_source(manifest)
     build_id = str(manifest["build_id"])
     final_dir = (
         local_test_release_dir(releases_root, version, distribution, build_id)

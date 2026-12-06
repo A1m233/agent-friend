@@ -3,7 +3,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { commandRuntimeApi, type CommandRuntimeStatus } from "@/services/api/commandRuntime";
+import { commandRuntimeApi, type CommandRuntimeStatus, type SandboxRecoverySnapshot } from "@/services/api/commandRuntime";
 import { useCommandRuntimeStore } from "@/stores/commandRuntime";
 import { PermissionPanel } from "./PermissionPanel";
 
@@ -40,6 +40,20 @@ function button(label: string) {
   return match;
 }
 
+it("shows a past repair as history when the sandbox has since failed", async () => {
+  vi.mocked(commandRuntimeApi.status).mockResolvedValue({
+    ...repairRequired, recovery: {
+      recovery_id: "previous", phase: "finished", result: "succeeded", version: 4,
+      created_at: 1, updated_at: 2, deadline_at: 481, cancel_requested: false,
+      blockers: [], available_actions: [],
+    },
+  });
+  await act(async () => root.render(createElement(PermissionPanel)));
+  expect(container.textContent).toContain("上次修复通过了验证");
+  expect(container.textContent).not.toContain("可以重新发起命令");
+  expect(button("开始准备").disabled).toBe(false);
+});
+
 it("can start sandbox repair even when the global approval query returns 422", async () => {
   const pending = vi.spyOn(commandRuntimeApi, "pending").mockRejectedValue({ status: 422 });
   vi.spyOn(commandRuntimeApi, "processes").mockResolvedValue([]);
@@ -65,4 +79,30 @@ it("shows a failed status read and recovers on recheck", async () => {
   await act(async () => button("重新检测").click());
   expect(container.textContent).not.toContain("读取失败");
   expect(button("开始准备").disabled).toBe(false);
+});
+
+it.each([
+  { proof: "same", offersRestart: true, current: true, expectsRestart: true },
+  { proof: "unknown", offersRestart: true, current: true, expectsRestart: false },
+  { proof: undefined, offersRestart: true, current: true, expectsRestart: false },
+  { proof: "same", offersRestart: false, current: true, expectsRestart: false },
+  { proof: "same", offersRestart: true, current: false, expectsRestart: false },
+] as const)("shows restart guidance only for a current verified blocker: %j", async ({
+  proof, offersRestart, current, expectsRestart,
+}) => {
+  const recovery: SandboxRecoverySnapshot = {
+    recovery_id: "repair", runtime_instance_id: current ? "current" : "old", phase: "finished",
+    result: "blocked", version: 2, created_at: 1, updated_at: 2, deadline_at: 480,
+    cancel_requested: false, available_actions: ["recheck", "export_diagnostics"],
+    blockers: [{ operation_id: "setup", reason: "elevated_helper_unconfirmed", boot_proof: proof,
+      available_actions: offersRestart ? ["recheck", "restart_windows", "export_diagnostics"] : ["recheck", "export_diagnostics"] }],
+  };
+  vi.mocked(commandRuntimeApi.status).mockResolvedValue({
+    ...repairRequired, runtime_instance_id: "current", recovery,
+  });
+  await act(async () => root.render(createElement(PermissionPanel)));
+  expect(container.textContent?.includes("电源菜单选择“重新启动”")).toBe(expectsRestart);
+  expect(button("重新核对").disabled).toBe(false);
+  if (!current) expect(container.textContent).toContain("上次修复受阻");
+  else if (!expectsRestart) expect(container.textContent).toContain("导出诊断包");
 });

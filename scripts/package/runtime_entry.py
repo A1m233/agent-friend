@@ -858,6 +858,24 @@ def _smoke_filesystem_tools() -> dict[str, Any]:
         }
 
 
+def _smoke_boot_observations() -> str:
+    """Round-trip fresh machine-bound evidence without exposing either observation."""
+    if sys.platform != "win32":
+        return "not_applicable"
+    from agent.command_runtime.lifecycle.boot import (
+        capture_boot_observation,
+        compare_boot_observations,
+    )
+
+    first = capture_boot_observation()
+    second = capture_boot_observation()
+    if first is None or second is None:
+        raise RuntimeError("Windows kernel boot observation unavailable")
+    if compare_boot_observations(first, second) != "same":
+        raise RuntimeError("Windows kernel boot observations did not confirm the same boot")
+    return "same"
+
+
 def _smoke_sandbox_recovery() -> dict[str, Any]:
     """Exercise frozen coordinator imports and no-replay behavior without UAC."""
     from agent.command_runtime.recovery import SandboxRecovery
@@ -894,7 +912,11 @@ def _smoke_sandbox_recovery() -> dict[str, Any]:
             raise RuntimeError("ambiguous start was replayed")
         if repairs != 1:
             raise RuntimeError("ambiguous start triggered provisioning")
-        return {"safe_continuation": True, "unknown_not_replayed": True}
+        return {
+            "safe_continuation": True,
+            "unknown_not_replayed": True,
+            "boot_observations": _smoke_boot_observations(),
+        }
     finally:
         recovery.close()
 
@@ -990,6 +1012,11 @@ def _smoke_command_runtime() -> dict[str, Any]:
         )
         manager = ExecutionEnvironmentManager([provider])
         try:
+            if os.name == "nt":
+                # Exercise the exact repair verifier in the frozen runtime. A
+                # failed check must not silently reprovision shared accounts.
+                with runtime._recovery.bypass():
+                    runtime._probe_windows_sandbox()
             process = runtime.start_process(
                 argv=(
                     os.environ["COMSPEC"],
@@ -1441,6 +1468,7 @@ def _smoke_command_runtime() -> dict[str, Any]:
                 raise RuntimeError("packaged command cancellation left a child process running")
             return {
                 "versioned_payload": executable.name,
+                "windows_repair_probe": os.name == "nt",
                 "sandbox_type": finished.sandbox_type,
                 "buffered_output": "frozen-command-ok",
                 "host_user": True,

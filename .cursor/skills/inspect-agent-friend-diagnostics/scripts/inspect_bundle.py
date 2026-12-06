@@ -58,6 +58,7 @@ CAPABILITY_HANDLERS = {
     "command-runtime-health-v1": "commandRuntime",
     "command-runtime-health-v2": "commandRuntime",
     "command-runtime-health-v3": "commandRuntime",
+    "command-runtime-health-v4": "commandRuntime",
     "pet-input-evidence-v1": "petInputEvidence",
     "pet-input-evidence-v2": "petInputEvidence",
     "pet-render-evidence-v1": "petRenderEvidence",
@@ -2065,10 +2066,9 @@ def inspect_bundle(path: Path, verify_crc: bool) -> dict[str, Any]:
                 optional_json(archive, "diagnostics/command-runtime.json", warnings)
                 if "diagnostics/command-runtime.json" in names
                 else None,
-                collected="command-runtime-health-v1" in capabilities
-                or "command-runtime-health-v2" in capabilities
-                or "command-runtime-health-v3" in capabilities
+                collected=any(CAPABILITY_HANDLERS.get(c) == "commandRuntime" for c in capabilities)
                 or "diagnostics/command-runtime.json" in names,
+                expects_recovery_facts="command-runtime-health-v4" in capabilities,
             ),
             "sandboxIncidents": summarize_sandbox_incidents(
                 optional_json(archive, "diagnostics/command-runtime-incidents.json", warnings)
@@ -2423,7 +2423,9 @@ def summarize_desktop_applications(value: Any, *, collected: bool) -> dict[str, 
     }
 
 
-def summarize_command_runtime(value: Any, *, collected: bool) -> dict[str, Any]:
+def summarize_command_runtime(
+    value: Any, *, collected: bool, expects_recovery_facts: bool = False
+) -> dict[str, Any]:
     if not collected:
         return {"evidence": "not-collected"}
     if not isinstance(value, dict) or not isinstance(value.get("events"), list):
@@ -2478,24 +2480,39 @@ def summarize_command_runtime(value: Any, *, collected: bool) -> dict[str, Any]:
         "eventCount": len(events),
         "codes": counts,
         "recovery": recovery_counts,
-        "lifecycle": summarize_command_lifecycle(value.get("lifecycle")),
+        "lifecycle": summarize_command_lifecycle(
+            value.get("lifecycle"), expects_recovery_facts=expects_recovery_facts
+        ),
         "invalidCount": invalid,
         "gapCount": len(value["gaps"]) if isinstance(value.get("gaps"), list) else None,
     }
 
 
-def summarize_command_lifecycle(value: Any) -> dict[str, Any]:
+def summarize_command_lifecycle(
+    value: Any, *, expects_recovery_facts: bool = False
+) -> dict[str, Any]:
     if value is None:
-        return {"evidence": "legacy-unverified"}
+        return {"evidence": "unavailable" if expects_recovery_facts else "legacy-unverified"}
     if (
         not isinstance(value, dict)
-        or value.get("schemaVersion") != 1
+        or type(value.get("schemaVersion")) is not int
+        or value["schemaVersion"] not in (1, 2)
         or not isinstance(value.get("records"), list)
         or len(value["records"]) > 512
     ):
         return {"evidence": "invalid"}
     resources: dict[str, int] = {}
     outcomes: dict[str, int] = {}
+    starts: Counter[str] = Counter()
+    boot_proofs: Counter[str] = Counter()
+    dispositions = (
+        "not_submitted",
+        "may_have_started",
+        "acknowledged",
+        "rejected_before_start",
+        "legacy_unknown",
+    )
+    sealed = 0
     first_failures = 0
     invalid = 0
     for record in value["records"]:
@@ -2508,13 +2525,26 @@ def summarize_command_lifecycle(value: Any) -> dict[str, Any]:
         ):
             invalid += 1
             continue
+        if value["schemaVersion"] == 2:
+            start = record.get("startDisposition")
+            proof = record.get("bootProof")
+            if (
+                start not in dispositions
+                or proof not in ("same", "changed", "unknown")
+                or type(record.get("dispatchSealed")) is not bool
+            ):
+                invalid += 1
+                continue
+            starts[start] += 1
+            boot_proofs[proof] += 1
+            sealed += int(record["dispatchSealed"])
         resource, outcome = record["resourceState"], record["executionResult"]
         resources[resource] = resources.get(resource, 0) + 1
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
         first_failures += isinstance(record.get("firstFailure"), str)
     recovery = value.get("recovery")
     result = recovery.get("result") if isinstance(recovery, dict) else None
-    return {
+    summary: dict[str, Any] = {
         "evidence": "collected",
         "resources": resources,
         "executionResults": outcomes,
@@ -2526,6 +2556,26 @@ def summarize_command_lifecycle(value: Any) -> dict[str, Any]:
         and result in {"succeeded", "blocked", "failed", "cancelled", "interrupted"}
         else "unknown",
     }
+    if value["schemaVersion"] == 2:
+        summary.update(
+            startDispositions=dict(starts), bootProofs=dict(boot_proofs), dispatchSealedCount=sealed
+        )
+        actions = recovery.get("blockerActions") if isinstance(recovery, dict) else None
+        if isinstance(actions, list):
+            summary["blockerActions"] = [
+                action
+                for action in (
+                    "cancel_command",
+                    "export_diagnostics",
+                    "recheck",
+                    "restart_windows",
+                    "wait_for_tasks",
+                )
+                if action in actions
+            ]
+    elif expects_recovery_facts:
+        summary["recoveryFacts"] = "unavailable"
+    return summary
 
 
 def summarize_pet_render(

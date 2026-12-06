@@ -242,6 +242,9 @@ def maa_result(data: dict[str, Any]) -> dict[str, Any]:
     elif "network error" in output.lower() and "os error 10013" in output:
         evidence["program_result"] = "maa_network_denied"
         evidence["task_plan_verified"] = False
+    elif re.search(r"\bnetwork error\b[^\r\n]*\bos error 11001\b", output, re.I):
+        evidence["program_result"] = "maa_name_resolution_failed"
+        evidence["task_plan_verified"] = False
     else:
         evidence["program_result"] = "maa_failed"
         evidence["task_plan_verified"] = False

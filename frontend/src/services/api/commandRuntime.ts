@@ -165,6 +165,7 @@ export interface SandboxRecoverySnapshot {
     executor_instance_id?: string | null;
     version?: number;
     reason: string;
+    boot_proof?: "same" | "changed" | "unknown";
     available_actions: string[];
   }>;
 }

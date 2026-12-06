@@ -5,10 +5,14 @@
 # Scheduled inputs verify fixed targets and durable request interruption without model calls.
 # QQ approval smoke uses local transport only; real client acceptance remains separate.
 # Runtime doctor also exercises Windows read-ACL preparation and reuse on a temporary directory.
+# Runtime doctor executes the real sandbox repair probe, including identity and both access modes.
+# On Windows it compares two fresh machine-bound kernel boot observations.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # Local-test builds and installer smoke use a private source checkout.
+# Installer smoke reports scenario progress and fails any normal installer run exceeding 600s.
+# Stable builds pin freshly fetched origin/main. release-verify checks existing artifacts offline.
 # Package writes preflight shell paths and relay through same-user Explorer if redirected.
 # The normal host repeats all checks; AppData overrides remain rejected.
 # Runtime builds enforce Guide provenance, companion hashes, and non-mutating helper load smoke.

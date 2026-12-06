@@ -27,6 +27,7 @@ def main() -> int:
             "workspace-gc",
             "workspace-adopt",
             "plan",
+            "release-verify",
             "storage-preflight",
             "artifact-status",
             "artifact-configure",
@@ -57,6 +58,14 @@ def main() -> int:
         parser.error("--cargo-evidence requires workspace-adopt")
     root = Path(__file__).resolve().parents[2]
     roots = resolve_package_roots(root, state_dir=args.state_dir, releases_dir=args.releases_dir)
+    if args.step == "release-verify":
+        from releases import verify_stable_release
+
+        if args.path is None or args.apply:
+            parser.error("release-verify requires --path <release directory> and is read-only")
+        result = verify_stable_release(args.path, roots.releases_root)
+        print(json.dumps(result, indent=2))
+        return 0
     storage = Storage(root)
     if args.apply and args.step not in {
         "workspace-gc",

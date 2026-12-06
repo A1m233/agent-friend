@@ -64,6 +64,7 @@ from installer_smoke import (
     run_smoke as run_installer_smoke,
 )
 from installer_smoke import (
+    smoke_evidence,
     verify_smoke_report,
     verify_smoke_report_for_reuse,
 )
@@ -90,6 +91,12 @@ from releases import (
     sha256,
 )
 from resource_view import resource_view
+from source_checkout import (
+    OWNER_ENV,
+    check_clean_source,
+    release_checkout_source,
+    validate_main_at_build,
+)
 from storage_governance import build_storage, finalize, package_guard, preflight
 from vendor.codex import load_lock as load_codex_lock
 from vendor.codex import stage_for_package as stage_codex_for_package
@@ -828,6 +835,10 @@ def _prepare_build_contract(
         trusted_beta=trusted_beta,
         profile=profile,
     )
+    stable = not local_test and not trusted_beta
+    receipt_path = build_paths.generated_config_dir / "main-at-build.json"
+    if stable:
+        pin = validate_main_at_build(source.get("main_at_build"), expected.source_commit)
     if reuse:
         actual = read_build_identity(identity_path)
         if actual != expected:
@@ -843,7 +854,18 @@ def _prepare_build_contract(
             raise RuntimeError(
                 "reused package install profile does not match the requested profile"
             )
+        if stable:
+            try:
+                previous = _read_json(receipt_path)
+                guide = _read_json(build_paths.generated_config_dir / "guide-baseline.json")
+            except (OSError, ValueError) as error:
+                raise RuntimeError("stable-source: reused runtime lacks build records") from error
+            validate_main_at_build(previous, expected.source_commit)
+            if guide != _active_guide_baseline_payload():
+                raise RuntimeError("stable-source: reused runtime Guide baseline mismatch")
         return actual
+    if stable:
+        write_canonical_json(receipt_path, pin)
     write_canonical_json(identity_path, expected.to_json_dict())
     write_canonical_json(profile_path, profile.to_json_dict())
     return expected
@@ -1365,6 +1387,8 @@ def _build_installer(
     profile: InstallProfile,
     verification_inputs: InstallerVerificationInputs,
     local_test: bool,
+    main_at_build: dict[str, str] | None = None,
+    verified_smoke: dict[str, Any] | None = None,
     trusted_beta: bool = False,
     offline: bool = False,
     credential_store: Any | None = None,
@@ -1479,6 +1503,14 @@ def _build_installer(
             "upgrade_mode": "manual-installer",
             "identifier": profile.bundle_identifier,
         }
+        if not local_test and not trusted_beta:
+            check_clean_source(REPO_ROOT, identity.source_commit)
+            manifest["source"]["main_at_build"] = validate_main_at_build(
+                main_at_build, identity.source_commit
+            )
+            if verified_smoke is None:
+                raise RuntimeError("stable-source: missing installer matrix evidence")
+            manifest["installer_smoke"] = smoke_evidence(verified_smoke, verification_inputs)
         if trusted_beta and not local_test:
             parsed_version = SemVer.parse(version)
             manifest["target_release_version"] = (
@@ -1610,7 +1642,7 @@ def _smoke_installed_runtime(
 
 def _resolve_roots(args: argparse.Namespace) -> PackageRoots:
     return resolve_package_roots(
-        Path(os.environ.get("AGENT_FRIEND_PACKAGE_OWNER_WORKTREE", REPO_ROOT)),
+        Path(os.environ.get(OWNER_ENV, REPO_ROOT)),
         state_dir=args.state_dir,
         releases_dir=args.releases_dir,
     )
@@ -1720,6 +1752,7 @@ def _release_status(roots: PackageRoots, project: ProjectVersion) -> dict[str, A
                 "destination": str(stable_destination),
                 "exists": stable_destination.exists(),
                 "allowed": stable_allowed,
+                "main_check": "not-checked",
                 "requires_explicit_release": True,
             },
             "trusted-beta": trusted_status,
@@ -2539,10 +2572,15 @@ def _execute(args: argparse.Namespace) -> int:
         raise RuntimeError("--reuse-frozen was replaced by --reuse-build-id")
     if args.step == "installer" and not args.reuse_build_id:
         raise RuntimeError("installer requires --reuse-build-id from a previous runtime build")
+    pin = release_checkout_source(REPO_ROOT) if args.release else None
+    if pin and _active_guide_baseline_payload()["lifecycle"] != "committed":
+        raise RuntimeError("stable-source: committed Guide baseline required")
     verification_inputs = (
         _installer_verification_inputs() if args.step in {"installer", "all"} else None
     )
-    impact = classify_installer_impact(changed_repository_paths(REPO_ROOT))
+    impact = classify_installer_impact(
+        changed_repository_paths(REPO_ROOT, base=pin["commit"] if pin else "main")
+    )
     effective_level = _effective_package_verification_level(
         impact,
         requested=args.verification_level,
@@ -2572,6 +2610,8 @@ def _execute(args: argparse.Namespace) -> int:
 
     project = read_project_version(REPO_ROOT)
     source = _source_metadata()
+    if pin:
+        source["main_at_build"] = validate_main_at_build(pin, source["commit"])
     distribution = "trusted-beta" if args.trusted_beta else "ordinary"
     target_release_version, package_version = _planned_package_version(
         roots,
@@ -2648,6 +2688,8 @@ def _execute(args: argparse.Namespace) -> int:
                     profile=profile,
                     verification_inputs=verification_inputs,
                     local_test=args.local_test,
+                    main_at_build=pin,
+                    verified_smoke=verified,
                     trusted_beta=args.trusted_beta,
                     offline=args.offline,
                 )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import installer_smoke
@@ -104,6 +105,39 @@ def test_verify_smoke_report_rejects_failed_or_stale_evidence(tmp_path: Path) ->
         )
 
 
+def test_installer_timeout_fails_scenario_and_blocks_verification(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    installer = tmp_path / "private-fixture.exe"
+    installer.write_bytes(b"candidate")
+    report = tmp_path / "report.json"
+    _report(report, installer)
+
+    def expire(command, *, timeout, **kwargs):
+        assert timeout == 600
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(subprocess, "run", expire)
+    name = "running_shell_upgrade"
+    outcome = installer_smoke._scenario(name, lambda: installer_smoke._run_installer(installer))
+    assert outcome["result"] == "failed"
+    assert outcome["failureReason"].startswith("TimeoutExpired:")
+    progress = capsys.readouterr().out
+    assert f"{name} started" in progress and f"{name} failed" in progress
+    assert installer.name not in progress
+
+    value = json.loads(report.read_text(encoding="utf-8"))
+    value["scenarios"] = [outcome if item["name"] == name else item for item in value["scenarios"]]
+    report.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"not passing.*running_shell_upgrade"):
+        verify_smoke_report(
+            report,
+            candidate_build_id="candidate-build",
+            candidate_installer=installer,
+            expected_verification_inputs=_inputs(),
+        )
+
+
 def test_run_smoke_cleans_isolated_state_on_keyboard_interrupt(monkeypatch) -> None:
     cleaned: list[bool] = []
     monkeypatch.setattr(installer_smoke, "verify_smoke_environment", lambda: None)
@@ -141,6 +175,9 @@ def test_reuse_requires_explicit_report_path_and_matching_candidate_manifest(
         installer_smoke,
         "validate_release_directory",
         lambda _directory, *, formal: {
+            "profile_id": "installer-smoke",
+            "build_id": "candidate-build",
+            "installer": {"name": installer.name},
             "installer_verification": _inputs().to_json_dict(),
         },
     )
@@ -167,6 +204,14 @@ def test_reuse_requires_explicit_report_path_and_matching_candidate_manifest(
             report,
             roots=roots,
             expected_verification_inputs=_inputs(sha256="b" * 64),
+        )
+    value["candidate"]["buildId"] = "unrelated-build"
+    report.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="candidate build id mismatch"):
+        verify_smoke_report_for_reuse(
+            report,
+            roots=roots,
+            expected_verification_inputs=_inputs(),
         )
 
 

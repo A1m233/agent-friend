@@ -1125,6 +1125,29 @@ def test_runtime_entry_parser_requires_explicit_subcommand() -> None:
     assert status.require_operational is True
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "comparison", "error"),
+    [
+        (None, "second", "same", "unavailable"),
+        ("first", None, "same", "unavailable"),
+        ("first", "second", "unknown", "did not confirm"),
+        ("first", "second", "changed", "did not confirm"),
+    ],
+)
+def test_runtime_doctor_requires_positive_boot_evidence(
+    monkeypatch, first, second, comparison, error
+) -> None:
+    from agent.command_runtime.lifecycle import boot
+
+    entry = _load("runtime_boot_evidence", PACKAGE_DIR / "runtime_entry.py")
+    monkeypatch.setattr(entry, "sys", SimpleNamespace(platform="win32"))
+    observations = iter([first, second])
+    monkeypatch.setattr(boot, "capture_boot_observation", lambda: next(observations))
+    monkeypatch.setattr(boot, "compare_boot_observations", lambda a, b: comparison)
+    with pytest.raises(RuntimeError, match=error):
+        entry._smoke_boot_observations()
+
+
 def test_doctor_without_configured_model_checks_static_html_extraction(monkeypatch, capsys) -> None:
     runtime_entry = _load("runtime_entry_without_model", PACKAGE_DIR / "runtime_entry.py")
     monkeypatch.delenv("AGENT_FRIEND_MEMORY_MODEL_DIR", raising=False)
@@ -1139,6 +1162,7 @@ def test_doctor_without_configured_model_checks_static_html_extraction(monkeypat
         "ok": True,
         "safe_continuation": True,
         "unknown_not_replayed": True,
+        "boot_observations": "same" if sys.platform == "win32" else "not_applicable",
     }
     assert payload["checks"]["capability:desktop_application_launch"] == {
         "ok": True,
@@ -1769,18 +1793,47 @@ def test_project_version_set_rolls_back_after_partial_replace(tmp_path) -> None:
 
 
 def _release_manifest(*, version: str, build_id: str, local_test: bool) -> dict[str, object]:
+    from installer_smoke import REQUIRED_SCENARIOS, SMOKE_REPORT_SCHEMA
+    from test_installer_smoke import _inputs
+
+    source: dict[str, object] = {"commit": "a" * 40, "dirty": local_test, "tree_sha256": "b" * 64}
+    if not local_test:
+        source["main_at_build"] = {
+            "remote": "origin",
+            "ref": "refs/heads/main",
+            "commit": source["commit"],
+            "fetched_at": datetime.now(UTC).isoformat(),
+        }
+        source["guide_baseline"] = {
+            "source_commit": "c" * 40,
+            "snapshot_sha256": "d" * 64,
+            "lifecycle": "committed",
+        }
     return {
         "schema_version": 2,
         "product": "agent-friend",
         "version": version,
         "platform": "windows-x64",
         "build_mode": "local-test" if local_test else "formal",
+        "release_channel": "local-test" if local_test else "stable",
         "distribution": "ordinary",
         "publishable": not local_test,
         "sensitive": False,
         "created_at": datetime.now(UTC).isoformat(),
         "build_id": build_id,
-        "source": {"commit": "a" * 40, "dirty": local_test, "tree_sha256": "b" * 64},
+        "source": source,
+        "installer_verification": _inputs().to_json_dict(),
+        "installer_smoke": {
+            "schemaVersion": SMOKE_REPORT_SCHEMA,
+            "kind": "installer-smoke",
+            "profileId": "installer-smoke",
+            "verificationInputs": _inputs().to_json_dict(),
+            "productionCollisionPreflight": "passed",
+            "candidate": {"buildId": "candidate-one", "installerSha256": "f" * 64},
+            "scenarios": [
+                {"name": name, "result": "passed"} for name in sorted(REQUIRED_SCENARIOS)
+            ],
+        },
         "toolchain": {"python": "3.12", "tauri_cli": "2.11.2"},
         "installer": {},
         "upgrade_mode": "manual-installer",

@@ -7,7 +7,7 @@ description: 在 agent-friend 项目中管理桌面产品版本、构建 Windows
 
 本地版本、制品路径和构建约束以 `scripts/package/run.*` 的输出及其校验的 manifest 为准；远端发布状态以产品仓库的 GitHub Release 为准。不要自行拼接制品路径、重写版本比较算法、搜索替换版本字段，或运行裸 `pnpm tauri build` 冒充完整产品安装包。
 
-先按请求选路径。只发布已有安装包、更新 Release 或整理 changelog 时，直接进入“产品 GitHub Release 与变更说明”；这些动作本身不要求重新打包、升级版本、刷新 Guide baseline 或执行安装验收。
+先按请求选路径。只发布已有安装包、更新 Release 或整理 changelog 时，直接进入“产品 GitHub Release 与变更说明”；这些动作本身不要求重新打包、升级版本、刷新 Guide baseline 或执行安装验收。发布已有正式包仍须核对原构建的完整矩阵和制品证据，不能仅凭主干来源记录认定验证通过；缺失时停止发布，不能把“无需重跑”解释为免除验证。
 
 ## 入口
 
@@ -15,6 +15,7 @@ Windows 使用：
 
 ```powershell
 .\scripts\package\run.ps1 version-status
+.\scripts\package\run.ps1 release-verify --path <EXACT_RELEASE_DIRECTORY> [--releases-dir <ROOT>]
 .\scripts\package\run.ps1 workspace-status [--scan]
 .\scripts\package\run.ps1 workspace-gc [--scan] [--apply]
 .\scripts\package\run.ps1 artifact-status
@@ -38,6 +39,16 @@ Windows 使用：
 
 macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 installer 构建只支持 Windows x64；版本命令不需要启动桌面端。
 
+## 公开稳定版的源码来源
+
+**公开稳定版必须从本次正式构建开始前，成功刷新得到的最新远端 `origin/main` 精确提交构建。** 本节拥有稳定版的源码来源规则；`dev-workflow` 负责待发布变更的验收、合入与推送。`local-test`、安装矩阵候选和 `trusted-beta` 不受本节的主干来源限制，继续遵守各自渠道规则。
+
+- 待发布修复、产品版本及 Guide baseline 必须已经包含在远端主干。缺少任何一项，先完成现有交付流程；不得为了通过门禁，悄悄改打没有包含本次修复的主干。发布请求不等于需求验收通过，也不自动豁免合入条件。
+- 标准入口在创建构建工作区、安装依赖或冻结 runtime 前执行远端刷新；失败就停止，不使用缓存的 `origin/main`。调用者的干净源码 `HEAD` 必须等于本次刷新得到的完整 SHA；只叫 `main`、只提交未推送、落后主干或仍有分支独有提交，都不能满足条件。分支名不作为依据，精确匹配的 detached checkout 也可使用。
+- 隔离构建只检出固定提交，不携带工作区 overlay。单次构建开始后主干前进不改变本次输入；新的正式构建命令重新刷新，`--reuse-build-id` 必须与本次固定提交和 Guide 输入匹配，不能跨提交复用或改写原来源。
+- 正式制品在 `release.json` 的 `source.main_at_build` 记录远端、ref、完整提交和刷新时间，提交必须等于 `source.commit`。新发布或替换稳定版安装包前，运行 `release-verify` 核验实际制品、校验文件、符号归档与来源，并把 Release tag 绑定到该源码提交。不得把分支测试包改称正式包，或手工补写来源凭据。
+- `version-status` 只做本地预检，其 `formal.ordinary.main_check=not-checked` 不代表远端来源已通过。历史制品仍可用于版本占用和历史查询；缺少来源证据时不能新发布。只修改历史 Release 正文或补 changelog 不追溯要求重建。
+
 ## 首次实际构建的共同前置
 
 本节由 `runtime-only` 与安装包工作流共同使用；在第一次执行任何实际构建（包括 `installer-smoke-build`）前完成。`version-status`、`version-set`、`trusted-beta-configure`、`installer-contract`、`workspace-status` 和 `workspace-gc` 等只读/配置动作不触发。
@@ -47,7 +58,7 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 自动显式调用 `maintain-agent-friend-guide` 的 `package-baseline` 模式，完成只读知识检查并解析最新兼容、已发布且 immutable 的 Guide checkout、commit 与 snapshot；不要再询问用户是否进入该流程。把返回的 checkout 和 commit 作为 `--guide-repo`、`--guide-commit` 传给每次 `runtime-verify`、`runtime`、`installer`、`all`、`installer-smoke-build`、`installer-smoke` 和 `installer-smoke-verify`；内部 candidate 子构建通过受校验 receipt 继承，不自行重新选择版本。自动入口不授权修改公开知识、创建 release 或提交产品仓库；发现公开内容需要更新时只报告。
 
 - `local-test` 与 installer smoke 的 baseline 是临时打包输入。标准 package 入口从调用者的源码（含未提交内容）创建独立工作树和 Python 环境，临时 Guide 仅在该工作树内应用；无关 dirty 必须原样保留，Guide 管理路径预先 dirty 时 fail closed。Agent 不直接运行持久化 `sync`，也不在收尾时留下 baseline overlay。
-- stable release 与可分发 trusted-beta 只接受已经提交的精确 baseline。package runner 发现不匹配时在构建前返回 `baseline-update-required` 且不修改工作树；随后只有在当前 Git 授权覆盖时，才在任务自有分支用 maintainer `sync` 生成独立 baseline changeset，完成提交后从 clean commit 重新构建。
+- stable release 与可分发 trusted-beta 只接受已经提交的精确 baseline。package runner 发现不匹配时在构建前返回 `baseline-update-required` 且不修改工作树；随后只有在当前 Git 授权覆盖时，才在任务自有分支用 maintainer `sync` 生成独立 baseline changeset。trusted-beta 完成提交后从 clean commit 重新构建；stable release 还须完成合入与推送，再按“公开稳定版的源码来源”重新固定远端主干。
 
 同一任务内按 `product_state_summary + package:<channel>` 去重 Guide 检查与 baseline 刷新：相同产品 HEAD、tracked diff、untracked 文件集合/内容和相同渠道已经检查或维护后，不重复执行；产品状态实质变化后重新检查。用户直接要求检查或更新知识时直接进入 maintainer Skill。
 
@@ -69,7 +80,7 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 1. 先运行 `version-status` 和 `installer-contract`，向用户展示项目稳定版本、源码 dirty 状态、本机最新正式版本、trusted-beta 目标与下一自动候选版本、正式制品可构建状态、脚本解析出的目录、`impact.packageRequired`、`impact.minimumVerificationLevel` 和 `verificationInputs.packageInputSha256`。不要自行降低脚本给出的最低等级。若当前目标包含安装到本机 production，必须在任何实际构建前按同一渠道参数运行 `production-install-plan`；它读取真实安装注册表、active receipt 与 build identity，确定 `absent / upgrade / repair / downgrade-blocked`。不得用 `version-status` 的制品库版本代替真实安装身份。
 2. 产品稳定版本仍只接受用户明确给出的 SemVer，通过 `version-set` 同步。可信内测每个开发周期只配置一次用户明确给出的下一稳定版本：`trusted-beta-configure <next-stable-semver>`；脚本随后自动生成单调递增的 `<target>-beta.<UTC YYYYMMDD>.<sequence>`。目标缺失或过期时询问用户，不自行选择 major/minor/patch，也不联网查远端版本。
 3. 独立判断是否需要产包。一级改动默认不自动打包；只有用户要求测试包、AC 要求真实安装、准备交付用户或 release 时才产包。二级/三级代码改动即使用户没有要求分发包，也必须在合入前构建验证 candidate。然后根据用户意图选择渠道：
-   - 正式公开发布：只有用户明确要求 release 时使用 `all --release`；脚本要求稳定项目版本、clean worktree并执行版本与不可变制品门禁。裸 `all` 不是有效构建意图。
+   - 正式公开发布：只有用户明确要求 release 时使用 `all --release`；先满足“公开稳定版的源码来源”，再由脚本验证稳定项目版本、clean worktree、版本与不可变制品门禁。裸 `all` 不是有效构建意图。
    - 可信内测分发：用户明确要求给可信测试者使用时使用 `all --trusted-beta`，不得加 `--local-test`；脚本从已配置目标自动分配预发布版本。提醒安装包可被提取长期凭据、不得公开发布。
    - 本机验证未提交代码：`all --local-test`；不得把 dirty 的 release/trusted-beta 静默降级为 local-test。只有验证凭据封装本身时才组合 `--local-test --trusted-beta`，该产物仍不可分发。
 4. 先完成“首次实际构建的共同前置”，再按最低验证等级执行：
@@ -85,7 +96,7 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 每次创建或更新产品 GitHub Release，正文都必须带上**相对上一正式打包版本的 changelog**，不能只写本次任务摘要或只附 commit 列表。仅整理说明时产出草稿；发布或修改远端 Release 沿用用户本次已有授权。本节不负责 Guide 仓库的 immutable release。
 
 1. **确认两个安装包。** 写明 `上一版本 → 本次版本`。公开稳定版默认以上一个同渠道、同平台且已经交付的正式安装包为基线；排除 local-test、敏感 trusted-beta、未交付的本地构建和 Guide 版本。更新既有 Release 时，仍取目标版本之前的基线，不能把当前 `latest` 或目标本身当作上一版。查询远端仅用于确认发布记录，不据此自动选择或修改产品版本。首次发布明确注明没有前版；基线存在但无法确认时先报告证据缺口，不猜版本。
-2. **绑定实际源码。** 核对两端安装包对应的 `release.json`、版本、build ID、`source.commit` 和安装包 SHA；本地制品使用 `scripts/package/releases.py` 的现有校验入口。只有远端资料时，使用可核验的官方发布记录与制品身份。tag 与构建 commit 不一致时检查源码树是否等价；不能直接把当前 main、上一次 commit 或 tag 名称当作打包源码。来源无法核实则不声称完成了精确版本对比。
+2. **绑定实际源码。** 核对两端安装包对应的 `release.json`、版本、build ID、`source.commit` 和安装包 SHA；本地制品使用 `scripts/package/releases.py` 的现有校验入口。新发布或替换稳定版安装包时，必须先通过 `release-verify --path <精确制品目录>`，再核对目标 tag 指向其源码提交；缺少构建时远端主干证据就停止，不从当前 main 或 tag 反推补证。仅回顾历史或修改正文时，只有远端资料可用则使用可核验的官方发布记录与制品身份；历史 tag 与构建 commit 不一致时检查源码树是否等价。来源无法核实则不声称完成了精确版本对比。
 3. **按完整区间整理净变化。** 从两端实际源码的 diff 出发，结合提交、需求和验证记录解释新增、修复、行为变化及确有必要的升级注意事项。覆盖区间内所有用户可见变化，不局限于当前需求；已撤销或未进入目标安装包的变化不写成已发布能力。内部重构只有影响使用时才展开，未验证的能力不写成已通过。
 4. **正文可独立阅读。** 包含明确的比较版本、面向用户的变化摘要及精确比较链接，并保留本次安装包的版本、源码 commit、build ID、校验信息和实际验证边界。比较链接使用已核实的两端源码；只有 tag 对应打包源码或已证明源码树等价时才用 tag compare。公开正文不包含本机绝对路径、私有凭据或 native symbols。
 5. **更新后回读。** 在授权范围内写入正文、上传制品后，重新核对目标仓库、tag、正文的比较区间、安装包身份和远端发布状态。只补说明时保留已有下载链接、校验信息及其他有效内容；不因此改 tag 或替换安装包。首次发布与已有 Release 的说明更新都不能漏掉 changelog。

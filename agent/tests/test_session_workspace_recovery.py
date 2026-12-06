@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import pytest
 from agent.command_runtime import CommandProcessSnapshot, CommandRuntime
+from agent.command_runtime.lifecycle import store as lifecycle
 from agent.command_runtime.lifecycle.store import LifecycleRecord, LifecycleStore
 from agent.session_workspaces import native
 from agent.session_workspaces.coordination import WorkspaceConflict
@@ -214,11 +215,12 @@ def test_orphaned_ui_action_preserves_uncertainty(
     service.close()
 
 
-@pytest.mark.parametrize("rebooted", [False, True])
+@pytest.mark.parametrize("relation", ["same", "changed", "unknown"])
 def test_reopened_lifecycle_discharges_only_tickets_proven_closed_by_original_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebooted: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relation: str
 ) -> None:
     journal = tmp_path / "lifecycle"
+    monkeypatch.setattr(lifecycle, "capture_boot_observation", lambda: "boot-A")
     store = LifecycleStore("original", journal)
     manager = WorkspaceManager(tmp_path / "command-workspaces")
     scope = manager.ensure(manager.plan("session"))
@@ -245,6 +247,16 @@ def test_reopened_lifecycle_discharges_only_tickets_proven_closed_by_original_ow
         store.change(
             operation,
             phase="finished",
+            executor_instance_id=None if resource == "not_created" else "executor",
+            dispatch_sealed=True,
+            start_disposition=("not_submitted" if resource == "not_created" else "acknowledged"),
+            resource_evidence=(
+                "not_submitted"
+                if resource == "not_created"
+                else "closure_unconfirmed"
+                if resource == "unverified"
+                else "observed_exit_owned_scope_empty"
+            ),
             execution_result=(
                 "not_started"
                 if resource == "not_created"
@@ -256,9 +268,10 @@ def test_reopened_lifecycle_discharges_only_tickets_proven_closed_by_original_ow
             reconciliation_required=resource == "unverified",
         )
     store.close()
-    monkeypatch.setattr(
-        "agent.command_runtime.lifecycle.store.uptime_ms", lambda: 5 if rebooted else 20_000
-    )
+    rebooted = relation == "changed"
+    monkeypatch.setattr(lifecycle, "capture_boot_observation", lambda: "boot-B")
+    monkeypatch.setattr(lifecycle, "compare_boot_observations", lambda a, b: relation)
+    monkeypatch.setattr(lifecycle, "uptime_ms", lambda: 20_000 if rebooted else 5)
     runtime = CommandRuntime(
         None,
         codex_home=tmp_path / "home",
@@ -281,6 +294,8 @@ def test_reopened_lifecycle_discharges_only_tickets_proven_closed_by_original_ow
         )
         assert uncertain.execution_result == "unknown"
         assert uncertain.resource_state == ("closed" if rebooted else "unverified")
+        assert uncertain.reconciliation_required is not rebooted
+        assert uncertain.boot_observation == "boot-A"
     finally:
         service.close()
         runtime.close()

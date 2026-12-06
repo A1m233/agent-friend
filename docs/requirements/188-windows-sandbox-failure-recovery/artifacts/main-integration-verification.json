@@ -1,0 +1,335 @@
+{
+  "date": "2026-12-07",
+  "dateScope": "Evidence update in Asia/Shanghai. No production upgrade or public release was performed.",
+  "platform": "Windows x64",
+  "base": "2c9137dd3fde0e74ed6d8b0a2a4d80090f01554c",
+  "releaseGate": "e95c97348e8006b6289b6d4b81848a4041c2ce91",
+  "merge188": "76355fcf55f75dd8d698bbc4bb0f1ea912739cdd",
+  "combinedTests": "af14d084f98abacb42c9a449f41223e7cee127a0",
+  "runtimeFix": "d3d32d46606ac3e22f8667573d6cdce8ca7b5e4b",
+  "probeFix": "74dbc83ee9d96683f04568e8a93ae2e412ae6dc8",
+  "candidateSource": "669e83a44047848d209f7ee921d09eead35bb0d6",
+  "installerHarnessFix": "947ab057a7e60ec1537a742c022c18e02b27bff9",
+  "matrixRetestSource": "a858a165eedb347874f2c5080e79abb41e032f03",
+  "checkProvenance": {
+    "commitAnchors": "Reproducible content anchors; they do not imply every check ran after its anchor was committed.",
+    "packageTests": "Ran on base with the frozen releaseGate changeset before its commit.",
+    "workspaceLifecycle": "Ran on merge188 with the test changes later committed as combinedTests.",
+    "frontendAndRust": "Started at merge188; later test-only and Python-only changes did not change these inputs.",
+    "backendFullSuite": "Started at merge188 with the test overlay later committed as combinedTests.",
+    "disconnectRetest": "Ran on combinedTests with the implementation and tests later committed as runtimeFix.",
+    "probeTests": "Ran on runtimeFix with the harness changes later committed as probeFix.",
+    "installerHarnessTests": "Ran on candidateSource with the pending harness changes. After a raw-string-only test edit, the added regression was rerun before committing installerHarnessFix."
+  },
+  "checks": {
+    "installerHarnessTests": {
+      "sourceAnchor": "installerHarnessFix",
+      "passed": 47,
+      "seconds": 18.71,
+      "focusedRetestPassed": 1,
+      "test": "scripts/package/test_installer_smoke.py::test_installer_timeout_fails_scenario_and_blocks_verification",
+      "installerTimeoutSeconds": 600,
+      "interruptionInjectionSeconds": 90,
+      "processExitAssertionSeconds": 10,
+      "ruff": "passed",
+      "format": "passed",
+      "diffCheck": "passed"
+    },
+    "packageTests": {"sourceAnchor": "releaseGate", "passed": 120},
+    "probeTests": {
+      "sourceAnchor": "probeFix",
+      "file": "scripts/check/test_command_runtime_bootstrap.py",
+      "passed": 32,
+      "networkClassificationCases": 5,
+      "lintFiles": 1320
+    },
+    "workspaceLifecycle": {
+      "testFiles": [
+        "agent/tests/test_workspace_intent_integration.py",
+        "agent/tests/test_session_workspace_recovery.py",
+        "agent/tests/test_frozen_workspace_worker.py",
+        "agent/tests/test_workspace_count_reconciliation.py"
+      ],
+      "initial": {"sourceAnchor": "merge188", "failed": 6, "passed": 37},
+      "updated": {"testAnchor": "combinedTests", "passedByRun": [33, 15]},
+      "scope": "Synthetic v1 migration and v2 reopen, boot evidence, ownership, late helper closure and no replay. Not an installed-version upgrade."
+    },
+    "frontend": {"sourceAnchor": "merge188", "files": 206, "passed": 1756},
+    "rust": {"sourceAnchor": "merge188", "passed": 435, "ignored": 3},
+    "backend": {
+      "initialFullSuite": {"sourceAnchor": "combinedTests", "passed": 5540, "skipped": 8, "failed": 1},
+      "disconnectRetest": {"sourceAnchor": "runtimeFix", "files": 13, "passed": 309},
+      "lintFiles": 1320,
+      "typecheckedFiles": 1065,
+      "fullSuiteRerunAfterFix": false
+    }
+  },
+  "nativeProbes": [
+    {
+      "report": "lifecycle-af14d084.json",
+      "sha256": "30f02adf3853769b9e4e7147f2472e65c792eb62999341a59baeee0e34a556e7",
+      "sourceArchiveSha256": "5327c074cef9b71bf4d2fcfdf2e9049021b3c5ad9975b67b01860b3be1c86e20",
+      "scope": "host_process_and_rpc_only",
+      "observedCases": 5,
+      "remainingJobProcessesPerCase": 0,
+      "qualification": "not_established"
+    },
+    {
+      "report": "workspace-af14d084.json",
+      "sha256": "716b59f184326c95c2e770998799f7e4d7c36b1c878654d2368fdfdbab00b11c",
+      "sourceArchiveSha256": "f6c96743505df9856f7814e531b647c4f8bc6a327f6c91914773aa7e37b60d64",
+      "case": "workflow",
+      "status": "completed",
+      "maaDryRun": {"starts": 1, "exitCode": 1, "osError": 10013, "taskPlanVerified": false}
+    },
+    {
+      "report": "workspace-d3d32d46.json",
+      "sha256": "06753cebc89152eb5aca21db35116b7e198c457ef2aa739edaada6fa2c2b1953",
+      "sourceArchiveSha256": "83d6c76b43e4db2f09cd1616610e7b5c3d79b9122def987d85a33b2433f78b98",
+      "case": "workflow",
+      "status": "failed",
+      "error": "workspace_workflow_public_command_maa-restored",
+      "maaDryRun": {"starts": 1, "exitCode": 1, "osError": 11001, "taskPlanVerified": false},
+      "limit": "The probe expected 10013. DNS failure is not proof of sandbox network denial. Later workflow steps were not reached."
+    },
+    {
+      "report": "workspace-74dbc83e.json",
+      "sha256": "5cc805da310b5e77954b8b5a326183335dea60d464de228b5b400e1664c594bf",
+      "sourceArchiveSha256": "2dffdafb07cb8c664449467239fb303e9a948e41f706c0a365fc2570ac09dcc8",
+      "sourceAnchor": "probeFix",
+      "matchedSourceFiles": 45,
+      "changedSourcesDuringRun": [],
+      "case": "workflow",
+      "status": "completed",
+      "qualification": "native_workspace_command_and_consumer_results_observed",
+      "blockedCommandStarts": {"write": 0, "screenshot": 0, "maa": 0},
+      "counterAfterMaintenance": 0,
+      "requestedOperationsAfterRecovery": 6,
+      "startsPerRequestedOperation": 1,
+      "maaDryRun": {"starts": 1, "exitCode": 1, "osError": 10013, "taskPlanVerified": false},
+      "screenshot": {"read": "verified", "dimensions": [64, 64]},
+      "attachmentCacheReused": true,
+      "workspaceCleanupsCompleted": 3,
+      "assetsRetainedAfterCleanup": true,
+      "limit": "The rerun observed 10013. The new DNS 11001 branch was covered by unit tests only."
+    }
+  ],
+  "supersededInstallerSmoke": {
+    "buildId": "20261206T133320Z-d3d32d46606a-59849d00",
+    "sourceAnchor": "runtimeFix",
+    "status": "superseded_for_final_matrix",
+    "buildAtDecision": "in_progress",
+    "buildResult": "passed",
+    "packageInputSha256": "0378c554cd92296e25b2ff57dee086ae82620083bdbe008974dc5e6f13f1546e",
+    "releaseManifestSha256": "f7a0b4c9f6238ca34e4ee8990afa7f1a2c47654afb7b1a654bf0ef5dc5862ffa",
+    "buildReportSha256": "c88d7fe3086e064ce0b69aa7cb4b85a48d773c4ff1db69067dc68b9b439b6307",
+    "matrix": "not_run",
+    "reason": "Four probe scripts participating in packageInputSha256 changed in probeFix."
+  },
+  "installerSmoke": {
+    "sourceAnchor": "candidateSource",
+    "buildId": "20261206T142054Z-669e83a44047-aa3e5251",
+    "buildResult": "passed",
+    "buildMode": "local-test",
+    "profileId": "installer-smoke",
+    "publishable": false,
+    "projectVersion": "0.4.5",
+    "guideRelease": "r139",
+    "guideCommit": "ca784e7a356fdce3119d9a8f02b4d15b133473f8",
+    "guideSnapshotSha256": "14617cad9f1127da07b99d73ce40a11914d65450d7ec0a6bde652c956c285799",
+    "guideLifecycle": "transient",
+    "dirty": true,
+    "provenance": "candidateSource adds only 188 evidence to probeFix. The isolated local-test build applied the temporary Guide baseline.",
+    "sourceTreeSha256": "700f13cb42a9e0f2a21c09f39f2f3ffd8133839e84eef46e9e8cbf733a9872fa",
+    "packageInputSha256": "224a12684dfa401c110855cfc4bff91115ebc99814a2127e095b1de11b73a501",
+    "releaseManifestSha256": "e45f5b52bf9a449a89251eba6d7ee3550ce43898a36f8ee4f550f4e0cba10198",
+    "buildReportSha256": "f8e978908b9f78944cb3d23bf2a2283089765485e14cf4e85afe9e7e2a3e0f43",
+    "installerSha256": "6c988f9c0a82d355d1ee2ef2c4c3d7383f82cdac8583b131dad0dd94e8c60a3b",
+    "installerBytes": 451611735,
+    "runtimeVerification": {
+      "archive": "frozen-runtime-669e83a4.json",
+      "reportSha256": "ecd100e268c08a341ccd31987e0e013e8ce7457ac15c77eac37d67b3a46bdf66",
+      "runtimeInventorySha256": "e0f4383f51da4359cd8d645f61f2ed0f686c338b4505e1c962f0603fbbf5fe7b",
+      "doctor": "passed",
+      "frozenServices": {"bridge": "passed", "voice": "passed"}
+    },
+    "matrix": "failed",
+    "matrixReport": {
+      "archive": "installer-matrix-669e83a4-failed.json",
+      "sha256": "96c28daaed358a426fdf5fd1dfeabce864ae6be1600b51099597f896f0cdf7a1",
+      "createdAt": "2026-12-06T15:46:53.845217+00:00",
+      "passed": 14,
+      "failed": 2,
+      "failures": [
+        {
+          "name": "version_history_upgrade_repair_migration",
+          "startedAt": "2026-12-06T15:17:49.170024+00:00",
+          "endedAt": "2026-12-06T15:21:28.029266+00:00",
+          "exception": "TimeoutExpired",
+          "installerTimeoutSeconds": 180,
+          "attemptLog": {
+            "archive": "installer-attempt-37824-669e83a4.log",
+            "sha256": "a093220b11ed1fffdd128dfc1e2c0c261e50c806dca0ee0a5476cd6f5e300773",
+            "preinstallExitCode": 0,
+            "preinstallSeconds": 134.33,
+            "extractStartElapsedSeconds": 136.144,
+            "extractStartedAt": "2026-12-06T15:20:45.166Z",
+            "approxSecondsToScenarioEnd": 43,
+            "lastObservedEvent": "extract-resources|start"
+          }
+        },
+        {
+          "name": "running_shell_upgrade",
+          "startedAt": "2026-12-06T15:34:58.016834+00:00",
+          "endedAt": "2026-12-06T15:38:40.648005+00:00",
+          "exception": "TimeoutExpired",
+          "installerTimeoutSeconds": 180,
+          "attemptLog": {
+            "archive": "installer-attempt-7832-669e83a4.log",
+            "sha256": "9421b8c03a5ef82db147cd994408b13760eaa31913551488e648cd7a3258b81d",
+            "preinstallExitCode": 0,
+            "preinstallSeconds": 124.698,
+            "ownedProcessesTerminated": 2,
+            "processCheck": "ok",
+            "copyMain": "ok",
+            "extractStartElapsedSeconds": 126.532,
+            "extractStartedAt": "2026-12-06T15:37:48.206Z",
+            "approxSecondsToScenarioEnd": 52,
+            "lastObservedEvent": "extract-resources|start"
+          }
+        }
+      ],
+      "timingReference": "extractStartElapsedSeconds uses the attempt start in the installer log. Approximate remaining time uses the interval from extraction start to the scenario end in the matrix report.",
+      "successfulExtractions": {"count": 7, "minSeconds": 63.83, "maxSeconds": 75.23},
+      "interactiveLanguageSelector": "not-run",
+      "productionUpgradeExecuted": false,
+      "installedDoctor": {
+        "governed_command_runtime": {"status": "not-injected", "runtime_exercised": false}
+      },
+      "scope": "Restricted execution was exercised by the staged candidate doctor and the native workflow. The installed doctor did not exercise that capability."
+    },
+    "independentVerification": "not_run",
+    "newCandidateAndFullMatrix": "see installerSmokeRetest"
+  },
+  "installerSmokeRetest": {
+    "sourceAnchor": "matrixRetestSource",
+    "buildId": "20261206T155818Z-a858a165eedb-9ce5ec08",
+    "buildResult": "passed",
+    "workspaceCleanup": "Temporary build and smoke checkouts were cleaned up. The smoke runner removed the candidate workspace after the runtime report had been archived.",
+    "buildMode": "local-test",
+    "profileId": "installer-smoke",
+    "publishable": false,
+    "projectVersion": "0.4.5",
+    "guideRelease": "r139",
+    "guideCommit": "ca784e7a356fdce3119d9a8f02b4d15b133473f8",
+    "guideSnapshotSha256": "14617cad9f1127da07b99d73ce40a11914d65450d7ec0a6bde652c956c285799",
+    "guideLifecycle": "transient",
+    "dirty": true,
+    "sourceTreeSha256": "700f13cb42a9e0f2a21c09f39f2f3ffd8133839e84eef46e9e8cbf733a9872fa",
+    "packageInputSha256": "cff80c626b2d07c0edc238c5ed268fad610f6142acd95fa323d6cb437268fad9",
+    "releaseManifestArchive": "release-a858a165.json",
+    "releaseManifestSha256": "e90f7c7fa88874b9d936c368ae9817d6f29c4c8266309e28abad9b262009a04e",
+    "buildReportArchive": "installer-build-a858a165.json",
+    "buildReportSha256": "043a3025ab1381f441eb855a160f3d6e5328d42ed88eae1bf8184216c1b2ff3e",
+    "installerSha256": "a767d774b2a825bc53b09f93f06f2b21761fc45ef9b0884f608b2a3e6bc009da",
+    "installerBytes": 451483844,
+    "runtimeVerification": {
+      "archive": "frozen-runtime-a858a165.json",
+      "reportSha256": "812a28c76d54d03207ee39a7272afd61837a066627aea923f2ea220fbbbb2b92",
+      "runtimeInventorySha256": "dc0fb12a5829bd02f3a64c8b81df0a5559d0d68736c80918ed60467c36f0ae2f",
+      "doctor": "passed",
+      "frozenServices": {
+        "bridge": "passed",
+        "voice": "passed"
+      }
+    },
+    "matrix": "passed",
+    "matrixReport": {
+      "archive": "installer-matrix-a858a165.json",
+      "sha256": "074f382bf1a865f72d41b5fb0bb7f27e77e65eba18fd3a37bc039df00d666cd9",
+      "createdAt": "2026-12-06T17:29:39.922580+00:00",
+      "productionCollisionPreflight": "passed",
+      "passed": 16,
+      "failed": 0,
+      "interactiveLanguageSelector": "not-run",
+      "productionUpgradeExecuted": false,
+      "installerTimeoutSeconds": 600,
+      "timingReference": "The timeout applies to each installer process. Scenario durations include fixture setup and installed checks. Individual attempt timings use installer log events.",
+      "previouslyTimedOutScenarios": [
+        {
+          "name": "version_history_upgrade_repair_migration",
+          "result": "passed",
+          "startedAt": "2026-12-06T16:54:27.424744+00:00",
+          "endedAt": "2026-12-06T17:04:37.076297+00:00",
+          "seconds": 609.651553,
+          "attempts": [
+            {
+              "action": "upgrade",
+              "archive": "agent-friend-installer-smoke-installer-20261206T155818Z-a858a165eedb-9ce5ec08--134410497144472104-53660.log",
+              "sha256": "27d84041d74a5ab00ab4e13de2afcadd030f6a8912206c9b2f0c502936cb3d16",
+              "result": "ok",
+              "seconds": 239.238,
+              "preinstallSeconds": 135.812,
+              "extractSeconds": 74.328,
+              "extractEndElapsedSeconds": 212.253
+            },
+            {
+              "action": "repair",
+              "archive": "agent-friend-installer-smoke-installer-20261206T155818Z-a858a165eedb-9ce5ec08--134410499552279044-11740.log",
+              "sha256": "14384f4b4b63ccd0e049133f0a3b9425f4af1add22341beee57237638360754f",
+              "result": "ok",
+              "seconds": 109.328,
+              "preinstallSeconds": 10.334,
+              "extractSeconds": 81.173,
+              "extractEndElapsedSeconds": 93.459
+            },
+            {
+              "action": "explicit-move",
+              "archive": "agent-friend-installer-smoke-installer-20261206T155818Z-a858a165eedb-9ce5ec08--134410500686428307-53664.log",
+              "sha256": "6471a81d4dbb39e9b7ab3f53c388739adaf4458bfef5e8d29059239de694bd97",
+              "result": "ok",
+              "seconds": 109.235,
+              "preinstallSeconds": 4.075,
+              "extractSeconds": 69.928,
+              "extractEndElapsedSeconds": 75.708
+            }
+          ],
+          "previousVersion": "0.0.0",
+          "currentVersion": "0.4.5",
+          "repairPreserved": true,
+          "migrationPreserved": true,
+          "baselineKind": "verified-old-identity-fixture"
+        },
+        {
+          "name": "running_shell_upgrade",
+          "result": "passed",
+          "startedAt": "2026-12-06T17:17:20.591544+00:00",
+          "endedAt": "2026-12-06T17:23:08.333930+00:00",
+          "seconds": 347.742386,
+          "attempts": [
+            {
+              "action": "running-shell-upgrade",
+              "archive": "agent-friend-installer-smoke-installer-20261206T155818Z-a858a165eedb-9ce5ec08--134410510835959010-53528.log",
+              "sha256": "70eb64d6551e294e3ccf83d0d884dea6db07b8119b868aec509bcb7cd43cf0ce",
+              "result": "ok",
+              "seconds": 206.435,
+              "preinstallSeconds": 125.042,
+              "extractSeconds": 67.21,
+              "extractEndElapsedSeconds": 194.024,
+              "ownedProcessesTerminated": 2
+            }
+          ]
+        }
+      ]
+    },
+    "independentVerification": "passed",
+    "verificationReceipt": {
+      "kind": "tool-observed-command-result",
+      "archive": "installer-smoke-verify-a858a165.json",
+      "sha256": "59f6e8c05476f6ec86de3209761e925d6ca27b6968d4ff70a51d758bfab2c572",
+      "exitCode": 0,
+      "output": "installer smoke report verified",
+      "scope": "Observed installer-smoke-verify output and exit code. The runner does not emit a separate JSON verification report."
+    }
+  }
+}

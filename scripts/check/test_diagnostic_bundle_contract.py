@@ -302,6 +302,100 @@ def test_startup_timeline_legacy_and_invalid_records(tmp_path: Path) -> None:
     assert result["gaps"] == ["invalid-json-line"]
 
 
+def test_v3_lifecycle_in_old_bundle_has_no_fabricated_recovery_facts(tmp_path: Path) -> None:
+    contract = _load_contract()
+    contract["schemaRevision"] = 25
+    capabilities = contract["capabilities"]
+    assert isinstance(capabilities, list)
+    for capability in capabilities:
+        if capability["id"] == "command-runtime-health-v4":
+            capability["id"] = "command-runtime-health-v3"
+    bundle = tmp_path / "legacy-command-health.zip"
+    _build_bundle(
+        bundle,
+        contract,
+        command_lifecycle={
+            "schemaVersion": 1,
+            "records": [{"resourceState": "unverified", "executionResult": "unknown"}],
+        },
+    )
+    result = INSPECTOR.inspect_bundle(bundle, verify_crc=True)
+    assert result["manifest"]["unhandledCapabilities"] == []
+    assert result["warnings"] == []
+    lifecycle = result["commandRuntime"]["lifecycle"]
+    assert lifecycle["resources"] == {"unverified": 1}
+    assert "bootProofs" not in lifecycle
+    assert "startDispositions" not in lifecycle
+
+
+def test_command_inventory_rejects_malformed_recovery_evidence(tmp_path: Path) -> None:
+    record = {
+        "resourceState": "closed",
+        "executionResult": "unknown",
+        "startDisposition": "legacy_unknown",
+        "bootProof": "unknown",
+        "dispatchSealed": False,
+    }
+    bundle = tmp_path / "untrusted-recovery.zip"
+    _build_bundle(
+        bundle,
+        _load_contract(),
+        command_lifecycle={
+            "schemaVersion": 2,
+            "records": [
+                record,
+                {**record, "bootProof": "private-machine-binding"},
+                {**record, "startDisposition": ["private-command"]},
+                {**record, "dispatchSealed": 1},
+            ],
+            "recovery": {"blockerActions": ["recheck", ["private-token"], "private-command"]},
+        },
+    )
+    lifecycle = INSPECTOR.inspect_bundle(bundle, verify_crc=True)["commandRuntime"]["lifecycle"]
+    assert lifecycle["bootProofs"] == {"unknown": 1}
+    assert lifecycle["startDispositions"] == {"legacy_unknown": 1}
+    assert lifecycle["dispatchSealedCount"] == 0
+    assert lifecycle["blockerActions"] == ["recheck"]
+    assert lifecycle["invalidCount"] == 3
+    assert "private-" not in json.dumps(lifecycle)
+
+
+@pytest.mark.parametrize("boot_proof", [None, "same"])
+def test_exported_recovery_advice_survives_bundle_inspection(
+    tmp_path: Path, boot_proof: str | None
+) -> None:
+    from agent.command_runtime.lifecycle.diagnostics import snapshot
+    from agent.command_runtime.lifecycle.store import LifecycleStore
+
+    store = LifecycleStore("private-owner")
+    try:
+        lifecycle = snapshot(
+            store,
+            {
+                "recovery_id": "private-recovery",
+                "version": 2,
+                "phase": "finished",
+                "result": "blocked",
+                "blockers": [
+                    {
+                        "session_id": "private-session",
+                        "boot_proof": boot_proof,
+                        "available_actions": ["recheck", "restart_windows"],
+                    }
+                ],
+            },
+        )
+    finally:
+        store.close()
+    assert "private-" not in json.dumps(lifecycle)
+    bundle = tmp_path / "recorded-actions.zip"
+    _build_bundle(bundle, _load_contract(), command_lifecycle=lifecycle)
+    summary = INSPECTOR.inspect_bundle(bundle, verify_crc=True)["commandRuntime"]["lifecycle"]
+    assert summary["blockerActions"] == (
+        ["recheck", "restart_windows"] if boot_proof else ["recheck"]
+    )
+
+
 def test_command_inventory_is_bounded_to_codes_and_counts() -> None:
     value = {
         "status": "repair_required",
@@ -508,12 +602,30 @@ def _build_bundle(
     *,
     extra_capabilities: tuple[str, ...] = (),
     capabilities_override: object | None = None,
+    command_lifecycle: dict[str, object] | None = None,
 ) -> None:
     capabilities = contract["capabilities"]
     assert isinstance(capabilities, list)
     capability_ids = [
         capability["id"] for capability in capabilities if isinstance(capability, dict)
     ]
+    if command_lifecycle is None:
+        command_lifecycle = {
+            "schemaVersion": 2,
+            "storageError": None,
+            "records": [
+                {
+                    "operation": "private-id",
+                    "resourceState": "closed",
+                    "executionResult": "unknown",
+                    "startDisposition": "acknowledged",
+                    "dispatchSealed": True,
+                    "bootProof": "changed",
+                    "firstFailure": "start_unconfirmed",
+                }
+            ],
+            "recovery": {"result": "blocked"},
+        }
     shell_snapshot = {
         "schemaVersion": 1,
         "capturedAt": "2026-08-01T00:00:01Z",
@@ -677,19 +789,7 @@ def _build_bundle(
         "diagnostics/command-runtime.json": {
             "schemaVersion": 1,
             "status": "repair_required",
-            "lifecycle": {
-                "schemaVersion": 1,
-                "storageError": None,
-                "records": [
-                    {
-                        "operation": "private-id",
-                        "resourceState": "closed",
-                        "executionResult": "unknown",
-                        "firstFailure": "start_unconfirmed",
-                    }
-                ],
-                "recovery": {"result": "blocked"},
-            },
+            "lifecycle": command_lifecycle,
             "events": [
                 {"code": "helper_launch_failed"},
                 {"stage": "automatic_recovery", "code": "ok", "operation": "private-id"},
@@ -1102,6 +1202,9 @@ def test_current_producer_capabilities_have_real_inspector_handlers(tmp_path: Pa
     assert summary["commandRuntime"]["lifecycle"]["resources"] == {"closed": 1}
     assert summary["commandRuntime"]["lifecycle"]["executionResults"] == {"unknown": 1}
     assert summary["commandRuntime"]["lifecycle"]["recoveryResult"] == "blocked"
+    assert summary["commandRuntime"]["lifecycle"]["startDispositions"] == {"acknowledged": 1}
+    assert summary["commandRuntime"]["lifecycle"]["bootProofs"] == {"changed": 1}
+    assert summary["commandRuntime"]["lifecycle"]["dispatchSealedCount"] == 1
     assert summary["desktopApplications"]["statuses"] == {"accepted": 1}
     assert "private" not in json.dumps(summary["desktopApplications"])
     assert summary["installerAttempts"]["attempts"][0]["lastPhase"] == "extract-resources"

@@ -29,13 +29,36 @@ T = TypeVar("T")
 
 
 class RecoveryUnavailable(RuntimeError):
-    pass
+    def __init__(self, message: str, *, recovery_actions: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.recovery_actions = recovery_actions
 
 
 class RecoveryBlocked(RecoveryUnavailable):
     def __init__(self, blockers: list[dict[str, Any]]) -> None:
         super().__init__("sandbox recovery blocked: earlier command resources are unconfirmed")
         self.blockers = blockers
+
+
+def recovery_blocker_actions(blockers: object) -> tuple[str, ...]:
+    """Expose only actionable facts from this flight, without operation or session identities."""
+    if not isinstance(blockers, (list, tuple)) or not blockers:
+        return ()
+    actions: set[str] = set()
+    restart_supported = True
+    for blocker in blockers:
+        offered = blocker.get("available_actions") if isinstance(blocker, dict) else None
+        if not isinstance(offered, list):
+            restart_supported = False
+            continue
+        for action in ("wait_for_tasks", "cancel_command", "recheck", "export_diagnostics"):
+            if action in offered:
+                actions.add(action)
+        if blocker.get("boot_proof") != "same" or "restart_windows" not in offered:
+            restart_supported = False
+    if restart_supported:
+        actions.add("restart_windows")
+    return tuple(sorted(actions))
 
 
 @dataclass
@@ -406,9 +429,14 @@ class SandboxRecovery:
                     raise RecoveryUnavailable("automatic sandbox recovery wait timed out")
             caller.control.check_cancelled()
             if flight.error is not None:
-                if isinstance(flight.error, RecoveryUnavailable):
-                    raise RecoveryUnavailable(str(flight.error)) from flight.error
-                raise RecoveryUnavailable("automatic sandbox recovery failed") from flight.error
+                message = (
+                    str(flight.error)
+                    if isinstance(flight.error, RecoveryUnavailable)
+                    else "automatic sandbox recovery failed"
+                )
+                raise RecoveryUnavailable(
+                    message, recovery_actions=recovery_blocker_actions(flight.blockers)
+                ) from flight.error
             caller.validate()
         finally:
             with self._condition:
@@ -506,6 +534,12 @@ class SandboxRecovery:
             except Exception:
                 flight.error = RecoveryUnavailable("recovery state could not be persisted")
                 flight.result = "failed"
+                flight.blockers = [
+                    {
+                        "reason": "lifecycle_write_failed",
+                        "available_actions": ["export_diagnostics"],
+                    }
+                ]
                 with self._condition:
                     self._history[flight.operation] = self._snapshot(flight)
             with self._condition:
