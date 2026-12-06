@@ -1,0 +1,116 @@
+{
+  "date": "2026-12-06",
+  "platform": "Windows x64",
+  "base": "2c9137dd3fde0e74ed6d8b0a2a4d80090f01554c",
+  "releaseGate": "e95c97348e8006b6289b6d4b81848a4041c2ce91",
+  "merge188": "76355fcf55f75dd8d698bbc4bb0f1ea912739cdd",
+  "combinedTests": "af14d084f98abacb42c9a449f41223e7cee127a0",
+  "runtimeFix": "d3d32d46606ac3e22f8667573d6cdce8ca7b5e4b",
+  "probeFix": "74dbc83ee9d96683f04568e8a93ae2e412ae6dc8",
+  "checkProvenance": {
+    "commitAnchors": "Reproducible content anchors; they do not imply every check ran after its anchor was committed.",
+    "packageTests": "Ran on base with the frozen releaseGate changeset before its commit.",
+    "workspaceLifecycle": "Ran on merge188 with the test changes later committed as combinedTests.",
+    "frontendAndRust": "Started at merge188; later test-only and Python-only changes did not change these inputs.",
+    "backendFullSuite": "Started at merge188 with the test overlay later committed as combinedTests.",
+    "disconnectRetest": "Ran on combinedTests with the implementation and tests later committed as runtimeFix.",
+    "probeTests": "Ran on runtimeFix with the harness changes later committed as probeFix."
+  },
+  "checks": {
+    "packageTests": {"sourceAnchor": "releaseGate", "passed": 120},
+    "probeTests": {
+      "sourceAnchor": "probeFix",
+      "file": "scripts/check/test_command_runtime_bootstrap.py",
+      "passed": 32,
+      "networkClassificationCases": 5,
+      "lintFiles": 1320
+    },
+    "workspaceLifecycle": {
+      "testFiles": [
+        "agent/tests/test_workspace_intent_integration.py",
+        "agent/tests/test_session_workspace_recovery.py",
+        "agent/tests/test_frozen_workspace_worker.py",
+        "agent/tests/test_workspace_count_reconciliation.py"
+      ],
+      "initial": {"sourceAnchor": "merge188", "failed": 6, "passed": 37},
+      "updated": {"testAnchor": "combinedTests", "passedByRun": [33, 15]},
+      "scope": "Synthetic v1 migration and v2 reopen, boot evidence, ownership, late helper closure and no replay. Not an installed-version upgrade."
+    },
+    "frontend": {"sourceAnchor": "merge188", "files": 206, "passed": 1756},
+    "rust": {"sourceAnchor": "merge188", "passed": 435, "ignored": 3},
+    "backend": {
+      "initialFullSuite": {"sourceAnchor": "combinedTests", "passed": 5540, "skipped": 8, "failed": 1},
+      "disconnectRetest": {"sourceAnchor": "runtimeFix", "files": 13, "passed": 309},
+      "lintFiles": 1320,
+      "typecheckedFiles": 1065,
+      "fullSuiteRerunAfterFix": false
+    }
+  },
+  "nativeProbes": [
+    {
+      "report": "lifecycle-af14d084.json",
+      "sha256": "30f02adf3853769b9e4e7147f2472e65c792eb62999341a59baeee0e34a556e7",
+      "sourceArchiveSha256": "5327c074cef9b71bf4d2fcfdf2e9049021b3c5ad9975b67b01860b3be1c86e20",
+      "scope": "host_process_and_rpc_only",
+      "observedCases": 5,
+      "remainingJobProcessesPerCase": 0,
+      "qualification": "not_established"
+    },
+    {
+      "report": "workspace-af14d084.json",
+      "sha256": "716b59f184326c95c2e770998799f7e4d7c36b1c878654d2368fdfdbab00b11c",
+      "sourceArchiveSha256": "f6c96743505df9856f7814e531b647c4f8bc6a327f6c91914773aa7e37b60d64",
+      "case": "workflow",
+      "status": "completed",
+      "maaDryRun": {"starts": 1, "exitCode": 1, "osError": 10013, "taskPlanVerified": false}
+    },
+    {
+      "report": "workspace-d3d32d46.json",
+      "sha256": "06753cebc89152eb5aca21db35116b7e198c457ef2aa739edaada6fa2c2b1953",
+      "sourceArchiveSha256": "83d6c76b43e4db2f09cd1616610e7b5c3d79b9122def987d85a33b2433f78b98",
+      "case": "workflow",
+      "status": "failed",
+      "error": "workspace_workflow_public_command_maa-restored",
+      "maaDryRun": {"starts": 1, "exitCode": 1, "osError": 11001, "taskPlanVerified": false},
+      "limit": "The probe expected 10013. DNS failure is not proof of sandbox network denial. Later workflow steps were not reached."
+    },
+    {
+      "report": "workspace-74dbc83e.json",
+      "sha256": "5cc805da310b5e77954b8b5a326183335dea60d464de228b5b400e1664c594bf",
+      "sourceArchiveSha256": "2dffdafb07cb8c664449467239fb303e9a948e41f706c0a365fc2570ac09dcc8",
+      "sourceAnchor": "probeFix",
+      "matchedSourceFiles": 45,
+      "changedSourcesDuringRun": [],
+      "case": "workflow",
+      "status": "completed",
+      "qualification": "native_workspace_command_and_consumer_results_observed",
+      "blockedCommandStarts": {"write": 0, "screenshot": 0, "maa": 0},
+      "counterAfterMaintenance": 0,
+      "requestedOperationsAfterRecovery": 6,
+      "startsPerRequestedOperation": 1,
+      "maaDryRun": {"starts": 1, "exitCode": 1, "osError": 10013, "taskPlanVerified": false},
+      "screenshot": {"read": "verified", "dimensions": [64, 64]},
+      "attachmentCacheReused": true,
+      "workspaceCleanupsCompleted": 3,
+      "assetsRetainedAfterCleanup": true,
+      "limit": "The rerun observed 10013. The new DNS 11001 branch was covered by unit tests only."
+    }
+  ],
+  "supersededInstallerSmoke": {
+    "buildId": "20261206T133320Z-d3d32d46606a-59849d00",
+    "sourceAnchor": "runtimeFix",
+    "status": "superseded_for_final_matrix",
+    "buildAtDecision": "in_progress",
+    "matrix": "not_run",
+    "reason": "Four probe scripts participating in packageInputSha256 changed in probeFix."
+  },
+  "installerSmoke": {
+    "sourceAnchor": "probeFix",
+    "buildId": null,
+    "projectVersion": "0.4.5",
+    "guideRelease": "r139",
+    "guideCommit": "ca784e7a356fdce3119d9a8f02b4d15b133473f8",
+    "matrix": "pending",
+    "independentVerification": "pending"
+  }
+}
