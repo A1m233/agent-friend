@@ -18,7 +18,7 @@ codexLoad: preflight
 
 - `standard`（一级）：普通业务、UI、日志和诊断采集等不改变冻结内容或安装协议的代码。默认不强制打包；一旦用户或验收决定产包，必须走标准完整构建，不能用裸 executable 代替可信包。
 - `package-sensitive`（二级）：冻结 runtime 依赖、PyInstaller spec/hook、资源收集类型 / 路径 / 加载契约或 runtime entry 等会改变包内组成和启动能力的变化。合入前至少构建一次真实 frozen candidate，并通过 doctor/capability smoke；不跑无关的升级、降级或迁移矩阵。现有收集机制覆盖下的内置 Skill 纯文本、metadata、摘要和 manifest pin 更新属于一级，源码侧只执行 `frozen-runtime-packaging` 的内容专项。
-- `full-matrix`（三级）：改变已安装版本判定、安装根选择或迁移、安装时写入、active payload/receipt/identity、产品旧进程关闭与文件占用、安装失败恢复、安装器语言或矩阵契约的变化。合入前必须通过完整隔离矩阵。stable release 作为发布事件无条件升到三级；重要 RC 或用户要求也可显式升档。
+- `full-matrix`（三级）：改变已安装版本判定、安装根选择或迁移、安装时写入、active payload/receipt/identity、产品旧进程关闭与文件占用、安装失败恢复、安装器语言或矩阵契约的变化。合入前必须通过完整隔离矩阵。stable release 作为发布事件无条件升到三级；只发布既有正式包时核对其原构建已满足此等级及证据绑定，不因此重新构建或重跑矩阵。重要 RC 或用户要求也可显式升档。
 
 开始验证前读取 `impact.packageRequired`、`impact.minimumVerificationLevel` 和分级路径。语义上新增动态导入、package data 收集 / 加载契约或原生库但路径分类仍为一级时，Coding Agent 必须通过 `--verification-level package-sensitive` 升档；涉及安装状态转换时升到 `full-matrix`。不得主观降级脚本给出的 floor。机器分类器把既有内置 Skill 纯内容同步误升档时，应修正分类器和测试后再继续，不把错误 floor 当作长期事实，也不做调用时临时降级。
 
@@ -31,7 +31,7 @@ codexLoad: preflight
 - packaged runtime 必须比较 shell 期望与实际 readiness 的 service/profile/build/hash，并使用受治理的 Windows Job Object；校验或 assign 失败时 fail closed。
 - 安装失败、中止或断电恢复必须保留可重试 transaction；不得把不完整 candidate 写成 active，也不得用 Ignore 跳过核心文件完整性。
 - 已安装版本高于 candidate 时，必须在停止进程、创建 transaction 或修改文件/注册表之前拒绝降级；不得提供覆盖、迁移或卸载绕路。
-- 安装器新旧关系只由 SemVer 产品版本决定，build ID 只用于精确构建追溯与完整性。稳定正式包必须显式使用 release 意图；不得把裸构建或同版本新 build 描述成升级。
+- 安装器新旧关系只由 SemVer 产品版本决定，build ID 只用于精确构建追溯与完整性。稳定正式包必须显式使用 release 意图，并满足 [package-release 的远端主干来源规则](../skills/package-release/SKILL.md#公开稳定版的源码来源)；本 Rule 的安装验证不替代来源检查。不得把裸构建或同版本新 build 描述成升级。
 - 分发给可信测试者的带凭证包必须使用 trusted-beta 预发布渠道：下一稳定版本由用户每个开发周期显式配置一次，具体 `<target>-beta.<UTC YYYYMMDD>.<sequence>` 只由标准脚本在正式构建锁内分配。Coding Agent 不得自行推进 major/minor/patch、手拼 beta 序号或用 `--local-test` 产物代替可分发内测包。
 - 同一 profile 只能有一个受管理程序根。目标根不同必须有显式 move intent，并把旧根、新根、注册表、快捷方式和自启作为同一 transaction；普通 `/D` 目录漂移必须 fail closed。
 - 程序根迁移不得调用删除用户状态的卸载语义。用户数据、设置、日志和 keyring namespace 原位保持；Windows 默认日志目录若嵌套于旧程序根，只允许旧路径保留受保护的 `Logs`，不得留下 shell、runtime、payload、receipt 或 uninstaller。

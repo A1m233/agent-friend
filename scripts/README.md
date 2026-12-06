@@ -197,6 +197,10 @@ Python通知代码调整后可显式执行 `restart-bridge`，复用前端的 `r
 
 > `package` 必须显式声明渠道：`--release` 生成无凭据稳定正式包；`--trusted-beta` 生成定向内测包；`--local-test` 生成不可分发的本机测试包，裸 `all` 会 fail closed。`--trusted-beta` 会从当前 Windows 用户的系统凭据库读取完整 provider 凭据，生成文件名带 `trusted-beta-SENSITIVE` 的敏感 installer。该安装包可被提取凭据，不得公开发布；如泄露，必须在各 provider 侧更换全部凭据并重新打包。
 
+> 每次实际构建稳定版（`runtime`、`runtime-verify`、`installer`、`all` 加 `--release`）都先抓取 `origin/main`。调用工作树必须干净且 HEAD 与本次远端提交完全一致，允许 detached HEAD。源码、版本和内置 Guide 基线须已提交并推送到主干。构建在该提交的独立工作树内完成，不带本地改动；主干随后前进不更换本次输入。`--offline` 只限制依赖下载，不能跳过来源检查。`--reuse-build-id` 还要求本次提交与原运行时来源和 Guide 完全匹配。测试包、隔离安装验证和可信内测沿用各自的来源要求。
+
+> `version-status` 仅报告本地预检结果（`formal.ordinary.main_check=not-checked`）。新发布或替换已有稳定版二进制前，运行 `./scripts/package/run.sh release-verify --path <制品目录> [--releases-dir <制品根>]` 或 `.\scripts\package\run.ps1 release-verify --path <制品目录> [--releases-dir <制品根>]`。该命令只读核对安装器、校验文件、符号归档和 `release.json` 的 `source.main_at_build` 与 `source.commit`，复核构建时保存的 `installer_smoke` 矩阵摘要与验证输入，输出版本、构建 ID、来源及安装器信息。发布标签须指向该提交。历史制品仍可查询并占用版本，缺少构建时主干记录或矩阵证据的制品不能新发布。
+
 > frozen runtime 的 doctor/capability smoke 包含 Scheduled Task 的 Agent 工具、SQLite 到期生成和提交后中断恢复路径；该 smoke 使用确定性本地数据，不调用 LLM 或外部服务。
 
 > frozen runtime 的 doctor 还覆盖 QQ 授权详情/按钮序列化、可信 run、单次审批回调与旧按钮拒绝。它使用本地假传输，不发送 QQ 消息、不调用 LLM，也不替代真实 QQ 客户端联合验收。

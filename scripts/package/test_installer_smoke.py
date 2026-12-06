@@ -141,6 +141,9 @@ def test_reuse_requires_explicit_report_path_and_matching_candidate_manifest(
         installer_smoke,
         "validate_release_directory",
         lambda _directory, *, formal: {
+            "profile_id": "installer-smoke",
+            "build_id": "candidate-build",
+            "installer": {"name": installer.name},
             "installer_verification": _inputs().to_json_dict(),
         },
     )
@@ -167,6 +170,14 @@ def test_reuse_requires_explicit_report_path_and_matching_candidate_manifest(
             report,
             roots=roots,
             expected_verification_inputs=_inputs(sha256="b" * 64),
+        )
+    value["candidate"]["buildId"] = "unrelated-build"
+    report.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="candidate build id mismatch"):
+        verify_smoke_report_for_reuse(
+            report,
+            roots=roots,
+            expected_verification_inputs=_inputs(),
         )
 
 

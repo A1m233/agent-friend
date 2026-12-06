@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from install_contract import (
+    BUILD_ID_PATTERN,
     INSTALLER_SMOKE_PROFILE,
+    SHA256_PATTERN,
     WINDOWS_INSTALLER_MANUFACTURER,
     InstallerVerificationInputs,
     validate_profile_isolation,
@@ -1172,6 +1174,20 @@ def verify_smoke_report(
     expected_verification_inputs: InstallerVerificationInputs | None = None,
 ) -> dict[str, Any]:
     report = _read_json(report_path)
+    candidate = report.get("candidate")
+    if not isinstance(candidate, dict) or candidate.get("buildId") != candidate_build_id:
+        raise RuntimeError("smoke report candidate build id mismatch")
+    if sha256(candidate_installer) != candidate.get("installerSha256"):
+        raise RuntimeError("smoke report candidate installer hash mismatch")
+    smoke_evidence(report, expected_verification_inputs)
+    return report
+
+
+def smoke_evidence(
+    report: dict[str, Any],
+    expected_verification_inputs: InstallerVerificationInputs | None,
+) -> dict[str, Any]:
+    """Validate and retain only the machine outcome, not paths or scenario details."""
     if (
         report.get("schemaVersion") != SMOKE_REPORT_SCHEMA
         or report.get("kind") != "installer-smoke"
@@ -1179,10 +1195,14 @@ def verify_smoke_report(
     ):
         raise RuntimeError("unsupported installer smoke report")
     candidate = report.get("candidate")
-    if not isinstance(candidate, dict) or candidate.get("buildId") != candidate_build_id:
-        raise RuntimeError("smoke report candidate build id mismatch")
-    if sha256(candidate_installer) != candidate.get("installerSha256"):
-        raise RuntimeError("smoke report candidate installer hash mismatch")
+    if (
+        not isinstance(candidate, dict)
+        or not isinstance(candidate.get("buildId"), str)
+        or not BUILD_ID_PATTERN.fullmatch(candidate["buildId"])
+        or not isinstance(candidate.get("installerSha256"), str)
+        or not SHA256_PATTERN.fullmatch(candidate["installerSha256"])
+    ):
+        raise RuntimeError("invalid smoke report candidate identity")
     raw_verification_inputs = report.get("verificationInputs")
     if not isinstance(raw_verification_inputs, dict):
         raise RuntimeError("installer smoke report lacks verification inputs")
@@ -1212,7 +1232,17 @@ def verify_smoke_report(
         )
     if report.get("productionCollisionPreflight") != "passed":
         raise RuntimeError("installer smoke report lacks production collision preflight")
-    return report
+    return {
+        "schemaVersion": report["schemaVersion"],
+        "kind": report["kind"],
+        "profileId": report["profileId"],
+        "verificationInputs": verification_inputs.to_json_dict(),
+        "productionCollisionPreflight": report["productionCollisionPreflight"],
+        "candidate": {key: candidate[key] for key in ("buildId", "installerSha256")},
+        "scenarios": [
+            {"name": name, "result": by_name[name]["result"]} for name in sorted(REQUIRED_SCENARIOS)
+        ],
+    }
 
 
 def verify_smoke_report_for_reuse(
@@ -1232,13 +1262,19 @@ def verify_smoke_report_for_reuse(
     except ValueError as error:
         raise RuntimeError("installer smoke report candidate path escaped releases root") from error
     release = validate_release_directory(installer.parent, formal=False)
+    if (
+        release.get("profile_id") != INSTALLER_SMOKE_PROFILE.profile_id
+        or not isinstance(release.get("build_id"), str)
+        or release["installer"]["name"] != installer.name
+    ):
+        raise RuntimeError("smoke report does not reference an installer-smoke candidate")
     if release.get("installer_verification") != expected_verification_inputs.to_json_dict():
         raise RuntimeError(
             "candidate installer package input fingerprint does not match current build"
         )
     return verify_smoke_report(
         report_path,
-        candidate_build_id=str(candidate.get("buildId", "")),
+        candidate_build_id=release["build_id"],
         candidate_installer=installer,
         expected_verification_inputs=expected_verification_inputs,
     )

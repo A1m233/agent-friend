@@ -8,11 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from source_checkout import package_checkout
+from source_checkout import OWNER_ENV, fetch_release_main, package_checkout, release_checkout
 from windows_host import maybe_relay
 
 ROOT = Path(__file__).resolve().parents[2]
-MANAGEMENT = {"workspace-status", "workspace-gc", "workspace-adopt", "plan"}
+MANAGEMENT = {"workspace-status", "workspace-gc", "workspace-adopt", "plan", "release-verify"}
 MANAGEMENT.update(
     {
         "artifact-status",
@@ -37,7 +37,13 @@ def main() -> int:
         return subprocess.call(
             [sys.executable, "-B", str(Path(__file__).with_name("manage.py")), *args], cwd=ROOT
         )
-    if step in BUILD and "--help" not in args:
+    help_only = "--help" in args or "-h" in args
+    pin = None
+    if step in BUILD and not help_only:
+        if "--release" in args:
+            if step == "installer-smoke-build" or {"--local-test", "--trusted-beta"} & set(args):
+                raise RuntimeError("invalid stable release build intent")
+            pin = fetch_release_main(ROOT)
         preflight_args = []
         for i, arg in enumerate(args):
             if arg in {"--state-dir", "--releases-dir"}:
@@ -59,8 +65,8 @@ def main() -> int:
         if result:
             return result
     smoke = step in {"installer-smoke-build", "installer-smoke", "installer-smoke-verify"}
-    if "--help" not in args and (smoke or (step in BUILD and "--local-test" in args)):
-        with package_checkout(ROOT) as checkout:
+    if not help_only and (pin or smoke or (step in BUILD and "--local-test" in args)):
+        with release_checkout(ROOT, pin) if pin else package_checkout(ROOT) as checkout:
             if step in {"all", "installer", "installer-smoke-build"}:
                 pnpm = shutil.which("pnpm")
                 if pnpm is None:
@@ -77,9 +83,9 @@ def _run_package(checkout: Path, args: list[str]) -> int:
     env = os.environ.copy()
     if checkout != ROOT:
         env["UV_PROJECT_ENVIRONMENT"] = str(checkout / ".venv")
-        env["AGENT_FRIEND_PACKAGE_OWNER_WORKTREE"] = str(ROOT)
+        env[OWNER_ENV] = str(ROOT)
     else:
-        env.pop("AGENT_FRIEND_PACKAGE_OWNER_WORKTREE", None)
+        env.pop(OWNER_ENV, None)
     return subprocess.call(
         [
             "uv",

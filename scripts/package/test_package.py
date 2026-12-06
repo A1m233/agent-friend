@@ -1769,18 +1769,47 @@ def test_project_version_set_rolls_back_after_partial_replace(tmp_path) -> None:
 
 
 def _release_manifest(*, version: str, build_id: str, local_test: bool) -> dict[str, object]:
+    from installer_smoke import REQUIRED_SCENARIOS, SMOKE_REPORT_SCHEMA
+    from test_installer_smoke import _inputs
+
+    source: dict[str, object] = {"commit": "a" * 40, "dirty": local_test, "tree_sha256": "b" * 64}
+    if not local_test:
+        source["main_at_build"] = {
+            "remote": "origin",
+            "ref": "refs/heads/main",
+            "commit": source["commit"],
+            "fetched_at": datetime.now(UTC).isoformat(),
+        }
+        source["guide_baseline"] = {
+            "source_commit": "c" * 40,
+            "snapshot_sha256": "d" * 64,
+            "lifecycle": "committed",
+        }
     return {
         "schema_version": 2,
         "product": "agent-friend",
         "version": version,
         "platform": "windows-x64",
         "build_mode": "local-test" if local_test else "formal",
+        "release_channel": "local-test" if local_test else "stable",
         "distribution": "ordinary",
         "publishable": not local_test,
         "sensitive": False,
         "created_at": datetime.now(UTC).isoformat(),
         "build_id": build_id,
-        "source": {"commit": "a" * 40, "dirty": local_test, "tree_sha256": "b" * 64},
+        "source": source,
+        "installer_verification": _inputs().to_json_dict(),
+        "installer_smoke": {
+            "schemaVersion": SMOKE_REPORT_SCHEMA,
+            "kind": "installer-smoke",
+            "profileId": "installer-smoke",
+            "verificationInputs": _inputs().to_json_dict(),
+            "productionCollisionPreflight": "passed",
+            "candidate": {"buildId": "candidate-one", "installerSha256": "f" * 64},
+            "scenarios": [
+                {"name": name, "result": "passed"} for name in sorted(REQUIRED_SCENARIOS)
+            ],
+        },
         "toolchain": {"python": "3.12", "tauri_cli": "2.11.2"},
         "installer": {},
         "upgrade_mode": "manual-installer",

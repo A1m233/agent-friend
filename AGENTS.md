@@ -32,7 +32,7 @@
 
 <!-- codex-rule-loading:start -->
 <!-- codex-adapter-format: 2 -->
-<!-- codex-adapter-source-sha256: fd7ab172043e329f9b8655607ca19eae7c0c7d54c56612dcd51760b6973cc72c -->
+<!-- codex-adapter-source-sha256: f8072fa0d5d39fc13a124f06ea26815870fd0749be24c3f701b47664f491a6f5 -->
 ## Codex Rule Loading
 
 This section is generated from Cursor rule frontmatter. Cursor loads some rules automatically; Codex only sees AGENTS.md, so the adapter maps Cursor rule semantics into explicit Codex instructions.
@@ -302,6 +302,8 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 续做已有分支和合入前同样刷新远端主干，核对工作树归属、未提交改动，并用 `git merge-base HEAD origin/main` 确认共同历史。功能分支落后或双方均有新提交时按现有集成流程同步；无共同祖先、浅克隆无法证明基线或远端出现意外历史替换时暂停，先核实来源。不得用强推或合并无关历史消除分叉。
 
 在持有本地 `main` 的干净工作树中核对 `git rev-list --left-right --count main...origin/main`。单纯落后可用 `git merge --ff-only origin/main` 对齐；本地有独有提交时先核实归属。已经确认的历史替换先留本地备份，再使日常主干跟踪公开历史，旧历史备份不推送。其它工作树未提交的修改不属于主干；交付时分别确认分支提交、远端主干包含关系和实际运行版本。
+
+公开稳定版的待发布变更必须先完成本规则要求的验收、合入与推送，再按 [package-release 的“公开稳定版的源码来源”](../skills/package-release/SKILL.md#公开稳定版的源码来源) 从刚刷新得到的远端主干精确提交构建。该 Skill 是发布来源规则的唯一责任源；分支上的验证候选不等于正式制品，发布成功也不能代替需求验收或证明已经合入。合入本身仍不触发打包。
 
 ## 按影响范围验证（需求与修复）
 
