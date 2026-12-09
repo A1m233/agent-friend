@@ -126,41 +126,56 @@ public static class NativeMethods {
 
   [DllImport("user32.dll")]
   public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+  [DllImport("user32.dll")]
+  public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 }
 "@
 
-if ($regionValues) {
-  $x = $regionValues[0]
-  $y = $regionValues[1]
-  $w = $regionValues[2]
-  $h = $regionValues[3]
-  $bounds = New-Object System.Drawing.Rectangle($x, $y, $w, $h)
-} elseif ($ActiveWindow -or $WindowHandle) {
-  $handle = if ($WindowHandle) { [IntPtr]$WindowHandle } else { [NativeMethods]::GetForegroundWindow() }
-  $rect = New-Object NativeMethods+RECT
-  if (-not [NativeMethods]::GetWindowRect($handle, [ref]$rect)) {
-    throw "Failed to get window bounds"
-  }
-  $width = $rect.Right - $rect.Left
-  $height = $rect.Bottom - $rect.Top
-  $bounds = New-Object System.Drawing.Rectangle($rect.Left, $rect.Top, $width, $height)
-} else {
-  $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-  $bounds = New-Object System.Drawing.Rectangle($vs.Left, $vs.Top, $vs.Width, $vs.Height)
+# GetWindowRect is DPI-virtualized. Measure and copy in physical screen pixels.
+$perMonitorAware = [IntPtr](-3) # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE
+$previousDpi = [NativeMethods]::SetThreadDpiAwarenessContext($perMonitorAware)
+if ($previousDpi -eq [IntPtr]::Zero) {
+  throw "Failed to enter per-monitor DPI awareness for screen capture"
 }
-
-$bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
-$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-
 try {
-  $source = New-Object System.Drawing.Point($bounds.Left, $bounds.Top)
-  $target = [System.Drawing.Point]::Empty
-  $size = New-Object System.Drawing.Size($bounds.Width, $bounds.Height)
-  $graphics.CopyFromScreen($source, $target, $size)
-  $bitmap.Save($outputPath, $imageFormat)
+  if ($regionValues) {
+    $x = $regionValues[0]
+    $y = $regionValues[1]
+    $w = $regionValues[2]
+    $h = $regionValues[3]
+    $bounds = New-Object System.Drawing.Rectangle($x, $y, $w, $h)
+  } elseif ($ActiveWindow -or $WindowHandle) {
+    $handle = if ($WindowHandle) { [IntPtr]$WindowHandle } else { [NativeMethods]::GetForegroundWindow() }
+    $rect = New-Object NativeMethods+RECT
+    if (-not [NativeMethods]::GetWindowRect($handle, [ref]$rect)) {
+      throw "Failed to get window bounds"
+    }
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    $bounds = New-Object System.Drawing.Rectangle($rect.Left, $rect.Top, $width, $height)
+  } else {
+    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $bounds = New-Object System.Drawing.Rectangle($vs.Left, $vs.Top, $vs.Width, $vs.Height)
+  }
+
+  $bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+  $graphics = $null
+  try {
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $source = New-Object System.Drawing.Point($bounds.Left, $bounds.Top)
+    $target = [System.Drawing.Point]::Empty
+    $size = New-Object System.Drawing.Size($bounds.Width, $bounds.Height)
+    $graphics.CopyFromScreen($source, $target, $size)
+    $bitmap.Save($outputPath, $imageFormat)
+  } finally {
+    if ($null -ne $graphics) { $graphics.Dispose() }
+    $bitmap.Dispose()
+  }
 } finally {
-  $graphics.Dispose()
-  $bitmap.Dispose()
+  if ([NativeMethods]::SetThreadDpiAwarenessContext($previousDpi) -eq [IntPtr]::Zero) {
+    throw "Failed to restore the caller's DPI awareness"
+  }
 }
 
 Write-Output $outputPath

@@ -63,12 +63,13 @@
       "source_commit": "49f948faa9258a0c61caceaf225e179651397431",
       "source_path": "skills/.curated/screenshot",
       "license": "Apache-2.0",
-      "snapshot_sha256": "edb21da3a3f8942a2ce667301a9a71926b7fbb3658064c9956dea033e3f0b0e8",
+      "snapshot_sha256": "beb7e4eed725d1d950542417329bb7342aa9b977d707bc41bcccf9093c2cf051",
       "retrieved_at": "2026-09-20",
       "compatibility_patches": [
         "Renamed the PowerShell HOME-conflicting local variable.",
         "Defaulted screenshots to the host-injected session output directory while preserving explicit paths and temp mode.",
-        "Aligned governed Skill commands, PowerShell 7 usage, bounded output permissions and automatic view_image previews with agent-friend."
+        "Aligned governed Skill commands, PowerShell 7 usage, bounded output permissions and automatic view_image previews with agent-friend.",
+        "Measured and captured Windows screen areas in physical pixels at the monitor's display scale."
       ]
     },
     "doc": {
