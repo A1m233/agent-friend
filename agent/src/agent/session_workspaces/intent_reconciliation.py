@@ -12,13 +12,25 @@ from typing import TYPE_CHECKING, Literal
 import portalocker
 
 from . import native
+from .cleanup_resolution import CleanupCase, cleanup_cases, resolve_cleanup
 from .coordination import CleanupObservation, WorkspaceConflict, WorkspaceIntent, workspace_owner
 from .count_reconciliation import worker_released
 from .manager import WorkspaceScope, WorkspaceUnavailable, _missing, _pin_directory, workspace_name
+from .resource_reconciliation import ResourceBlocker, recheck_resources, resource_blockers
 from .types import RootBinding, relative_location
 
 if TYPE_CHECKING:
     from .recovery import WorkspaceRecoveryService
+
+__all__ = [
+    "CleanupCase",
+    "ResourceBlocker",
+    "cleanup_cases",
+    "recheck_resources",
+    "reconcile_intent",
+    "resolve_cleanup",
+    "resource_blockers",
+]
 
 
 def reconcile_intent(service: WorkspaceRecoveryService, key: str, *, read: bool) -> None:
@@ -31,11 +43,12 @@ def reconcile_intent(service: WorkspaceRecoveryService, key: str, *, read: bool)
             attempt = attempts[0]
             if (attempt.kind == "read") != read:
                 return
-            for op, (owner, worker) in attempt.data["workers"].items():
-                if service.runtime is None or not worker_released(
-                    service.runtime, key, op, owner, worker
-                ):
-                    return
+            if not attempt.workers_restarted:
+                for op, (owner, worker) in attempt.data["workers"].items():
+                    if service.runtime is None or not worker_released(
+                        service.runtime, key, op, owner, worker
+                    ):
+                        return
             if read:
                 _settle_read(service, attempt)
             else:

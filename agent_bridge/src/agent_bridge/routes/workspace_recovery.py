@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent import SessionNotFoundError
 
+from .workspace_maintenance import register_maintenance_routes
+
 if TYPE_CHECKING:
     from agent.session_workspaces.recovery import WorkspaceRecoveryService
 
@@ -64,7 +66,10 @@ def _confirmable(runtime: BridgeRuntime, session_id: str, call_id: str) -> bool:
         return False
     result = rows[0][1].payload
     failure = "session_workspace_usage_unavailable"
-    if result.get("tool_name") != "exec_command" or result.get("is_error") is not True:
+    if (
+        result.get("tool_name") not in ("exec_command", "host_process_start")
+        or result.get("is_error") is not True
+    ):
         return False
     if result.get("error_code") != failure or not isinstance(result.get("content"), str):
         return False
@@ -84,6 +89,8 @@ def _confirmable(runtime: BridgeRuntime, session_id: str, call_id: str) -> bool:
 
 
 def register_workspace_routes(router: APIRouter, runtime: BridgeRuntime) -> None:
+    register_maintenance_routes(router, runtime)
+
     @router.post("/sessions/{session_id}/workspace-recoveries", status_code=202)
     def start(session_id: str, body: WorkspaceRecoveryBody) -> dict[str, object]:
         service = _service(runtime, session_id)

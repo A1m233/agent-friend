@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { commandRuntimeApi, type CommandRuntimeStatus, type SandboxRecoverySnapshot } from "@/services/api/commandRuntime";
 import { useCommandRuntimeStore } from "@/stores/commandRuntime";
 import { PermissionPanel } from "./PermissionPanel";
+import { workspaceMaintenanceApi } from "@/services/api/workspaceRecovery";
 
 vi.mock("@/stores", () => import("@/stores/commandRuntime"));
 vi.mock("@/lib/permissions", () => ({
@@ -24,6 +25,9 @@ let root: Root;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useCommandRuntimeStore.getState().clear();
+  vi.spyOn(workspaceMaintenanceApi, "list").mockResolvedValue({
+    available: false, failures: [], sessions: [], cleanups: [], blockers: [],
+  });
   vi.spyOn(commandRuntimeApi, "status").mockResolvedValue(repairRequired);
   container = document.createElement("div");
   root = createRoot(container);

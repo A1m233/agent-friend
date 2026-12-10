@@ -102,6 +102,12 @@ def release_checkout_source(checkout: Path) -> dict[str, str]:
     return pin
 
 
+def _remove_checkout(repo: Path, checkout: Path) -> None:
+    # Ignored pnpm dependencies can exceed MAX_PATH even under a short temp root.
+    options = ("-c", "core.longpaths=true") if os.name == "nt" else ()
+    _git(repo, *options, "worktree", "remove", "--force", str(checkout))
+
+
 @contextmanager
 def release_checkout(repo: Path, pin: dict[str, str]) -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="af-release-") as folder:
@@ -113,7 +119,7 @@ def release_checkout(repo: Path, pin: dict[str, str]) -> Iterator[Path]:
             (scratch / "main-at-build.json").write_text(json.dumps(receipt), encoding="utf-8")
             yield checkout
         finally:
-            _git(repo, "worktree", "remove", "--force", str(checkout))
+            _remove_checkout(repo, checkout)
 
 
 @contextmanager
@@ -133,4 +139,4 @@ def package_checkout(repo: Path) -> Iterator[Path]:
             _git(checkout, "read-tree", staged)
             yield checkout
         finally:
-            _git(repo, "worktree", "remove", "--force", str(checkout))
+            _remove_checkout(repo, checkout)

@@ -371,11 +371,18 @@ class JsonlSessionStore:
             raise SessionPersistError("检查会话文件属性失败") from exc
         return False
 
+    @contextmanager
+    def _create_lock(self, path: Path, session_id: str) -> Iterator[BinaryIO]:
+        # Keep an absent session stable while its prior workspace is being cleaned up.
+        with self.maintenance_guard(session_id):
+            existing = self._existing_path(session_id)
+            if existing is not None:
+                raise SessionPersistError(f"会话文件已存在，不允许覆盖: {existing}")
+            with portalocker.Lock(path, "wb", timeout=_LOCK_TIMEOUT_SECONDS) as handle:
+                yield cast(BinaryIO, handle)
+
     def create(self, session: Session) -> None:
         path = self._path(session.session_id)
-        existing = self._existing_path(session.session_id)
-        if existing is not None:
-            raise SessionPersistError(f"会话文件已存在，不允许覆盖: {existing}")
         if not session.events or session.events[0].type != "session_meta":
             raise SessionPersistError(
                 "Session 必须以 session_meta 事件开头（请用 Session.new 构造）"
@@ -384,9 +391,7 @@ class JsonlSessionStore:
         try:
             with (
                 observe_session_file("create", session.session_id) as observation,
-                observation.locked(
-                    portalocker.Lock(path, "wb", timeout=_LOCK_TIMEOUT_SECONDS)
-                ) as f,
+                observation.locked(self._create_lock(path, session.session_id)) as f,
             ):
                 binary = cast(BinaryIO, f)
                 for ev in session.events:
@@ -2026,6 +2031,20 @@ def acquire_session_writer_lease(
     if callable(method):
         return cast(SessionWriterLease, method(session_id))
     return _NullWriterLease()
+
+
+@contextmanager
+def session_cleanup_guard(store: SessionStore, session_id: str) -> Iterator[None]:
+    """Serialize a retained cleanup decision with creation, deletion and replacement."""
+    while isinstance(store, NotifyingSessionStore):
+        store = store.inner
+    if not isinstance(store, JsonlSessionStore):
+        raise SessionPersistError("会话存储无法核对工作区清理状态")
+    try:
+        with store.maintenance_guard(session_id):
+            yield
+    except LockException as exc:
+        raise SessionWriterConflictError("工作区清理时会话正忙") from exc
 
 
 def delete_session_writer_lease(store: SessionStore, session_id: str) -> None:

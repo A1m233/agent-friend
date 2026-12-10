@@ -10,7 +10,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import cast
 
@@ -147,7 +148,15 @@ def test_proxy_failure_tool_result_is_actionable() -> None:
 
 
 @pytest.fixture
-def runtime(tmp_path: Path) -> Iterator[CommandRuntime]:
+def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[CommandRuntime]:
+    from agent.execution_environment import windows_read_access
+
+    # The fake exec-server runs as the current user and needs no Windows ACL changes.
+    monkeypatch.setattr(
+        windows_read_access,
+        "prepare_read_access",
+        lambda _roots, *, check_cancelled: check_cancelled(),
+    )
     value = CommandRuntime(
         None,
         codex_home=tmp_path / "codex-home",
@@ -1105,7 +1114,12 @@ def test_host_process_start_requires_only_structured_argv(
 
 def test_host_user_tool_request_discloses_unrestricted_execution(
     runtime: CommandRuntime,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def unexpected_prepare(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("host-user commands must not prepare sandbox read access")
+
+    monkeypatch.setattr(runtime, "prepare_environment_read_access", unexpected_prepare)
     broker = ApprovalBroker()
     tool = HostProcessStartTool(runtime, broker)
     result_box = []
@@ -1359,6 +1373,7 @@ def test_windows_setup_process_detail_extracts_errors_and_drops_progress() -> No
 def test_windows_setup_reports_uac_cancellation_without_clixml(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     monkeypatch.setattr(
         "agent.command_runtime.runtime.probe_setup_helper", lambda _: {"status": "ready"}
     )
@@ -1389,6 +1404,7 @@ def test_windows_setup_reports_uac_cancellation_without_clixml(
 def test_windows_setup_surfaces_and_removes_elevated_child_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     monkeypatch.setattr(
         "agent.command_runtime.runtime.probe_setup_helper", lambda _: {"status": "ready"}
     )
@@ -1426,6 +1442,7 @@ def test_windows_setup_surfaces_and_removes_elevated_child_diagnostic(
 def test_windows_setup_reports_missing_readiness_marker_after_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     monkeypatch.setattr(
         "agent.command_runtime.runtime.probe_setup_helper", lambda _: {"status": "ready"}
     )
@@ -2714,6 +2731,121 @@ def test_read_only_session_directory_is_prepared_before_process_start(
     assert not thread.is_alive()
     assert prepared == [Path(request.details.workdir)]
     assert json.loads(result_box[0].text)["status"] == "exited"
+
+
+@pytest.mark.parametrize(
+    "first_outcome,with_native",
+    [("denied", False), ("failed", False), ("cancelled", False), ("exited", True)],
+)
+def test_skill_snapshot_read_access_precedes_launch(
+    runtime: CommandRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_outcome: str,
+    with_native: bool,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    from agent.execution_environment import ManagedEnvironmentError
+    from agent.tool_runtime.control import (
+        TOOL_INVOCATION_CONTROL_ARG,
+        ToolInvocationCancelled,
+        ToolInvocationControl,
+    )
+
+    package = tmp_path / "source"
+    (package / "scripts").mkdir(parents=True)
+    (package / "scripts" / "run.py").write_text("pass", encoding="utf-8")
+    activation = _activation(package)
+    external = tmp_path / "external"
+    external.mkdir()
+    broker = ApprovalBroker()
+    tool = ExecCommandTool(runtime, broker, session_workspaces_root=tmp_path / "workspaces")
+    native = Mock(root=tmp_path / "native")
+    native.root.mkdir()
+    native.resolve.return_value = None
+    native.apply_environment.side_effect = lambda env: env
+    monkeypatch.setattr(tool, "_native_tools", native if with_native else None)
+    calls = Mock()
+    calls.start.side_effect = runtime.start_process
+    monkeypatch.setattr(runtime, "start_process", calls.start)
+    monkeypatch.setattr(runtime, "prepare_environment_read_access", calls.prepare)
+
+    def exercise(index: int, outcome: str) -> None:
+        context = ToolRunContext.create("")
+        control = ToolInvocationControl()
+        calls.reset_mock()
+
+        def prepare(
+            _process: str, roots: list[Path], *, check_cancelled: Callable[[], None]
+        ) -> None:
+            if outcome == "failed":
+                raise ManagedEnvironmentError("managed_environment_read_access_failed", "failed")
+            if outcome == "cancelled":
+                control.cancel("test_cancel")
+            check_cancelled()
+
+        calls.prepare.side_effect = prepare
+        args = {
+            "argv": [COMMAND_PYTHON, "scripts/run.py", "fake:buffered"],
+            "skill": {"entry": "scripts/run.py", "workdir": "scripts"},
+            "access": {"additional_roots": [{"path": str(external), "access": "read_only"}]},
+            COMMAND_SESSION_ID_ARG: "skill-session",
+            COMMAND_RUN_ID_ARG: f"skill-run-{index}",
+            COMMAND_TOOL_CALL_ID_ARG: f"skill-call-{index}",
+            COMMAND_SURFACE_ARG: "desktop_chat",
+            COMMAND_RUN_CONTEXT_ARG: context,
+            COMMAND_SKILL_SNAPSHOT_ARG: _turn_snapshot(activation),
+            TOOL_INVOCATION_CONTROL_ARG: control,
+        }
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                result = executor.submit(tool.invoke, args)
+                request = _wait_for_request(broker)
+                try:
+                    assert not calls.mock_calls
+                    (snapshot,) = runtime.execution_root.glob("run-*/skills/skill-*")
+                    public = request.details.to_dict()
+                    assert public["workdir"] == "scripts" and "skill_snapshot_root" not in public
+                    assert snapshot.name not in json.dumps(public)
+                finally:
+                    assert broker.decide(
+                        request.request_id, CommandApprovalDecision(allow=outcome != "denied")
+                    )
+                if outcome == "cancelled":
+                    with pytest.raises(ToolInvocationCancelled):
+                        result.result(timeout=5)
+                else:
+                    payload = json.loads(result.result(timeout=5).text)
+                    if outcome == "failed":
+                        assert payload["error"] == "managed_environment_read_access_failed"
+                        assert payload["executed"] is False
+                    else:
+                        assert payload["status"] == outcome
+            expected = [] if outcome == "denied" else ["prepare"]
+            if outcome == "exited":
+                expected.append("start")
+            assert [call[0] for call in calls.mock_calls] == expected
+            if outcome != "denied":
+                assert calls.prepare.call_args.args[1] == (
+                    [native.root, snapshot] if with_native else [snapshot]
+                )
+            if outcome == "exited":
+                launch = calls.start.call_args.kwargs
+                assert launch["workdir"] == snapshot / "scripts"
+                entries = launch["sandbox"]["permissions"]["file_system"]["entries"]
+                for path in (snapshot, snapshot / "scripts", external):
+                    assert [
+                        e["access"] for e in entries if e["path"]["path"] == path_to_file_uri(path)
+                    ] == ["read"]
+        finally:
+            context.close_commands()
+
+    exercise(0, first_outcome)
+    if first_outcome in {"failed", "cancelled"}:
+        # A fresh approved call must still work after preparation failed or was cancelled.
+        exercise(1, "exited")
 
 
 @pytest.mark.parametrize("allow,acl_fails", [(False, False), (True, True), (True, False)])

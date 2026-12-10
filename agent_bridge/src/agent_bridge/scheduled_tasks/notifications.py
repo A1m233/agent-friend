@@ -12,6 +12,8 @@ from agent.sessions.events import Event
 from agent.sessions.reading import EventFilter, session_reader
 from agent.sessions.store import SessionStore
 
+from ..notifications.workspace import is_workspace_denial, with_workspace_notice
+
 if TYPE_CHECKING:
     from ..protocols.im.provider import OutboundSendResult
     from ..protocols.im.runtime import IMRuntime
@@ -158,6 +160,20 @@ class ScheduledIMNotifications:
                             )
                         )
                         text = final_run_text(events, occurrence.run_id)
+                        # A completed turn is not proof that every requested
+                        # operation started. Keep the ledger outcome unchanged.
+                        denied = any(
+                            e.type == "tool_call_result"
+                            and e.meta.get("run_id") == occurrence.run_id
+                            and is_workspace_denial(
+                                tool=e.payload.get("tool_name"),
+                                failed=e.payload.get("is_error"),
+                                code=e.payload.get("error_code"),
+                                content=e.payload.get("content"),
+                            )
+                            for e in events
+                        )
+                        text = with_workspace_notice(text, denied)
                 except Exception:
                     if self._stopping.is_set():
                         return

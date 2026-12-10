@@ -320,6 +320,16 @@ class CompanionshipService:
             check()
             manager = self.runtime.persistent_session_manager
             session = manager.open_for_execution(inner, cancel_check=cancel_check)
+            if session.current_model_config != model_config:
+                # The previous model may no longer be available. Record the selected
+                # model under the current turn's guard before constructing its client.
+                cancel_check()
+                manager.update_model_config(
+                    inner,
+                    model=model_config.model_id,
+                    reasoning_preset=model_config.reasoning_preset,
+                )
+                session = manager.open_for_execution(inner, cancel_check=cancel_check)
             conv = manager.start_conversation(
                 session,
                 post_turn_external=True,
@@ -330,8 +340,6 @@ class CompanionshipService:
             )
             if snapshot["introduce"]:
                 conv.run_instruction = FIRST_ACTIVITY_INTRO.strip()
-            if conv.current_model_config != model_config:
-                conv.switch_model_config(model_config)
             conv.model_guard = lambda model: GovernedModel(
                 model,
                 record_call=lambda: self.store.record_call(run_id, now=self._now()),

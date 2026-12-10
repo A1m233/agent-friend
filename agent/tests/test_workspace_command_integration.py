@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
 import sys
 import time
@@ -11,6 +13,7 @@ from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,8 +23,14 @@ from agent.command_runtime import (
     CommandRuntime,
     ExecCommandTool,
     HostProcessStartTool,
+    tools,
 )
-from agent.command_runtime.exec_server import ExecServerClient
+from agent.command_runtime.exec_server import (
+    ExecServerClient,
+    ExecServerError,
+    ExecServerRequest,
+    ExecServerResponse,
+)
 from agent.command_runtime.models import CommandProcessSnapshot
 from agent.command_runtime.tools import (
     COMMAND_RUN_CONTEXT_ARG,
@@ -31,6 +40,7 @@ from agent.command_runtime.tools import (
     COMMAND_SURFACE_ARG,
     COMMAND_TOOL_CALL_ID_ARG,
 )
+from agent.session_workspaces import manager, usage
 from agent.session_workspaces.coordination import WorkspaceConflict
 from agent.session_workspaces.manager import WorkspaceManager
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
@@ -40,7 +50,6 @@ from agent.tools import ToolResult
 
 from .test_command_runtime import _activation, _turn_snapshot
 
-ROOT = Path(__file__).resolve().parents[2]
 SERVER = Path(__file__).parent / "fixtures" / "fake_exec_server.py"
 SESSION = "session-a"
 
@@ -57,6 +66,7 @@ class _Harness:
             None,
             codex_home=tmp / "codex-home",
             execution_root=tmp / "execution",
+            lifecycle_dir=tmp / "lifecycle",
             exec_server_command=[sys.executable, str(SERVER)],
         )
         self.recovery = WorkspaceRecoveryService(self.workspaces, self.runtime)
@@ -178,6 +188,43 @@ def test_approved_default_workspace_is_reused_across_turns(harness: _Harness) ->
     assert (path / "preserved").read_text(encoding="utf-8") == "one"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="writer registration uses a Windows Job")
+@pytest.mark.parametrize("host", [False, True])
+@pytest.mark.parametrize("scan_seconds", [3.0, 4.0])
+def test_one_scan_budget_spans_approval_and_writer_registration(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, host: bool, scan_seconds: float
+) -> None:
+    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
+    elapsed = 0.0
+    attempts = []
+    scandir = os.scandir
+
+    def slow_scan(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        nonlocal elapsed
+        if path == scope.path and not harness.starts:
+            elapsed += scan_seconds
+            attempts.append(len(harness.approvals))
+        return scandir(path)
+
+    def wait_for_user() -> None:
+        nonlocal elapsed
+        elapsed += 120.0
+
+    harness.before_decision = wait_for_user
+    monkeypatch.setattr(usage, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(os, "scandir", slow_scan)
+    result = harness.invoke(host=host)
+    assert attempts == [0, 1, 1]
+    assert len(harness.approvals) == 1
+    if scan_seconds == 3.0:
+        assert not result.is_error and harness.starts == [scope.path]
+    else:
+        assert result.is_error and not harness.starts
+        assert json.loads(result.text)["error"] == "session_workspace_usage_unavailable"
+        assert not harness.workspaces.store.unbounded_host_uses()
+        assert not harness.workspaces.store.snapshot(scope.key, scope.binding).uses
+
+
 @pytest.mark.parametrize("location", ["cwd", "additional"])
 def test_explicit_write_checks_other_assets_in_the_same_quota_domain(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, location: str
@@ -207,7 +254,7 @@ def test_explicit_write_checks_other_assets_in_the_same_quota_domain(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the recovery entry must actually be available")
-def test_access_failure_registers_bound_fault_and_returns_confirmed_v1(
+def test_access_failure_registers_bound_fault_and_returns_confirmed_contract(
     harness: _Harness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -223,17 +270,12 @@ def test_access_failure_registers_bound_fault_and_returns_confirmed_v1(
 
     monkeypatch.setattr(os, "scandir", limited)
     assert harness.recovery.available
-    call = "call_workspace_fixture_190"
+    call = "call_workspace_fixture_191"
     rejected = harness.invoke(call_id=call)
-    approved = (
-        ROOT
-        / "docs/requirements/190-managed-session-workspace-reliability/artifacts/tool-contract-v1/candidate.json"
-    )
-    messages = json.loads(approved.read_bytes())[1]["model_request"]["messages"]
-    expected = next(
-        m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == call
-    )
-    assert rejected.is_error and json.loads(rejected.text) == json.loads(expected)
+    # Exact tool result approved for the bound access-denial case in requirement 191.
+    fixture = Path(__file__).with_name("fixtures") / "workspace_access_denied_bound.json"
+    expected = json.loads(fixture.read_bytes())
+    assert rejected.is_error and json.loads(rejected.text) == expected
     assert json.loads(rejected.text)["process_status"] == "not_started"
     journal = json.loads(
         (harness.workspaces.state_directory / "workspace-recoveries.json").read_bytes()
@@ -244,6 +286,126 @@ def test_access_failure_registers_bound_fault_and_returns_confirmed_v1(
         fault["first_failure"]["relative_path"] == "fixture/private" and not journal["operations"]
     )
     assert not harness.starts and not harness.approvals
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="workspace recovery requires Windows")
+@pytest.mark.parametrize(
+    ("entry", "fail_scan"),
+    [
+        ("exec", 1),
+        ("exec", 2),
+        ("exec", 3),
+        ("host", 1),
+        ("host", 2),
+        ("host", 3),
+        ("screenshot", 1),
+        ("screenshot", 2),
+        ("screenshot", 3),
+        ("screenshot", 4),
+    ],
+)
+def test_failed_scan_persists_its_own_bound_observation_before_dispatch(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entry: str,
+    fail_scan: int,
+) -> None:
+    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
+    blocked = scope.path / "private"
+    blocked.mkdir()
+    scandir = os.scandir
+    inspections = 0
+
+    def deny_once(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        nonlocal inspections
+        if path == blocked:
+            inspections += 1
+            if inspections == fail_scan:
+                raise PermissionError(13, "fixture denied", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", deny_once)
+    extra: dict[str, Any] = {}
+    if entry == "screenshot":
+        package = tmp_path / "screenshot"
+        script = "scripts/take_screenshot.ps1"
+        (package / "scripts").mkdir(parents=True)
+        (package / script).write_text("# fixture", encoding="utf-8")
+        skill = _activation(package, skill_id="builtin/screenshot", source="builtin")
+        extra = {
+            "argv": [sys.executable, script],
+            "skill": {"entry": script, "workdir": "."},
+            COMMAND_SKILL_SNAPSHOT_ARG: _turn_snapshot(skill),
+        }
+    result = harness.invoke(host=entry == "host", **extra)
+    assert result.is_error and inspections == fail_scan
+    assert len(harness.approvals) == int(fail_scan != 1)
+    payload = json.loads(result.text)
+    assert payload["process_status"] == "not_started"
+    assert payload["semantic_status"] == "not_evaluated"
+    assert payload["stage"] == (
+        "workspace_preflight"
+        if fail_scan == 1
+        else "workspace_registration"
+        if fail_scan == (4 if entry == "screenshot" else 3)
+        else "workspace_recheck"
+    )
+    assert payload["workspace"] == {
+        "reason": "access_denied",
+        "relative_path": "private",
+        "recovery_state": "requires_confirmation",
+    }
+    assert not harness.starts
+    assert not harness.workspaces.store.unbounded_host_uses()
+    assert not harness.workspaces.store.snapshot(scope.key, scope.binding).uses
+    (fault,) = harness.recovery.maintenance_failures({SESSION: "desktop"})
+    assert fault["session_id"] == SESSION and fault["tool_call_id"] == "call"
+    assert fault["source"] == ("screenshot" if entry == "screenshot" else "command")
+    assert fault["operation"] is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Job evidence")
+@pytest.mark.parametrize("host", [False, True])
+@pytest.mark.parametrize(
+    "stage", ["workspace_preflight", "workspace_recheck", "workspace_registration"]
+)
+def test_denied_root_binding_never_authorizes_repair_or_starts_a_process(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, stage: str, host: bool
+) -> None:
+    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
+    original_pin = manager._pin_directory
+    original_registration = harness.recovery.track_process
+    armed = stage == "workspace_preflight"
+
+    def deny_binding(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if armed and path == scope.path:
+            raise PermissionError(errno.EACCES, "private binding details", str(path))
+        return original_pin(path, *args, **kwargs)
+
+    def arm() -> None:
+        nonlocal armed
+        armed = True
+
+    def register(*args: Any, **kwargs: Any) -> None:
+        arm()
+        original_registration(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_pin_directory", deny_binding)
+    if stage == "workspace_recheck":
+        harness.before_decision = arm
+    elif stage == "workspace_registration":
+        monkeypatch.setattr(harness.recovery, "track_process", register)
+    result = harness.invoke(host=host)
+    assert result.is_error and not harness.starts
+    assert len(harness.approvals) == int(stage != "workspace_preflight")
+    payload = json.loads(result.text)
+    assert payload["process_status"] == "not_started" and payload["stage"] == stage
+    assert payload["workspace"] == {"reason": "access_denied"}
+    assert "private binding details" not in result.text and scope.key not in result.text
+    assert not harness.recovery.maintenance_failures({SESSION: "desktop"})
+    assert not harness.workspaces.store.unbounded_host_uses()
+    assert not harness.workspaces.store.snapshot(scope.key, scope.binding).uses
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Job evidence")
@@ -318,9 +480,107 @@ def test_closing_runtime_wakes_the_waiting_resource_observer(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Job evidence")
+@pytest.mark.parametrize("host", [False, True])
+def test_unsubmitted_start_does_not_leave_a_registered_workspace_writer(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, host: bool
+) -> None:
+    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
+    request = ExecServerClient.request
+    attempts: list[str] = []
+
+    def unsent(client: ExecServerClient, method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+        if method == "process/start":
+            attempts.append(params["processId"])
+            raise ExecServerError("fixture admission timeout", request_sent=False)
+        return request(client, method, params, **kwargs)
+
+    monkeypatch.setattr(ExecServerClient, "request", unsent)
+    result = harness.invoke(host=host)
+    assert result.is_error and len(attempts) == 1
+    payload = json.loads(result.text)
+    assert payload["process_status"] == "not_started" and payload["stage"] == "dispatch"
+    assert payload["error"] == "process_start_failed" and "fixture admission" not in result.text
+    record = harness.runtime.command_resource_record(attempts[0])
+    assert record is not None and record.start_disposition == "not_submitted"
+    assert record.dispatch_sealed and record.execution_result == "not_started"
+    assert record.resource_state == "not_created" and not record.reconciliation_required
+    assert not harness.workspaces.store.snapshot(scope.key, scope.binding).uses
+    assert not harness.workspaces.store.unbounded_host_uses()
+    monkeypatch.setattr(ExecServerClient, "request", request)
+    assert not harness.invoke(host=host, call_id="next").is_error
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Job evidence")
+@pytest.mark.parametrize("repair_succeeds", [False, True])
+def test_verified_setup_rejection_keeps_writer_until_retry_or_final_failure(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, repair_succeeds: bool
+) -> None:
+    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
+    request = ExecServerClient.request
+    attempts: list[str] = []
+    submitted: list[str] = []
+    held: list[tuple[str, ...]] = []
+    rejected = ExecServerRequest(0, "process/start")
+
+    def reservations() -> tuple[str, ...]:
+        return tuple(
+            use.operation_id
+            for use in harness.workspaces.store.snapshot(scope.key, scope.binding).uses
+        )
+
+    def reject_first(
+        client: ExecServerClient, method: str, params: dict[str, Any], **kwargs: Any
+    ) -> Any:
+        if method == "process/start":
+            attempts.append(params["processId"])
+            if len(attempts) == 1:
+                kwargs["on_submitted"](rejected)
+                rejected.response = ExecServerResponse(
+                    error={
+                        "code": -32603,
+                        "message": "windows sandbox failed: orchestrator_helper_launch_canceled: 1223",
+                    },
+                )
+                raise ExecServerError("setup rejected", response=rejected.response)
+            held.append(reservations())
+            submitted.append(params["processId"])
+            on_submitted = kwargs["on_submitted"]
+
+            def late_rejection(current: ExecServerRequest) -> None:
+                on_submitted(current)
+                assert rejected.completed is not None
+                rejected.completed()
+                record = harness.runtime.command_resource_record(params["processId"])
+                assert record is not None and record.start_disposition == "may_have_started"
+                assert not record.dispatch_sealed and record.resource_state == "unverified"
+                assert reservations() == (params["processId"],)
+
+            kwargs["on_submitted"] = late_rejection
+        return request(client, method, params, **kwargs)
+
+    def repair(**kwargs: Any) -> None:
+        held.append(reservations())
+        if not repair_succeeds:
+            raise RuntimeError("injected setup failure")
+
+    monkeypatch.setattr(ExecServerClient, "request", reject_first)
+    monkeypatch.setattr(harness.runtime, "_setup_windows_sandbox", repair)
+    result = harness.invoke()
+    assert result.is_error is not repair_succeeds
+    operation = attempts[0]
+    assert attempts == [operation] * (2 if repair_succeeds else 1)
+    assert held == [(operation,)] * len(attempts)
+    assert submitted == ([operation] if repair_succeeds else [])
+    if not repair_succeeds:
+        assert not reservations()
+        assert json.loads(result.text)["error"] == "windows_sandbox_recovery_failed"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Job evidence")
 def test_lost_start_response_never_releases_or_replays(harness: _Harness) -> None:
     result = harness.invoke(argv=[sys.executable, "fake:disconnect"])
     assert result.is_error and len(harness.starts) == 1
+    assert json.loads(result.text)["process_status"] == "unknown"
     (process,) = harness.runtime.snapshots(session_id=SESSION)
     assert process.execution_result == "unknown" and process.resource_state == "unverified"
     scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
@@ -388,6 +648,8 @@ def test_replaced_directory_during_approval_never_starts_command(harness: _Harne
     harness.before_decision = substitute
     result = harness.invoke()
     assert result.is_error and len(harness.approvals) == 1 and not harness.starts
+    assert json.loads(result.text)["process_status"] == "not_started"
+    assert str(scope.path) not in json.loads(result.text)["message"]
     assert (scope.path / "preserve").exists()
 
 
@@ -416,3 +678,83 @@ def test_writable_grant_cannot_include_private_control_records(
         },
     )
     assert result.is_error and not harness.approvals and not harness.starts
+
+
+@pytest.mark.parametrize(
+    ("stage", "host"),
+    [
+        ("run_temp", False),
+        ("run_temp", True),
+        ("skill_snapshot", False),
+        ("screenshot_output", False),
+        ("skill_update_receipt", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [(errno.EACCES, "access_denied"), (errno.ENOSPC, "disk_full"), (errno.EIO, "io_error")],
+)
+def test_preparation_io_failure_is_sanitized_and_never_starts(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    stage: str,
+    host: bool,
+    code: int,
+    reason: str,
+) -> None:
+    extra: dict[str, Any] = {}
+    if stage in {"skill_snapshot", "screenshot_output"}:
+        package = tmp_path / "screenshot"
+        script = "scripts/take_screenshot.ps1"
+        (package / "scripts").mkdir(parents=True)
+        (package / script).write_text("# fixture", encoding="utf-8")
+        skill = _activation(package, skill_id="builtin/screenshot", source="builtin")
+        extra = {
+            "argv": [sys.executable, script],
+            "skill": {"entry": script, "workdir": "."},
+            COMMAND_SKILL_SNAPSHOT_ARG: _turn_snapshot(skill),
+        }
+    mkdir = Path.mkdir
+    private = str(tmp_path / "private-internal-location")
+
+    def fail_receipt(*args: Any, **kwargs: Any) -> None:
+        raise OSError(code, "private detail", private)
+
+    def fail_mkdir(path: Path, *args: Any, **kwargs: Any) -> None:
+        if (
+            (stage == "run_temp" and path.name == "temp")
+            or (stage == "skill_snapshot" and path.name.startswith(".staging-"))
+            or (stage == "screenshot_output" and path.name.startswith("screenshot-"))
+        ):
+            raise OSError(code, "private detail", private)
+        mkdir(path, *args, **kwargs)
+
+    if stage == "skill_update_receipt":
+        monkeypatch.setattr(tools, "prepare_update_receipt", fail_receipt)
+    else:
+        monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        result = harness.invoke(host=host, **extra)
+    assert result.is_error and result.meta["executed"] is False
+    assert not harness.starts
+    assert len(harness.approvals) == int(stage in {"screenshot_output", "skill_update_receipt"})
+    payload = json.loads(result.text)
+    assert payload["error"] == "command_preparation_failed"
+    assert (
+        payload["process_status"] == "not_started" and payload["semantic_status"] == "not_evaluated"
+    )
+    assert (payload["stage"], payload["reason"]) == (stage, reason)
+    assert "private detail" not in result.text and "private-internal-location" not in result.text
+    (fault,) = [
+        record.message
+        for record in caplog.records
+        if record.message.startswith("command_launch_failure ")
+    ]
+    assert "session_id=session-a run_id=run-call tool_call_id=call" in fault
+    assert (
+        f"stage={stage} code=command_preparation_failed reason={reason} process_status=not_started"
+        in fault
+    )
+    assert "private detail" not in fault and "private-internal-location" not in fault

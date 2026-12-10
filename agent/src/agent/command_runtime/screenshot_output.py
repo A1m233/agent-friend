@@ -41,6 +41,7 @@ def screenshot_output_scope(
         allow_protected=True,
         source="skill",
         label="本次截图输出",
+        managed_screenshot=True,
     )
     return {
         "output_directory": {

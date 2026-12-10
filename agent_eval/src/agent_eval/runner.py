@@ -36,6 +36,7 @@ from agent.tools.builtin.todo_manage import TodoManageTool
 from agent.tools.builtin.weather_query import WeatherQueryTool
 from agent.tools.builtin.web_fetch import WebFetchTool
 from agent.tools.builtin.web_search import WebSearchTool
+from llm_providers.multimodal.tool_images import ToolImageSupport
 from memory.maintenance.service import SemanticMaintenance
 
 from agent import (
@@ -297,6 +298,17 @@ class _CatalogGuardedLanguageModel:
     @property
     def capabilities(self) -> LanguageModelCapabilities:
         return get_model_capabilities(self._delegate)
+
+    @property
+    def spec(self) -> ProviderSpec | None:
+        spec = getattr(self._delegate, "spec", None)
+        return spec if isinstance(spec, ProviderSpec) else None
+
+    @property
+    def tool_image_support(self) -> ToolImageSupport | None:
+        # Keep image rejections on the same binding as the guarded request.
+        support = getattr(self._delegate, "tool_image_support", None)
+        return support if isinstance(support, ToolImageSupport) else None
 
     def generate(self, request: ModelRequest) -> ModelResponse:
         self._guard.observe(request.messages)

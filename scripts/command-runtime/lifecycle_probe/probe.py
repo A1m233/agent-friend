@@ -44,6 +44,20 @@ UNVERIFIED = [
 ]
 
 
+def host_environment(root: Path) -> dict[str, str]:
+    env = isolated_environment(root)
+    # Required by the real product launcher. Do not inherit any user profile paths.
+    for name in ("USERNAME", "USERDOMAIN", "SYSTEMDRIVE"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    env.update(
+        AGENT_FRIEND_DATA_DIR=str(root / "data"),
+        AGENT_FRIEND_LOG_DIR=str(root / "logs"),
+        LITELLM_LOCAL_MODEL_COST_MAP="True",
+    )
+    return env
+
+
 def isolated_environment(root: Path) -> dict[str, str]:
     allowed = {"SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS"}
     env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
@@ -175,6 +189,11 @@ def worker(case: str, executable: Path, root: Path, job_name: str) -> dict:
     from windows_job import ObservedProcess, join_before_spawning
 
     join_before_spawning(job_name)
+    if case.startswith("host-"):
+        sys.path.insert(0, str(HERE.parent))
+        from lifecycle_probe.host import run_host
+
+        return run_host(case, executable, root, job_name)
     client_type = load_client()
     command = [str(executable), "exec-server", "--strict-config", "--listen", "stdio"]
     if case.startswith("concurrent-"):
@@ -248,11 +267,11 @@ def run_case(case: str, executable: Path, root: Path) -> dict:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            env=isolated_environment(root),
+            env=host_environment(root) if case.startswith("host-") else isolated_environment(root),
             cwd=ROOT,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        stdout, stderr = process.communicate(timeout=25)
+        stdout, stderr = process.communicate(timeout=45 if case.startswith("host-") else 25)
         if process.returncode != 0:
             detail = stderr.decode("utf-8", errors="replace")
             for path in (
@@ -265,6 +284,8 @@ def run_case(case: str, executable: Path, root: Path) -> dict:
             result["failure"] = detail[-4000:]
         else:
             result.update(status="observed", observation=json.loads(stdout))
+            if case.startswith("host-") and result["observation"].get("status") != "passed":
+                result["status"] = "failed"
     except subprocess.TimeoutExpired:
         result["failure"] = "probe_worker_timeout"
     finally:
@@ -280,7 +301,7 @@ def run_case(case: str, executable: Path, root: Path) -> dict:
     return result
 
 
-def source_identity(archive: Path) -> dict:
+def source_identity(archive: Path, *, host: bool = False) -> dict:
     paths = [
         CLIENT,
         *sorted((CLIENT.parent / "lifecycle").glob("*.py")),
@@ -288,6 +309,10 @@ def source_identity(archive: Path) -> dict:
         HERE.parent / "run.py",
         ROOT / "scripts/package/vendor/codex.lock.json",
     ]
+    if host:
+        for module in ("command_runtime", "session_workspaces", "approvals", "tool_runtime"):
+            paths.extend(sorted((CLIENT.parent.parent / module).rglob("*.py")))
+        paths.extend([HERE.parent / "run.ps1", HERE.parent / "run.sh"])
     snapshots = {path.relative_to(ROOT).as_posix(): path.read_bytes() for path in paths}
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
         for name, data in snapshots.items():
@@ -304,7 +329,7 @@ def source_identity(archive: Path) -> dict:
     }
 
 
-def run(executable: Path, report: Path) -> dict:
+def run(executable: Path, report: Path, *, host: bool = False) -> dict:
     report = report.resolve()
     archive = report.with_suffix(".sources.zip")
     if report.exists() or archive.exists():
@@ -327,7 +352,7 @@ def run(executable: Path, report: Path) -> dict:
                 "version": platform.version(),
                 "architecture": platform.machine(),
             },
-            "source": source_identity(archive),
+            "source": source_identity(archive, host=host),
             "backend": {
                 key: identity[key]
                 for key in ("version", "release_tag", "archive_sha256", "executable_sha256")
@@ -335,11 +360,23 @@ def run(executable: Path, report: Path) -> dict:
             "unverified": UNVERIFIED,
             "cases": [],
         }
-        for case in CASES:
-            with tempfile.TemporaryDirectory(prefix="af-m0-") as temporary:
+        cases = CASES
+        if host:
+            from .host import HOST_CASES
+
+            result["scope"] = "isolated_host_tool_windows_job_and_sql_reservations_only"
+            cases = HOST_CASES
+        for case in cases:
+            prefix = "af-host-lifecycle-" if host else "af-m0-"
+            with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
                 result["cases"].append(run_case(case, executable, Path(temporary).resolve()))
-        if any(case["status"] != "observed" for case in result["cases"]):
+        if any(
+            case["status"] != "observed" or case.get("remaining_job_processes") != 0
+            for case in result["cases"]
+        ):
             result["status"] = "failed"
+        elif host:
+            result["qualification"] = "fixed_host_tool_lifecycle_cases_passed"
     report.parent.mkdir(parents=True, exist_ok=True)
     with report.open("x", encoding="utf-8", newline="\n") as stream:
         stream.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")

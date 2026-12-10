@@ -15,7 +15,7 @@ from agent.command_runtime.workspace import check_workspace_budget, session_work
 from agent.context.summary_prompt import render_transcript
 from agent.session_files import SessionFileError, SessionFileService
 from agent.session_files.service import safe_filename
-from agent.session_workspaces.usage import scan_usage
+from agent.session_workspaces.usage import ScanBudget, scan_usage
 from agent.sessions import Event, JsonlSessionStore, Session, SessionManager
 from agent.tools import ToolRegistry, make_default_registry
 from agent.tools.builtin.session_files import SessionFilesTool
@@ -272,7 +272,7 @@ def test_removed_registered_root_is_not_recreated_for_an_attachment(
     manager = service.workspace_manager
     scope = manager.ensure(manager.plan("one"))
     scope.path.rename(scope.path.with_name("original-root"))
-    with pytest.raises(SessionFileError, match="session_file_io_error"):
+    with pytest.raises(SessionFileError, match="workspace_root_missing"):
         service.prepare("one", service.files("one")[0].file_ref)
     assert not scope.path.exists()
 
@@ -304,11 +304,18 @@ def test_two_services_recheck_shared_quota_at_publication(
         added_bytes: int,
         added_files: int,
         replacing: Path,
+        budget: ScanBudget,
     ) -> Iterator[None]:
         # Interleave the independent writer after the first writer's successful
         # preflight and before it acquires the publication lock.
         second.prepare("one", refs[1].file_ref)
-        with publish(target, added_bytes=added_bytes, added_files=added_files, replacing=replacing):
+        with publish(
+            target,
+            added_bytes=added_bytes,
+            added_files=added_files,
+            replacing=replacing,
+            budget=budget,
+        ):
             yield
 
     monkeypatch.setattr(first.workspace_manager, "materialization", second_copy_wins)
@@ -318,6 +325,171 @@ def test_two_services_recheck_shared_quota_at_publication(
     assert (scope.path / "inputs" / refs[1].file_ref).is_dir()
     assert not (scope.path / "inputs" / refs[0].file_ref).exists()
     assert all(assets.verify(item.attachment.asset_id).is_file() for item in refs)
+
+
+@pytest.mark.parametrize("phase", ["preflight", "publication"])
+@pytest.mark.parametrize("available", [True, False])
+def test_attachment_denial_survives_restart_without_rechecking_or_hiding_originals(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch, phase: str, available: bool
+) -> None:
+    from unittest.mock import Mock, patch
+
+    from agent.attachments import AttachmentError
+    from agent.session_files.inputs import SessionFileInputs
+    from agent.session_workspaces.recovery import WorkspaceRecoveryService
+    from agent.session_workspaces.types import AccessFailure, Usage
+
+    sessions, assets, initial, _ = environment
+    manager = initial.workspace_manager
+    recovery = WorkspaceRecoveryService(manager, None)
+    monkeypatch.setattr(recovery, "_tracks_owned_jobs", True)
+    if available:
+        monkeypatch.setattr(recovery, "runtime", Mock(available=True, windows_sandbox_ready=True))
+    service = SessionFileService(sessions, assets, initial.root, workspace_recovery=recovery)
+    registry = ToolRegistry([SessionFilesTool(service)])
+    upload(sessions, assets, "one", b"%PDF-1.7\ncached")
+    cached_ref = service.files("one")[0].file_ref
+    cached = service.prepare("one", cached_ref)
+    data = b"%PDF-1.7\nfresh"
+    event = upload(sessions, assets, "one", data)
+    fresh_ref = service.files("one")[1].file_ref
+    destination = Path(cached["workspace"]) / "inputs" / fresh_ref
+    denied = Usage("unknown", 1, 1, AccessFailure("access_denied", "private"))
+    scans = [denied] if phase == "preflight" else [Usage("compliant", 2, 2), denied]
+    try:
+        with patch("agent.session_workspaces.manager.scan_usage", side_effect=scans * 2) as inspect:
+            result = registry.invoke(
+                "session_files", {"action": "prepare", "file_ref": fresh_ref, SESSION_ARG: "one"}
+            )
+            assert result.is_error
+            with pytest.raises(AttachmentError) as error:
+                SessionFileInputs(service, "one").prepare(event.uuid)
+            assert json.loads(result.text) == {
+                "error": error.value.code,
+                "message": str(error.value),
+            }
+            expected = "session_workspace_access_denied" + ("_recoverable" if available else "")
+            assert error.value.code == result.meta["error_kind"] == expected
+            assert ("设置 → 系统权限" in str(error.value)) is available
+            assert not destination.exists()
+            assert service.prepare("one", cached_ref) == cached
+            assert service.read_bytes("one", fresh_ref, max_bytes=100)[0] == data
+            assert inspect.call_count == len(scans) * 2
+            budgets = [call.kwargs["budget"] for call in inspect.call_args_list]
+            assert budgets[0] is not None and budgets[0] is not budgets[-1]
+            if phase == "publication":
+                assert budgets[0] is budgets[1] and budgets[2] is budgets[3]
+        assert not recovery.maintenance_failures({"two": "chat"})
+    finally:
+        recovery.close()
+    reopened = WorkspaceRecoveryService(manager, None)
+    try:
+        failures = reopened.maintenance_failures({"one": "chat", "two": "chat"})
+        assert len(failures) == 1
+        assert failures[0]["session_id"] == "one" and failures[0]["source"] == "attachment"
+        assert "tool_call_id" not in failures[0]
+        assert failures[0]["operation"] is None
+    finally:
+        reopened.close()
+    prepared = initial.prepare("one", fresh_ref)
+    assert (Path(prepared["workspace"]) / prepared["relative_path"]).read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("changed", "session_workspace_changed"),
+        ("scan_limit", "session_workspace_scan_limit"),
+        ("io_error", "session_workspace_io_error"),
+        ("unsafe_path", "session_workspace_unsafe_path"),
+        ("quota_exceeded", "session_workspace_quota_exceeded"),
+        ("workspace_in_use", "workspace_in_use"),
+        ("workspace_busy", "workspace_busy"),
+        ("workspace_cleanup_recorded", "workspace_cleanup_recorded"),
+        ("workspace_state_unavailable", "workspace_state_unavailable"),
+        ("workspace_private_error", "session_file_io_error"),
+    ],
+)
+def test_file_preparation_preserves_workspace_cause_across_entry_points(
+    environment: Environment, reason: str, expected: str
+) -> None:
+    from unittest.mock import patch
+
+    from agent.attachments import AttachmentError
+    from agent.session_files.inputs import SessionFileInputs
+    from agent.session_workspaces.coordination import WorkspaceConflict
+    from agent.session_workspaces.manager import WorkspaceUnavailable
+    from agent.session_workspaces.types import AccessFailure, Usage
+
+    sessions, assets, service, registry = environment
+    upload(sessions, assets, "one", b"%PDF-1.7\ncached")
+    cache_ref = service.files("one")[0].file_ref
+    cached = service.prepare("one", cache_ref)
+    data = b"%PDF-1.7\nfresh"
+    event = upload(sessions, assets, "one", data)
+    ref = service.files("one")[1].file_ref
+    cause: Exception
+    if reason.startswith("workspace_"):
+        cause = WorkspaceConflict(reason)
+    elif reason == "quota_exceeded":
+        cause = WorkspaceUnavailable(Usage("exceeded", 2001, 1, limit_exceeded=True))
+    else:
+        cause = WorkspaceUnavailable(
+            Usage("unknown", 1, 1, AccessFailure(reason, "private"))  # type: ignore[arg-type]
+        )
+    with patch.object(service.workspace_manager, "preflight", side_effect=cause) as check:
+        result = registry.invoke(
+            "session_files", {"action": "prepare", "file_ref": ref, SESSION_ARG: "one"}
+        )
+        assert result.is_error and result.meta["error_kind"] == expected
+        with pytest.raises(AttachmentError) as failed:
+            SessionFileInputs(service, "one").prepare(event.uuid)
+        assert failed.value.code == expected
+        assert json.loads(result.text) == {"error": expected, "message": str(failed.value)}
+        assert "private" not in result.text and str(service.root) not in result.text
+        assert not (Path(cached["workspace"]) / "inputs" / ref).exists()
+        assert service.prepare("one", cache_ref) == cached
+        assert service.read_bytes("one", ref, max_bytes=1024)[0] == data
+        assert check.call_count == 2
+    prepared = service.prepare("one", ref)
+    assert (Path(prepared["workspace"]) / prepared["relative_path"]).read_bytes() == data
+
+
+def test_attachment_does_not_bind_an_old_failure_to_a_replaced_workspace(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.session_workspaces.recovery import WorkspaceRecoveryService
+    from agent.session_workspaces.types import AccessFailure, Usage
+
+    sessions, assets, initial, _ = environment
+    manager = initial.workspace_manager
+    scope = manager.ensure(manager.plan("one"))
+    recovery = WorkspaceRecoveryService(manager, None)
+    monkeypatch.setattr(recovery, "_tracks_owned_jobs", True)
+    service = SessionFileService(sessions, assets, initial.root, workspace_recovery=recovery)
+    upload(sessions, assets, "one", b"%PDF-1.7\nfresh")
+    ref = service.files("one")[0].file_ref
+    observe = recovery.note_workspace_failure
+
+    def replaced(session_id: str, **kwargs: object) -> bool:
+        scope.path.rename(scope.path.with_name("original-root"))
+        scope.path.mkdir()
+        assert kwargs["binding"] == scope.binding
+        return observe(session_id, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(recovery, "note_workspace_failure", replaced)
+    monkeypatch.setattr(
+        "agent.session_workspaces.manager.scan_usage",
+        lambda *args, **kwargs: Usage("unknown", 0, 0, AccessFailure("access_denied", "private")),
+    )
+    try:
+        with pytest.raises(SessionFileError):
+            service.prepare("one", ref)
+        assert not recovery.maintenance_failures({"one": "chat"})
+        assert scope.path.with_name("original-root").is_dir()
+        assert not list(scope.path.iterdir())
+    finally:
+        recovery.close()
 
 
 def test_cache_and_original_survive_unknown_writer_and_other_session_can_publish(
@@ -336,7 +508,7 @@ def test_cache_and_original_survive_unknown_writer_and_other_session_can_publish
         manager.finish_use(scope, "fixture", "unverified")
     assert service.prepare("one", cached_ref) == cached
     assert service.read_bytes("one", cached_ref, max_bytes=1024)[0] == original
-    with pytest.raises(SessionFileError, match="session_file_io_error"):
+    with pytest.raises(SessionFileError, match="workspace_in_use"):
         service.prepare("one", fresh_ref)
     assert not (scope.path / "inputs" / fresh_ref).exists()
     upload(sessions, assets, "two", b"%PDF-1.7\nunrelated")
@@ -390,7 +562,7 @@ def test_unreadable_unrelated_directory_does_not_hide_existing_assets(
     monkeypatch.setattr(os, "scandir", restricted)
     assert service.prepare("one", ref) == cached
     assert service.read_bytes("one", ref, max_bytes=100)[0] == original
-    with pytest.raises(SessionFileError, match="session_file_io_error"):
+    with pytest.raises(SessionFileError, match="session_workspace_access_denied"):
         service.prepare("one", service.files("one")[1].file_ref)
 
 
@@ -415,7 +587,7 @@ def test_unavailable_private_state_keeps_verified_reads_but_refuses_new_capabili
     assert mgr.exists("one") and service.files("one")
     assert service.read_bytes("one", ref, max_bytes=100)[0] == original
     assert service.prepare("one", ref) == cached
-    with pytest.raises(SessionFileError, match="session_file_io_error") as exc:
+    with pytest.raises(SessionFileError, match="workspace_state_unavailable") as exc:
         service.prepare("one", service.files("one")[1].file_ref)
     assert isinstance(exc.value.__cause__, WorkspaceConflict)
     assert exc.value.__cause__.code == "workspace_state_unavailable"

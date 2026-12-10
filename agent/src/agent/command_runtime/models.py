@@ -107,6 +107,7 @@ class CommandApprovalDetails:
     workspace_plan: WorkspacePlan | None = field(default=None, repr=False, compare=False)
     workspace_scopes: tuple[WorkspaceScope, ...] = field(default=(), repr=False, compare=False)
     workspace_directories: tuple[Path, ...] = field(default=(), repr=False, compare=False)
+    skill_snapshot_root: Path | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         result: dict[str, object] = {

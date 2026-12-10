@@ -6,6 +6,7 @@ import { create } from "zustand";
 import { emit, listen } from "@tauri-apps/api/event";
 import { imApi, sessionsApi, type IMType, type ProviderInfo } from "@/services";
 import type { SessionSummary } from "@/types/meta";
+import type { WorkspaceCleanupReceipt } from "@/services/api/workspaceRecovery";
 import { isTauri } from "@/utils/tauri";
 
 const SESSIONS_CHANGED_EVENT = "sessions://changed";
@@ -41,6 +42,9 @@ interface ArchivedSessionsState {
   loaded: boolean;
   pendingIds: string[];
   deletingAll: boolean;
+  pendingCleanups: Record<string, WorkspaceCleanupReceipt>;
+  deletionUnconfirmed: boolean;
+  refreshCleanups: () => Promise<void>;
   setQuery: (query: string) => void;
   refresh: () => Promise<void>;
   unarchive: (sessionId: string) => Promise<boolean>;
@@ -50,6 +54,11 @@ interface ArchivedSessionsState {
 
 let archivedRefreshSeq = 0;
 let sessionsChangedSubscriberStarted = false;
+
+function pendingCleanup(receipt?: WorkspaceCleanupReceipt) {
+  return !receipt || receipt.reconciliation_required || receipt.pending_object
+    || !["complete", "absent", "not_managed", "retained"].includes(receipt.status);
+}
 
 export const useSessionsStore = create<SessionsState>((set) => ({
   list: [],
@@ -127,6 +136,19 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
   loaded: false,
   pendingIds: [],
   deletingAll: false,
+  pendingCleanups: {},
+  deletionUnconfirmed: false,
+  async refreshCleanups() {
+    for (const [sessionId, previous] of Object.entries(get().pendingCleanups)) {
+      try {
+        const result = await sessionsApi.workspaceCleanup(sessionId);
+        if (result.session_id !== sessionId || get().pendingCleanups[sessionId] !== previous) continue;
+        recordCleanups([sessionId], { [sessionId]: result.workspace_cleanup });
+      } catch {
+        // A missing receipt or an unavailable service cannot prove cleanup.
+      }
+    }
+  },
   setQuery(query) {
     set({ query });
   },
@@ -163,9 +185,13 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
     }
   },
   async remove(sessionId) {
+    if (get().pendingIds.includes(sessionId) || get().deletingAll) return false;
     setPending(sessionId, true);
+    set({ deletionUnconfirmed: false });
     try {
-      await sessionsApi.delete(sessionId);
+      const result = await sessionsApi.delete(sessionId);
+      if (result.deleted !== true || result.session_id !== sessionId) throw new Error("delete_identity_mismatch");
+      recordCleanups([sessionId], result.workspace_cleanup ? { [sessionId]: result.workspace_cleanup } : {});
       await emitSessionsChanged({ sessionId, action: "delete" });
       await Promise.all([
         useArchivedSessionsStore.getState().refresh(),
@@ -173,15 +199,20 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
       ]);
       return true;
     } catch {
+      set({ deletionUnconfirmed: true });
+      await Promise.all([get().refresh(), useSessionsStore.getState().refresh()]);
       return false;
     } finally {
       setPending(sessionId, false);
     }
   },
   async removeAll() {
-    set({ deletingAll: true });
+    if (get().deletingAll || get().pendingIds.length) return false;
+    set({ deletingAll: true, deletionUnconfirmed: false });
     try {
-      await sessionsApi.deleteArchived();
+      const result = await sessionsApi.deleteArchived();
+      if (result.deleted !== result.session_ids.length) throw new Error("delete_count_mismatch");
+      recordCleanups(result.session_ids, result.workspace_cleanup ?? {});
       await emitSessionsChanged({ action: "delete-archived" });
       await Promise.all([
         useArchivedSessionsStore.getState().refresh(),
@@ -189,12 +220,26 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
       ]);
       return true;
     } catch {
+      set({ deletionUnconfirmed: true });
+      await Promise.all([get().refresh(), useSessionsStore.getState().refresh()]);
       return false;
     } finally {
       set({ deletingAll: false });
     }
   },
 }));
+
+function recordCleanups(sessionIds: string[], results: Record<string, WorkspaceCleanupReceipt>) {
+  useArchivedSessionsStore.setState((state) => {
+    const pendingCleanups = { ...state.pendingCleanups };
+    for (const id of sessionIds) {
+      const receipt = results[id];
+      if (pendingCleanup(receipt)) pendingCleanups[id] = receipt ?? { status: "unavailable" };
+      else delete pendingCleanups[id];
+    }
+    return { pendingCleanups };
+  });
+}
 
 function setPending(sessionId: string, pending: boolean): void {
   useArchivedSessionsStore.setState((state) => {

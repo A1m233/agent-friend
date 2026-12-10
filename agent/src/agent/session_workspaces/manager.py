@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -23,8 +24,13 @@ from .coordination import (
     WorkspaceStore,
     workspace_owner,
 )
-from .types import AccessFailure, RootBinding, Usage, relative_location
-from .usage import MAX_SESSION_WORKSPACE_FILE_BYTES, MAX_SESSION_WORKSPACE_FILES, scan_usage
+from .types import AccessFailure, FailureKind, RootBinding, Usage, relative_location
+from .usage import (
+    MAX_SESSION_WORKSPACE_FILE_BYTES,
+    MAX_SESSION_WORKSPACE_FILES,
+    ScanBudget,
+    scan_usage,
+)
 
 _NAME = re.compile("session-[0-9a-f]{64}")
 
@@ -51,8 +57,9 @@ class WorkspaceScope:
 
 
 class WorkspaceUnavailable(RuntimeError):
-    def __init__(self, usage: Usage) -> None:
+    def __init__(self, usage: Usage, *, scope: WorkspaceScope | None = None) -> None:
         self.usage = usage
+        self.scope = scope
         if usage.status == "exceeded":
             self.code = "session_workspace_quota_exceeded"
         elif usage.failure and usage.failure.kind == "unsafe_path":
@@ -107,10 +114,29 @@ def _pin_directory(path: Path, expected: RootBinding | None = None) -> Iterator[
             raise WorkspaceConflict("workspace_root_changed")
 
 
-def _require(usage: Usage) -> Usage:
+def _require(usage: Usage, *, scope: WorkspaceScope | None = None) -> Usage:
     if usage.status != "compliant":
-        raise WorkspaceUnavailable(usage)
+        raise WorkspaceUnavailable(usage, scope=scope)
     return usage
+
+
+@contextmanager
+def _binding_errors() -> Iterator[None]:
+    """A failed lookup cannot prove the root identity or authorize a repair."""
+    try:
+        yield
+    except OSError as exc:
+        kind: FailureKind
+        if isinstance(exc, PermissionError):
+            kind = "access_denied"
+        elif isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            kind = "changed"
+        elif exc.errno == errno.ELOOP:
+            kind = "unsafe_path"
+        else:
+            kind = "io_error"
+        failure = AccessFailure(kind, None, getattr(exc, "winerror", None), exc.errno)
+        raise WorkspaceUnavailable(Usage("unknown", 0, 0, failure)) from exc
 
 
 def _missing(path: Path) -> bool:
@@ -171,17 +197,22 @@ class WorkspaceManager:
 
     def plan(self, session_id: str) -> WorkspacePlan:
         path = self.workspaces_root / workspace_name(session_id)
-        parent = next(p for p in path.parents if not _missing(p))
-        with _pin_directory(parent) as anchor:
-            if _missing(path):
-                return WorkspacePlan(path, parent, anchor.binding, None)
-            with _pin_directory(path) as root:
-                return WorkspacePlan(path, parent, anchor.binding, root.binding)
+        with _binding_errors():
+            parent = next(p for p in path.parents if not _missing(p))
+            with _pin_directory(parent) as anchor:
+                if _missing(path):
+                    return WorkspacePlan(path, parent, anchor.binding, None)
+                with _pin_directory(path) as root:
+                    return WorkspacePlan(path, parent, anchor.binding, root.binding)
 
     @contextmanager
     def _pinned(self, scope: WorkspaceScope) -> Iterator[None]:
         self._validate_path(scope.key, scope.path)
-        with _pin_directory(scope.path, scope.binding):
+        with ExitStack() as pins:
+            # Only a failure to acquire a pin belongs to workspace binding.
+            # The caller owns any I/O errors from the body of its operation.
+            with _binding_errors():
+                pins.enter_context(_pin_directory(scope.path, scope.binding))
             yield
 
     def ensure(self, plan: WorkspacePlan) -> WorkspaceScope:
@@ -191,12 +222,13 @@ class WorkspaceManager:
         if plan.existing_binding is not None:
             scope = WorkspaceScope(path.name, path, plan.existing_binding)
             with (
+                _binding_errors(),
                 _pin_directory(plan.nearest_existing_parent, plan.parent_binding),
                 self._pinned(scope),
             ):
                 self.store.snapshot(scope.key, scope.binding)
                 return scope
-        with ExitStack() as pins:
+        with _binding_errors(), ExitStack() as pins:
             current = plan.nearest_existing_parent
             directory = pins.enter_context(_pin_directory(current, plan.parent_binding))
             with self.store.inspection(path.name, None):
@@ -260,7 +292,7 @@ class WorkspaceManager:
         if not _NAME.fullmatch(key):
             return None
         root = self.workspaces_root / key
-        with _pin_directory(root) as obj:
+        with _binding_errors(), _pin_directory(root) as obj:
             current = root
             if tail:
                 relative_location("/".join(tail))
@@ -282,6 +314,7 @@ class WorkspaceManager:
         added_bytes: int = 0,
         added_files: int = 0,
         replacing: Path | None = None,
+        budget: ScanBudget | None = None,
     ) -> Usage:
         try:
             with self._pinned(scope):
@@ -290,6 +323,7 @@ class WorkspaceManager:
                     added_bytes=added_bytes,
                     added_files=added_files,
                     replacing=replacing,
+                    budget=budget,
                 )
         except WorkspaceUnavailable as exc:
             return exc.usage
@@ -315,10 +349,14 @@ class WorkspaceManager:
         added_bytes: int = 0,
         added_files: int = 0,
         replacing: Path | None = None,
+        budget: ScanBudget | None = None,
     ) -> Usage:
         if isinstance(target, WorkspacePlan):
             self._validate_plan(target)
-            with _pin_directory(target.nearest_existing_parent, target.parent_binding):
+            with (
+                _binding_errors(),
+                _pin_directory(target.nearest_existing_parent, target.parent_binding),
+            ):
                 if target.existing_binding is None:
                     with self.store.inspection(target.path.name, None):
                         if not _missing(target.path):
@@ -344,13 +382,21 @@ class WorkspaceManager:
                     added_bytes=added_bytes,
                     added_files=added_files,
                     replacing=replacing,
+                    budget=budget,
                 )
         self._validate_path(target.key, target.path)
-        with self.store.inspection(target.key, target.binding):
+        # inspect() also reports failed bindings as Usage for read-only callers.
+        # Admission must first prove which root actually produced a scan failure.
+        with self.store.inspection(target.key, target.binding), self._pinned(target):
             return _require(
-                self.inspect(
-                    target, added_bytes=added_bytes, added_files=added_files, replacing=replacing
-                )
+                scan_usage(
+                    target.path,
+                    added_bytes=added_bytes,
+                    added_files=added_files,
+                    replacing=replacing,
+                    budget=budget,
+                ),
+                scope=target,
             )
 
     def use(
@@ -361,6 +407,7 @@ class WorkspaceManager:
         relative_roots: Iterable[str],
         *,
         runtime_instance_id: str | None = None,
+        budget: ScanBudget | None = None,
     ) -> None:
         with self._pinned(scope):
             self.store.begin_use(
@@ -370,11 +417,11 @@ class WorkspaceManager:
                 domain=domain,
                 roots=relative_roots,
                 runtime_instance_id=runtime_instance_id,
-                check=lambda: self._check(scope),
+                check=lambda: self._check(scope, budget=budget),
             )
 
-    def _check(self, scope: WorkspaceScope) -> None:
-        _require(scan_usage(scope.path))
+    def _check(self, scope: WorkspaceScope, *, budget: ScanBudget | None = None) -> None:
+        _require(scan_usage(scope.path, budget=budget), scope=scope)
 
     def finish_use(
         self, scope: WorkspaceScope, operation_id: str, resource_state: ResourceState
@@ -391,6 +438,7 @@ class WorkspaceManager:
         added_bytes: int = 0,
         added_files: int = 0,
         replacing: Path | None = None,
+        budget: ScanBudget | None = None,
     ) -> Iterator[None]:
         with self._pinned(scope), self.store.materialization(scope.key, scope.binding):
             _require(
@@ -399,7 +447,9 @@ class WorkspaceManager:
                     added_bytes=added_bytes,
                     added_files=added_files,
                     replacing=replacing,
-                )
+                    budget=budget,
+                ),
+                scope=scope,
             )
             yield
 

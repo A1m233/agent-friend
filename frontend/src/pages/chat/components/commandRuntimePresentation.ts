@@ -27,6 +27,7 @@ export interface CommandToolResultPresentation {
   error: string;
   message: string;
   status?: CommandProcessStatus;
+  processStatus?: "not_started" | "unknown";
   exitCode?: number | null;
   sandboxDenied?: boolean;
   terminalReason?: string | null;
@@ -77,6 +78,8 @@ export function parseCommandToolResult(result: string | undefined): CommandToolR
     error: typeof payload.error === "string" ? payload.error : "",
     message: typeof payload.message === "string" ? payload.message : "",
     status,
+    processStatus: payload.process_status === "not_started" || payload.process_status === "unknown"
+      ? payload.process_status : undefined,
     resourceState: typeof payload.resource_state === "string" ? payload.resource_state : "legacy_unverified",
     exitCode,
     sandboxDenied: typeof payload.sandbox_denied === "boolean"

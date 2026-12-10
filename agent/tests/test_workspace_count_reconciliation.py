@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -30,14 +31,34 @@ class OfflineService(WorkspaceRecoveryService):
         return True
 
 
+def _deny_private(scope: WorkspaceScope, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Both recovery's read-only inspection and write admission must see the same failure.
+    private = scope.path / "private"
+    private.mkdir()
+    scan = os.scandir
+
+    def deny_private(path: Path) -> Any:
+        if path == private:
+            raise PermissionError(13, "fixture cannot enumerate this directory")
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", deny_private)
+
+
+def _assert_denied(manager: WorkspaceManager, scope: WorkspaceScope) -> None:
+    with pytest.raises(WorkspaceUnavailable, match="usage_unavailable") as caught:
+        manager.preflight(scope)
+    assert caught.value.scope == scope
+    failure = caught.value.usage.failure
+    assert failure and failure.kind == "access_denied" and failure.relative_path == "private"
+
+
 def test_closed_failed_count_preserves_original_error_and_permits_independent_quota_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager, scope = _setup(tmp_path)
     runtime = _reopen(tmp_path)
     service = OfflineService(manager, runtime)
-    before = manager.inspect
-    monkeypatch.setattr(manager, "inspect", lambda *args, **kwargs: DENIED)
     calls = []
 
     def failed(
@@ -58,21 +79,21 @@ def test_closed_failed_count_preserves_original_error_and_permits_independent_qu
 
     monkeypatch.setattr(service, "_worker", failed)
     try:
-        assert service.note_failure("test-session", "call", scope)
-        initial = service.start("test-session", "call", "first")
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            current = service.get("test-session", initial["operation_id"])
-            if current and current["status"] != "running":
-                break
-            time.sleep(0.02)
-        assert current and current["error_code"] == "workspace_count_retry_available"
-        receipt = manager.store.snapshot(scope.key, scope.binding).receipt
-        assert receipt and receipt.last_error == "workspace_unknown_owner"
-        assert service.start("test-session", "call", "first") == current
-        with pytest.raises(WorkspaceUnavailable):
-            manager.preflight(scope)
-        monkeypatch.setattr(manager, "inspect", before)
+        with monkeypatch.context() as denied:
+            _deny_private(scope, denied)
+            assert service.note_failure("test-session", "call", scope)
+            initial = service.start("test-session", "call", "first")
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                current = service.get("test-session", initial["operation_id"])
+                if current and current["status"] != "running":
+                    break
+                time.sleep(0.02)
+            assert current and current["error_code"] == "workspace_count_retry_available"
+            receipt = manager.store.snapshot(scope.key, scope.binding).receipt
+            assert receipt and receipt.last_error == "workspace_unknown_owner"
+            assert service.start("test-session", "call", "first") == current
+            _assert_denied(manager, scope)
         assert manager.preflight(scope).status == "compliant"
         next_click = service.start("test-session", "call", "confirmed")
         assert next_click["operation_id"] != initial["operation_id"]
@@ -353,7 +374,7 @@ def test_partial_count_allows_a_new_confirmation_once_but_writes_still_require_a
     _lifecycle(tmp_path, scope, op, proc, "closed")
     runtime = _reopen(tmp_path)
     monkeypatch.setattr(runtime, "start_process", _forbid_launch)
-    monkeypatch.setattr(manager, "inspect", lambda *a, **kw: DENIED)
+    _deny_private(scope, monkeypatch)
     service = OfflineService(manager, runtime)
     calls = []
 
@@ -383,8 +404,7 @@ def test_partial_count_allows_a_new_confirmation_once_but_writes_still_require_a
                 break
             time.sleep(0.02)
         assert initial and initial["error_code"] == "workspace_count_retry_available"
-        with pytest.raises(WorkspaceUnavailable, match="usage_unavailable"):
-            manager.preflight(scope)
+        _assert_denied(manager, scope)
         assert service.start("test-session", "call", "old-request") == initial
         assert not calls
         second = service.start("test-session", "call", "confirmed-again")["operation_id"]

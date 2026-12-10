@@ -65,6 +65,30 @@ def test_catalog_guard_preserves_model_capabilities() -> None:
     wrapped = _CatalogGuardedLanguageModel(model, _SkillCatalogRequestGuard(case))
     assert wrapped.context_window == model.context_window
     assert get_model_capabilities(wrapped) == get_model_capabilities(model)
+    assert wrapped.spec is None and wrapped.tool_image_support is None
+
+
+def test_catalog_guard_preserves_tool_image_binding() -> None:
+    from llm_providers.multimodal.tool_images import supports_tool_images
+
+    from llm_providers import LLMClient, ModelRouteCapabilities
+
+    model = LLMClient(
+        ProviderSpec(
+            model="openai/fixture",
+            api_key="fixture",
+            attachment_capabilities=ModelRouteCapabilities(
+                input_modalities=("text", "image"), multimodal_tool_results=True
+            ),
+        )
+    )
+    case = Case(id="images", query="q", facet="guard", source="synthetic")
+    wrapped = _CatalogGuardedLanguageModel(model, _SkillCatalogRequestGuard(case))
+    assert wrapped.spec is model.spec
+    assert wrapped.tool_image_support is model.tool_image_support
+    assert supports_tool_images(wrapped)
+    model.tool_images_rejected = True
+    assert not supports_tool_images(wrapped)
 
 
 FIXTURE_IMAGE = (

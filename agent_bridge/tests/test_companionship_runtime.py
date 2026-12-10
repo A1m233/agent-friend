@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from agent.approvals.reviewer import REVIEW_CONTEXT_ARG, ReviewContext, visible_review_transcript
@@ -30,8 +31,9 @@ from llm_providers import (
     LLMTurnDone,
     ModelRequest,
     ModelResponse,
+    ModelRuntimeConfig,
 )
-from runtime_config import DesktopSettingsReader, credential_source_for_mode
+from runtime_config import CredentialMissingError, DesktopSettingsReader, credential_source_for_mode
 
 
 class CompanionModel:
@@ -213,6 +215,55 @@ def isolated_runtime(
         runtime_config=replace(config, llm_client_factory=lambda _: model),
         desktop_settings_reader=DesktopSettingsReader(settings),
     )
+
+
+def test_existing_inner_uses_current_model_when_old_credentials_are_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = CompanionModel()
+    runtime = isolated_runtime(tmp_path, monkeypatch, model)
+    service = runtime.companionship
+    assert service and runtime.agent_runtime
+    manager = runtime.persistent_session_manager
+    selected = f"custom/{uuid4()}/{uuid4()}"
+    requested: list[str] = []
+
+    def factory(config: ModelRuntimeConfig) -> CompanionModel:
+        requested.append(config.model_id)
+        if config.model_id != selected:
+            raise CredentialMissingError(["DEEPSEEK_API_KEY"])
+        return model
+
+    try:
+        inner = service.control("enable", user_initiated=True)["inner_session_id"]
+        old = manager.open(inner).current_model_config
+        assert old.model_id == "deepseek/deepseek-flash"
+        service.control("pause_contact", user_initiated=True)
+        monkeypatch.setattr(manager, "_llm_client_factory", factory)
+        settings = tmp_path / "settings.json"
+        settings.write_text(json.dumps({"chatModel": {"model": selected}}), encoding="utf8")
+        monkeypatch.setattr(service, "_loop", lambda: None)
+        runtime.agent_runtime.start()
+        for _ in range(2):
+            service.store.update(lambda state: state.update(next_wake_at=None))
+            assert service.tick()
+            deadline = time.monotonic() + 10
+            while service.store.read()["active_run_id"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert requested and set(requested) == {selected}
+            assert service.status()["last_outcome"] == "completed"
+            session = manager.open(inner)
+            assert session.current_model == selected
+            assert [e.payload for e in session.events if e.type == "model_config_change"] == [
+                {
+                    "from": {"model": old.model_id, "reasoningPreset": old.reasoning_preset},
+                    "to": {"model": selected, "reasoningPreset": "none"},
+                }
+            ]
+        assert model.requests
+    finally:
+        runtime.agent_runtime.stop()
+        runtime.close()
 
 
 @pytest.mark.parametrize("scenario", ["empty", "concurrent", "archived", "paused", "retry"])

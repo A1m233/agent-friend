@@ -100,4 +100,5 @@ class SessionFilesTool:
         return ToolResult(
             json.dumps({"error": code, "message": messages[code]}, ensure_ascii=False),
             is_error=True,
+            meta={"error_kind": code},
         )

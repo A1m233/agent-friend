@@ -82,19 +82,20 @@ def test_existing_file_handle_blocks_cleanup_before_removal(tmp_path: Path) -> N
     assert (root / "spare").exists() and locked.read_bytes() == b"in use"
 
 
-def test_deletion_does_not_require_reading_file_content(tmp_path: Path) -> None:
+@pytest.mark.parametrize("denied", ["RD", "S"])
+def test_deletion_does_not_require_reading_file_content(tmp_path: Path, denied: str) -> None:
     root, binding = _workspace(tmp_path)
     subject = root / "metadata-only"
     subject.write_bytes(b"not needed for cleanup")
     sid = native.current_identity().sid
-    # Explicitly deny FILE_READ_DATA on this single test-created object. The
-    # test account still has DELETE and FILE_READ_ATTRIBUTES.
+    # A file only needs DELETE and attributes for reclamation. Neither content
+    # reads nor the directory enumerator's SYNCHRONIZE access is required.
     subprocess.run(
         [
             str(Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"),
             str(subject),
             "/deny",
-            f"*{sid}:(RD)",
+            f"*{sid}:({denied})",
         ],
         capture_output=True,
         check=True,
@@ -103,6 +104,39 @@ def test_deletion_does_not_require_reading_file_content(tmp_path: Path) -> None:
     with pytest.raises(PermissionError):
         subject.read_bytes()
     assert safe_cleanup.remove_workspace(root, binding).status == "complete"
+
+
+def test_repeated_private_directory_count_and_cleanup(tmp_path: Path) -> None:
+    actor = native.current_identity()
+    if actor.elevated:
+        pytest.skip("ordinary user required")
+    retained = tmp_path / "outside"
+    retained.write_bytes(b"retained")
+    for _ in range(32):
+        root, binding = _workspace(tmp_path)
+        private = root / "private"
+        private.mkdir(mode=0o700)
+        (private / "body.bin").write_bytes(b"fixture")
+        with native.pin_root(root, expected=binding) as parent:
+            with native.pin_relative(parent, "private", directory=True, access="maintain") as item:
+                for changed in (True, False):
+                    assert (
+                        native.grant_host_access(
+                            item,
+                            expected=item.binding,
+                            original_actor_sid=actor.sid,
+                            host_sid=actor.sid,
+                            capability="count",
+                        )
+                        is changed
+                    )
+            with native.pin_relative(parent, "private", directory=True, access="list") as item:
+                rows = list(native.directory_entries(item, lambda: None))
+                assert [(name, directory) for name, directory, _ in rows] == [("body.bin", False)]
+        result = safe_cleanup.remove_workspace(root, binding)
+        assert result.status == "complete" and result.removed_count == 3
+        assert result.pending is None and result.failure is None and not root.exists()
+    assert retained.read_bytes() == b"retained"
 
 
 def test_directory_link_refused_without_touching_its_target(tmp_path: Path) -> None:

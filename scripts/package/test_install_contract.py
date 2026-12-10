@@ -88,8 +88,8 @@ def test_installed_version_state_forbids_downgrades(
     assert DOWNGRADE_BLOCKED_ZH_CN == ("当前已安装的 agent-friend 是更新的版本，此安装包无法继续")
 
 
-def test_active_install_receipt_round_trips_and_rejects_noncanonical_input(tmp_path: Path) -> None:
-    receipt = ActiveInstallReceipt(
+def _active_receipt() -> ActiveInstallReceipt:
+    return ActiveInstallReceipt(
         schema_version=1,
         profile_id="production",
         build_identity_sha256="a" * 64,
@@ -99,6 +99,10 @@ def test_active_install_receipt_round_trips_and_rejects_noncanonical_input(tmp_p
         activated_at="2026-08-08T00:00:00+00:00",
         transaction_id="transaction-1",
     )
+
+
+def test_active_install_receipt_round_trips_and_rejects_noncanonical_input(tmp_path: Path) -> None:
+    receipt = _active_receipt()
     path = tmp_path / "active-install.json"
     path.write_text(json.dumps(receipt.to_json_dict()), encoding="utf-8")
 
@@ -109,6 +113,56 @@ def test_active_install_receipt_round_trips_and_rejects_noncanonical_input(tmp_p
     path.write_text(json.dumps(value), encoding="utf-8")
     with pytest.raises(RuntimeError, match="not canonical"):
         read_active_install_receipt(path)
+
+
+@pytest.mark.parametrize("status", [None, "first_install", "known", "unknown", "unsupported"])
+def test_installed_receipt_with_optional_version_history(
+    tmp_path: Path, status: str | None
+) -> None:
+    receipt = _active_receipt()
+    history = None
+    if status is not None:
+        previous = _identity().to_json_dict() if status == "known" else None
+        if previous is not None:
+            previous["buildId"] = "previous-build"
+        history = {
+            "schemaVersion": 1,
+            "buildId": receipt.build_id,
+            "profileId": receipt.profile_id,
+            "currentVersion": "0.1.8",
+            "status": status,
+            "previous": previous,
+        }
+    path = tmp_path / "active-install.json"
+    path.write_text(
+        json.dumps({**receipt.to_json_dict(), "versionHistory": history}), encoding="utf-8"
+    )
+    assert read_active_install_receipt(path) == receipt
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"unexpected": True},
+        {"schemaVersion": True},
+        {"schemaVersion": 1.0},
+        {"payloadManifestSha256": "invalid"},
+    ],
+)
+def test_history_cannot_relax_install_identity(invalid: dict[str, object]) -> None:
+    receipt = _active_receipt()
+    value = {**receipt.to_json_dict(), "versionHistory": {"buildId": "different-build"}}
+    with pytest.raises(RuntimeError):
+        ActiveInstallReceipt.from_json_dict({**value, **invalid})
+
+
+def test_history_does_not_select_or_supply_the_build_id() -> None:
+    receipt = _active_receipt()
+    value = {**receipt.to_json_dict(), "versionHistory": {"buildId": "different-build"}}
+    assert ActiveInstallReceipt.from_json_dict(value) == receipt
+    del value["buildId"]
+    with pytest.raises(RuntimeError, match="invalid active install receipt"):
+        ActiveInstallReceipt.from_json_dict(value)
 
 
 def test_install_root_transition_requires_explicit_move_intent() -> None:

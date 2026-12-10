@@ -436,7 +436,9 @@ FUTURE_ACTION_PATTERNS = (
     ),
     re.compile(
         r"(?:查到|搜到|找到|有了|弄好|处理好|完成)(?:结果|以后|后)?"
-        r".{0,12}(?:我|这边)?(?:会|再)?(?:告诉|通知|发给|跟你说)"
+        # “告诉我” asks the user to reply. Keep checking the rest of the clause
+        # for an independent promise by the assistant.
+        r".{0,12}(?:我|这边)?(?:会|再)?(?:告诉(?!我)|通知|发给|跟你说)"
     ),
 )
 NEGATED_FUTURE_ACTION_PATTERNS = (

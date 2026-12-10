@@ -267,9 +267,19 @@ mod tests {
         assert!(progress
             .accept(&ticket(), &event(3, "finished", "applied"))
             .is_err());
-        progress
-            .accept(&ticket(), &event(3, "finished", "cancelled"))
-            .unwrap();
+        let mut cancelled = event(3, "finished", "cancelled");
+        cancelled.first_error = Some(Failure {
+            code: "workspace_elevation_cancelled".into(),
+            relative_path: None,
+            winerror: Some(1223),
+        });
+        let mut wrong_attempt = ticket();
+        wrong_attempt.attempt += 1;
+        assert!(progress.accept(&wrong_attempt, &cancelled).is_err());
+        cancelled.sequence += 1;
+        assert!(progress.accept(&ticket(), &cancelled).is_err());
+        cancelled.sequence -= 1;
+        progress.accept(&ticket(), &cancelled).unwrap();
     }
     #[test]
     fn identifiers_and_relative_names_are_bounded() {

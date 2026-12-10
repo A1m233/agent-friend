@@ -464,12 +464,13 @@ class FilesystemService:
             if state.uses:
                 if recovery.runtime is None:
                     return False
-                exited = {
+                settling = {
                     p.process_id
                     for p in recovery.runtime.snapshots(session_id=session_id)
-                    if p.phase == "finished" and p.execution_result == "exited"
+                    if p.phase == "finished"
+                    and (p.execution_result == "exited" or p.resource_state == "closed")
                 }
-                if any(use.operation_id not in exited for use in state.uses):
+                if any(use.operation_id not in settling for use in state.uses):
                     return False
             if time.monotonic() >= deadline:
                 return False

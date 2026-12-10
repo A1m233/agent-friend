@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -124,6 +125,7 @@ def test_callback_denies_invalid_targets(callback: object) -> None:
 def test_failure_is_retained_until_successful_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     monkeypatch.setattr(
         "agent.command_runtime.runtime.probe_setup_helper", lambda _: {"status": "ready"}
     )
@@ -146,7 +148,7 @@ def test_failure_is_retained_until_successful_repair(
         raise CommandRuntimeError("windows_sandbox_probe_failed", "fixture failure")
 
     monkeypatch.setattr(rt, "_probe_windows_sandbox", fail)
-    with pytest.raises(CommandRuntimeError):
+    with pytest.raises(CommandRuntimeError, match="fixture failure"):
         rt.setup_windows_sandbox()
     assert not rt.windows_sandbox_ready
     monkeypatch.setattr(rt, "_probe_windows_sandbox", lambda: None)
@@ -158,6 +160,7 @@ def test_failure_is_retained_until_successful_repair(
 def test_explicit_repair_probes_intact_identity_before_reprovisioning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, intact: bool
 ) -> None:
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     exe = tmp_path / "codex.exe"
     exe.write_bytes(b"fixture")
     root = tmp_path / "home"
@@ -194,6 +197,7 @@ def test_explicit_repair_probes_intact_identity_before_reprovisioning(
 def test_repair_retains_initial_probe_error_when_provisioning_also_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     exe = tmp_path / "codex.exe"
     exe.write_bytes(b"fixture")
     root = tmp_path / "home"
@@ -242,6 +246,7 @@ def test_repair_requires_both_execution_modes_and_filesystem_preparation(
 ) -> None:
     from agent.command_runtime.exec_server import ExecServerError
 
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     exe = tmp_path / "codex.exe"
     exe.write_bytes(b"fake")
     root = tmp_path / "home"
@@ -298,6 +303,7 @@ def test_repair_requires_both_execution_modes_and_filesystem_preparation(
     if failure:
         with pytest.raises(CommandRuntimeError):
             rt.setup_windows_sandbox()
+        assert calls and calls[-1] == failure
         assert not rt.windows_sandbox_ready
         assert not any(
             e["stage"] == "setup" and e["code"] == "ok" for e in rt.diagnostics()["events"]

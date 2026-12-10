@@ -88,14 +88,19 @@ def record(
         )
 
 
-def test_recovery_uses_only_the_host_call_id_and_owned_session(recovery: Any) -> None:
+@pytest.mark.parametrize("tool", ["exec_command", "host_process_start"])
+def test_recovery_uses_only_the_host_call_id_and_owned_session(recovery: Any, tool: str) -> None:
     client, store, service, _ = recovery
-    record(store)
-    record(store, provider_id="call-1", host_id="tool-b", process_status="exited")
+    record(store, name=tool)
+    record(store, name=tool, provider_id="call-1", host_id="tool-b", process_status="exited")
+    record(store, name=tool, provider_id="call-2", host_id="tool-c", process_status="unknown")
+    record(store, name="write_stdin", provider_id="call-3", host_id="tool-d")
     payload = {"tool_call_id": "tool-a", "request_key": KEY}
     assert client.post(BASE.replace("s1", "s2"), json=payload).status_code == 409
     assert client.post(BASE, json={**payload, "tool_call_id": "call-1"}).status_code == 409
     assert client.post(BASE, json={**payload, "tool_call_id": "tool-b"}).status_code == 409
+    assert client.post(BASE, json={**payload, "tool_call_id": "tool-c"}).status_code == 409
+    assert client.post(BASE, json={**payload, "tool_call_id": "tool-d"}).status_code == 409
     assert client.post(BASE, json={**payload, "path": "fixture/private"}).status_code == 422
     assert client.post(BASE, json={**payload, "request_key": "not-a-uuid"}).status_code == 422
     service.start.assert_not_called()
@@ -191,6 +196,11 @@ def test_bridge_uses_one_workspace_authority_for_the_configured_profile(
         assert not manager.store.directory.is_relative_to(manager.workspaces_root)
         files = cast(Any, runtime.tool_registry.get("session_files")).service
         assert files.workspace_manager is manager
+        assert files._workspace_recovery is runtime.workspace_recovery
+        auto_files = runtime.persistent_session_manager._session_file_service
+        assert (
+            auto_files is not None and auto_files._workspace_recovery is runtime.workspace_recovery
+        )
         assert runtime.persistent_session_manager._workspace_manager is manager
         assert runtime.persistent_session_manager._workspace_recovery is runtime.workspace_recovery
         command = cast(Any, runtime.tool_registry.get("exec_command"))

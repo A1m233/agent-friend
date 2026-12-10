@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Runtime doctor includes offline PNG/JPEG/WebP decoding and snapshot verification.
+# Frozen doctor and build-identity emit UTF-8 on both output streams.
 # It also verifies bounded sandbox recovery and unknown-start no-replay behavior.
 # Session uploads are verified, copied, reopened, and cleaned offline by runtime doctor.
 # Scheduled inputs verify fixed targets and durable request interruption without model calls.
@@ -11,6 +12,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # Local-test builds and installer smoke use a private source checkout.
+# Windows checkout cleanup enables long paths for that Git command only.
+# Skill command failures include the runtime's sanitized diagnostic facts.
 # Installer smoke reports scenario progress and fails any normal installer run exceeding 600s.
 # Stable builds pin freshly fetched origin/main. release-verify checks existing artifacts offline.
 # Package writes preflight shell paths and relay through same-user Explorer if redirected.

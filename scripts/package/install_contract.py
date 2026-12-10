@@ -739,7 +739,10 @@ class ActiveInstallReceipt:
         safe_relative_path(receipt.payload_relative_path)
         if not receipt.activated_at or not receipt.transaction_id:
             raise RuntimeError("active install receipt metadata is incomplete")
-        if receipt.to_json_dict() != value:
+        # The Windows installer adds optional versionHistory after committing. The
+        # shell interprets that information separately from the active payload identity.
+        core = {key: item for key, item in value.items() if key != "versionHistory"}
+        if type(value["schemaVersion"]) is not int or receipt.to_json_dict() != core:
             raise RuntimeError("active install receipt is not canonical")
         return receipt
 

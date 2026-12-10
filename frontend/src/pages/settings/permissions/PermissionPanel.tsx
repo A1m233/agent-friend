@@ -16,6 +16,7 @@ import { SettingsGroup } from "../components/SettingsGroup";
 import { SettingsPageLayout } from "../components/SettingsPageLayout";
 import { useCommandRuntimeStore } from "@/stores";
 import { systemPreparationPlan } from "./systemPreparation";
+import { WorkspaceMaintenancePanel } from "./WorkspaceMaintenancePanel";
 
 const SANDBOX_STATUS_LABELS = {
   unsupported: "当前平台暂不支持",
@@ -274,6 +275,7 @@ export function PermissionPanel() {
 
       </SettingsGroup>
 
+      <WorkspaceMaintenancePanel />
       <SettingsGroup title="权限状态">
         <div className="flex items-start justify-between gap-4">
           <div className="flex min-w-0 flex-col gap-1">

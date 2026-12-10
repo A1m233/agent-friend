@@ -122,6 +122,16 @@ impl HostPipe {
         Ok(bytes)
     }
 
+    /// The caller already granted the original request's Windows prompt. Wait only for
+    /// its peer's next bytes. Closing the pipe or exiting the bound process ends observation.
+    pub fn wait_for_uac_outcome(&self, broker: &mut Child) -> Check<()> {
+        while self.available()? == 0 {
+            child_live(broker)?;
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
     // There are no further commands on a single-use connection after dispatch.
     pub fn client_still_waiting(&self) -> bool {
         self.available() == Ok(0)

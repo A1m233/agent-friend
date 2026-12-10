@@ -248,6 +248,20 @@ pub(crate) fn next_worker_event(
     }
 }
 
+fn delivery_deadline(frame: &serde_json::Value, expires: Instant, now: Instant) -> Instant {
+    let drain = super::settlement::broker_reports_until(expires);
+    if super::settlement::is_unstarted_uac_cancellation(frame) {
+        // The original Windows prompt can outlive the ticket and its reporting window.
+        now + super::settlement::FINAL_DELIVERY
+    } else if frame["phase"] == "finished" {
+        drain.min(now + super::settlement::FINAL_DELIVERY)
+    } else if frame["phase"] == "changed" {
+        drain
+    } else {
+        expires
+    }
+}
+
 impl HostLink<'_> {
     fn publish(&mut self, phase: &str, status: &str, extra: serde_json::Value) -> Result<Instant> {
         let sequence = self
@@ -260,17 +274,14 @@ impl HostLink<'_> {
         let value = extra.as_object().ok_or("workspace_invalid_frame")?;
         frame.as_object_mut().unwrap().extend(value.clone());
         let report = super::settlement::effect_or_terminal(phase);
-        let drain = super::settlement::broker_reports_until(self.expires);
-        let deadline = if phase == "finished" {
-            drain.min(Instant::now() + super::settlement::FINAL_DELIVERY)
-        } else if report {
-            drain
-        } else {
-            self.expires
-        };
+        let deadline = delivery_deadline(&frame, self.expires, Instant::now());
         self.pipe.send(&frame, deadline)?;
         self.sequence = sequence;
-        Ok(if report { deadline } else { drain })
+        Ok(if report {
+            deadline
+        } else {
+            super::settlement::broker_reports_until(self.expires)
+        })
     }
 
     pub(crate) fn relay_plan_item(
@@ -503,6 +514,32 @@ impl PlanConsent {
 mod tests {
     use super::*;
     use crate::identity::{authenticated_client, match_server, Process};
+
+    #[test]
+    fn a_late_windows_cancellation_can_be_delivered_without_renewing_permission() {
+        use crate::settlement::{broker_reports_until, FINAL_DELIVERY};
+        use serde_json::json;
+        let expires = Instant::now();
+        let drain = broker_reports_until(expires);
+        let later = drain + Duration::from_secs(30);
+        let mut frame = json!({"phase":"finished","status":"cancelled","changed_count":0,
+            "worker_state":"not_created","first_error":{"code":"workspace_elevation_cancelled","winerror":1223}});
+        assert_eq!(
+            delivery_deadline(&frame, expires, later),
+            later + FINAL_DELIVERY
+        );
+        frame["worker_state"] = json!("unknown");
+        assert_eq!(delivery_deadline(&frame, expires, later), drain);
+        for phase in [
+            "awaiting_elevation",
+            "planning",
+            "awaiting_confirmation",
+            "before_change",
+        ] {
+            frame["phase"] = json!(phase);
+            assert_eq!(delivery_deadline(&frame, expires, later), expires);
+        }
+    }
     use crate::protocol::WorkerFrame;
 
     #[test]

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -708,6 +709,117 @@ async def test_tool_call_events_not_in_outbound(
     await router.handle_inbound("qq", _make_event(), send)
     # 只 TextDelta 进 buffer,tool 文本(``晴天 28°C`` 在 ToolCallResult.text)不进
     assert captured[0].text == "thinking...\n\n今天是晴天 28°C"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["host_process_start", "exec_command", "session_files"])
+async def test_workspace_guidance_is_once_per_im_reply_without_private_fields(
+    router: IMRouter, session_bridge: MagicMock, tool: str
+) -> None:
+    code = (
+        "session_workspace_access_denied_recoverable"
+        if tool == "session_files"
+        else "session_workspace_usage_unavailable"
+    )
+    result = ToolCallResult(
+        tool_name=tool,
+        is_error=True,
+        error_code=code,
+        text=json.dumps(
+            {
+                "error": code,
+                "process_status": "not_started",
+                "workspace": {
+                    "reason": "access_denied",
+                    "recovery_state": "requires_confirmation",
+                    "relative_path": "PRIVATE",
+                },
+            }
+        ),
+    )
+    session_bridge.bind_persistent.return_value = _make_conv(
+        [result, result, TextDelta(text="请检查目录。"), TurnDone()]
+    )
+    provider = StubBoundProvider()
+    await router.handle_inbound("qq", _make_event(), provider)
+    (item,) = provider.sent
+    assert item.text.startswith("请检查目录。")
+    assert item.text.count("设置 → 系统权限 → 会话工作区") == 1
+    assert "PRIVATE" not in item.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_segment", ["desktop-segment", "im-segment"])
+async def test_shared_im_workspace_notice_is_bound_to_current_segment(
+    session_bridge: MagicMock, tmp_path: Path, failed_segment: str
+) -> None:
+    from agent_bridge.protocols.im.state import IMBindingKey, IMStateStore
+
+    state = IMStateStore(tmp_path / "state.json")
+    provider = StubBoundProvider()
+    binding = state.set_binding(IMBindingKey("qq", provider.bind_id, "c2c", "OPENID-USER-A"), "s")
+    requests = MagicMock()
+    router = IMRouter(session_bridge, "persona", "model", request_service=requests)
+    session_bridge.persistent_event.return_value = None
+
+    def receive(**kwargs: Any) -> InputReceipt:
+        owner = kwargs["user_event_id"]
+        router.on_runtime_event("s", "r", InputReceived(owner, "r", None, "input"))
+        router.on_runtime_event(
+            "s",
+            "r",
+            AssistantSegmentStarted(
+                "im-segment", "r", owner, "im:qq", "qq|BOUND-ACCOUNT|c2c|OPENID-USER-A|s"
+            ),
+        )
+        router.on_runtime_event(
+            "s",
+            "r",
+            ToolCallResult(
+                assistant_segment_id=failed_segment,
+                tool_name="host_process_start",
+                is_error=True,
+                error_code="session_workspace_usage_unavailable",
+                text=json.dumps(
+                    {
+                        "error": "session_workspace_usage_unavailable",
+                        "process_status": "not_started",
+                        "workspace": {
+                            "reason": "access_denied",
+                            "recovery_state": "requires_confirmation",
+                        },
+                    }
+                ),
+            ),
+        )
+        router.on_runtime_event(
+            "s",
+            "r",
+            TextDelta(
+                "回复正文", assistant_segment_id="im-segment", reply_to_user_message_id=owner
+            ),
+        )
+        return InputReceipt("s", "r", owner, None)
+
+    requests.receive_human.side_effect = receive
+    await router.handle_inbound(
+        "qq",
+        _make_event(),
+        provider,
+        session_id="s",
+        binding=binding,
+        binding_current=lambda: state.matches_binding(binding),
+    )
+    router.on_runtime_terminal("s", "r", "completed")
+    async with asyncio.timeout(2):
+        while not provider.sent:
+            await asyncio.sleep(0.001)
+    (outbound,) = provider.sent
+    assert outbound.text.startswith("回复正文")
+    assert outbound.text.count("设置 → 系统权限 → 会话工作区") == int(
+        failed_segment == "im-segment"
+    )
+    session_bridge.bind_persistent.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,7 @@ vi.mock("@/services", () => ({
     archive: vi.fn(),
     unarchive: vi.fn(),
     delete: vi.fn(),
+    workspaceCleanup: vi.fn(),
     deleteArchived: vi.fn(),
   },
 }));
@@ -97,6 +98,8 @@ beforeEach(() => {
     loaded: false,
     pendingIds: [],
     deletingAll: false,
+    pendingCleanups: {},
+    deletionUnconfirmed: false,
   });
 });
 
@@ -358,6 +361,35 @@ describe("archived sessions store", () => {
     expect(mockDelete).toHaveBeenCalledWith("sid-1");
     expect(mockList).toHaveBeenCalledWith({ archived: true, q: "", navigation: true });
     expect(mockList).toHaveBeenCalledWith({ navigation: true });
+  });
+
+  it("retains failed cleanup after logical deletion and refreshes only the matching receipt", async () => {
+    const failed = { status: "failed", error: "workspace_access_denied", reconciliation_required: true };
+    mockDelete.mockResolvedValue({ session_id: "a", deleted: true, workspace_cleanup: failed });
+    mockList.mockResolvedValue([]);
+    const archive = useArchivedSessionsStore.getState();
+    expect(await archive.remove("a")).toBe(true);
+    const cleanup = vi.mocked(sessionsApi.workspaceCleanup);
+    cleanup.mockResolvedValueOnce({ session_id: "wrong", workspace_cleanup: { status: "complete" } })
+      .mockResolvedValueOnce({ session_id: "a", workspace_cleanup: { status: "absent" } });
+    await archive.refreshCleanups();
+    expect(useArchivedSessionsStore.getState().pendingCleanups).toEqual({ a: failed });
+    await archive.refreshCleanups();
+    expect(useArchivedSessionsStore.getState().pendingCleanups).toEqual({});
+    expect(mockDelete).toHaveBeenCalledOnce();
+  });
+
+  it("keeps only unresolved batch receipts and never replays a lost deletion", async () => {
+    mockDeleteArchived.mockResolvedValueOnce({ deleted: 3, session_ids: ["a", "b", "c"], workspace_cleanup: {
+      a: { status: "complete" }, b: { status: "partial" }, c: { status: "absent" },
+    } }).mockRejectedValueOnce(new Error("lost reply"));
+    mockList.mockResolvedValue([]);
+    const archive = useArchivedSessionsStore.getState();
+    expect(await archive.removeAll()).toBe(true);
+    expect(useArchivedSessionsStore.getState().pendingCleanups).toEqual({ b: { status: "partial" } });
+    expect(await archive.removeAll()).toBe(false);
+    expect(useArchivedSessionsStore.getState().deletionUnconfirmed).toBe(true);
+    expect(mockDeleteArchived).toHaveBeenCalledTimes(2);
   });
 
   it("deletes all archived sessions through backend endpoint", async () => {

@@ -495,8 +495,26 @@ fn receive_broker_events(
     let mut items = Items::default();
     let mut approved: Option<std::collections::HashSet<super::protocol::Target>> = None;
     let mut permitted_write = None;
+    let reports_until = settlement::broker_reports_until(deadline);
     loop {
-        let event = match pipe.receive(broker, settlement::broker_reports_until(deadline))? {
+        let awaiting_uac = r.elevation && r.worker.is_none();
+        let receive_until = if awaiting_uac {
+            pipe.wait_for_uac_outcome(broker)?;
+            reports_until.max(Instant::now() + settlement::FINAL_DELIVERY)
+        } else {
+            reports_until
+        };
+        let incoming = pipe.receive(broker, receive_until)?;
+        if awaiting_uac && Instant::now() >= reports_until {
+            let Incoming::Event(ref event) = incoming else {
+                return Err("workspace_admin_resources_unverified");
+            };
+            let frame = serde_json::to_value(event).map_err(|_| "workspace_admin_invalid_event")?;
+            if !settlement::is_unstarted_uac_cancellation(&frame) {
+                return Err("workspace_admin_resources_unverified");
+            }
+        }
+        let event = match incoming {
             Incoming::Item(item) => {
                 let ItemKind::PlanItem = item.kind;
                 if !progress.collecting_plan()
