@@ -169,7 +169,11 @@ def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Command
 
 
 def _start(
-    runtime: CommandRuntime, command: str, *, mode: CommandMode = "buffered"
+    runtime: CommandRuntime,
+    command: str,
+    *,
+    mode: CommandMode = "buffered",
+    stdout_observer: Callable[[bytes], None] | None = None,
 ) -> CommandProcessSnapshot:
     return runtime.start_process(
         argv=("shell", "-c", command),
@@ -180,6 +184,7 @@ def _start(
         run_id="run-a",
         tool_call_id="call-a",
         sandbox={"permissions": {"type": "managed"}},
+        stdout_observer=stdout_observer,
     )
 
 
@@ -331,6 +336,17 @@ def test_output_tail_is_bounded(runtime: CommandRuntime) -> None:
     )
     assert finished.stdout_tail == b"x" * 32
     assert finished.dropped_bytes == 96
+
+
+def test_private_stdout_receives_all_bytes_outside_public_tail(runtime: CommandRuntime) -> None:
+    received = bytearray()
+    started = _start(runtime, "fake:large", stdout_observer=received.extend)
+    finished = runtime.wait(
+        started.process_id, session_id="session-a", run_id="run-a", timeout_seconds=2
+    )
+    assert finished.status == "exited"
+    assert received == b"x" * 128
+    assert finished.stdout_tail == b"" and finished.dropped_bytes == 0
 
 
 def test_model_result_has_a_smaller_total_output_budget() -> None:

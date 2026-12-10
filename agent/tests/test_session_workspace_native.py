@@ -304,3 +304,48 @@ def test_refuse_directory_link_in_ancestry(tmp_path: Path) -> None:
 def test_unsupported_platform() -> None:
     with pytest.raises(native.NativeWorkspaceError, match="unsupported"):
         native.current_identity()
+
+
+@windows
+@pytest.mark.parametrize(
+    ("count_only", "directory", "mask", "accepted"),
+    [
+        (True, False, 0x20, True),
+        (False, False, 0x20, False),
+        (True, True, 0x20, False),
+        (True, False, 0x80, False),
+        (True, False, 0xA0, False),
+    ],
+)
+def test_host_exclusion_preserves_only_count_compatible_file_denies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    count_only: bool,
+    directory: bool,
+    mask: int,
+    accepted: bool,
+) -> None:
+    actor = native.current_identity().sid
+    target = tmp_path / "protected"
+    target.mkdir() if directory else target.touch()
+    original = native.read_descriptor
+    # Simple ACCESS_DENIED_ACE for Everyone.
+    ace = (
+        bytes.fromhex("01001400")
+        + mask.to_bytes(4, "little")
+        + bytes.fromhex("010100000000000100000000")
+    )
+
+    def descriptor(item: native.PinnedObject) -> native.Descriptor:
+        d = original(item)
+        return replace(d, entries=(ace, *d.entries)) if item.path == target else d
+
+    monkeypatch.setattr(native, "read_descriptor", descriptor)
+    with native.pin_root(tmp_path) as root, ExitStack() as pins:
+        if accepted:
+            inspection = HostInspection(pins, root, actor, count_only=count_only)
+            assert [b.relative_path for b in inspection.branches] == ["protected"]
+            inspection.verify()
+        else:
+            with pytest.raises(native.NativeWorkspaceError, match="unsupported_acl"):
+                HostInspection(pins, root, actor, count_only=count_only)

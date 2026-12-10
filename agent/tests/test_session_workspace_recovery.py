@@ -540,6 +540,21 @@ def test_fixed_worker_waits_for_late_owned_job_closure(
                 (inputs / "new").write_bytes(b"added during maintenance")
                 self.added_descriptor = added_descriptor()
                 os.link(inputs / "new", tmp_path / "external-link")
+            values["stdout_observer"](
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operation_id": "settling",
+                        "status": "verified",
+                        "phase": "complete",
+                        "changed": [],
+                        "first_error": None,
+                        "journal_intents": 0,
+                        "changed_count": 0,
+                    }
+                ).encode()
+                + b"\n"
+            )
             self.snapshot = CommandProcessSnapshot(
                 values["process_id"],
                 scope.key,

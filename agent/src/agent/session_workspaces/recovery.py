@@ -25,6 +25,7 @@ import portalocker
 from . import native
 from .admin_recovery import AdminCountRecovery
 from .coordination import Receipt, WorkspaceConflict, WorkspaceStore
+from .count_journal import CountJournal
 from .count_reconciliation import count_owner, reconciled_count, worker_released
 from .intent_reconciliation import reconcile_intent
 from .maintenance_index import busy_admission, episode_keys, mark_verified, resolved_episodes
@@ -1163,6 +1164,7 @@ class WorkspaceRecoveryService:
             from .host_inspection import HostInspection
             from .maintenance_worker import MAX_REQUEST
 
+            journal = None
             inspected = None
             if capability == "read":
                 wire["selected_relative_paths"] = list(selected)
@@ -1170,8 +1172,22 @@ class WorkspaceRecoveryService:
                     name: asdict(binding) for name, binding in (expected_selected or {}).items()
                 }
             else:
-                inspected = HostInspection(resources, root, actor.sid)
+                inspected = HostInspection(
+                    resources, root, actor.sid, count_only=capability == "count"
+                )
                 wire["host_exclusions"] = [asdict(branch) for branch in inspected.branches]
+            if capability == "count":
+                wire["count_journal"] = True
+                ack = requests / "count.ack"
+                ack.touch(exist_ok=False)
+                remember(ack)
+                journal = CountJournal(
+                    self._index().root / f"workspace-count-{_key(scope.key)}.jsonl",
+                    op,
+                    scope.binding,
+                    ack,
+                )
+                resources.callback(journal.close)
             argv: tuple[str, ...]
             frozen = bool(getattr(sys, "frozen", False))
             if frozen:
@@ -1283,6 +1299,7 @@ class WorkspaceRecoveryService:
                         tool_call_id=op,
                         sandbox=context,
                         tool_name="workspace_maintenance",
+                        stdout_observer=journal.receive if journal else None,
                     )
                 phase = "waiting_worker"
                 process = runtime.wait(proc_id, session_id=scope.key, run_id=op, timeout_seconds=35)
@@ -1401,6 +1418,10 @@ class WorkspaceRecoveryService:
             }
             if process.exit_code != 0 or process.stderr_tail:
                 facts.update(_worker_stderr(process, proc_id, op, scope.key))
+            if journal:
+                facts.update(
+                    changed_count=journal.changed, change_journal=Path(journal.stream.name).name
+                )
             if (
                 process.dropped_bytes
                 or len(process.stdout_tail) > 256 * 1024
@@ -1415,7 +1436,7 @@ class WorkspaceRecoveryService:
                     | facts
                 )
             try:
-                output = json.loads(process.stdout_tail)
+                output = journal.finish() if journal else json.loads(process.stdout_tail)
                 if (
                     not isinstance(output, dict)
                     or output.get("schema_version") != 1
@@ -1467,7 +1488,9 @@ class WorkspaceRecoveryService:
                 return (
                     _error(
                         failure["code"],
-                        status="partial" if cleaned else "failed",
+                        status="partial"
+                        if cleaned or (journal and (journal.changed or journal.pending))
+                        else "failed",
                         phase="worker_exited",
                     )
                     | facts
@@ -1478,7 +1501,7 @@ class WorkspaceRecoveryService:
                         "winerror": failure.get("winerror"),
                     }
                 )
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OSError):
                 return (
                     _error(
                         "workspace_worker_evidence_incomplete",
@@ -1722,7 +1745,9 @@ class WorkspaceRecoveryService:
             result.update(
                 _error(
                     _error_code(error),
-                    status="partial" if result.get("changed") else "failed",
+                    status="partial"
+                    if result.get("changed_count") or result.get("changed")
+                    else "failed",
                     phase="host_verification" if result else "preparing",
                 )
             )
@@ -1860,7 +1885,9 @@ class WorkspaceRecoveryService:
                     fact = {
                         k: v for k, v in applied.items() if k not in {"changed", "operation_id"}
                     }
-                    fact["changed_count"] = len(applied.get("changed", ()))
+                    fact["changed_count"] = applied.get(
+                        "changed_count", len(applied.get("changed", ()))
+                    )
                     fact["capability"] = access
                     stages.append(fact)
                     self._atomic_record(

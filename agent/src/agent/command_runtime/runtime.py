@@ -114,6 +114,7 @@ def _known_setup_rejection(exc: ExecServerError) -> bool:
 class _ProcessState:
     def __init__(self, snapshot: CommandProcessSnapshot) -> None:
         self.snapshot = snapshot
+        self.stdout_observer: Callable[[bytes], None] | None = None
         self.condition = threading.Condition()
         self.started_monotonic = time.monotonic()
         self.last_published_monotonic = self.started_monotonic
@@ -1883,6 +1884,7 @@ class CommandRuntime:
         tool_name: str = "exec_command",
         evidence_ref: str | None = None,
         _setup_probe: bool = False,
+        stdout_observer: Callable[[bytes], None] | None = None,
     ) -> CommandProcessSnapshot:
         if sandbox is not None and not (
             self._read_windows_sandbox_state()[0] == "ready"
@@ -1937,6 +1939,7 @@ class CommandRuntime:
             )
         )
         state = pending_state or _ProcessState(snapshot)
+        state.stdout_observer = stdout_observer
         state.client = client
         try:
             previous = self._lifecycle.get(process_id)
@@ -2738,6 +2741,14 @@ class CommandRuntime:
             if state.finalizing or state.snapshot.terminal():
                 return
             if isinstance(seq, int) and seq <= state.snapshot.output_seq:
+                return
+            if stream == "stdout" and state.stdout_observer is not None:
+                # Private maintenance records have their own bounded sink.
+                # Do not duplicate file names in general process snapshots.
+                state.stdout_observer(chunk)
+                state.snapshot.output_seq = (
+                    seq if isinstance(seq, int) else state.snapshot.output_seq + 1
+                )
                 return
             current = getattr(state.snapshot, f"{stream}_tail")
             combined = current + chunk

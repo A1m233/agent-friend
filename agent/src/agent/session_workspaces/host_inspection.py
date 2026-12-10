@@ -20,7 +20,10 @@ class _Inspected:
 
 
 class HostInspection:
-    def __init__(self, pins: ExitStack, root: native.PinnedObject, host_sid: str) -> None:
+    def __init__(
+        self, pins: ExitStack, root: native.PinnedObject, host_sid: str, *, count_only: bool = False
+    ) -> None:
+        self._count_only = count_only
         self.branches: list[HostExclusion] = []
         self._objects: list[_Inspected] = []
         self._visited = 0
@@ -56,7 +59,19 @@ class HostInspection:
             before = native.read_descriptor(item)
         except PermissionError:
             return 0  # Only the worker may be able to inspect this part.
-        if any(ace[0] != 0 for ace in before.entries):
+        # An attest handle proves attribute access. Keep the host-owned file
+        # pinned and verify its complete descriptor again after the count.
+        preserved_file = self._count_only and not directory and before.owner == host
+        if any(
+            ace[0] != 0
+            and not (
+                preserved_file
+                and ace[0] == 1
+                and len(ace) >= 16
+                and int.from_bytes(ace[4:8], "little") == 0x20
+            )
+            for ace in before.entries
+        ):
             raise native.NativeWorkspaceError("workspace_unsupported_acl")
         if before.owner != host:
             return 0
