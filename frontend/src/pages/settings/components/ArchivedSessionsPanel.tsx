@@ -8,6 +8,7 @@ import {
   TextEllipsis,
 } from "@/components/ui";
 import { useArchivedSessionsStore } from "@/stores";
+import { openSettings } from "@/lib/settings/navigation";
 import type { SessionSummary } from "@/types/meta";
 import { cn } from "@/utils/cn";
 import { SettingsPageLayout } from "./SettingsPageLayout";
@@ -41,6 +42,10 @@ export function ArchivedSessionsPanel() {
   const unarchive = useArchivedSessionsStore((s) => s.unarchive);
   const remove = useArchivedSessionsStore((s) => s.remove);
   const removeAll = useArchivedSessionsStore((s) => s.removeAll);
+  const cleanupCount = useArchivedSessionsStore((s) => Object.keys(s.pendingCleanups).length);
+  const refreshCleanups = useArchivedSessionsStore((s) => s.refreshCleanups);
+  const deletionUnconfirmed = useArchivedSessionsStore((s) => s.deletionUnconfirmed);
+  const [checkingCleanup, setCheckingCleanup] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SessionSummary | null>(null);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
   const [hoveredActionSessionId, setHoveredActionSessionId] = useState<string | null>(
@@ -68,7 +73,7 @@ export function ArchivedSessionsPanel() {
           variant="destructive"
           size="sm"
           loading={deletingAll}
-          disabled={!canDeleteAll || loading}
+          disabled={!canDeleteAll || loading || pendingIds.length > 0}
           onClick={() => setDeleteAllOpen(true)}
         >
           <Trash2 />
@@ -76,6 +81,17 @@ export function ArchivedSessionsPanel() {
         </Button>
       }
     >
+      {(cleanupCount > 0 || deletionUnconfirmed) && <div className="space-y-2 rounded-lg border border-border p-4 text-sm">
+        {deletionUnconfirmed && <p role="alert">删除结果尚未核实。请先查看最新列表和工作区记录，避免重复删除。</p>}
+        {cleanupCount > 0 && <p role="status">对话已删除，仍有 {cleanupCount} 个工作区的清理结果待核对。</p>}
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={() => void openSettings({ target: "permissions" })}>查看会话工作区</Button>
+          {cleanupCount > 0 && <Button size="sm" variant="ghost" loading={checkingCleanup} onClick={() => {
+            setCheckingCleanup(true);
+            void refreshCleanups().finally(() => setCheckingCleanup(false));
+          }}>核对清理结果</Button>}
+        </div>
+      </div>}
       <div className="rounded-lg border border-border bg-surface/50">
         <div className="border-b border-border p-4">
           <div className="relative">
@@ -184,9 +200,7 @@ export function ArchivedSessionsPanel() {
         onConfirm={() => {
           const target = deleteTarget;
           if (!target) return;
-          void remove(target.session_id).then((ok) => {
-            if (ok) setDeleteTarget(null);
-          });
+          void remove(target.session_id).then(() => setDeleteTarget(null));
         }}
       />
       <ConfirmDialog
@@ -199,9 +213,7 @@ export function ArchivedSessionsPanel() {
         loading={deletingAll}
         onCancel={() => setDeleteAllOpen(false)}
         onConfirm={() => {
-          void removeAll().then((ok) => {
-            if (ok) setDeleteAllOpen(false);
-          });
+          void removeAll().then(() => setDeleteAllOpen(false));
         }}
       />
     </SettingsPageLayout>

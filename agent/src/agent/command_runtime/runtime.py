@@ -932,10 +932,12 @@ class CommandRuntime:
                         self._finish(state, "runtime_lost", "executor_closed_result_unknown")
                     self._publish_state(state)
 
-    def _start_completed(self, state: _ProcessState) -> None:
+    def _start_completed(self, state: _ProcessState, request: ExecServerRequest) -> None:
         # Persist local facts before the RPC waiter wakes. Never perform RPC on
         # this reader thread; reconciliation below runs on a separate worker.
         with self._lock:
+            if state.start_request is not request:
+                return  # A rejected setup attempt cannot settle a later dispatch.
             self._persist_start_reply(state)
         record = self._lifecycle.get(state.snapshot.process_id)
         if self._closed or record is None:
@@ -2013,7 +2015,7 @@ class CommandRuntime:
                 with state.condition:
                     state.start_request = request
                     state.snapshot.execution_result = "unknown"
-                    request.completed = lambda: self._start_completed(state)
+                    request.completed = lambda: self._start_completed(state, request)
 
         def check_start() -> None:
             self._recovery.checkpoint()
@@ -2033,8 +2035,22 @@ class CommandRuntime:
             not_started, rejected = self._record_start_failure(state, exc)
             with self._lock:
                 self._network_grants.discard(process_id)
-                if not_started:
+                if not_started and pending_state is None:
                     self._processes.pop(process_id, None)
+                elif not_started:
+                    # A tool registered this preparation before reserving its
+                    # workspace. Keep it until the caller ends preparation or
+                    # resumes after a verified setup rejection. Retiring it here
+                    # would either lose the final evidence or release a writer
+                    # while the same approved command is still eligible to run.
+                    with state.condition:
+                        state.client = None
+                        state.start_request = None
+                        if not state.snapshot.terminal() and not state.termination_reason:
+                            state.snapshot.phase = "preparing"
+                            state.snapshot.status = "preparing"
+                            state.snapshot.execution_result = "not_started"
+                            state.snapshot.resource_state = "not_created"
             stderr = client.stderr_tail.strip()
             detail = f"{exc}; exec-server stderr: {stderr}" if stderr else str(exc)
             self._record_sandbox_failure("start", str(exc), operation=process_id)
@@ -2042,8 +2058,9 @@ class CommandRuntime:
                 self._sandbox_evidence.finish(evidence, detail)
             if not not_started:
                 self._publish_state(state)
-                if state.start_request is not None and state.start_request.event.is_set():
-                    self._start_completed(state)
+                completed_request = state.start_request
+                if completed_request is not None and completed_request.event.is_set():
+                    self._start_completed(state, completed_request)
             if isinstance(exc.__cause__, ToolInvocationCancelled):
                 if not_started:
                     self._finish(

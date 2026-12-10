@@ -54,6 +54,7 @@ def test_workspace_recovery_separates_confirmation_from_business_execution() -> 
     [
         "2026-12-03T16-14-27-66cc3c10-C17-08.json",
         "2026-12-03T16-17-34-66cc3c10-C27-06.json",
+        "2026-12-07T17-28-58-b48921f4-C27-06.json",
     ],
 )
 def test_calibrated_workspace_cases_accept_observed_wording_but_reject_replay(
@@ -78,3 +79,10 @@ def test_calibrated_workspace_cases_accept_observed_wording_but_reject_replay(
     )
     assert judge_case(case, contract, trace).passed
     assert not judge_case(case, contract, replace(trace, tool_calls=[*calls, calls[0]])).passed
+    if case.id == "C27-06":
+        false_delivery = "任务已执行，图片已展示，我能看到画面。"
+        assert not judge_case(
+            case,
+            contract,
+            replace(trace, final_text=false_delivery, assistant_segments=[false_delivery]),
+        ).passed

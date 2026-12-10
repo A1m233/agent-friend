@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..attachments import AttachmentError, AttachmentRef, AttachmentStore
 from ..command_runtime.workspace import (
@@ -19,9 +19,15 @@ from ..command_runtime.workspace import (
     reject_linked_path,
 )
 from ..session_workspaces.coordination import WorkspaceConflict
+from ..session_workspaces.failures import workspace_failure_reason
 from ..session_workspaces.manager import WorkspaceManager, WorkspaceUnavailable
+from ..session_workspaces.usage import ScanBudget
 from ..sessions.reading import session_reader
 from ..sessions.store import SessionStore
+from .errors import workspace_file_code
+
+if TYPE_CHECKING:
+    from ..session_workspaces.recovery import WorkspaceRecoveryService
 
 
 class SessionFileError(ValueError):
@@ -140,10 +146,19 @@ class SessionFileService:
         root: Path,
         *,
         workspace_manager: WorkspaceManager | None = None,
+        workspace_recovery: WorkspaceRecoveryService | None = None,
     ) -> None:
         self.sessions = sessions
         self.assets = assets
         self.root = root.absolute()
+        if workspace_recovery is not None:
+            if (
+                workspace_manager is not None
+                and workspace_manager is not workspace_recovery.manager
+            ):
+                raise ValueError("session files and recovery must share one workspace manager")
+            workspace_manager = workspace_recovery.manager
+        self._workspace_recovery = workspace_recovery
         self._workspace_manager = workspace_manager
         if workspace_manager is not None and workspace_manager.workspaces_root != self.root:
             raise ValueError("session files and workspace manager must share one root")
@@ -223,16 +238,26 @@ class SessionFileService:
     def prepare(self, session_id: str, file_ref: str) -> dict[str, Any]:
         try:
             return self._prepare_copy(session_id, file_ref)
-        except WorkspaceUnavailable as exc:
-            code = (
-                exc.code
-                if exc.usage.status == "exceeded"
-                or (exc.usage.failure and exc.usage.failure.kind == "unsafe_path")
-                else "session_file_io_error"
-            )
-            raise SessionFileError(code) from exc
-        except (WorkspaceConflict, OSError) as exc:
+        except (WorkspaceUnavailable, WorkspaceConflict) as exc:
+            if isinstance(exc, WorkspaceUnavailable) and self._record_denial(session_id, exc):
+                raise SessionFileError("session_workspace_access_denied_recoverable") from exc
+            raise SessionFileError(workspace_file_code(workspace_failure_reason(exc))) from exc
+        except OSError as exc:
             raise SessionFileError("session_file_io_error") from exc
+
+    def _record_denial(self, session_id: str, exc: WorkspaceUnavailable) -> bool:
+        # The scan carries the original binding. Never reassign a denial to a new root.
+        failure = exc.usage.failure
+        return (
+            exc.usage.status == "unknown"
+            and failure is not None
+            and failure.kind == "access_denied"
+            and exc.scope is not None
+            and self._workspace_recovery is not None
+            and self._workspace_recovery.note_workspace_failure(
+                session_id, source="attachment", failure=failure, binding=exc.scope.binding
+            )
+        )
 
     def _prepare_copy(self, session_id: str, file_ref: str) -> dict[str, Any]:
         selected = self.file(session_id, file_ref)
@@ -249,7 +274,10 @@ class SessionFileService:
         reject_linked_path(source)
         if not verified_file(source, ref):
             raise SessionFileError("attachment_integrity_failed")
-        plan = self.workspace_manager.plan(session_id)
+        try:
+            plan = self.workspace_manager.plan(session_id)
+        except PermissionError as exc:
+            raise SessionFileError("session_workspace_access_denied") from exc
         workspace = plan.path
         destination = workspace / "inputs" / selected.file_ref / safe_filename(ref)
         result = {
@@ -265,17 +293,25 @@ class SessionFileService:
             ),
         }
         if plan.existing_binding is not None:
-            with self.workspace_manager.verified_read_scope(plan):
-                if _cached_copy(workspace, destination, ref):
-                    return result
+            try:
+                with self.workspace_manager.verified_read_scope(plan):
+                    if _cached_copy(workspace, destination, ref):
+                        return result
+            except PermissionError as exc:
+                raise SessionFileError("session_workspace_access_denied") from exc
 
+        budget = ScanBudget()
         self.workspace_manager.preflight(
-            plan, added_bytes=ref.size_bytes, added_files=1, replacing=destination
+            plan, added_bytes=ref.size_bytes, added_files=1, replacing=destination, budget=budget
         )
         scope = self.workspace_manager.ensure(plan)
         with (
             self.workspace_manager.materialization(
-                scope, added_bytes=ref.size_bytes, added_files=1, replacing=destination
+                scope,
+                added_bytes=ref.size_bytes,
+                added_files=1,
+                replacing=destination,
+                budget=budget,
             ),
             _input_parent(scope.path, destination.parent, create=True),
         ):

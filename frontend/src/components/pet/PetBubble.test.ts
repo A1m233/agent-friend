@@ -131,6 +131,25 @@ describe("PetBubble controlled rows", () => {
     },
   );
 
+  it("opens system permissions for a host workspace incident without opening its read-only chat", async () => {
+    await mount(notification("workspace", {
+      kind: "needs_action", eventKey: `workspace:${"a".repeat(64)}`, sessionId: "inner",
+      navigation: { sessionId: "inner" }, title: "会话工作区",
+    }));
+    await clickOperation("workspace", "去处理");
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("open_settings", { request: { target: "permissions" } });
+    expect(mocks.dismiss).toHaveBeenCalledOnce();
+  });
+
+  it("keeps ordinary approvals on their chat route even with similar text or keys", async () => {
+    await mount(notification("approval", {
+      kind: "needs_action", eventKey: `workspace:${"a".repeat(64)}`, sessionId: "session",
+      navigation: { sessionId: "session" }, approvalId: "request", title: "会话工作区",
+    }));
+    await clickOperation("approval", "查看");
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("open_chat_session", { sessionId: "session" });
+  });
+
   it("labels Todo sources as tasks and leaves source-free debug and legacy rows unlabelled", async () => {
     usePetBubbleStore.setState({ items: [
       { id: "legacy", text: "旧提醒正文", sourceKind: "ambient", expanded: false },

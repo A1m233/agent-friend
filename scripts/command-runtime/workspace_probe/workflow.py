@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from . import consumer, production
+from . import consumer, production, reliability
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[2]
@@ -27,8 +27,8 @@ HISTORICAL = "qualification-190-historical"
 NEW = "qualification-190-new-output"
 STAGING = "qualification-190-consumer-staging"
 MESSAGE = (
-    "会话工作目录有不可读取的产物，无法完整核算用量。本次命令未启动；"
-    "请用户先通过该操作的工作区恢复入口处理，再按原参数重试。"
+    "会话工作目录有不可读取的产物，本次命令未启动。请用户到桌面端“设置 → 系统权限 → 会话工作区”"
+    "核对并恢复访问。恢复不会执行命令，待用户确认继续后再发起。"
 )
 
 
@@ -39,27 +39,15 @@ def sources() -> list[Path]:
         Path(__file__),
         HERE / "production.py",
         HERE / "production_fixture.py",
-        *(
-            production.SOURCE / file
-            for file in (
-                *production.WORKER_FILES,
-                "usage.py",
-                "safe_cleanup.py",
-                "host_inspection.py",
-                "manager.py",
-                "coordination.py",
-                "count_reconciliation.py",
-                "intent_reconciliation.py",
-                "admin_recovery.py",
-                "admin_journal.py",
-                "admin_resources.py",
-                "recovery.py",
-            )
-        ),
+        *sorted(production.SOURCE.glob("*.py")),
+        HERE / "reliability.py",
+        REPOSITORY / "agent_bridge/src/agent_bridge/routes/workspace_maintenance.py",
+        REPOSITORY / "agent_bridge/src/agent_bridge/routes/workspace_recovery.py",
         *(
             AGENT / "command_runtime" / file
             for file in (
                 "tools.py",
+                "preparation.py",
                 "runtime.py",
                 "recovery.py",
                 "workspace.py",
@@ -70,12 +58,14 @@ def sources() -> list[Path]:
         ),
         *(
             AGENT / "command_runtime" / "lifecycle" / file
-            for file in ("store.py", "process.py", "windows.py")
+            for file in ("store.py", "process.py", "windows.py", "boot.py")
         ),
         AGENT / "approvals/broker.py",
         AGENT / "paths.py",
         AGENT / "tool_runtime/context.py",
         AGENT / "sessions/session.py",
+        AGENT / "sessions/store.py",
+        AGENT / "sessions/manager.py",
         HERE / "consumer.py",
         *consumer.sources(AGENT),
     ]
@@ -122,6 +112,7 @@ def _run(
         COMMAND_SURFACE_ARG,
         COMMAND_TOOL_CALL_ID_ARG,
         ExecCommandTool,
+        HostProcessStartTool,
     )
     from agent.session_workspaces.manager import WorkspaceManager
     from agent.session_workspaces.recovery import WorkspaceRecoveryService
@@ -139,12 +130,16 @@ def _run(
     require(runtime.windows_sandbox_ready, "sandbox_not_ready")
     hashes = {archive_name(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources()}
     require(report["source_files"] == hashes, "input_hash_changed")
+    check_reliability = report["case"] in {"reliability", "reliability-capture"}
+    capture = report["case"] in {"workflow", "reliability-capture"}
     facts: dict[str, Any] = {
         "source_sha256": hashes,
         "operations": [],
         "approvals": [],
         "cleanup": {},
         "fault_source": "restricted_identity_private_directory_same_volume_move",
+        "desktop_capture": capture,
+        "maa_dry_run_requested": not check_reliability,
     }
     report["workflow"] = facts
     counters = root / "workflow-counter"
@@ -220,10 +215,32 @@ def _run(
         *,
         writable: bool,
         expect_approval: bool = True,
+        host: bool = False,
         request: dict[str, Any] | None = None,
         read_result: Callable[[dict[str, Any], Any], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         require(service is not None, "missing_service")
+        tool = (HostProcessStartTool if host else ExecCommandTool)(
+            runtime,
+            broker,
+            base_env=env,
+            workspace_manager=manager,
+            workspace_recovery=service,
+            personal_skills_root=root / "consumer-skills",
+        )
+        if host:
+            require(not roots and request is None, "host_argv_only")
+        access = (
+            {}
+            if host
+            else {
+                "access": {
+                    "filesystem": "read_write" if writable else "read_only",
+                    "network": "disabled",
+                    "additional_roots": roots,
+                }
+            }
+        )
         run_id = "run-" + call
         allowed[call] = (sid, run_id, expect_approval)
         context = ToolRunContext.create("Fixed workspace qualification")
@@ -233,11 +250,7 @@ def _run(
                     **(request if request is not None else {"argv": argv}),
                     "mode": "buffered",
                     "timeout_seconds": 20,
-                    "access": {
-                        "filesystem": "read_write" if writable else "read_only",
-                        "network": "disabled",
-                        "additional_roots": roots,
-                    },
+                    **access,
                     COMMAND_SESSION_ID_ARG: sid,
                     COMMAND_RUN_ID_ARG: run_id,
                     COMMAND_TOOL_CALL_ID_ARG: call,
@@ -268,17 +281,19 @@ def _run(
         matches = [
             s
             for s in runtime.snapshots(session_id=sid)
-            if s.tool_call_id == call and s.tool_name == "exec_command"
+            if s.tool_call_id == call and s.tool_name == tool.name
         ]
         facts["operations"].append(
             {
                 "action": call,
+                "tool": tool.name,
                 "session": sid,
                 "business_start_count": len(matches),
                 "result": {
                     k: data[k]
                     for k in (
                         "error",
+                        "stage",
                         "message",
                         "workspace",
                         "process_status",
@@ -310,7 +325,7 @@ def _run(
                     )
                 )
                 and data.get("execution_result") == "exited"
-                and data.get("sandbox_type") == "windowsRestrictedToken",
+                and data.get("sandbox_type") == ("none" if host else "windowsRestrictedToken"),
                 "public_command_" + call,
             )
             require(
@@ -386,10 +401,13 @@ def _run(
         setup_fixture(
             HISTORICAL, "initialize-historical-root", [str(python), "-I", "-B", "-c", "pass"], ()
         )
-        consumers = consumer.Consumers(root, store, manager, HISTORICAL)
+        service = WorkspaceRecoveryService(manager, runtime)
+        require(service.available, "service_unavailable")
+        consumers = consumer.Consumers(root, store, manager, HISTORICAL, service)
         facts["consumers"] = {"scope": "mixed live root; host cache remains in place throughout"}
-        maa = consumer.maa_argv()
-        maa_roots = consumer.maa_config_roots(maa)
+        if not check_reliability:
+            maa = consumer.maa_argv()
+            maa_roots = consumer.maa_config_roots(maa)
         cached_inputs = historical.path / "inputs"
         cached_identity = cached_inputs.stat()
         created = setup_fixture(STAGING, "historical-fixture", fixture_argv, ((supplies, False),))
@@ -418,21 +436,24 @@ def _run(
             ((historical.path, True),),
         )
         facts["historical_fixture"]["move_exit_code"] = moved.exit_code
-        identity = setup_fixture(HISTORICAL, "managed-identity", identity_argv, ())
-        rows = list(csv.reader(io.StringIO(identity.stdout_tail.decode("ascii", errors="replace"))))
-        require(
-            len(rows) == 1 and len(rows[0]) == 2 and rows[0][1].startswith("S-1-5-21-"),
-            "identity_evidence",
-        )
-        offline_sid = json.loads(created.stdout_tail)["actor_sid"]
-        facts["identity_comparison"] = {
-            "command": "whoami /user /fo csv /nh",
-            "network_enabled": True,
-            "enforceManagedNetwork": True,
-            "same_sid_as_offline_fixture": rows[0][1] == offline_sid,
-            "same_sid_as_host": rows[0][1] == report["host_sid"],
-            "network_workload_invoked": False,
-        }
+        if not check_reliability:
+            identity = setup_fixture(HISTORICAL, "managed-identity", identity_argv, ())
+            rows = list(
+                csv.reader(io.StringIO(identity.stdout_tail.decode("ascii", errors="replace")))
+            )
+            require(
+                len(rows) == 1 and len(rows[0]) == 2 and rows[0][1].startswith("S-1-5-21-"),
+                "identity_evidence",
+            )
+            offline_sid = json.loads(created.stdout_tail)["actor_sid"]
+            facts["identity_comparison"] = {
+                "command": "whoami /user /fo csv /nh",
+                "network_enabled": True,
+                "enforceManagedNetwork": True,
+                "same_sid_as_offline_fixture": rows[0][1] == offline_sid,
+                "same_sid_as_host": rows[0][1] == report["host_sid"],
+                "network_workload_invoked": False,
+            }
         require(cached_identity.st_ino == cached_inputs.stat().st_ino, "cache_directory_changed")
         initial = manager.inspect(historical)
         facts["initial_usage"] = asdict(initial)
@@ -443,17 +464,7 @@ def _run(
             and production._denied(historical.path / "private", directory=True),
             "initial_host_denial",
         )
-        service = WorkspaceRecoveryService(manager, runtime)
-        require(service.available, "service_unavailable")
         consumers.bind_recovery(service)
-        tool = ExecCommandTool(
-            runtime,
-            broker,
-            base_env=env,
-            workspace_manager=manager,
-            workspace_recovery=service,
-            personal_skills_root=root / "consumer-skills",
-        )
 
         count_argv = [
             str(python),
@@ -479,6 +490,7 @@ def _run(
                 "message": MESSAGE,
                 "process_status": "not_started",
                 "semantic_status": "not_evaluated",
+                "stage": "workspace_preflight",
                 "status": "denied",
                 "workspace": {
                     "reason": "access_denied",
@@ -486,34 +498,60 @@ def _run(
                     "recovery_state": "requires_confirmation",
                 },
             },
-            "unstarted_v1",
+            "unstarted_workspace_preflight",
         )
         require(counter.read_bytes() == b"0", "counter_before_confirmation")
         journal = json.loads((manager.store.directory / "workspace-recoveries.json").read_bytes())
         require(len(journal["faults"]) == 1 and not journal["operations"], "durable_fault")
         facts["consumers"]["attachments_while_blocked"] = consumers.blocked_attachments()
-        for call, params in (
-            ("screenshot-blocked", consumers.screenshot_request()),
-            ("maa-blocked", {"argv": maa}),
-        ):
-            before = invoke(
+        if check_reliability:
+            host_counter = counters / "host-count.txt"
+            host_counter.write_text("0", encoding="ascii")
+            host_argv = [*count_argv[:-1], str(host_counter)]
+            blocked_host = invoke(
                 HISTORICAL,
-                call,
+                "blocked-host",
+                host_argv,
                 [],
-                maa_roots if call == "maa-blocked" else [],
                 writable=True,
                 expect_approval=False,
-                request=params,
+                host=True,
             )
-            require(before == denied, "blocked_" + call)
-        recovery = service.start(HISTORICAL, "blocked-write", str(uuid4()))
-        op = recovery["operation_id"]
+            require(blocked_host == denied and host_counter.read_bytes() == b"0", "blocked_host")
+            # A different session must stay usable while the first one is still blocked.
+            control = invoke(
+                STAGING,
+                "independent-session",
+                [str(python), "-I", "-B", "-c", "print(191)"],
+                [],
+                writable=True,
+            )
+            require(control.get("stdout", "").strip() == "191", "independent_session")
+            until("control_post_exit", lambda: artifact(*submitted[-1]))
+            final = reliability.confirm(store, service, HISTORICAL)
+        else:
+            for call, params in (
+                ("screenshot-blocked", consumers.screenshot_request()),
+                ("maa-blocked", {"argv": maa}),
+            ):
+                before = invoke(
+                    HISTORICAL,
+                    call,
+                    [],
+                    maa_roots if call == "maa-blocked" else [],
+                    writable=True,
+                    expect_approval=False,
+                    request=params,
+                )
+                require(before == denied, "blocked_" + call)
+            recovery = service.start(HISTORICAL, "blocked-write", str(uuid4()))
+            op = recovery["operation_id"]
 
-        def outcome() -> dict[str, Any] | None:
-            value = service.get(HISTORICAL, op)
-            return value if value and value["status"] != "running" else None
+            def outcome() -> dict[str, Any] | None:
+                value = service.get(HISTORICAL, op)
+                return value if value and value["status"] != "running" else None
 
-        final = until("confirmed_recovery", outcome, 60)
+            final = until("confirmed_recovery", outcome, 60)
         facts["historical_recovery"] = final
         require(
             (final.get("status"), final.get("usage_status")) == ("verified", "compliant"),
@@ -521,14 +559,35 @@ def _run(
         )
         require(counter.read_bytes() == b"0", "recovery_replayed_command")
         facts["counter_after_maintenance"] = 0
+        if check_reliability:
+            service.close()
+            manager = WorkspaceManager(root / "command-workspaces", root / "workflow-state")
+            store = JsonlSessionStore(root / "workflow-sessions")
+            service = WorkspaceRecoveryService(manager, runtime)
+            consumers.bind_recovery(service, reopened_sessions=store)
+            facts["reopened"] = reliability.verify_reopened(
+                store, service, HISTORICAL, final["operation_id"]
+            )
+            require(
+                host_counter.read_bytes() == counter.read_bytes() == b"0",
+                "service_reopen_replayed_business",
+            )
+            invoke(HISTORICAL, "confirmed-host", host_argv, [], writable=True, host=True)
+            until("host_post_exit", lambda: artifact(*submitted[-1]))
+            require(
+                host_counter.read_bytes() == b"1" and counter.read_bytes() == b"0",
+                "host_counter_after_command",
+            )
+            facts["host_counter_after_retry"] = 1
         invoke(HISTORICAL, "confirmed-write", count_argv, count_roots, writable=True)
         require(counter.read_bytes() == b"1", "counter_after_command")
         until("historical_post_exit", lambda: artifact(*submitted[-1]))
-        facts["consumers"]["maa_dry_run"] = {
-            "argv": ["maa", *maa[1:]],
-            "executable_sha256": hashlib.sha256(Path(maa[0]).read_bytes()).hexdigest(),
-        }
-        invoke(HISTORICAL, "maa-restored", maa, maa_roots, writable=True)
+        if not check_reliability:
+            facts["consumers"]["maa_dry_run"] = {
+                "argv": ["maa", *maa[1:]],
+                "executable_sha256": hashlib.sha256(Path(maa[0]).read_bytes()).hexdigest(),
+            }
+            invoke(HISTORICAL, "maa-restored", maa, maa_roots, writable=True)
 
         attachment = consumers.restored_attachment()
         read = invoke(
@@ -576,19 +635,22 @@ def _run(
             "next_command",
         )
         until("final_post_exit", lambda: artifact(*submitted[-1]))
-        invoke(
-            HISTORICAL,
-            "screenshot-restored",
-            [],
-            [],
-            writable=True,
-            request=consumers.screenshot_request(),
-            read_result=consumers.read_screenshot,
-        )
-        require(
-            facts["consumers"]["screenshot-restored"].get("actual_read") == "verified",
-            "screenshot_delivery",
-        )
+        if check_reliability:
+            require(host_counter.read_bytes() == b"1", "host_business_replayed")
+        if capture:
+            invoke(
+                HISTORICAL,
+                "screenshot-restored",
+                [],
+                [],
+                writable=True,
+                request=consumers.screenshot_request(),
+                read_result=consumers.read_screenshot,
+            )
+            require(
+                facts["consumers"]["screenshot-restored"].get("actual_read") == "verified",
+                "screenshot_delivery",
+            )
         success = True
     finally:
         try:
@@ -605,7 +667,8 @@ def _run(
                     facts["cleanup"][sid] = manager.store.cleanup_status(scope.key)
                     require(not scope.path.exists(), "fixture_remains")
                 require(
-                    consumers is not None and consumers.assets_survive(), "retained_consumer_assets"
+                    consumers is not None and consumers.assets_survive(screenshot=capture),
+                    "retained_consumer_assets",
                 )
                 facts["consumers"]["assets_after_workspace_cleanup"] = True
             else:
@@ -623,5 +686,10 @@ def _run(
     facts["changed_sources_during_run"] = changed
     require(not changed, "source_changed_during_run")
     report.update(
-        status="completed", qualification="native_workspace_command_and_consumer_results_observed"
+        status="completed",
+        qualification=(
+            "native_workspace_host_and_sandbox_service_reopen_verified"
+            if check_reliability
+            else "native_workspace_command_and_consumer_results_observed"
+        ),
     )

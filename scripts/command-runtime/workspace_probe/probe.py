@@ -130,7 +130,7 @@ def run(executable: Path, report: Path, *, case: str = "artifact") -> dict[str, 
             raise RuntimeError("run from the ordinary unelevated host")
         source_archive = report.with_suffix(".source.zip")
         source_paths = [Path(__file__), Path(__file__).parents[1] / "run.py"]
-        if case == "workflow":
+        if case in {"workflow", "reliability", "reliability-capture"}:
             from . import workflow
 
             source_paths = workflow.sources()
@@ -143,11 +143,19 @@ def run(executable: Path, report: Path, *, case: str = "artifact") -> dict[str, 
                 Path(__file__).parent / name for name in ("worker.py", "descendant.py")
             )
         result["source_files"] = {}
-        worker_name = "maintenance_worker.py" if case in {"production", "workflow"} else "worker.py"
+        worker_name = (
+            "maintenance_worker.py"
+            if case in {"production", "workflow", "reliability", "reliability-capture"}
+            else "worker.py"
+        )
         with zipfile.ZipFile(source_archive, mode="x", compression=zipfile.ZIP_DEFLATED) as archive:
             for source in source_paths:
                 content = source.read_bytes()
-                key = workflow.archive_name(source) if case == "workflow" else source.name
+                key = (
+                    workflow.archive_name(source)
+                    if case in {"workflow", "reliability", "reliability-capture"}
+                    else source.name
+                )
                 if key in result["source_files"]:
                     raise ValueError("duplicate workspace probe source name")
                 digest = hashlib.sha256(content).hexdigest()
@@ -196,7 +204,7 @@ def run(executable: Path, report: Path, *, case: str = "artifact") -> dict[str, 
         runtime._run_elevated_helper = forbidden_elevation  # type: ignore[method-assign]
         if not runtime.windows_sandbox_ready:
             raise RuntimeError("existing sandbox is not ready; no setup attempted")
-        if case == "workflow":
+        if case in {"workflow", "reliability", "reliability-capture"}:
             from . import workflow
 
             workflow.run(runtime, python, root, result, _child_env(root))

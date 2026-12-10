@@ -19,6 +19,50 @@ windows = pytest.mark.skipif(sys.platform != "win32", reason="native Windows fil
 
 
 @windows
+@pytest.mark.parametrize("access", ["list", "remove"])
+@pytest.mark.parametrize("relative", [False, True])
+def test_directory_enumeration_uses_a_synchronous_handle(
+    tmp_path: Path, access: native.Access, relative: bool
+) -> None:
+    directory = tmp_path / "enumerated"
+    directory.mkdir()
+    (directory / "body.bin").write_bytes(b"fixture")
+    with native.pin_root(tmp_path) as parent, ExitStack() as pins:
+        item = pins.enter_context(
+            native.pin_relative(parent, directory.name, directory=True, access=access)
+            if relative
+            else native._pin(directory, directory=True, access=access)
+        )
+        query = native._bind(
+            ctypes.WinDLL("ntdll", use_last_error=True),
+            "NtQueryInformationFile",
+            ctypes.c_int32,
+            native._HANDLE,
+            ctypes.POINTER(native._IoStatus),
+            native._PTR,
+            native._DWORD,
+            ctypes.c_int,
+        )
+        status, mode = native._IoStatus(), native._DWORD()
+        native._nt_success(
+            query(item._open_handle(), ctypes.byref(status), ctypes.byref(mode), 4, 16)
+        )
+        # Fail before enumeration on the old asynchronous NtOpenFile handle.
+        # The Win32 enumerator has no OVERLAPPED completion object from its caller.
+        assert mode.value & 0x20, "directory enumeration requires synchronous I/O"
+        wait = native._bind(
+            ctypes.WinDLL("kernel32", use_last_error=True),
+            "WaitForSingleObject",
+            native._DWORD,
+            native._HANDLE,
+            native._DWORD,
+        )
+        assert wait(item._open_handle(), 0) in {0, 0x102}
+        rows = list(native.directory_entries(item, lambda: None))
+        assert [(name, is_directory) for name, is_directory, _ in rows] == [("body.bin", False)]
+
+
+@windows
 def test_host_inspection_excludes_only_fully_host_owned_branches_and_rejects_denies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

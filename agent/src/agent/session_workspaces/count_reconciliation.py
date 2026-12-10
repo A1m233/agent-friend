@@ -90,6 +90,8 @@ def reconciled_count(
 
 
 def _released(runtime: CommandRuntime, attempt: CountAttempt) -> bool:
+    if attempt.worker_restarted:
+        return True
     if attempt.worker_id is None:
         # The owner lock covers the whole count. A worker cannot be submitted
         # without first committing its process ID to this exact attempt.

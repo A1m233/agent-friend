@@ -145,15 +145,18 @@ class ObservedProcess:
         try:
             job = _check(self.kernel.OpenJobObjectW(0x0004, False, job_name))
             try:
-                member = wintypes.BOOL()
-                _check(self.kernel.IsProcessInJob(self.handle, job, ctypes.byref(member)))
-                if not member.value:
+                if not self.belongs_to(job):
                     raise RuntimeError("fixture_outside_probe_job")
             finally:
                 self.kernel.CloseHandle(job)
         except BaseException:
             self.close()
             raise
+
+    def belongs_to(self, job: int) -> bool:
+        member = wintypes.BOOL()
+        _check(self.kernel.IsProcessInJob(self.handle, job, ctypes.byref(member)))
+        return bool(member.value)
 
     def alive(self) -> bool:
         status = self.kernel.WaitForSingleObject(self.handle, 0)

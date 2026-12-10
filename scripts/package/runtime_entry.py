@@ -983,6 +983,7 @@ def _smoke_command_runtime() -> dict[str, Any]:
             executable,
             codex_home=Path(codex_home_value),
             execution_root=Path(execution_root_value),
+            diagnostics_path=root / "command-runtime-diagnostics.json",
         )
         command_env = {
             key: value
@@ -1406,7 +1407,10 @@ def _smoke_command_runtime() -> dict[str, Any]:
                 ):
                     raise RuntimeError(
                         "packaged Skill Tool path did not preserve snapshot identity: "
-                        + json.dumps(skill_payload, ensure_ascii=False)
+                        + json.dumps(
+                            {"tool_result": skill_payload, "diagnostics": runtime.diagnostics()},
+                            ensure_ascii=True,
+                        )
                     )
                 skill_fingerprint = request.details.skill.fingerprint
             finally:
@@ -2183,7 +2187,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(list(sys.argv[1:] if argv is None else argv))
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] in {"doctor", "build-identity"}:
+        # The frozen interpreter ignores PYTHONIOENCODING. The package runner reads
+        # both pipes as UTF-8, including diagnostics emitted during argument parsing.
+        for stream, errors in ((sys.stdout, "strict"), (sys.stderr, "backslashreplace")):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(encoding="utf-8", errors=errors)
+    args = _parse_args(arguments)
     if args.command == "workspace-maintenance":
         os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
         from agent.session_workspaces.maintenance_worker import main as maintain_workspace

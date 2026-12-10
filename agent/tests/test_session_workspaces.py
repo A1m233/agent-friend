@@ -87,7 +87,7 @@ def test_inaccessible_descendant_is_unknown_and_reports_only_relative_location(
     )
 
 
-def test_changed_directory_and_scan_limit_have_distinct_evidence(
+def test_disappearing_child_is_recounted_after_a_complete_rescan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sub = tmp_path / "working"
@@ -104,9 +104,9 @@ def test_changed_directory_and_scan_limit_have_distinct_evidence(
         return original(path)
 
     monkeypatch.setattr(os, "scandir", changed)
-    interrupted = scan_usage(tmp_path)
-    assert interrupted.status == "unknown"
-    assert interrupted.failure and interrupted.failure.kind == "changed"
+    recovered = scan_usage(tmp_path)
+    assert (recovered.status, recovered.files, recovered.bytes) == ("compliant", 0, 0)
+    assert not sub.exists()
 
 
 def test_usage_rejects_hard_link_even_when_replacing(tmp_path: Path) -> None:

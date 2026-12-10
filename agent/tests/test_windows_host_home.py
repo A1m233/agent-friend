@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,7 @@ def test_first_setup_prepares_host_directories_before_elevation(
 ) -> None:
     rt = _runtime(tmp_path)
     calls: list[str] = []
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     monkeypatch.setattr(
         "agent.command_runtime.runtime.probe_setup_helper", lambda _: {"status": "ready"}
     )
@@ -107,6 +109,7 @@ def test_existing_identity_repairs_host_access_without_reprovisioning(
     rt = _runtime(tmp_path)
     _state(rt._codex_home)
     calls: list[str] = []
+    monkeypatch.setattr("agent.command_runtime.runtime.maintenance_mutex", nullcontext)
     monkeypatch.setattr(
         "agent.command_runtime.runtime.probe_setup_helper", lambda _: {"status": "ready"}
     )

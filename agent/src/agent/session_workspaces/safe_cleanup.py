@@ -1,4 +1,4 @@
-"""Physical Windows reclamation for a bound, authorized cleanup receipt."""
+"""Windows handle-based removal of authorized, identity-bound directory trees."""
 
 from __future__ import annotations
 
@@ -112,6 +112,37 @@ def remove_workspace(
     before_dispose: Callable[[str, RootBinding, RootBinding, bool, int], None] | None = None,
 ) -> CleanupResult:
     """Caller holds a durable cleanup receipt and exclusive authorization for expected."""
+    if not re.fullmatch("session-[0-9a-f]{64}", path.name):
+        return CleanupResult("failed", failure=CleanupFailure("workspace_invalid_root", "."))
+    return _remove_bound_tree(path, expected, before_dispose=before_dispose)
+
+
+def remove_command_resource(
+    path: Path, expected: RootBinding, *, parent: RootBinding
+) -> CleanupResult:
+    """Only the allocating run may retire a captured temporary object.
+
+    The run and skills containers can hold unrelated replacements. Never
+    recurse through these parents, even when their own identities still match.
+    """
+    if not re.fullmatch(r"(?:run-|skill-|\.staging-)[0-9a-f]{32}|temp|skills", path.name):
+        return CleanupResult("failed", failure=CleanupFailure("command_invalid_root", "."))
+    return _remove_bound_tree(
+        path,
+        expected,
+        expected_parent=parent,
+        empty_only=path.name.startswith("run-") or path.name == "skills",
+    )
+
+
+def _remove_bound_tree(
+    path: Path,
+    expected: RootBinding,
+    *,
+    expected_parent: RootBinding | None = None,
+    empty_only: bool = False,
+    before_dispose: Callable[[str, RootBinding, RootBinding, bool, int], None] | None = None,
+) -> CleanupResult:
     current = "."
     removed: list[RemovedObject] = []
     pending: RemovedObject | None = None
@@ -119,13 +150,11 @@ def remove_workspace(
         if sys.platform != "win32":
             raise native.NativeWorkspaceError("workspace_native_unsupported")
         native._local_path(path)
-        if not re.fullmatch("session-[0-9a-f]{64}", path.name):
-            raise native.NativeWorkspaceError("workspace_invalid_root")
         deadline = time.monotonic() + MAX_SECONDS
         with ExitStack() as stack:
             root_handles = stack.enter_context(ExitStack())
             try:
-                parent = stack.enter_context(native.pin_root(path.parent))
+                parent = stack.enter_context(native.pin_root(path.parent, expected=expected_parent))
                 root = root_handles.enter_context(
                     native.pin_relative(parent, path.name, directory=True, access="remove")
                 )
@@ -140,6 +169,8 @@ def remove_workspace(
                 directory = directories.pop()
                 current = directory.relative
                 for name, is_directory, enumerated in _entries(directory.item, deadline):
+                    if empty_only:
+                        raise native.NativeWorkspaceError("command_container_not_empty")
                     current = name if directory.relative == "." else f"{directory.relative}/{name}"
                     _check_time(deadline)
                     if len(nodes) >= MAX_ENTRIES or len(current.split("/")) > MAX_DEPTH:

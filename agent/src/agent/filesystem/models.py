@@ -32,6 +32,8 @@ class FilesystemCapability:
     allow_protected: bool = False
     source: Literal["user", "skill"] = "user"
     label: str | None = None
+    # Host provenance only. It confers no additional read or maintenance rights.
+    managed_screenshot: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,6 +199,7 @@ class FilesystemAuthorizationLedger:
         allow_protected: bool = False,
         source: Literal["user", "skill"] = "user",
         label: str | None = None,
+        managed_screenshot: bool = False,
     ) -> FilesystemCapability:
         capability = FilesystemCapability(
             scope_id=f"scope_{uuid4().hex}",
@@ -206,6 +209,7 @@ class FilesystemAuthorizationLedger:
             allow_protected=allow_protected,
             source=source,
             label=label,
+            managed_screenshot=managed_screenshot,
         )
         self._scopes[capability.scope_id] = capability
         return capability

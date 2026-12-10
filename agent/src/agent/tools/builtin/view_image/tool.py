@@ -87,13 +87,32 @@ class ViewImageTool:
                 ledger = args.get(FILESYSTEM_LEDGER_ARG)
                 if not isinstance(ledger, FilesystemAuthorizationLedger):
                     raise FilesystemError("permission_denied", "缺少当前轮文件授权。")
-                data, name = self._filesystem.read_image_bytes(
-                    ledger,
-                    scope_id=args["filesystem_scope_id"],
-                    relative_path=args["path"],
-                    max_bytes=TOOL_IMAGE_MAX_BYTES,
-                    session_id=session_id,
-                )
+                scope_id = args["filesystem_scope_id"]
+                try:
+                    data, name = self._filesystem.read_image_bytes(
+                        ledger,
+                        scope_id=scope_id,
+                        relative_path=args["path"],
+                        max_bytes=TOOL_IMAGE_MAX_BYTES,
+                        session_id=session_id,
+                    )
+                except (PermissionError, FilesystemError) as exc:
+                    capability = ledger.scope(scope_id)
+                    if (
+                        capability is not None
+                        and capability.managed_screenshot
+                        and (
+                            isinstance(exc, PermissionError)
+                            or isinstance(exc.__cause__, PermissionError)
+                        )
+                    ):
+                        return ToolResult(
+                            "screenshot_read_access_denied: 截图文件访问被拒绝，尚未交付图片。"
+                            "请用户检查文件访问权限，恢复后只重试读取，不要重复截图。",
+                            is_error=True,
+                            meta={"error_kind": "screenshot_read_access_denied"},
+                        )
+                    raise
             snapshot = self._images.snapshot(data, display_name=name)
         except SessionFileError as exc:
             return ToolResult(

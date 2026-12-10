@@ -33,6 +33,7 @@ from runtime_config import DesktopSettingsReader
 from ..presence import PresenceRegistry
 from .debug import DEBUG_EVENT_PREFIX
 from .generation import NotificationGenerator
+from .workspace import WORKSPACE_EVENT_PREFIX, WORKSPACE_NOTICE
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class NotificationService:
         todos: TodoStore | None = None,
         approvals: ApprovalBroker | None = None,
         session_metadata_store: SessionMetadataStore | None = None,
+        workspace_episodes: Callable[[], dict[str, str]] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.store, self.sessions, self.presence = store, sessions, presence
@@ -61,6 +63,75 @@ class NotificationService:
         self._wake = threading.Event()
         self._threads: list[threading.Thread] = []
         self._projection_lock = threading.Lock()
+        self._workspace_episodes = workspace_episodes
+        self._workspace_lock = threading.Lock()
+        self._workspace_dirty = threading.Event()
+        self._workspace_dirty.set()
+        self._workspace_active: dict[str, str] | None = None
+        self._workspace_next_check = 0.0
+
+    def on_workspace_failure(self, session_id: str, episode_id: str) -> None:
+        # The command thread only signals. The protected journal, read off-thread,
+        # is authoritative even when the process stopped before this callback.
+        self._workspace_dirty.set()
+        self._wake.set()
+
+    def _sync_workspace(self, *, force: bool = False) -> bool:
+        if self._workspace_episodes is None:
+            return True
+        if not self._workspace_lock.acquire(blocking=force):
+            return False
+        try:
+            if (
+                not force
+                and not self._workspace_dirty.is_set()
+                and time.monotonic() < self._workspace_next_check
+            ):
+                return True
+            self._workspace_dirty.clear()
+            self._workspace_next_check = time.monotonic() + 15
+            active = self._workspace_episodes()
+            if not active:
+                # A different Bridge may be writing to the same profile.
+                self._workspace_next_check = time.monotonic() + 60
+            if active == self._workspace_active:
+                return True
+            items = {
+                item.fact.event_key.removeprefix(WORKSPACE_EVENT_PREFIX): item
+                for item in self.store.list()
+                if item.fact.event_key.startswith(WORKSPACE_EVENT_PREFIX)
+            }
+            for episode, item in items.items():
+                if active.get(episode) == item.fact.session_id:
+                    continue
+                if item.delivery["status"] == "presented":
+                    self.dismiss(item.notification_id, version=item.version)
+                elif item.delivery["status"] not in {"dismissed", "invalidated"}:
+                    self._publish(self.store.suppress(item.notification_id))
+            for episode, session_id in active.items():
+                if episode in items:
+                    continue
+                # No session title, messages, approval or persona generation: this
+                # is a host maintenance notice, including for private background work.
+                self.accept(
+                    NotificationFact(
+                        event_key=WORKSPACE_EVENT_PREFIX + episode,
+                        kind="needs_action",
+                        title="会话工作区",
+                        persona_id=BUILTIN_DEFAULT_PERSONA_ID,
+                        session_id=session_id,
+                        created_at=self.clock(),
+                    ),
+                    provided_text=WORKSPACE_NOTICE,
+                )
+            self._workspace_active = active
+            return True
+        except Exception:
+            # A failed read must never be interpreted as a successful recovery.
+            logger.warning("workspace notice reconciliation unavailable", exc_info=True)
+            return False
+        finally:
+            self._workspace_lock.release()
 
     def start(self) -> None:
         if self._threads:
@@ -150,7 +221,10 @@ class NotificationService:
         if fact.kind == "needs_action":
             if not settings.get("notificationNeedsActionEnabled", True):
                 return False
-            if self.approvals is None or not any(
+            if fact.event_key.startswith(WORKSPACE_EVENT_PREFIX):
+                if self._workspace_episodes is None or fact.approval_id or not fact.session_id:
+                    return False
+            elif self.approvals is None or not any(
                 request.request_id == fact.approval_id for request in self.approvals.pending()
             ):
                 return False
@@ -182,10 +256,22 @@ class NotificationService:
 
     def snapshot(self) -> list[dict[str, Any]]:
         # Include tombstones so a delayed push/snapshot cannot resurrect an old bubble.
+        self._sync_workspace()
         return [self._revalidate(item).to_wire() for item in self.store.list()]
 
+    def _check_presentation(self, notification_id: str) -> None:
+        item = self.store.get(notification_id)
+        if item.fact.event_key.startswith(WORKSPACE_EVENT_PREFIX):
+            if not self._sync_workspace(force=True):
+                raise NotificationConflict("workspace maintenance status is unavailable")
+            item = self.store.get(notification_id)
+            episode = item.fact.event_key.removeprefix(WORKSPACE_EVENT_PREFIX)
+            if (self._workspace_active or {}).get(episode) != item.fact.session_id:
+                raise NotificationConflict("workspace maintenance is no longer required")
+        self._revalidate(item)
+
     def prepare(self, notification_id: str, *, version: int, window_id: str) -> NotificationRecord:
-        self._revalidate(self.store.get(notification_id))
+        self._check_presentation(notification_id)
         if self._locked() or self._stopping.is_set():
             raise NotificationConflict("desktop is not available for presentation")
         return self._publish(
@@ -195,7 +281,7 @@ class NotificationService:
     def presented(
         self, notification_id: str, *, attempt: int, text: str, truncated: bool
     ) -> NotificationRecord:
-        self._revalidate(self.store.get(notification_id))
+        self._check_presentation(notification_id)
         if self._locked():
             raise NotificationConflict("desktop is locked or sleeping")
         result = self.store.presented(
@@ -226,6 +312,7 @@ class NotificationService:
     def run_once(self) -> bool:
         if self._stopping.is_set():
             return False
+        self._sync_workspace()
         self._project_memory()
         if self._locked():
             return False
@@ -287,7 +374,7 @@ class NotificationService:
                 delivery = item.delivery
                 if not delivery["presentedAt"] or delivery["memoryStatus"] != "pending":
                     continue
-                if item.fact.event_key.startswith(DEBUG_EVENT_PREFIX):
+                if item.fact.event_key.startswith((DEBUG_EVENT_PREFIX, WORKSPACE_EVENT_PREFIX)):
                     self.store.mark_memory(item.notification_id, "discarded")
                     continue
                 if self.memory is None:

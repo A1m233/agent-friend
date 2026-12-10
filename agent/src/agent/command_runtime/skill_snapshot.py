@@ -4,21 +4,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
-import shutil
 import stat
+import sys
+import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from ..skills.models import ActivatedSkill
 from ..tool_runtime.context import ToolRunContext
+from .resource_directory import ResourceDirectory
 from .runtime import CommandRuntimeError
+
+logger = logging.getLogger(__name__)
 
 MAX_SKILL_SNAPSHOT_FILES = 2_048
 MAX_SKILL_SNAPSHOT_FILE_BYTES = 16 * 1024 * 1024
 MAX_SKILL_SNAPSHOT_BYTES = 128 * 1024 * 1024
+_RETRY_DELAYS = (0.020, 0.060, 0.160)
+_PUBLICATION_WINDOW = 0.350
 
 
 @dataclass(frozen=True)
@@ -40,6 +47,7 @@ def prepare_skill_snapshot(
     *,
     entry: str,
     execution_root: Path,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> SkillExecutionSnapshot:
     """Copy one activated package exactly once for the current run."""
 
@@ -59,14 +67,25 @@ def prepare_skill_snapshot(
         return cached
 
     source_root = activation.resource_root.resolve(strict=True)
+    source_identity = ResourceDirectory.capture(source_root)
     execution_root.mkdir(parents=True, exist_ok=True)
+    parent = ResourceDirectory.capture(execution_root)
+    if execution_root.name == "skills" and execution_root.parent.name.startswith("run-"):
+        previous = context.register_command_resource("command-skill-root", parent, parent.cleanup)
+        if previous != parent:
+            raise OSError("command_resource_changed")
     staging = execution_root / f".staging-{uuid4().hex}"
     target = execution_root / f"skill-{uuid4().hex}"
     staging.mkdir()
+    owned = ResourceDirectory.capture(staging)
+    if owned.parent != parent.binding:
+        raise OSError("command_resource_changed")
     manifest: list[dict[str, object]] = []
     total_bytes = 0
     try:
         for source in _walk_regular_files(source_root):
+            if check_cancelled is not None:
+                check_cancelled()
             if len(manifest) >= MAX_SKILL_SNAPSHOT_FILES:
                 raise CommandRuntimeError(
                     "skill_snapshot_too_large", "Skill package contains too many files"
@@ -83,6 +102,8 @@ def prepare_skill_snapshot(
             copied = 0
             with source.open("rb") as reader, destination.open("xb") as writer:
                 while chunk := reader.read(1024 * 1024):
+                    if check_cancelled is not None:
+                        check_cancelled()
                     copied += len(chunk)
                     total_bytes += len(chunk)
                     if total_bytes > MAX_SKILL_SNAPSHOT_BYTES:
@@ -118,7 +139,11 @@ def prepare_skill_snapshot(
         manifest.sort(key=lambda item: str(item["path"]))
         encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
         fingerprint = hashlib.sha256(encoded).hexdigest()
-        staging.rename(target)
+        _publish(owned, target, source_identity, check_cancelled)
+        owned = replace(owned, path=target.absolute())
+        owned.verify()
+        if check_cancelled is not None:
+            check_cancelled()
         snapshot = SkillExecutionSnapshot(
             skill_id=activation.record.id,
             source_root=activation.record.package_root.resolve(),
@@ -128,19 +153,72 @@ def prepare_skill_snapshot(
             fingerprint=fingerprint,
             file_count=len(manifest),
             total_bytes=total_bytes,
-            activation_root=activation.resource_root.resolve(),
+            activation_root=source_root,
         )
         registered = context.register_command_resource(
             cache_key,
             snapshot,
-            lambda: _remove_tree(target),
+            owned.cleanup,
         )
         assert isinstance(registered, SkillExecutionSnapshot)
+        if registered is not snapshot:
+            owned.cleanup()
         return registered
     except Exception:
-        _remove_tree(staging)
-        _remove_tree(target)
+        owned.cleanup()
         raise
+
+
+def _publish(
+    staged: ResourceDirectory,
+    target: Path,
+    source: ResourceDirectory,
+    check_cancelled: Callable[[], None] | None,
+) -> None:
+    """Only retry a Windows rename of the exact copy, never repeat the copy or launch."""
+    deadline = time.monotonic() + _PUBLICATION_WINDOW
+    last_failure: OSError | None = None
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        if check_cancelled is not None:
+            check_cancelled()
+        source.verify()
+        staged.verify()
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("skill_snapshot_target_exists")
+        if check_cancelled is not None:
+            check_cancelled()
+        if last_failure is not None and time.monotonic() >= deadline:
+            raise last_failure
+        try:
+            # Windows rename refuses an existing destination, including one
+            # created after the explicit absence check. Never use replace().
+            staged.path.rename(target)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if (
+                sys.platform != "win32"
+                or winerror not in {5, 32, 33}
+                or attempt == len(_RETRY_DELAYS)
+            ):
+                raise
+            wake = time.monotonic() + _RETRY_DELAYS[attempt]
+            if wake >= deadline:
+                raise
+            last_failure = exc
+            logger.info(
+                "skill_snapshot_publish_retry attempt=%d winerror=%s", attempt + 1, winerror
+            )
+            while (remaining := wake - time.monotonic()) > 0:
+                if check_cancelled is not None:
+                    check_cancelled()
+                time.sleep(min(remaining, 0.020))
+            if time.monotonic() >= deadline:
+                raise
 
 
 def _walk_regular_files(root: Path) -> Iterator[Path]:
@@ -184,14 +262,3 @@ def _inside(root: Path, relative: PurePosixPath) -> Path:
             "skill_entry_invalid", "Skill entry escapes the package root"
         ) from exc
     return candidate
-
-
-def _remove_tree(path: Path) -> None:
-    def make_writable_and_retry(
-        function: Callable[[str], object], value: str, _error: object
-    ) -> None:
-        Path(value).chmod(stat.S_IWRITE)
-        function(value)
-
-    if path.exists():
-        shutil.rmtree(path, onerror=make_writable_and_retry)

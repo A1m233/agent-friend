@@ -100,6 +100,7 @@ class ExecServerClient:
         self._stderr_observer = stderr_observer
         self._process: subprocess.Popen[bytes] | OwnedWindowsProcess | None = None
         self._write_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._state_changed = threading.Condition(self._state_lock)
         self._pending: dict[int, ExecServerRequest] = {}
@@ -154,7 +155,10 @@ class ExecServerClient:
         self.request("initialize", {"clientName": "agent-friend"}, timeout_seconds=timeout_seconds)
         self.notify("initialized", {})
         if isinstance(process, OwnedWindowsProcess):
-            process.mark_service_ready()
+            with self._state_lock:
+                if self._closed.is_set() or self._process is not process:
+                    raise ExecServerError("exec_server_disconnected", request_sent=False)
+                process.mark_service_ready()
 
     def request(
         self,
@@ -268,6 +272,13 @@ class ExecServerClient:
     def close(self) -> None:
         if getattr(self._completion_local, "active", False):
             raise ExecServerError("exec_server_completion_reentry")
+        # Shutdown and late-start reconciliation can race on the same client.
+        # One owner reaps the transport. A waiter can retry incomplete cleanup.
+        # Readers still need _state_changed while the owner waits for them.
+        with self._close_lock:
+            self._close_once()
+
+    def _close_once(self) -> None:
         with self._state_changed:
             process = self._process
             self._closed.set()
@@ -307,17 +318,25 @@ class ExecServerClient:
         if any(reader.is_alive() for reader in self._readers):
             raise ExecServerError("exec_server_reader_cleanup_unconfirmed")
         if isinstance(process, OwnedWindowsProcess):
-            self.resources_closed = True
             process.close()
+            self.resources_closed = True
         self._process = None
 
     def owned_resource_count(self) -> int | None:
-        process = self._process
-        return process.active_count() if isinstance(process, OwnedWindowsProcess) else None
+        with self._state_lock:
+            process = self._process
+            if self._closed.is_set() or not isinstance(process, OwnedWindowsProcess):
+                return None
+            return process.active_count()
 
     def owned_scope_idle(self) -> bool:
-        process = self._process
-        return isinstance(process, OwnedWindowsProcess) and process.only_service_processes()
+        with self._state_lock:
+            process = self._process
+            return (
+                not self._closed.is_set()
+                and isinstance(process, OwnedWindowsProcess)
+                and process.only_service_processes()
+            )
 
     def _write(self, message: dict[str, Any]) -> None:
         encoded = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

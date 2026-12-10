@@ -359,15 +359,18 @@ class OwnedWindowsProcess:
         return self.active_count() == 0
 
     def close(self) -> None:
-        for handle in self._service_handles.values():
-            self._close_handle(handle)
-        self._service_handles.clear()
-        if self.job:
-            self._close_handle(self.job)
-            self.job = None
-        if self.handle:
-            self._close_handle(self.handle)
-            self.handle = None
+        # Keep ownership of failed handles. ExecServerClient can then retry
+        # cleanup without closing a handle value already returned to Windows.
+        while self._service_handles:
+            pid = next(iter(self._service_handles))
+            _check(self._close_handle(self._service_handles[pid]))
+            del self._service_handles[pid]
         for pipe in (self.stdin, self.stdout, self.stderr):
             if pipe is not None:
                 pipe.close()
+        if self.handle:
+            _check(self._close_handle(self.handle))
+            self.handle = None
+        if self.job:
+            _check(self._close_handle(self.job))
+            self.job = None

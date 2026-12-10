@@ -132,7 +132,7 @@ def test_service_installs_builtin_and_activates_three_sources(tmp_path: Path) ->
     )
     assert (
         manifest["skills"]["agent-friend-guide"]["source_commit"]
-        == "1884ca755c859b0ab8fa3b215f446c5b5c803a98"
+        == "8c734bf5e6c800aa6cdff7e29ae10e7ae411575e"
     )
     assert (
         manifest["skills"]["skill-installer"]["source_commit"]

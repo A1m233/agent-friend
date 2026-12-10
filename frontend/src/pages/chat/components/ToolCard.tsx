@@ -14,7 +14,8 @@ import type { ToolBlock, ToolStatus } from "@/types/chat";
 import { SocialAuthCard } from "./SocialAuthCard";
 import { ApplicationLaunchCard } from "./ApplicationLaunchCard";
 import { ToolResultImages } from "./ToolResultImages";
-import { offersWorkspaceRecovery, WorkspaceRecovery } from "./WorkspaceRecovery";
+import { offersWorkspaceRecovery, WorkspaceRecovery } from "@/components/app/WorkspaceRecovery";
+import { openSettings } from "@/lib/settings/navigation";
 import {
   useConversationStore,
   useCommandRuntimeStore,
@@ -413,12 +414,13 @@ function CommandRuntimeCard({
   const sandboxCapability = runtimeStatus?.sandbox_capability;
   const execution = details?.execution
     || (block.name === "host_process_start" ? "host_user" : args.execution || "sandboxed");
+  const workspaceError = resultError.startsWith("session_workspace_") || resultError.startsWith("workspace_");
   const needsSandboxSetup = block.status !== "running"
-    && resultError !== "session_workspace_usage_unavailable"
+    && !workspaceError && resultError !== "command_preparation_failed"
     && commandNeedsSandboxPreparation(resultError, runtimeStatus, execution);
   const preferPersistedResult = block.status !== "running"
-    && result.status !== undefined
-    && !isActiveCommandProcess({ status: result.status });
+    && (result.processStatus === "not_started" || result.processStatus === "unknown"
+      || (result.status !== undefined && !isActiveCommandProcess({ status: result.status })));
   const presentedProcess = preferPersistedResult ? undefined : process;
   const status = presentedProcess?.status ?? result.status;
   const exitCode = presentedProcess?.exit_code ?? result.exitCode;
@@ -469,6 +471,13 @@ function CommandRuntimeCard({
     pulse = false;
   } else if (needsSandboxSetup) {
     label = "需要初始化沙箱";
+    tone = "warning";
+    pulse = false;
+  } else if (block.status === "error" && result.processStatus === "not_started") {
+    label = "命令未启动";
+    pulse = false;
+  } else if (block.status === "error" && result.processStatus === "unknown") {
+    label = "启动结果待核实";
     tone = "warning";
     pulse = false;
   } else if (block.status === "error") {
@@ -574,6 +583,11 @@ function CommandRuntimeCard({
       {currentSessionId && !readOnly && offersWorkspaceRecovery(block) ? (
         <WorkspaceRecovery key={JSON.stringify([currentSessionId, block.toolCallId])} sessionId={currentSessionId} toolCallId={block.toolCallId} />
       ) : null}
+      {block.status === "error" && workspaceError ? (
+        <Button size="sm" variant="ghost" className="mt-2" onClick={() => void openSettings({ target: "permissions" })}>
+          查看会话工作区
+        </Button>
+      ) : null}
       {needsSandboxSetup ? (
         <div className="mt-3 rounded-md border border-warning/40 bg-warning/10 p-2.5">
           <p className="text-fg">
@@ -636,6 +650,8 @@ export function ToolCard({
   }
   const meta = STATUS_META[block.status];
   const args = presentToolPayload(block.args).text;
+  const fileFailure = block.name === "session_files" && block.status === "error"
+    ? parseCommandToolResult(block.result) : undefined;
   const hasDetails = Boolean(args || block.result || (block.status === "done" && block.images?.length));
 
   return (
@@ -650,6 +666,14 @@ export function ToolCard({
       </div>
       {hasDetails && embedded && (
         <ToolDetails block={block} args={args} />
+      )}
+      {fileFailure && (fileFailure.error.startsWith("session_workspace_") || fileFailure.error.startsWith("workspace_")) && (
+        <div className="mt-2 space-y-2">
+          {fileFailure.message && <p className="text-danger">{fileFailure.message}</p>}
+          <Button size="sm" variant="outline" onClick={() => void openSettings({ target: "permissions" })}>
+            查看会话工作区
+          </Button>
+        </div>
       )}
       {hasDetails && !embedded && (
         <Collapsible

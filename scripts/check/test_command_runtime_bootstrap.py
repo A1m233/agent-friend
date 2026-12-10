@@ -58,6 +58,10 @@ def test_workspace_workflow_archives_recovery_sources_using_repository_paths(
         "agent/src/agent/command_runtime/recovery.py",
         "agent/src/agent/command_runtime/workspace.py",
         "agent/src/agent/session_workspaces/recovery.py",
+        "agent/src/agent/session_workspaces/maintenance_index.py",
+        "agent/src/agent/command_runtime/lifecycle/boot.py",
+        "agent_bridge/src/agent_bridge/routes/workspace_maintenance.py",
+        "scripts/command-runtime/workspace_probe/reliability.py",
     } <= set(names)
 
 
@@ -84,7 +88,9 @@ def test_workspace_maa_network_failures_do_not_verify_the_task_plan(
     assert result["exit_code"] == 1 and result["task_plan_verified"] is False
 
 
-@pytest.mark.parametrize("case", ["safety", "production", "workflow"])
+@pytest.mark.parametrize(
+    "case", ["safety", "production", "workflow", "reliability", "reliability-capture"]
+)
 def test_workspace_probe_passes_selected_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:

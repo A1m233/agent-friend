@@ -313,6 +313,40 @@ def test_invalid_journal_does_not_advertise_recovery(
     service.close()
 
 
+def test_contention_does_not_exhaust_the_confirmed_worker_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, scope, _, service = _fixture(tmp_path)
+    try:
+        assert service.note_failure("session", "call", scope, failure=DENIED.failure)
+        manager.store.begin_host_use("other", runtime_instance_id="owner")
+        first = service.start("session", "call", "one")
+        assert (
+            _settled(service, first["operation_id"])["error_code"]
+            == "workspace_unbounded_host_in_use"
+        )
+        same = service.start("session", "call", "still-busy")
+        assert same["operation_id"] == first["operation_id"]
+        manager.store.finish_host_use("other", resource_state="closed")
+        with monkeypatch.context() as busy:
+
+            def denied(*args: Any, **kwargs: Any) -> None:
+                raise WorkspaceConflict("workspace_maintenance_in_progress")
+
+            busy.setattr(manager.store, "begin_maintenance", denied)
+            second = service.start("session", "call", "two")
+            assert (
+                _settled(service, second["operation_id"])["error_code"]
+                == "workspace_maintenance_in_progress"
+            )
+        assert service.start("session", "call", "two")["operation_id"] == second["operation_id"]
+        third = service.start("session", "call", "three")
+        assert _settled(service, third["operation_id"])["status"] == "verified"
+        assert not service.unresolved_episodes()
+    finally:
+        service.close()
+
+
 def test_sandbox_post_exit_repairs_once_and_preserves_business_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -372,21 +406,32 @@ def test_sandbox_post_exit_repairs_once_and_preserves_business_result(
     service.close()
 
 
-def test_host_and_unstarted_exit_do_not_trigger_sandbox_maintenance(
+def test_post_exit_observes_only_closed_jobs_that_may_have_produced_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, scope, runtime, service = _fixture(tmp_path)
     scheduled: list[Any] = []
     monkeypatch.setattr(service._executor, "submit", lambda *args: scheduled.append(args))
-    for domain, execution, resource in (
-        ("host", "exited", "closed"),
-        ("sandbox", "not_started", "not_created"),
-        ("sandbox", "unknown", "closed"),
+    for domain, execution, resource, expected in (
+        ("host", "exited", "closed", True),
+        ("host", "cancelled", "closed", True),
+        ("sandbox", "cancelled", "closed", True),
+        ("sandbox", "not_started", "not_created", False),
+        ("host", "not_started", "closed", False),
+        ("sandbox", "unknown", "closed", True),
+        ("host", "unknown", "unverified", False),
     ):
+        scheduled.clear()
         proc = "proc_" + domain + execution
         service.track_process([scope], proc, domain)
         runtime.emit(proc, "finished", execution, resource)
-    assert scheduled == []
+        runtime.emit(proc, "finished", execution, resource)
+        assert scheduled == ([(service._post_exit, scope, proc, "s")] if expected else [])
+        if resource == "unverified":
+            assert service.manager.store.unbounded_host_uses()
+            runtime.emit(proc, "finished", execution, "closed")
+            assert scheduled == [(service._post_exit, scope, proc, "s")]
+            assert not service.manager.store.unbounded_host_uses()
     service.close()
 
 

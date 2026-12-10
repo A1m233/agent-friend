@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -85,6 +86,54 @@ def test_results_go_to_all_bound_targets_once_and_keep_run_identity(tmp_path: Pa
     summary = store.notifications.summary(occurrence.id)
     assert summary["state"] == "settled"
     assert [item["state"] for item in summary["deliveries"]] == ["delivered", "delivered"]
+
+
+@pytest.mark.parametrize(
+    "tool,run,status,expected",
+    [
+        ("exec_command", "current", "not_started", True),
+        ("host_process_start", "current", "not_started", True),
+        ("host_process_start", "other", "not_started", False),
+        ("exec_command", "current", "unknown", False),
+        ("unrelated", "current", "not_started", False),
+    ],
+)
+def test_workspace_notice_belongs_to_this_run_without_changing_its_outcome(
+    tmp_path: Path, tool: str, run: str, status: str, expected: bool
+) -> None:
+    store, _, _, occurrence, sessions, im, worker = setup(tmp_path)
+    code = "session_workspace_usage_unavailable"
+    failure = {
+        "error": code,
+        "process_status": status,
+        "workspace": {
+            "reason": "access_denied",
+            "recovery_state": "requires_confirmation",
+            "relative_path": "PRIVATE",
+        },
+    }
+    sessions.append_events(
+        "session",
+        [
+            event(
+                "tool_call_result",
+                occurrence.run_id if run == "current" else "other-run",
+                tool_name=tool,
+                is_error=True,
+                error_code=code,
+                content=json.dumps(failure),
+            ),
+            event("assistant_message", occurrence.run_id, content="本轮回复", phase="final_answer"),
+        ],
+    )
+    worker.deliver_pending()
+    worker.deliver_pending()
+    assert im.send_proactive.call_count == 2
+    for call in im.send_proactive.call_args_list:
+        message = call.args[1]
+        assert "本轮回复" in message and "PRIVATE" not in message
+        assert message.count("设置 → 系统权限 → 会话工作区") == int(expected)
+    assert store.get_occurrence(occurrence.id).outcome is ScheduledOccurrenceOutcome.COMPLETED
 
 
 @pytest.mark.parametrize("outcome", ["failed", "interrupted", "rejected"])

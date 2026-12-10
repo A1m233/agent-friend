@@ -8,9 +8,11 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from agent.command_runtime.exec_server import ExecServerClient, ExecServerError, ExecServerRequest
+from agent.command_runtime.lifecycle.process import OwnedWindowsProcess
 
 FIXTURE = Path(__file__).parent / "fixtures/fake_exec_server.py"
 
@@ -95,3 +97,84 @@ def test_duplicate_reply_cannot_replace_recorded_outcome(client: ExecServerClien
     response = handle.response
     client._dispatch({"id": handle.request_id, "result": {"sandboxType": "windowsRestrictedToken"}})
     assert handle.response is response
+
+
+def test_reconciliation_and_shutdown_never_reap_the_same_transport_twice(
+    client: ExecServerClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    second_caller = threading.Event()
+    overlap = threading.Event()
+    original = client._close_transport
+    owners = []
+
+    def reap(process: Any) -> None:
+        if process is not None:
+            owners.append(process)
+            if entered.is_set():
+                # Do not actually double-close native handles on a failing build.
+                overlap.set()
+                return
+            entered.set()
+            assert release.wait(5)
+        original(process)
+
+    def shutdown() -> None:
+        second_caller.set()
+        client.close()
+
+    monkeypatch.setattr(client, "_close_transport", reap)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.close)
+        assert entered.wait(5)
+        second = pool.submit(shutdown)
+        try:
+            assert second_caller.wait(5)
+            assert not overlap.wait(0.2)
+            assert not second.done()
+            assert not client.owned_scope_idle()
+            assert client.owned_resource_count() is None
+        finally:
+            release.set()
+        first.result(timeout=10)
+        second.result(timeout=10)
+    assert len(owners) == 1
+    assert client._process is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job handle ownership")
+def test_close_failure_retains_the_unreleased_handle_for_retry(
+    client: ExecServerClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = client._process
+    assert isinstance(process, OwnedWindowsProcess)
+    handles = tuple(process._service_handles.values())
+    assert handles
+    failing = handles[-1]
+    closed: list[int] = []
+    original = process._close_handle
+
+    def fail_once(handle: int) -> int:
+        if handle == failing and failing not in closed:
+            closed.append(handle)
+            return 0
+        closed.append(handle)
+        return int(original(handle))
+
+    monkeypatch.setattr(process, "_close_handle", fail_once)
+    try:
+        with pytest.raises(OSError):
+            client.close()
+        assert not client.resources_closed and client._process is process
+        assert tuple(process._service_handles.values()) == (failing,)
+        client.close()
+        client.close()
+        assert client.resources_closed and client._process is None
+        assert not process._service_handles and not process.job and not process.handle
+        assert closed.count(failing) == 2
+        assert all(closed.count(handle) == 1 for handle in handles[:-1])
+    finally:
+        # The unpatched baseline discards a failed CloseHandle without reporting it.
+        if closed.count(failing) == 1 and failing not in process._service_handles.values():
+            original(failing)

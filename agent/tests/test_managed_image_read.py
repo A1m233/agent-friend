@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,6 +14,8 @@ from unittest.mock import Mock
 import pytest
 from agent.attachments import AttachmentStore
 from agent.command_runtime.image_output import CommandImageOutput
+from agent.command_runtime.models import CommandApprovalDetails
+from agent.command_runtime.screenshot_output import SCREENSHOT_OUTPUT_ENV, screenshot_output_scope
 from agent.filesystem import FilesystemService, ProtectedPathPolicy
 from agent.filesystem import service as filesystem
 from agent.filesystem.policy import canonical_path
@@ -23,6 +27,51 @@ from agent.tool_runtime.context import ToolRunContext
 from agent.tools.builtin.view_image import ViewImageTool
 from agent.tools.protocol import IMAGE_INPUT_SUPPORTED_ARG
 from PIL import Image
+
+
+def test_managed_screenshot_delivers_only_existing_readable_images_in_this_turn(
+    tmp_path: Path,
+) -> None:
+    manager = WorkspaceManager(tmp_path / "workspaces", tmp_path / "state")
+    scope = manager.ensure(manager.plan("image-session"))
+    folder = scope.path / "outputs" / ("screenshot-" + "a" * 32)
+    folder.mkdir(parents=True)
+    png = folder / "screen.png"
+    Image.new("RGB", (13, 7), "red").save(png)
+    detail = Mock(
+        spec=CommandApprovalDetails, environment_overrides={SCREENSHOT_OUTPUT_ENV: str(folder)}
+    )
+    context = ToolRunContext.create("")
+    directory = screenshot_output_scope(detail, context)["output_directory"]
+    assert isinstance(directory, dict)
+    scope_id = directory["filesystem_scope_id"]
+    ledger = context.filesystem_authorizations
+    cap = ledger.scope(scope_id)
+    assert cap and cap.managed_screenshot and cap.permissions == {"read_image"}
+    assets = AttachmentStore(tmp_path / "assets")
+    fs = FilesystemService(ProtectedPathPolicy(product_roots=(), personal_skill_roots=()))
+    view = ViewImageTool(fs, ImageReadingService(assets))
+    args = {
+        IMAGE_INPUT_SUPPORTED_ARG: True,
+        FILESYSTEM_LEDGER_ARG: ledger,
+        "__agent_friend_current_session_id": "image-session",
+        "filesystem_scope_id": scope_id,
+        "path": png.name,
+    }
+    result = view.invoke(args)
+    assert not result.is_error and len(result.images) == 1
+    assert json.loads(result.text)["width"] == 13 and json.loads(result.text)["height"] == 7
+    assert assets.verify(result.images[0].asset_id).read_bytes() == png.read_bytes()
+    for override, reason in (
+        ({"path": "missing.png"}, "not_found"),
+        ({"path": "../escape.png"}, "scope_escape"),
+        (
+            {FILESYSTEM_LEDGER_ARG: ToolRunContext.create("").filesystem_authorizations},
+            "permission_denied",
+        ),
+    ):
+        failed = view.invoke({**args, **override})
+        assert failed.is_error and not failed.images and failed.meta["error_kind"] == reason
 
 
 @pytest.fixture
@@ -53,6 +102,52 @@ def managed_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
     monkeypatch.setattr(filesystem, "canonical_path", canonical)
     return fs, recovery, images, context, cap.scope_id, scope, png
+
+
+@pytest.mark.parametrize("denied_at", ["resolve", "open"])
+def test_only_managed_screenshot_permission_failure_guides_read_without_recapture(
+    managed_image: Any, monkeypatch: pytest.MonkeyPatch, denied_at: str
+) -> None:
+    fs, recovery, images, context, ordinary_id, _, png = managed_image
+    recovery.available = False
+    detail = Mock(
+        spec=CommandApprovalDetails, environment_overrides={SCREENSHOT_OUTPUT_ENV: str(png.parent)}
+    )
+    directory = screenshot_output_scope(detail, context)["output_directory"]
+    assert isinstance(directory, dict)
+    ledger = context.filesystem_authorizations
+    args = {
+        IMAGE_INPUT_SUPPORTED_ARG: True,
+        FILESYSTEM_LEDGER_ARG: ledger,
+        "__agent_friend_current_session_id": "image-session",
+        "filesystem_scope_id": directory["filesystem_scope_id"],
+        "path": png.name,
+    }
+    view = ViewImageTool(fs, images)
+    if denied_at == "open":
+        monkeypatch.setattr(filesystem, "canonical_path", canonical_path)
+        real_open = os.open
+
+        def deny(path: Path, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path == png:
+                raise PermissionError(13, "access denied", str(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", deny)
+    denied = view.invoke(args)
+    assert denied.is_error and not denied.images
+    assert denied.meta["error_kind"] == "screenshot_read_access_denied"
+    assert "不要重复截图" in denied.text and str(png) not in denied.text
+    ordinary = view.invoke({**args, "filesystem_scope_id": ordinary_id})
+    assert ordinary.is_error and "screenshot_read_access_denied" not in ordinary.text
+    recovery.repair.assert_not_called()
+    recovery.note_workspace_failure.assert_not_called()
+    if denied_at == "open":
+        monkeypatch.setattr(os, "open", real_open)
+    else:
+        monkeypatch.setattr(filesystem, "canonical_path", canonical_path)
+    success = view.invoke(args)
+    assert not success.is_error and len(success.images) == 1
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="repair pins Windows file identities")
@@ -149,6 +244,30 @@ def test_existing_writer_is_never_released_by_an_image_read(managed_image: Any) 
     assert [
         use.operation_id for use in recovery.manager.store.snapshot(scope.key, scope.binding).uses
     ] == ["writer"]
+    recovery.repair.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "unknown"])
+def test_read_waits_for_confirmed_closure_without_releasing_the_writer_itself(
+    managed_image: Any, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    fs, recovery, _, _, _, scope, _ = managed_image
+    manager = recovery.manager
+    manager.use(scope, "writer", "sandbox", (".",))
+    snapshot = Mock(
+        process_id="writer", phase="finished", execution_result=outcome, resource_state="unverified"
+    )
+    recovery.runtime.snapshots.return_value = [snapshot]
+    deadline = time.monotonic() + 3
+    assert not fs._await_image_scope(recovery, scope, "image-session", deadline)
+    snapshot.resource_state = "closed"
+
+    def settle(_pause: float) -> None:
+        assert manager.store.snapshot(scope.key, scope.binding).uses
+        manager.finish_use(scope, "writer", "closed")
+
+    monkeypatch.setattr(filesystem, "time", Mock(monotonic=time.monotonic, sleep=settle))
+    assert fs._await_image_scope(recovery, scope, "image-session", deadline)
     recovery.repair.assert_not_called()
 
 

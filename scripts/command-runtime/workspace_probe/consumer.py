@@ -20,6 +20,9 @@ def sources(agent: Path) -> list[Path]:
         agent / name
         for name in (
             "session_files/service.py",
+            "session_files/errors.py",
+            "session_files/inputs.py",
+            "tools/builtin/session_files/tool.py",
             "attachments/store.py",
             "image_reading/service.py",
             "filesystem/service.py",
@@ -40,7 +43,7 @@ def require(ok: object, name: str) -> None:
 
 
 class Consumers:
-    def __init__(self, root: Path, sessions: Any, workspace: Any, sid: str) -> None:
+    def __init__(self, root: Path, sessions: Any, workspace: Any, sid: str, recovery: Any) -> None:
         from agent.attachments import AttachmentStore
         from agent.session_files import SessionFileService
         from agent.sessions import Event
@@ -52,7 +55,11 @@ class Consumers:
         self.scope = workspace.plan(sid).path
         self.assets = AttachmentStore(root / "consumer-assets")
         self.files = SessionFileService(
-            sessions, self.assets, workspace.workspaces_root, workspace_manager=workspace
+            sessions,
+            self.assets,
+            workspace.workspaces_root,
+            workspace_manager=workspace,
+            workspace_recovery=recovery,
         )
         self.skills = SkillCatalogService(
             personal_root=root / "consumer-skills",
@@ -85,11 +92,19 @@ class Consumers:
             self.refs.append(self.files.files(sid, message_id=event.uuid)[0].file_ref)
         self.cached = self.files.prepare(sid, self.refs[0])
 
-    def bind_recovery(self, recovery: Any) -> None:
+    def bind_recovery(self, recovery: Any, *, reopened_sessions: Any = None) -> None:
         from agent.filesystem import FilesystemService, ProtectedPathPolicy
         from agent.image_reading import ImageReadingService
+        from agent.session_files import SessionFileService
         from agent.tools.builtin.view_image import ViewImageTool
 
+        if reopened_sessions is not None:
+            self.files = SessionFileService(
+                reopened_sessions,
+                self.assets,
+                recovery.manager.workspaces_root,
+                workspace_recovery=recovery,
+            )
         self.viewer = ViewImageTool(
             FilesystemService(
                 ProtectedPathPolicy(
@@ -102,13 +117,14 @@ class Consumers:
         )
 
     def blocked_attachments(self) -> dict[str, object]:
+        from agent.attachments import AttachmentError
         from agent.session_files import SessionFileError
+        from agent.session_files.inputs import SessionFileInputs
+        from agent.tools.builtin.session_files import SessionFilesTool
         from agent.tools.protocol import IMAGE_INPUT_SUPPORTED_ARG
 
-        require(
-            {file.file_ref for file in self.files.files(self.sid)} == set(self.refs),
-            "attachment_list",
-        )
+        files = {file.file_ref: file for file in self.files.files(self.sid)}
+        require(set(files) == set(self.refs), "attachment_list")
         result = self.viewer.invoke(
             {
                 "file_ref": self.refs[0],
@@ -124,18 +140,45 @@ class Consumers:
         )
         cached = self.files.prepare(self.sid, self.refs[0])
         require(cached == self.cached, "cache_reuse")
+        expected = {
+            "error": "session_workspace_access_denied_recoverable",
+            "message": "未创建附件副本，原件仍保留。请用户到桌面端“设置 → 系统权限 → 会话工作区”核对并恢复访问，恢复后再试。",
+        }
         try:
             self.files.prepare(self.sid, self.refs[1])
         except SessionFileError as error:
             code = str(error)
-            require(code == "session_file_io_error", "new_copy_error")
+            require(code == expected["error"], "new_copy_error")
         else:
             raise RuntimeError("workspace_consumer_unexpected_attachment_publication")
+        explicit = SessionFilesTool(self.files).invoke(
+            {
+                "action": "prepare",
+                "file_ref": self.refs[1],
+                "__agent_friend_current_session_id": self.sid,
+            }
+        )
+        require(
+            explicit.is_error
+            and json.loads(explicit.text) == expected
+            and (explicit.meta or {}).get("error_kind") == code,
+            "explicit_attachment_failure",
+        )
+        try:
+            SessionFileInputs(self.files, self.sid).prepare(files[self.refs[1]].source_message_ref)
+        except AttachmentError as error:
+            require(
+                {"error": error.code, "message": str(error)} == expected,
+                "automatic_attachment_failure",
+            )
+        else:
+            raise RuntimeError("workspace_consumer_automatic_attachment_published")
         return {
             "listed": 2,
             "original_image_verified": True,
             "cache_reused": True,
             "new_copy_error": code,
+            "automatic_and_explicit": expected,
         }
 
     def restored_attachment(self) -> dict[str, str]:
@@ -192,12 +235,13 @@ class Consumers:
             "byte_count": len(data),
         }
 
-    def assets_survive(self) -> bool:
-        require(self.delivery is not None, "screenshot_not_delivered")
-        return all(
-            self.assets.verify(asset).is_file()
-            for asset in [self.delivery, *(ref.asset_id for ref in self.uploads)]
-        )
+    def assets_survive(self, *, screenshot: bool = True) -> bool:
+        if screenshot:
+            require(self.delivery is not None, "screenshot_not_delivered")
+        ids = [ref.asset_id for ref in self.uploads]
+        if self.delivery is not None:
+            ids.append(self.delivery)
+        return all(self.assets.verify(asset).is_file() for asset in ids)
 
 
 def maa_argv() -> list[str]:

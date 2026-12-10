@@ -554,6 +554,10 @@ function MessageContent({
       {message.status === "error" && message.error && (
         <div className="flex flex-col items-start gap-2">
           <RunNotice message={message.error}>
+            {(message.errorCode?.startsWith("session_workspace_") || message.errorCode?.startsWith("workspace_")) && (
+              <Button type="button" variant="outline" size="xs"
+                onClick={() => void openSettings({ target: "permissions" })}>查看会话工作区</Button>
+            )}
             {(message.errorCode === "auth_failed" || message.recoveryAction === "adjust_configuration") && (
               <Button
                 type="button"

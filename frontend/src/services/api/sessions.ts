@@ -4,6 +4,7 @@
  */
 
 import { http } from "../http";
+import type { WorkspaceCleanupReceipt } from "./workspaceRecovery";
 import type { SessionDetail, SessionSummary } from "@/types/meta";
 import type { SessionSearchResponse } from "@/types/search";
 import type { ModelRuntimeConfig } from "@/lib/model-config";
@@ -16,6 +17,18 @@ interface ListSessionsOptions {
 
 interface DeleteArchivedSessionsOptions {
   q?: string;
+}
+
+interface DeleteSessionResult {
+  session_id: string;
+  deleted: true;
+  workspace_cleanup?: WorkspaceCleanupReceipt;
+}
+
+interface DeleteArchivedResult {
+  deleted: number;
+  session_ids: string[];
+  workspace_cleanup?: Record<string, WorkspaceCleanupReceipt>;
 }
 
 interface SearchSessionsOptions {
@@ -213,14 +226,20 @@ export const sessionsApi = {
     return http.patch<unknown, SessionSummary>(`/v1/sessions/${sessionId}`, { archived: false });
   },
 
-  delete(sessionId: string): Promise<{ session_id: string; deleted: true }> {
-    return http.delete<unknown, { session_id: string; deleted: true }>(`/v1/sessions/${sessionId}`);
+  delete(sessionId: string): Promise<DeleteSessionResult> {
+    return http.delete<unknown, DeleteSessionResult>(`/v1/sessions/${encodeURIComponent(sessionId)}`);
+  },
+
+  workspaceCleanup(sessionId: string) {
+    return http.get<unknown, { session_id: string; workspace_cleanup: WorkspaceCleanupReceipt }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/workspace-cleanup`,
+    );
   },
 
   deleteArchived(
     options?: DeleteArchivedSessionsOptions,
-  ): Promise<{ deleted: number; session_ids: string[] }> {
-    return http.delete<unknown, { deleted: number; session_ids: string[] }>(
+  ): Promise<DeleteArchivedResult> {
+    return http.delete<unknown, DeleteArchivedResult>(
       `/v1/sessions/archived${sessionQuery(options)}`,
     );
   },

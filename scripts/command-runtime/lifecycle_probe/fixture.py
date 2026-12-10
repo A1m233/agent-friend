@@ -19,6 +19,21 @@ def write_marker(path: Path) -> None:
 def main() -> None:
     mode, directory = sys.argv[1:]
     root = Path(directory)
+    if mode.startswith("host-"):
+        if not root.parent.name.startswith("af-host-lifecycle-"):
+            raise ValueError("isolated host fixture required")
+        with (root / "starts").open("ab") as out:
+            out.write(b"1")
+        if mode == "host-healthy":
+            return
+        if mode == "host-descendant":
+            mode = "root-with-child"
+        else:
+            write_marker(root / "ready.json")
+            deadline = time.monotonic() + 20
+            while not (root / "stop").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise SystemExit(7 if mode == "host-nonzero" else 0)
     if mode == "root-with-child":
         subprocess.Popen(
             [sys.executable, __file__, "child", str(root)],

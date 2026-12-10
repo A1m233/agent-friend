@@ -12,6 +12,7 @@ import json
 import math
 import re
 import sqlite3
+import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -72,6 +73,7 @@ class CountAttempt:
     worker_id: str | None
     public: bool
     projection: dict[str, str] | None
+    worker_restarted: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,11 +83,12 @@ class WorkspaceIntent:
     attempt: int
     kind: str
     data: dict[str, Any]
+    workers_restarted: bool = False
 
 
 @dataclass(frozen=True)
 class CleanupObservation:
-    outcome: Literal["absent", "complete", "partial", "failed", "logical_delete_failed"]
+    outcome: Literal["absent", "complete", "partial", "failed", "logical_delete_failed", "retained"]
     removed_count: int | None
     native_error: int | None = None
     pending: bool = False
@@ -103,6 +106,21 @@ class CleanupObservation:
         return json.dumps(asdict(self))
 
 
+@dataclass(frozen=True)
+class CleanupRecord:
+    session_key: str
+    operation_id: str
+    attempt: int
+    case_id: str
+    subject: dict[str, Any] | None
+    binding: RootBinding | None
+    status: str
+    error: str | None
+    pending: bool
+    removed: int | None
+    settled: bool
+
+
 def _identifier(value: str) -> str:
     if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,192}", value):
         raise ValueError("expected a bounded operation identifier or code")
@@ -113,6 +131,113 @@ def _session_key(session_id: str) -> str:
     if not session_id or len(session_id) > 512:
         raise ValueError("invalid session identifier")
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+
+
+def _stored_object(raw: str) -> dict[str, Any]:
+    """A damaged private record cannot grant a capability or stand for an empty record."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise WorkspaceConflict("workspace_state_unavailable") from exc
+    if not isinstance(data, dict):
+        raise WorkspaceConflict("workspace_state_unavailable")
+    return data
+
+
+def _stored_binding(value: object) -> None:
+    if not isinstance(value, dict):
+        raise WorkspaceConflict("workspace_state_unavailable")
+    try:
+        RootBinding(**value)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceConflict("workspace_state_unavailable") from exc
+
+
+def _check_subject(data: dict[str, Any]) -> None:
+    if (
+        not isinstance(data.get("session_id"), str)
+        or not data["session_id"]
+        or type(data.get("anchor_depth")) is not int
+        or data["anchor_depth"] < 1
+        or "binding" not in data
+    ):
+        raise WorkspaceConflict("workspace_state_unavailable")
+    _stored_binding(data.get("parent"))
+    if data["binding"] is not None:
+        _stored_binding(data["binding"])
+
+
+def _stored_intent(raw: str, kind: str) -> dict[str, Any]:
+    data = _stored_object(raw)
+    workers = data.get("workers")
+    if not isinstance(workers, dict) or any(
+        not op
+        or not isinstance(pair, list)
+        or len(pair) != 2
+        or not all(isinstance(value, str) and value for value in pair)
+        for op, pair in workers.items()
+    ):
+        raise WorkspaceConflict("workspace_state_unavailable")
+    if kind == "read":
+        _stored_binding(data.get("binding"))
+        selected = data.get("selected")
+        if (
+            not isinstance(selected, dict)
+            or not selected
+            or not isinstance(data.get("runtime_id"), str)
+        ):
+            raise WorkspaceConflict("workspace_state_unavailable")
+        for identity in selected.values():
+            _stored_binding(identity)
+    else:
+        _check_subject(data)
+        removed = data.get("removed_count")
+        if (
+            kind not in ("cleanup", "absent")
+            or (kind == "absent") != (data["binding"] is None)
+            or (removed is not None and (type(removed) is not int or removed < 0))
+            or data.get("phase")
+            not in (
+                ("logical", "logical_complete")
+                if kind == "absent"
+                else ("logical", "physical", "grant")
+            )
+        ):
+            raise WorkspaceConflict("workspace_state_unavailable")
+        pending = data.get("pending")
+        if pending is not None:
+            if (
+                not isinstance(pending, dict)
+                or type(pending.get("directory")) is not bool
+                or not isinstance(pending.get("path"), str)
+                or not pending["path"]
+            ):
+                raise WorkspaceConflict("workspace_state_unavailable")
+            _stored_binding(pending.get("binding"))
+            _stored_binding(pending.get("parent"))
+    return data
+
+
+def _stored_cleanup(raw: str) -> dict[str, Any]:
+    facts = _stored_object(raw)
+    count = facts.get("removed_count")
+    if (
+        type(facts.get("pending")) is not bool
+        or "removed_count" not in facts
+        or (count is not None and (type(count) is not int or count < 0))
+        or facts.get("outcome")
+        not in ("absent", "complete", "partial", "failed", "logical_delete_failed", "retained")
+        or any(
+            facts.get(k) is not None and type(facts[k]) is not int
+            for k in ("native_error", "first_native_error")
+        )
+        or (facts.get("grant_error") is not None and not isinstance(facts["grant_error"], str))
+        or facts.keys() - CleanupObservation.__dataclass_fields__.keys()
+        or facts.get("grant_status")
+        not in (None, "requested", "verified", "rejected", "unverified")
+    ):
+        raise WorkspaceConflict("workspace_state_unavailable")
+    return facts
 
 
 def workspace_owner(directory: Path, scope_key: str) -> portalocker.Lock:
@@ -136,7 +261,7 @@ class WorkspaceStore:
         protect_directory(self.directory)
         with self._db() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
                 raise WorkspaceConflict("workspace_store_incompatible")
             if not version:
                 db.execute(
@@ -209,6 +334,31 @@ class WorkspaceStore:
                     "settled INTEGER NOT NULL DEFAULT 0, UNIQUE(key,request_key))"
                 )
                 db.execute("PRAGMA user_version=7")
+            if version < 8:
+                # A witness belongs to this reservation, never to a reusable
+                # process ID. Only explicit reconciliation records one.
+                for table in ("uses", "unbounded_host_uses", "count_attempts", "operation_intents"):
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN boot_observation TEXT")
+                for table in ("count_attempts", "operation_intents"):
+                    db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN workers_restarted INTEGER NOT NULL DEFAULT 0"
+                    )
+                db.execute(
+                    "ALTER TABLE empty_cleanups ADD COLUMN retained INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute(
+                    "CREATE TABLE cleanup_subjects (key TEXT PRIMARY KEY, case_id TEXT UNIQUE NOT NULL,"
+                    " session_key TEXT NOT NULL, operation_id TEXT NOT NULL, attempt INTEGER NOT NULL,"
+                    " subject TEXT NOT NULL)"
+                )
+                for row in db.execute(
+                    "SELECT session_key,operation_id,attempt,data,kind FROM operation_intents "
+                    "WHERE kind IN ('cleanup','absent')"
+                ):
+                    self._remember_cleanup(
+                        db, row[0], row[1], row[2], _stored_intent(row[3], row[4])
+                    )
+                db.execute("PRAGMA user_version=8")
 
     def admin_count(self, session_key: str, operation: str) -> dict[str, Any] | None:
         with self._db(read=True) as db:
@@ -218,7 +368,9 @@ class WorkspaceStore:
                 (_session_key(session_key), operation),
             ).fetchone()
             return (
-                None if row is None else {**dict(row), "projection": json.loads(row["projection"])}
+                None
+                if row is None
+                else {**dict(row), "projection": _stored_object(row["projection"])}
             )
 
     def pending_admin_counts(self) -> tuple[tuple[str, str], ...]:
@@ -267,7 +419,7 @@ class WorkspaceStore:
             ).fetchone()
             if row is None:
                 raise WorkspaceConflict("workspace_maintenance_changed")
-            old: dict[str, Any] = json.loads(row["projection"])
+            old = _stored_object(row["projection"])
             if row["settled"] or (
                 all(old.get(k) == v for k, v in projection.items()) and terminal is None
             ):
@@ -358,7 +510,10 @@ class WorkspaceStore:
         if receipt is None:
             return
         if receipt.kind == "cleanup":
-            if receipt.status == "cancelled" and receipt.last_error == "session_delete_failed":
+            if receipt.status == "cancelled" and receipt.last_error in {
+                "session_delete_failed",
+                "session_delete_retained",
+            }:
                 return
             raise WorkspaceConflict("workspace_cleanup_recorded")
         if receipt.status == "running" or (
@@ -395,16 +550,21 @@ class WorkspaceStore:
                 raise WorkspaceConflict("workspace_maintenance_in_progress")
             for row in db.execute(
                 "SELECT cleanup_result FROM receipts WHERE kind='cleanup' AND status IN ('partial','failed')"
-                " AND cleanup_result IS NOT NULL"
             ):
-                if json.loads(row[0])["pending"]:
+                if _stored_cleanup(row[0])["pending"]:
                     raise WorkspaceConflict("workspace_cleanup_unverified")
+            # A retained disposition intent is independent evidence. A stale
+            # or damaged false flag must not override it.
+            if db.execute(
+                "SELECT 1 FROM operation_intents WHERE kind IN ('cleanup','absent') LIMIT 1"
+            ).fetchone():
+                raise WorkspaceConflict("workspace_cleanup_unverified")
             if db.execute(
                 "SELECT 1 FROM unbounded_host_uses WHERE operation_id=?", (operation_id,)
             ).fetchone():
                 raise WorkspaceConflict("workspace_use_already_registered")
             db.execute(
-                "INSERT INTO unbounded_host_uses VALUES (?,'active',?)",
+                "INSERT INTO unbounded_host_uses (operation_id,state,runtime_instance_id) VALUES (?,'active',?)",
                 (operation_id, runtime_instance_id),
             )
 
@@ -517,7 +677,8 @@ class WorkspaceStore:
             with self._db() as db:
                 self._bind(db, key, session_id, binding, create=True)
                 db.execute(
-                    "INSERT INTO uses VALUES (?,?,?,?, 'active',?)",
+                    "INSERT INTO uses (key,operation_id,domain,roots,state,runtime_instance_id) "
+                    "VALUES (?,?,?,?, 'active',?)",
                     (key, operation_id, domain, json.dumps(locations), runtime_instance_id),
                 )
 
@@ -565,6 +726,7 @@ class WorkspaceStore:
         public_count: bool = False,
         intent: tuple[str, dict[str, Any]] | None = None,
         admin_count: tuple[str, str, int, int] | None = None,
+        expected_cleanup: CleanupRecord | None = None,
     ) -> Receipt:
         key = _session_key(session_id)
         _identifier(operation_id)
@@ -575,6 +737,12 @@ class WorkspaceStore:
             self._bind(db, key, session_id, binding, create=True)
             self._no_users(db, key)
             prior = self._receipt(db, key)
+            if expected_cleanup is not None and (
+                kind != "cleanup"
+                or operation_id != expected_cleanup.operation_id
+                or self._cleanup_record(db, key) != expected_cleanup
+            ):
+                raise WorkspaceConflict("workspace_maintenance_changed")
             if admin_count is not None:
                 if (
                     kind != "maintenance"
@@ -603,9 +771,10 @@ class WorkspaceStore:
                 ).fetchone():
                     raise WorkspaceConflict("workspace_cleanup_unverified")
                 same = prior.operation_id == operation_id and prior.kind == kind
-                previous_delete_aborted = (
-                    prior.status == "cancelled" and prior.last_error == "session_delete_failed"
-                )
+                previous_delete_aborted = prior.status == "cancelled" and prior.last_error in {
+                    "session_delete_failed",
+                    "session_delete_retained",
+                }
                 if (
                     prior.kind == "cleanup"
                     and not previous_delete_aborted
@@ -624,7 +793,7 @@ class WorkspaceStore:
             )
             if count_runtime is not None:
                 db.execute(
-                    "INSERT INTO count_attempts VALUES (?,?,?,?,NULL,?,NULL)",
+                    "INSERT INTO count_attempts (operation_id,key,attempt,runtime_id,public) VALUES (?,?,?,?,?)",
                     (operation_id, key, attempt, _identifier(count_runtime), int(public_count)),
                 )
             if admin_count is not None:
@@ -667,29 +836,56 @@ class WorkspaceStore:
         if len(encoded) > 64 * 1024:
             raise WorkspaceConflict("workspace_maintenance_limit")
         db.execute(
-            "INSERT OR REPLACE INTO operation_intents VALUES (?,?,?,?,?)",
+            "INSERT OR REPLACE INTO operation_intents (session_key,operation_id,attempt,kind,data) "
+            "VALUES (?,?,?,?,?)",
             (session_key, op, attempt, kind, encoded),
+        )
+        if kind in {"cleanup", "absent"}:
+            WorkspaceStore._remember_cleanup(db, session_key, op, attempt, data)
+
+    @staticmethod
+    def _remember_cleanup(
+        db: sqlite3.Connection, session_key: str, op: str, attempt: int, data: dict[str, Any]
+    ) -> None:
+        # Do not retain workers, selected file names or file content. The
+        # original parent also binds a workspace that did not exist yet.
+        if not isinstance(data, dict):
+            raise WorkspaceConflict("workspace_state_unavailable")
+        subject = {k: data.get(k) for k in ("session_id", "binding", "parent", "anchor_depth")}
+        db.execute(
+            "INSERT OR REPLACE INTO cleanup_subjects VALUES (?,?,?,?,?,?)",
+            (
+                _session_key(session_key),
+                uuid.uuid4().hex,
+                session_key,
+                op,
+                attempt,
+                json.dumps(subject),
+            ),
         )
 
     def pending_intents(self, session_key: str | None = None) -> tuple[WorkspaceIntent, ...]:
         with self._db(read=True) as db:
-            query = "SELECT session_key,operation_id,attempt,kind,data FROM operation_intents"
+            query = "SELECT session_key,operation_id,attempt,kind,data,workers_restarted FROM operation_intents"
             rows = db.execute(
                 query if session_key is None else query + " WHERE session_key=?",
                 () if session_key is None else (session_key,),
             )
-            return tuple(WorkspaceIntent(r[0], r[1], r[2], r[3], json.loads(r[4])) for r in rows)
+            return tuple(
+                WorkspaceIntent(r[0], r[1], r[2], r[3], _stored_intent(r[4], r[3]), bool(r[5]))
+                for r in rows
+            )
 
     def update_intent(self, session_key: str, op: str, attempt: int, **facts: Any) -> None:
         with self._db() as db:
             where = (session_key, op, attempt)
             row = db.execute(
-                "SELECT data FROM operation_intents WHERE session_key=? AND operation_id=? AND attempt=?",
+                "SELECT data,kind FROM operation_intents WHERE session_key=? AND operation_id=? AND attempt=?",
                 where,
             ).fetchone()
             if row is None:
                 raise WorkspaceConflict("workspace_maintenance_changed")
-            data = json.loads(row[0])
+            data = _stored_intent(row[0], row[1])
             data.update(facts)
             db.execute(
                 "UPDATE operation_intents SET data=? WHERE session_key=? AND operation_id=? AND attempt=?",
@@ -722,7 +918,7 @@ class WorkspaceStore:
                 "running",
             ):
                 raise WorkspaceConflict("workspace_maintenance_changed")
-            data = json.loads(raw)
+            data = _stored_intent(raw, kind)
             allowed = (
                 kind == "read"
                 and prior == op
@@ -742,7 +938,7 @@ class WorkspaceStore:
                 raise WorkspaceConflict("workspace_maintenance_changed")
             data.setdefault("workers", {})[op] = [_identifier(runtime_id), _identifier(worker)]
             db.execute(
-                "UPDATE operation_intents SET data=? WHERE session_key=?",
+                "UPDATE operation_intents SET data=?,boot_observation=NULL,workers_restarted=0 WHERE session_key=?",
                 (json.dumps(data), session_key),
             )
 
@@ -766,7 +962,7 @@ class WorkspaceStore:
                 or receipt.status != "running"
                 or receipt.operation_id != operation
                 or not db.execute(
-                    "UPDATE count_attempts SET worker_id=? WHERE key=? AND operation_id=? AND attempt=?"
+                    "UPDATE count_attempts SET worker_id=?,boot_observation=NULL,workers_restarted=0 WHERE key=? AND operation_id=? AND attempt=?"
                     " AND runtime_id=? AND worker_id IS NULL AND projection IS NULL",
                     (_identifier(worker), key, operation, receipt.attempt, runtime_id),
                 ).rowcount
@@ -777,7 +973,7 @@ class WorkspaceStore:
         with self._db(read=True) as db:
             query = (
                 "SELECT b.session_id,b.volume,b.file_id,c.operation_id,c.attempt,c.runtime_id,"
-                "c.worker_id,c.public,c.projection FROM count_attempts c JOIN bindings b USING(key)"
+                "c.worker_id,c.public,c.projection,c.workers_restarted FROM count_attempts c JOIN bindings b USING(key)"
             )
             rows = db.execute(
                 query if operation is None else query + " WHERE c.operation_id=?",
@@ -792,7 +988,8 @@ class WorkspaceStore:
                     row[5],
                     row[6],
                     bool(row[7]),
-                    json.loads(row[8]) if row[8] else None,
+                    _stored_object(row[8]) if row[8] is not None else None,
+                    bool(row[9]),
                 )
                 for row in rows
             )
@@ -879,7 +1076,10 @@ class WorkspaceStore:
                     "SELECT data FROM operation_intents WHERE session_key=? AND operation_id=? AND attempt=? AND kind=?",
                     (session_id, operation_id, attempt, expected_intent.kind),
                 ).fetchone()
-                if not saved or json.loads(saved[0]) != expected_intent.data:
+                if (
+                    not saved
+                    or _stored_intent(saved[0], expected_intent.kind) != expected_intent.data
+                ):
                     raise WorkspaceConflict("workspace_maintenance_changed")
             facts = cleanup.encode() if cleanup is not None else None
             eligible = "status='running'"
@@ -889,7 +1089,7 @@ class WorkspaceStore:
                     "AND operation_id=? AND attempt=?",
                     (key, operation_id, attempt),
                 ).fetchone()
-                if prior and prior[0] and json.loads(prior[0]).get("pending"):
+                if prior and prior[0] is not None and _stored_cleanup(prior[0])["pending"]:
                     eligible = "status IN ('partial','failed')"
             if not db.execute(
                 "UPDATE receipts SET status=?,first_error=coalesce(first_error,?),last_error=?,cleanup_result=?,resources_settled=?"
@@ -902,6 +1102,8 @@ class WorkspaceStore:
                     "DELETE FROM operation_intents WHERE session_key=? AND operation_id=? AND attempt=?",
                     (session_id, operation_id, attempt),
                 )
+            if status in {"verified", "cancelled"}:
+                db.execute("DELETE FROM cleanup_subjects WHERE key=?", (key,))
             if count_projection is not None:
                 if not db.execute(
                     "UPDATE count_attempts SET projection=? WHERE operation_id=? AND key=? AND attempt=?"
@@ -932,7 +1134,7 @@ class WorkspaceStore:
                 if db.execute("SELECT 1 FROM bindings WHERE key=?", (key,)).fetchone():
                     raise WorkspaceConflict("workspace_root_missing")
                 db.execute(
-                    "INSERT OR REPLACE INTO empty_cleanups VALUES (?,?,'running')",
+                    "INSERT OR REPLACE INTO empty_cleanups (key,operation_id,status) VALUES (?,?,'running')",
                     (key, operation_id),
                 )
                 if intent is not None:
@@ -958,6 +1160,8 @@ class WorkspaceStore:
                 "DELETE FROM operation_intents WHERE session_key=? AND operation_id=? AND kind='absent'",
                 (session_id, operation_id),
             )
+            if outcome in {"absent", "logical_delete_failed"}:
+                db.execute("DELETE FROM cleanup_subjects WHERE key=?", (key,))
 
     def cleanup_status(self, session_id: str) -> dict[str, object] | None:
         """Read by the original logical key even after the directory and session are gone."""
@@ -969,11 +1173,15 @@ class WorkspaceStore:
                 (key,),
             ).fetchone()
             if row is not None:
-                facts = json.loads(row["cleanup_result"]) if row["cleanup_result"] else {}
+                facts = (
+                    _stored_cleanup(row["cleanup_result"])
+                    if row["cleanup_result"] is not None
+                    else {}
+                )
                 status = facts.get("outcome", row["status"])
                 result = {
                     "status": status,
-                    "error": row["last_error"],
+                    "error": None if status == "retained" else row["last_error"],
                     "removed_count": facts.get("removed_count"),
                     "native_error": facts.get("native_error"),
                     "pending_object": facts.get("pending", False),
@@ -989,10 +1197,12 @@ class WorkspaceStore:
                 if row["resources_settled"]:
                     result["resources_settled"] = True
                 return result
-            row = db.execute("SELECT status FROM empty_cleanups WHERE key=?", (key,)).fetchone()
+            row = db.execute(
+                "SELECT status,retained FROM empty_cleanups WHERE key=?", (key,)
+            ).fetchone()
             if row is None:
                 return None
-            status = row[0]
+            status = "retained" if row[1] else row[0]
             return {
                 "status": status,
                 "error": {
@@ -1018,7 +1228,10 @@ class WorkspaceStore:
             ).fetchone()
             if not row:
                 raise WorkspaceConflict("workspace_maintenance_changed")
-            return (CleanupObservation(**json.loads(row[0])) if row[0] else None, row[1])
+            return (
+                CleanupObservation(**_stored_cleanup(row[0])) if row[0] is not None else None,
+                row[1],
+            )
 
     def pending_cleanups(self) -> tuple[WorkspaceSnapshot, ...]:
         """Receipts survive deletion of the session transcript; rebind before any cleanup."""
@@ -1027,9 +1240,127 @@ class WorkspaceStore:
                 "SELECT b.session_id,b.volume,b.file_id,r.operation_id,r.kind,r.status,"
                 " r.attempt,r.first_error,r.last_error FROM bindings b JOIN receipts r USING(key)"
                 " WHERE r.kind='cleanup' AND r.status!='verified'"
-                " AND NOT (r.status='cancelled' AND r.last_error='session_delete_failed') ORDER BY b.key"
+                " AND NOT (r.status='cancelled' AND r.last_error IN ('session_delete_failed','session_delete_retained')) ORDER BY b.key"
             )
             return tuple(
                 WorkspaceSnapshot(row[0], RootBinding(int(row[1]), row[2]), (), Receipt(*row[3:]))
                 for row in rows
             )
+
+    @staticmethod
+    def _cleanup_record(db: sqlite3.Connection, key: str) -> CleanupRecord | None:
+        row = db.execute(
+            "SELECT b.session_id,b.volume,b.file_id,r.operation_id,r.attempt,r.status,r.last_error,"
+            "r.cleanup_result,r.resources_settled FROM receipts r JOIN bindings b USING(key) "
+            "WHERE r.key=? AND r.kind='cleanup' AND r.status IN ('running','partial','failed')",
+            (key,),
+        ).fetchone()
+        if row:
+            scope, volume, file_id, op, attempt, status, error, raw, settled = row
+            binding = RootBinding(int(volume), file_id)
+            facts = _stored_cleanup(raw) if raw is not None else {}
+            removed = facts.get("removed_count")
+        else:
+            row = db.execute(
+                "SELECT operation_id,status FROM empty_cleanups WHERE key=? "
+                "AND status IN ('running','logical_delete_unconfirmed','unverified')",
+                (key,),
+            ).fetchone()
+            if not row:
+                return None
+            op, status = row
+            scope, attempt, binding, facts, removed = op.removeprefix("delete:"), 1, None, {}, 0
+            error = {
+                "logical_delete_unconfirmed": "session_delete_unconfirmed",
+                "unverified": "workspace_root_changed",
+            }.get(status)
+            settled = status != "running"
+        if not re.fullmatch(r"session-[a-f0-9]{64}", scope) or _session_key(scope) != key:
+            raise WorkspaceConflict("workspace_scope_mismatch")
+        origin = db.execute(
+            "SELECT case_id,subject FROM cleanup_subjects WHERE key=? AND session_key=? "
+            "AND operation_id=? AND attempt=?",
+            (key, scope, op, attempt),
+        ).fetchone()
+        # v7 discarded the intent on settlement. The protected binding and
+        # attempt still identify a retained session supplied by the host.
+        case_id = (
+            origin[0]
+            if origin
+            else hashlib.sha256(json.dumps((scope, op, attempt)).encode()).hexdigest()[:32]
+        )
+        pending = bool(
+            facts.get("pending")
+            or db.execute(
+                "SELECT 1 FROM operation_intents WHERE session_key=?", (scope,)
+            ).fetchone()
+        )
+        # A completed synchronous cleanup without a pending disposition
+        # retains no worker. Older writers did not set resources_settled on
+        # this path; a running or unverified grant must still be reconciled.
+        if (
+            origin
+            and status in {"failed", "partial"}
+            and not pending
+            and facts.get("outcome") in {"failed", "partial"}
+            and facts.get("grant_status") not in {"requested", "unverified"}
+        ):
+            settled = True
+        subject = _stored_object(origin[1]) if origin else None
+        if subject is not None:
+            _check_subject(subject)
+        return CleanupRecord(
+            scope,
+            op,
+            attempt,
+            case_id,
+            subject,
+            binding,
+            status,
+            error,
+            pending,
+            removed,
+            bool(settled),
+        )
+
+    def unresolved_cleanups(self) -> tuple[CleanupRecord, ...]:
+        with self._db(read=True) as db:
+            return tuple(
+                item
+                for (key,) in db.execute(
+                    "SELECT key FROM receipts WHERE kind='cleanup' AND status IN ('running','partial','failed') "
+                    "UNION SELECT key FROM empty_cleanups WHERE status IN ('running','logical_delete_unconfirmed','unverified')"
+                )
+                if (item := self._cleanup_record(db, key)) is not None
+            )
+
+    def settle_logical_delete(self, record: CleanupRecord, *, retain: bool) -> None:
+        """Resolve a pinned original, after its session writer and cleanup owner are held."""
+        key = _session_key(record.session_key)
+        with self._lock(key), self._db() as db:
+            self._no_unbounded_hosts(db)
+            self._no_users(db, key)
+            if (
+                self._cleanup_record(db, key) != record
+                or record.pending
+                or not record.settled
+                or record.error != "session_delete_unconfirmed"
+                or record.removed != 0
+            ):
+                raise WorkspaceConflict("workspace_maintenance_changed")
+            if record.binding is None:
+                if db.execute("SELECT 1 FROM bindings WHERE key=?", (key,)).fetchone():
+                    raise WorkspaceConflict("workspace_root_changed")
+                db.execute(
+                    "UPDATE empty_cleanups SET status=?,retained=? WHERE key=?",
+                    ("logical_delete_failed" if retain else "absent", int(retain), key),
+                )
+            elif retain:
+                db.execute(
+                    "UPDATE receipts SET status='cancelled',last_error='session_delete_retained',"
+                    "cleanup_result=? WHERE key=?",
+                    (CleanupObservation("retained", 0).encode(), key),
+                )
+            else:
+                raise WorkspaceConflict("workspace_maintenance_changed")
+            db.execute("DELETE FROM cleanup_subjects WHERE key=?", (key,))

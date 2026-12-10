@@ -163,6 +163,55 @@ def test_child_smoke_build_uses_utf8_independent_of_windows_locale(tmp_path, mon
     assert package._child_smoke_build(roots, offline=True) == ("exact", Path("candidate.exe"))
 
 
+@pytest.mark.parametrize("command", ["doctor", "build-identity"])
+@pytest.mark.parametrize("invalid", [False, True])
+def test_runtime_machine_output_survives_non_utf8_pipes(command, invalid):
+    # Simulate the frozen interpreter ignoring PYTHONIOENCODING even under an
+    # otherwise UTF-8 test runner. Do not start a sandbox or invoke real checks.
+    marker = "启动检查🧪"
+    child = r"""
+import io, json, sys
+sys.path.insert(0, sys.argv.pop(1))
+import runtime_entry
+sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding="cp936")
+sys.stderr = io.TextIOWrapper(sys.stderr.detach(), encoding="cp936", errors="backslashreplace")
+marker = sys.argv.pop(1)
+runtime_entry.BUILD_IDENTITY_JSON = json.dumps({"buildId": marker})
+def failed_doctor():
+    print(json.dumps({"ok": False, "error": marker}, ensure_ascii=False))
+    return 1
+runtime_entry._doctor = failed_doctor
+raise SystemExit(runtime_entry.main())
+"""
+    argv = [sys.executable, "-I", "-B", "-c", child, str(PACKAGE_DIR), marker, command]
+    if invalid:
+        argv.append(marker)
+    result = subprocess.run(argv, capture_output=True, timeout=30)
+    if invalid:
+        assert result.returncode == 2
+        assert marker in result.stderr.decode("utf-8")
+        assert not result.stdout
+    elif command == "doctor":
+        assert result.returncode == 1
+        assert json.loads(result.stdout.decode("utf-8")) == {"ok": False, "error": marker}
+    else:
+        assert result.returncode == 0
+        assert json.loads(result.stdout.decode("utf-8")) == {
+            "ok": True,
+            "identity": {"buildId": marker},
+        }
+
+
+def test_runtime_machine_output_accepts_text_only_capture(monkeypatch):
+    entry = _load("runtime_text_capture", PACKAGE_DIR / "runtime_entry.py")
+    capture = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", capture)
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    monkeypatch.setattr(entry, "BUILD_IDENTITY_JSON", '{"buildId": "检查"}')
+    assert entry.main(["build-identity"]) == 0
+    assert json.loads(capture.getvalue())["identity"]["buildId"] == "检查"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows drive-letter URL ambiguity")
 def test_tauri_config_cross_drive_path_is_absolute_and_not_a_url(tmp_path, monkeypatch):
     package = _load("package_run_cross_drive", PACKAGE_DIR / "run.py")

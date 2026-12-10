@@ -72,3 +72,32 @@ $fallback = Get-DefaultDirectory
     assert Path(data["explicit"]) == output / "explicit.png"
     assert Path(data["temporary"]).parent != output
     assert Path(data["fallback"]).is_absolute()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows virtualizes window coordinates by caller DPI")
+def test_powershell_measures_physical_window_and_restores_caller_dpi(tmp_path: Path) -> None:
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    assert shell is not None
+    output = tmp_path / "unused.png"
+    result = subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(Path(__file__).parent / "fixtures/screenshot_dpi.ps1"),
+            str(ASSET / "take_screenshot.ps1"),
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    assert json.loads(result.stdout) == {
+        "bounds": [12, 12, 64, 64],
+        "awareness": 2,  # per-monitor aware at capture
+        "afterFailure": 0,  # the calling thread was DPI-unaware
+    }
+    assert not output.exists()

@@ -28,6 +28,8 @@ Capability = Literal["count", "read", "delete"]
 _ATTR = 0x80
 _READ_CONTROL = 0x20000
 _WRITE_DAC = 0x40000
+_SYNCHRONIZE = 0x100000
+_SYNCHRONOUS_IO_NONALERT = 0x20
 _OPEN_FLAGS = 0x02000000 | 0x00200000  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
 _ACCESS = {
     "identity": _ATTR,
@@ -397,7 +399,9 @@ def named_binding(parent: PinnedObject, name: str, *, directory: bool) -> RootBi
     raise FileNotFoundError(name)
 
 
-def _open_child(parent: PinnedObject, name: str, rights: int, share: int) -> int:
+def _open_child(
+    parent: PinnedObject, name: str, rights: int, share: int, *, synchronous: bool
+) -> int:
     # Name is a single already validated component relative to the bound
     # directory handle. Do not resolve the full ancestor chain a second time.
     encoded = name.encode("utf-16-le")
@@ -414,8 +418,9 @@ def _open_child(parent: PinnedObject, name: str, rights: int, share: int) -> int
         None,  # OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE
     )
     handle, io = _HANDLE(), _IoStatus()
+    options = 0x00200000 | (_SYNCHRONOUS_IO_NONALERT if synchronous else 0)
     status = _win().relative_open(
-        ctypes.byref(handle), rights, ctypes.byref(attributes), ctypes.byref(io), share, 0x00200000
+        ctypes.byref(handle), rights, ctypes.byref(attributes), ctypes.byref(io), share, options
     )
     if status & 0xFFFFFFFF == 0xC000050B:  # STATUS_REPARSE_POINT_ENCOUNTERED
         raise NativeWorkspaceError("workspace_unsafe_object")
@@ -441,12 +446,18 @@ def _pin(
     else:
         rights = _ACCESS[access] | (0x20 if directory else 0x01)
         share = 1 if access in {"maintain", "attest"} else 3
+    # GetFileInformationByHandleEx directory enumeration expects completion before
+    # its caller returns. Relative opens do not inherit CreateFileW's synchronous
+    # default; give only handles used for enumeration the matching mode and access.
+    synchronous = directory and access in {"list", "remove"}
+    if synchronous:
+        rights |= _SYNCHRONIZE
     if parent is None or parent.path == path:
         # The root's ancestor handles remain live. Opening the root with
         # different access is followed by a full binding comparison before use.
         handle = win.open(str(path), rights, share, None, 3, _OPEN_FLAGS, None)
     else:
-        handle = _open_child(parent, path.name, rights, share)
+        handle = _open_child(parent, path.name, rights, share, synchronous=synchronous)
     if handle == _PTR(-1).value:
         _check(False)
     pinned = None

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { invoke } from "@tauri-apps/api/core";
 import { X } from "lucide-react";
 import { Button } from "@/components/ui";
+import { openSettings } from "@/lib/settings/navigation";
 import { usePetBubbleStore } from "@/stores/petBubble";
 import {
   dismissNotification, prepareNotification, selectBubbleNotifications, useNotificationStore,
@@ -25,6 +26,7 @@ interface VisualRow {
   text: string;
   expanded: boolean;
   sessionId: string | null;
+  workspaceMaintenance?: boolean;
   state: "present" | "exiting";
 }
 
@@ -74,6 +76,8 @@ export function PetBubble() {
           ? item.kind === "todo_due" ? `待办 · ${item.title}` : item.sessionId ? item.title : null
           : null,
         expanded: expanded[item.notificationId] ?? false,
+        workspaceMaintenance: item.kind === "needs_action" && item.approvalId === null
+          && item.runId === null && Boolean(item.sessionId) && /^workspace:[a-f0-9]{64}$/.test(item.eventKey),
         sessionId: item.navigation?.sessionId ?? null, state: "present",
       })),
       ...legacy.map((item): VisualRow => ({
@@ -154,12 +158,15 @@ export function PetBubble() {
               className="min-w-0 whitespace-pre-wrap break-words"
             >{display.text}</span>
           </div>
-          {(row.sessionId || display.truncated) && <div className="flex shrink-0 flex-col gap-1 self-center">
-            {row.sessionId && <Button size="xs" variant="secondary" disabled={disabled} onClick={() => {
-              void invoke("open_chat_session", { sessionId: row.sessionId })
+          {(row.workspaceMaintenance || row.sessionId || display.truncated) && <div className="flex shrink-0 flex-col gap-1 self-center">
+            {(row.workspaceMaintenance || row.sessionId) && <Button size="xs" variant="secondary" disabled={disabled} onClick={() => {
+              const navigation = row.workspaceMaintenance
+                ? openSettings({ target: "permissions" })
+                : invoke("open_chat_session", { sessionId: row.sessionId });
+              void navigation
                 .then(() => { if (alive.current) close(row); })
                 .catch((error: unknown) => console.warn("notification navigation unavailable", error));
-            }}>查看</Button>}
+            }}>{row.workspaceMaintenance ? "去处理" : "查看"}</Button>}
             {display.truncated && <Button size="xs" variant="secondary" disabled={disabled} onClick={() => {
               if (row.source === "legacy") expandLegacy(row.id);
               else useNotificationStore.getState().expand(row.id);

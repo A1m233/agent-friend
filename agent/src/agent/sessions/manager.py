@@ -21,7 +21,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from llm_providers import (
@@ -34,6 +34,7 @@ from llm_providers import (
 from ..approvals.models import SessionApprovalModeState
 from ..errors import AgentError
 from ..prompt_cache_trace import PromptCacheTraceTracker
+from ..session_workspaces.cleanup_resolution import resolve_cleanup
 from ..session_workspaces.coordination import WorkspaceConflict
 from ..session_workspaces.manager import WorkspaceManager, workspace_name
 from ..time_provider import SystemTimeProvider, TimeProvider
@@ -68,6 +69,7 @@ from .store import (
     append_session_events,
     delete_session_writer_lease,
     navigation_summaries,
+    session_cleanup_guard,
 )
 from .tool_execution_evidence import ToolExecutionEvidenceError, ToolExecutionEvidenceStore
 
@@ -900,6 +902,44 @@ class SessionManager:
                     "failed to remove deleted session tool execution evidence",
                     extra={"session_id": session_id},
                 )
+
+    def resolve_workspace_cleanup(
+        self, session_id: str, case_id: str, *, action: Literal["retain", "retry_cleanup"]
+    ) -> dict[str, object]:
+        """Caller reserves the idle turn. Keep the host-selected session stable throughout."""
+        manager = self._workspace_manager
+        if manager is None:
+            raise WorkspaceConflict("workspace_state_unavailable")
+        state = self._runtime_states.get(session_id)
+        lease = state.writer_lease if state else None
+        if action == "retain" and lease is None:
+            lease = acquire_session_writer_lease(self._store, session_id)
+
+        def exists(sid: str) -> bool:
+            if sid != session_id:
+                raise WorkspaceConflict("workspace_scope_mismatch")
+            if self._store.exists(sid):
+                session_reader(self._store).identity(sid)
+                return True
+            if state is not None:
+                raise WorkspaceConflict("workspace_session_changed")
+            return False
+
+        try:
+            with session_cleanup_guard(self._store, session_id):
+                validate = getattr(lease, "validate", None)
+                if validate is not None:
+                    validate()
+                return resolve_cleanup(
+                    manager,
+                    case_id,
+                    action=action,
+                    session_exists=exists,
+                    session_ids=(session_id,),
+                )
+        finally:
+            if lease is not None and state is None:
+                lease.release()
 
     def workspace_cleanup_status(self, session_id: str) -> dict[str, object]:
         """Reconcile retained facts and report the outcome without starting cleanup."""

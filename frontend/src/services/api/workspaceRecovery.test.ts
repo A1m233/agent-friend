@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { workspaceRecoveryApi } from "./workspaceRecovery";
+import { workspaceMaintenanceApi, workspaceRecoveryApi } from "./workspaceRecovery";
 
 const { get, post, invoke, windowInfo, isTauri } = vi.hoisted(() => ({
   get: vi.fn(), post: vi.fn(), invoke: vi.fn(), windowInfo: vi.fn(), isTauri: vi.fn(),
@@ -42,10 +42,32 @@ it("checks installed capability without requesting elevation", async () => {
   expect(post).not.toHaveBeenCalled();
 });
 
+it("uses only host references for maintenance and keeps inspection separate from cleanup", async () => {
+  const base = "/v1/workspace-maintenance";
+  const { signal } = new AbortController();
+  await workspaceMaintenanceApi.list(signal);
+  await workspaceMaintenanceApi.start("fault/ref", "request");
+  await workspaceMaintenanceApi.get("op/ref", signal);
+  await workspaceMaintenanceApi.prepareAdmin("op/ref", "admin");
+  await workspaceMaintenanceApi.resolveCleanup("case/ref", "retain");
+  await workspaceMaintenanceApi.recheck();
+  await workspaceMaintenanceApi.recheck("original");
+  expect(get.mock.calls).toEqual([[base, { signal }], [`${base}/operations/op%2Fref`, { signal }]]);
+  expect(post.mock.calls).toEqual([
+    [`${base}/failures/fault%2Fref/recoveries`, { request_key: "request" }],
+    [`${base}/operations/op%2Fref/admin-request`, { request_key: "admin" }],
+    [`${base}/cleanups/case%2Fref`, { action: "retain" }],
+    [`${base}/recheck`, {}],
+    [`${base}/recheck`, { session_id: "original" }],
+  ]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
 it.each([[false, "chat"], [true, "pet"], [true, "settings"]])("blocks preparation and UAC outside the desktop chat", async (desktop, label) => {
   isTauri.mockReturnValue(desktop);
   windowInfo.mockReturnValue({ label });
   await expect(workspaceRecoveryApi.prepareAdmin("s", "op", "key")).rejects.toThrow("workspace_admin_chat_required");
+  await expect(workspaceMaintenanceApi.prepareAdmin("op", "key")).rejects.toThrow("workspace_admin_chat_required");
   await expect(workspaceRecoveryApi.launchAdmin(id)).rejects.toThrow("workspace_admin_chat_required");
   await expect(workspaceRecoveryApi.adminAvailable()).resolves.toBe(false);
   expect(post).not.toHaveBeenCalled();
