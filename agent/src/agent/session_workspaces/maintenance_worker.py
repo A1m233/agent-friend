@@ -71,6 +71,7 @@ class Request:
     time_budget: float
     expected_selected: dict[str, RootBinding] = field(default_factory=dict)
     exclusions: dict[str, HostExclusion] = field(default_factory=dict)
+    stream_count: bool = False
 
 
 def _parse(raw: bytes, *, now: float) -> Request:
@@ -97,6 +98,7 @@ def _parse(raw: bytes, *, now: float) -> Request:
                 "selected_relative_paths",
                 "expected_selected",
                 "host_exclusions",
+                "count_journal",
             }
         ),
         "workspace_invalid_request_fields",
@@ -109,6 +111,11 @@ def _parse(raw: bytes, *, now: float) -> Request:
     _require(isinstance(op, str) and bool(_OPERATION.fullmatch(op)), "workspace_invalid_operation")
     capability = value["capability"]
     _require(capability in ("count", "read", "delete"), "workspace_unknown_capability")
+    stream_count = value.get("count_journal", False)
+    _require(
+        type(stream_count) is bool and (not stream_count or capability == "count"),
+        "workspace_invalid_request_fields",
+    )
     host_sid = value["host_sid"]
     _require(isinstance(host_sid, str), "workspace_invalid_host_identity")
     native._account_bytes(host_sid)
@@ -209,6 +216,7 @@ def _parse(raw: bytes, *, now: float) -> Request:
         float(budget),
         expected,
         exclusions,
+        stream_count,
     )
 
 
@@ -333,8 +341,11 @@ class _Operation:
             writable.binding == item.binding and native.read_descriptor(writable) == before,
             "workspace_object_changed",
         )
-        self.receipt_bytes += len(json.dumps(_change(path, item.binding), ensure_ascii=True)) + 2
-        _require(self.receipt_bytes <= MAX_CHANGE_REPORT, "workspace_maintenance_report_limit")
+        if not self.request.stream_count:
+            self.receipt_bytes += (
+                len(json.dumps(_change(path, item.binding), ensure_ascii=True)) + 2
+            )
+            _require(self.receipt_bytes <= MAX_CHANGE_REPORT, "workspace_maintenance_report_limit")
         self.grants.append((path, writable, before))
         return item
 
@@ -402,6 +413,17 @@ def _error_code(error: Exception) -> str:
     return "workspace_invalid_request"
 
 
+def _await_count_receipt(ack: Path, expected: int, operation: _Operation) -> None:
+    # The host alone can write this file in the read-only request directory.
+    while True:
+        operation.check_time()
+        size = ack.stat().st_size
+        if size == expected:
+            return
+        _require(size < expected, "workspace_count_receipt_mismatch")
+        time.sleep(0.005)
+
+
 def maintain(request_path: Path) -> dict[str, Any]:
     result: dict[str, Any] = {
         "schema_version": 1,
@@ -414,9 +436,22 @@ def maintain(request_path: Path) -> dict[str, Any]:
     }
     change_list: list[dict[str, Any]] = result["changed"]
     operation = None
+    streamed = False
+    changed_count = 0
+    emitted = 0
+
+    def record_change(location: str, item: native.PinnedObject, seq: int) -> None:
+        nonlocal changed_count
+        changed_count += 1
+        if streamed:
+            print(json.dumps({"changed": seq}))
+        else:
+            change_list.append(_change(location, item.binding))
+
     try:
         actor = native.current_identity()
         with _request_file(request_path, actor) as request, ExitStack() as pins:
+            streamed = request.stream_count
             result["operation_id"] = request.operation_id
             result["phase"] = "preflight"
             operation = _Operation(request, actor, time.monotonic() + request.time_budget)
@@ -435,10 +470,26 @@ def maintain(request_path: Path) -> dict[str, Any]:
             else:
                 operation.plan_tree(pins, top)
             result["phase"] = "applying"
-            for location, item, before in operation.grants:
+            for seq, (location, item, before) in enumerate(operation.grants):
                 operation.current = location
                 operation.check_time()
                 _require(native.read_descriptor(item) == before, "workspace_object_changed")
+                if streamed and seq == emitted:
+                    # Limit both event bursts and bytes in flight. The worker
+                    # cannot mutate the batch until the host journals its plan.
+                    rows = []
+                    size = 0
+                    for pos in range(seq, min(seq + 32, len(operation.grants))):
+                        target, obj, _ = operation.grants[pos]
+                        row = json.dumps({"intent": pos, **_change(target, obj.binding)})
+                        rows.append(row)
+                        size += len(row) + 1
+                        if size >= 8192:
+                            break
+                    emitted += len(rows)
+                    rows.append(json.dumps({"checkpoint": emitted}))
+                    print("\n".join(rows), flush=True)
+                    _await_count_receipt(request_path.with_name("count.ack"), emitted, operation)
                 try:
                     changed = native.grant_host_access(
                         item,
@@ -449,19 +500,24 @@ def maintain(request_path: Path) -> dict[str, Any]:
                     )
                 except native.NativeWorkspaceError as error:
                     if error.changed:
-                        change_list.append(_change(location, item.binding))
+                        record_change(location, item, seq)
                     raise
                 if changed:
-                    change_list.append(_change(location, item.binding))
+                    record_change(location, item, seq)
+                elif streamed:
+                    print(json.dumps({"unchanged": seq}))
             result.update(phase="complete", status="verified")
     except (OSError, ValueError, TypeError, OverflowError, KeyError, RecursionError) as error:
-        result["status"] = "partial" if change_list else "failed"
+        result["status"] = "partial" if changed_count else "failed"
         result["first_error"] = {
             "code": _error_code(error),
             "relative_path": operation.current if operation else None,
             "winerror": getattr(error, "winerror", None),
         }
     finally:
+        if streamed:
+            result["journal_intents"] = emitted
+            result["changed_count"] = changed_count
         if operation is not None:
             result["inspected"] = operation.inspected
     return result

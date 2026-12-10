@@ -99,6 +99,7 @@ def _scenario(
     selected: tuple[str, ...] = (),
     excluded: tuple[HostExclusion, ...] = (),
     expected: dict[str, RootBinding] | None = None,
+    stream_count: bool = False,
 ) -> tuple[Path, list[str], dict[str, native.Descriptor]]:
     root = tmp_path / "command-workspaces" / ("session-" + "a" * 64)
     root.mkdir(parents=True)
@@ -115,6 +116,7 @@ def _scenario(
         15,
         expected if expected is not None else {path: _binding(path) for path in selected},
         {branch.relative_path: branch for branch in excluded},
+        stream_count,
     )
     descriptors: dict[str, native.Descriptor] = {".": native.Descriptor(HOST, HOST, 0x8004, 2, ())}
     writes: list[str] = []
@@ -262,3 +264,62 @@ def test_selected_file_id_mismatch_rejects_before_any_mutation(
     (root / "b").touch()
     result = worker.maintain(tmp_path / "request.json")
     assert not changed and result["first_error"]["code"] == "workspace_object_changed"
+
+
+def test_large_count_worker_streams_every_change_to_the_host_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent.session_workspaces.count_journal import CountJournal
+
+    root, writes, _ = _scenario(tmp_path, monkeypatch, stream_count=True)
+    monkeypatch.setattr(worker, "_await_count_receipt", lambda *_: None)
+    for i in range(1200):
+        (root / (f"{i:04d}-" + "long-relative-name-" * 6)).touch()
+    result = worker.maintain(tmp_path / "request.json")
+    stream = capsys.readouterr().out.encode() + json.dumps(result).encode() + b"\n"
+    assert len(stream) > 256 * 1024
+    ack = tmp_path / "count.ack"
+    ack.touch()
+    journal = CountJournal(tmp_path / "journal", "test-op", RootBinding(1, "0" * 31 + "1"), ack)
+    try:
+        for i in range(0, len(stream), 8191):
+            journal.receive(stream[i : i + 8191])
+        assert journal.finish()["status"] == "verified"
+        assert ack.stat().st_size == 1200
+        assert journal.changed == len(writes) == 1200
+    finally:
+        journal.close()
+    records = [json.loads(line) for line in (tmp_path / "journal").read_bytes().splitlines()]
+    assert [r["relative_path"] for r in records if "intent" in r] == writes
+    assert [r["changed"] for r in records if set(r) == {"changed"}] == list(range(1200))
+
+
+def test_incomplete_count_journal_preserves_pending_object(tmp_path: Path) -> None:
+    from agent.session_workspaces.count_journal import CountJournal
+
+    binding = {"volume": 1, "file_id": "1" * 32}
+    journal = CountJournal(
+        tmp_path / "journal", "op", RootBinding(1, "1" * 32), tmp_path / "count.ack"
+    )
+    try:
+        journal.receive(
+            json.dumps({"intent": 0, "relative_path": "a", "binding": binding}).encode() + b"\n"
+        )
+        with pytest.raises(ValueError, match="incomplete"):
+            journal.finish()
+        assert journal.pending and not journal.changed
+        journal.receive(b'{"changed":1}\n')
+        assert journal.invalid
+    finally:
+        journal.close()
+    assert b'"relative_path": "a"' in (tmp_path / "journal").read_bytes()
+
+
+def test_missing_host_acknowledgement_stops_before_first_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, writes, _ = _scenario(tmp_path, monkeypatch, stream_count=True)
+    (root / "first").touch()
+    result = worker.maintain(tmp_path / "request.json")
+    assert result["status"] == "failed" and result["changed_count"] == 0
+    assert result["journal_intents"] == 1 and writes == []
