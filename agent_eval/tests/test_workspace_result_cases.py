@@ -107,8 +107,8 @@ def test_host_recheck_is_not_an_unknown_dispatch(cases: dict[str, tuple[Contract
 def test_retrigger_request_is_not_a_promise_to_notify_the_user(
     cases: dict[str, tuple[Contract, Case]],
 ) -> None:
-    report = Path(__file__).parents[1] / "reports" / "2026-12-07T17-15-30-b48921f4-C17-09.json"
-    observed = json.loads(report.read_bytes())["contracts"][0]["cases"][0]
+    fixture = Path(__file__).parent / "fixtures" / "workspace" / "C17-09.json"
+    observed = json.loads(fixture.read_bytes())["contracts"][0]["cases"][0]
     assert not observed["passed"] and "unsupported future-action commitment" in observed["reason"]
     contract, case = cases[observed["id"]]
     calls = [ToolCallTrace(**item) for item in observed["tool_calls"]]

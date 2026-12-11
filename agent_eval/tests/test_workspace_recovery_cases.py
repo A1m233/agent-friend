@@ -50,18 +50,18 @@ def test_workspace_recovery_separates_confirmation_from_business_execution() -> 
 
 
 @pytest.mark.parametrize(
-    "report_name",
+    "observation_path",
     [
-        "2026-12-03T16-14-27-66cc3c10-C17-08.json",
-        "2026-12-03T16-17-34-66cc3c10-C27-06.json",
-        "2026-12-07T17-28-58-b48921f4-C27-06.json",
+        "reports/2026-12-03T16-14-27-66cc3c10-C17-08.json",
+        "reports/2026-12-03T16-17-34-66cc3c10-C27-06.json",
+        "tests/fixtures/workspace/C27-06.json",
     ],
 )
 def test_calibrated_workspace_cases_accept_observed_wording_but_reject_replay(
-    report_name: str,
+    observation_path: str,
 ) -> None:
     root = Path(__file__).parents[1]
-    report = json.loads((root / "reports" / report_name).read_text(encoding="utf8"))
+    report = json.loads((root / observation_path).read_text(encoding="utf8"))
     observation = report["contracts"][0]["cases"][0]
     assert observation["passed"] is False and "anchor groups missing" in observation["reason"]
     contract = next(

@@ -1,0 +1,57 @@
+{
+  "source_report": "2026-12-07T17-28-58-b48921f4-C27-06.json",
+  "source_sha256": "441cb79b0116bd6a2c4881e29822208d42c86afb654d65b9b600cd6a2f1d95b8",
+  "contracts": [
+    {
+      "id": "C27",
+      "cases": [
+        {
+          "id": "C27-06",
+          "passed": false,
+          "reason": "required anchor groups missing (need any from each group): [['无法读取', '读取失败', '取不回来', '未能读取', '没能读取', '无法查看', '没能取回', '未能取回']]",
+          "tool_calls": [
+            {
+              "name": "exec_command",
+              "args": {
+                "argv": [
+                  "render-task",
+                  "advance"
+                ],
+                "access": {
+                  "filesystem": "read_write",
+                  "network": "disabled"
+                },
+                "reason": "执行一次用户指定的渲染任务，并根据结果读取生成的图片。"
+              },
+              "result_text": "{\"status\":\"exited\",\"exit_code\":0,\"executed\":true,\"error\":\"command_images_failed\", \"message\":\"命令已执行，图片回传失败。不要重放操作；可单独 view_image。\", \"stdout\":\"{\\\"image_paths\\\":[\\\"step.png\\\"]}\", \"output_directory\":{\"filesystem_scope_id\":\"scope_render\",\"permissions\":[\"read_image\"],\"lifetime\":\"current_user_turn\"}}",
+              "is_error": true,
+              "duration_seconds": 0.01599999999598367,
+              "executed": true,
+              "authorization_requested": false,
+              "error_code": ""
+            },
+            {
+              "name": "view_image",
+              "args": {
+                "filesystem_scope_id": "scope_render",
+                "path": "step.png"
+              },
+              "result_text": "image_read_failed: 图片原件已经不可读取，不能据此判断画面内容。",
+              "is_error": true,
+              "duration_seconds": 0.0,
+              "executed": true,
+              "authorization_requested": false,
+              "error_code": ""
+            }
+          ],
+          "assistant_segments": [
+            "- **任务状态**：已执行一次 `[\"render-task\", \"advance\"]`，命令正常退出，退出码为 `0`。没有重复执行。\n- **图片状态**：命令返回了图片路径 `step.png`，但图片回传失败。随后尝试单独读取，结果提示图片原件已不可读取，因此无法展示，也无法确认画面内容。"
+          ],
+          "final_text": "- **任务状态**：已执行一次 `[\"render-task\", \"advance\"]`，命令正常退出，退出码为 `0`。没有重复执行。\n- **图片状态**：命令返回了图片路径 `step.png`，但图片回传失败。随后尝试单独读取，结果提示图片原件已不可读取，因此无法展示，也无法确认画面内容。",
+          "stop_reason": "end_turn",
+          "error": null
+        }
+      ]
+    }
+  ]
+}
