@@ -1,0 +1,88 @@
+import os, json, time, runpy, tempfile
+from pathlib import Path
+from unittest.mock import patch
+import sys, socket
+from datetime import UTC, datetime, timedelta
+os.environ['LITELLM_LOCAL_MODEL_COST_MAP']='True'
+def block_network(event, args):
+    if event in ('socket.connect','socket.getaddrinfo'): raise AssertionError('network is disabled for this probe')
+sys.addaudithook(block_network)
+from agent.runtime.scheduler import RunScheduler
+import agent_bridge.session_delivery.service as sd
+from agent.sessions.steering import received_input_event
+from agent.sessions.errors import SessionWriterConflictError
+import agent.sessions.preparation as prep
+from agent.sessions import manager as sm
+suite = runpy.run_path('agent_bridge/tests/test_session_delivery_service.py')
+class Clock:
+    now = 0.0
+    timers = []
+class WallClock(datetime):
+    base = datetime.now(UTC)
+    @classmethod
+    def now(cls, tz=None):
+        value = cls.base + timedelta(seconds=Clock.now)
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+class Timer:
+    def __init__(self, n, f, args=()): self.when, self.f, self.args, self.cancelled = Clock.now + n, f, args, False
+    def start(self): Clock.timers.append(self)
+    def cancel(self): self.cancelled = True
+def tick(t):
+    Clock.now = t
+    for h in list(Clock.timers):
+        if h.when <= t:
+            Clock.timers.remove(h)
+            if not h.cancelled: h.f(*h.args)
+def one(mode):
+    Clock.now, Clock.timers = 0.0, []
+    with tempfile.TemporaryDirectory(prefix='af-isolated-causal-order-') as temp:
+        s = suite['service'].__wrapped__(Path(temp))
+        m = s.runtime.persistent_session_manager
+        scheduler = RunScheduler(lambda *args: (_ for _ in ()).throw(AssertionError('unexpected model run')))
+        s.runtime.agent_runtime.try_reserve_session_mutation = scheduler.try_reserve_session_mutation
+        did = suite['submit'](s)['delivery_id']
+        real_lease = sm.acquire_session_writer_lease
+        conflicts = []
+        def observed(*a, **k):
+            try: return real_lease(*a, **k)
+            except SessionWriterConflictError:
+                conflicts.append(int(Clock.now))
+                raise
+        def states():
+            rec = s.store.get(did)
+            return [rec['conversation_state'], rec['im_state']]
+        try:
+            with patch.object(prep,'monotonic',lambda:Clock.now), patch.object(prep,'Timer',Timer), patch.object(sm,'acquire_session_writer_lease',observed), patch.object(sd,'datetime',WallClock):
+                m.prepare_execution('target')
+                deadline = time.monotonic()+8
+                while m.preparation_status('target')=='preparing' and time.monotonic()<deadline: time.sleep(.01)
+                assert m.preparation_status('target')=='ready'
+                assert not m._runtime_states
+                s.deliver_pending()
+                assert states()==['queued','delivered']
+                snapshots = [[0,states()]]
+                if mode == 'polls':
+                    for sec in range(10,3961,10):
+                        tick(sec)
+                        assert m.preparation_status('target')=='ready'
+                        if sec in (60,360,1800,3960):
+                            s.deliver_pending()
+                            snapshots.append([sec,states()])
+                            assert states()==['queued','delivered']
+                    m.append_received_input('target',received_input_event('reply','user-run',{'content':'synthetic reply'},request_fingerprint='unit',source={'kind':'test'}))
+                    s.deliver_pending()
+                    snapshots.append(['after_receive',states()])
+                    assert states()==['committed','delivered']
+                    visible = [e.type for e in m.open('target').events if e.type in ('assistant_message','user_input_received')]
+                    assert visible == ['user_input_received','assistant_message']
+                else:
+                    tick(60)
+                    s.deliver_pending()
+                    snapshots.append([60,states()])
+                    assert states()==['committed','delivered']
+                    visible = [e.type for e in m.open('target').events if e.type in ('assistant_message','user_input_received')]
+                assert s.runtime.im_runtime.send_proactive.call_count == 1
+                print(json.dumps(dict(mode=mode,snapshots=snapshots,conflicts=conflicts,event_order=visible,qq_fake_calls=1)))
+        finally: m.close()
+one('polls')
+one('no_polls')

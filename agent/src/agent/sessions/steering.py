@@ -140,7 +140,9 @@ def starts_execution(event: Event) -> bool:
         event.type == "user_message" and "input_starts_run" in event.meta
     ):
         return event.meta.get("input_starts_run") is True
-    return event.type in {"user_message", "system_trigger"}
+    return event.type in {"user_message", "system_trigger"} and not event.meta.get(
+        "deferred_delivery"
+    )
 
 
 def platform_message_keys(event: Event) -> tuple[str, ...]:
@@ -174,22 +176,41 @@ def user_message(event: Event, *, applied: bool = False) -> Event:
 
 def events_at_application(active: list[Event]) -> list[Event]:
     """Restore model order from the original bodies and the ordered application checkpoints."""
-    if not any(e.type in {"user_input_received", "input_applied"} for e in active):
+    if not any(
+        e.type in {"user_input_received", "input_applied", "delivery_applied"}
+        or e.meta.get("deferred_delivery")
+        for e in active
+    ):
         return active
     result: list[Event] = []
     pending: dict[str, Event] = {}
     for event in active:
-        if event.type == "user_input_received":
+        if event.type == "user_input_received" or event.meta.get("deferred_delivery"):
             pending[event.uuid] = event
-        elif event.type == "input_applied":
-            ids = event.payload.get("message_ids")
-            if not isinstance(ids, list) or not ids:
+        elif event.type in {"input_applied", "delivery_applied"}:
+            ids = event.payload.get("message_ids", [])
+            deliveries = event.payload.get("delivery_event_ids", [])
+            if (
+                not isinstance(ids, list)
+                or not isinstance(deliveries, list)
+                or not (ids or deliveries)
+                or any(not isinstance(uid, str) for uid in (*ids, *deliveries))
+            ):
                 raise SessionCorruptError("invalid input application checkpoint")
-            for uid in ids:
-                receipt = pending.pop(uid, None) if isinstance(uid, str) else None
-                if receipt is None:
+            selected = set(ids + deliveries)
+            if len(selected) != len(ids) + len(deliveries) or not selected <= pending.keys():
+                raise SessionCorruptError("input application has no active unconsumed receipt")
+            ordered = [key for key in pending if key in selected] if deliveries else ids
+            for uid in ordered:
+                receipt = pending.pop(uid)
+                if uid in deliveries and receipt.meta.get("deferred_delivery"):
+                    result.append(receipt)
+                elif uid in ids and receipt.type == "user_input_received":
+                    result.append(
+                        replace(user_message(receipt), meta={"run_id": event.meta["run_id"]})
+                    )
+                else:
                     raise SessionCorruptError("input application has no active unconsumed receipt")
-                result.append(replace(user_message(receipt), meta={"run_id": event.meta["run_id"]}))
         else:
             result.append(event)
     return result
@@ -197,13 +218,20 @@ def events_at_application(active: list[Event]) -> list[Event]:
 
 def active_application(event: Event, inactive: set[str]) -> Event | None:
     """An edit can invalidate only one message from a single sampling batch."""
+    if event.type in {"input_applied", "delivery_applied"} and event.payload.get(
+        "delivery_event_ids"
+    ):
+        kept = [uid for uid in event.payload["delivery_event_ids"] if uid not in inactive]
+        event = replace(event, payload={**event.payload, "delivery_event_ids": kept})
+        if event.type == "delivery_applied" and not kept:
+            return None
     if event.type == "input_applied":
         ids = event.payload["message_ids"]
         surviving = [uid for uid in ids if uid not in inactive]
         if len(surviving) != len(ids):
             return (
                 replace(event, payload={**event.payload, "message_ids": surviving})
-                if surviving
+                if surviving or event.payload.get("delivery_event_ids")
                 else None
             )
     return event
@@ -219,6 +247,7 @@ def steered_rewrite_prefix(
     if target.type != "user_input_received":
         return prefix, [e.uuid for e in tail if e.type not in control_types]
     prior_inputs = {e.uuid for e in prefix if e.type in {"user_message", "user_input_received"}}
+    prior_deliveries = {e.uuid for e in prefix if e.meta.get("deferred_delivery")}
     run_id = target.meta.get("run_id")
 
     def call_key(event: Event) -> str | None:
@@ -234,10 +263,20 @@ def steered_rewrite_prefix(
     for event in tail:
         if event.type in control_types:
             continue
-        if event.type == "input_applied":
-            survivors = [uid for uid in event.payload["message_ids"] if uid in prior_inputs]
-            if survivors:
-                prefix.append(replace(event, payload={**event.payload, "message_ids": survivors}))
+        if event.type in {"input_applied", "delivery_applied"}:
+            survivors = [uid for uid in event.payload.get("message_ids", []) if uid in prior_inputs]
+            deliveries = [
+                uid
+                for uid in event.payload.get("delivery_event_ids", [])
+                if uid in prior_deliveries
+            ]
+            if survivors or deliveries:
+                payload = dict(event.payload)
+                if "message_ids" in payload:
+                    payload["message_ids"] = survivors
+                if "delivery_event_ids" in payload:
+                    payload["delivery_event_ids"] = deliveries
+                prefix.append(replace(event, payload=payload))
                 continue
         elif (
             event.type in {"tool_call_result", "tool_execution_checkpoint"}

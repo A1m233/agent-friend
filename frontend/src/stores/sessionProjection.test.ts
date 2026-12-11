@@ -14,12 +14,14 @@ describe("projectSessionEvents", () => {
   it("shows prepared proactive content without manufacturing a user input", () => {
     const source = { kind: "agent_initiated", delivery_id: "delivery-1" };
     const out = projectSessionEvents([
+      ev("assistant_message", { content: "Earlier reply without a run identifier" }),
       ev("system_trigger", { source_kind: "cross_session_message", presentation: "conversation", output_visibility: "user" }, { run_id: "delivery-run", message_source: source }),
       ev("assistant_message", { content: "A small discovery", phase: "final_answer" }, { run_id: "delivery-run", message_source: source }),
+      ev("user_message", { content: "I agree" }),
     ]);
-    expect(out).toHaveLength(1);
-    expect(out[0].role).toBe("assistant");
-    expect(out[0].messageSource).toEqual({ kind: "agent_initiated", deliveryId: "delivery-1" });
+    expect(out.map((row) => row.role)).toEqual(["assistant", "assistant", "user"]);
+    expect(out[0].messageSource).toBeUndefined();
+    expect(out[1].messageSource).toEqual({ kind: "agent_initiated", deliveryId: "delivery-1" });
   });
   it("preserves scheduled provenance without applying it to later manual messages", () => {
     const out = projectSessionEvents([

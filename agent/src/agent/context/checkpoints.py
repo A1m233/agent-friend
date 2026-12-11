@@ -65,6 +65,8 @@ def _applied_receipts(events: list[Event], *, before: Event | None = None) -> se
             break
         if event.type == "input_applied":
             applied.update(event.payload["message_ids"])
+        if event.type in {"input_applied", "delivery_applied"}:
+            applied.update(event.payload.get("delivery_event_ids", ()))
     return applied
 
 
@@ -143,12 +145,13 @@ def bind_business_boundary(
             folded_end = next((index for index, ev in enumerate(events) if ev.uuid == covered), -1)
     eligible = {}
     for index, event in enumerate(events):
-        if event.type == "user_input_received":
+        if event.type == "user_input_received" or event.meta.get("deferred_delivery"):
             # A receipt can precede an older tool's result in the journal,
             # although the model reads that result before the new user input.
             if event.uuid not in applied or (index > folded_end and event.uuid not in covered_ids):
                 break
-            eligible[event.uuid] = index
+            if event.type != "system_trigger":
+                eligible[event.uuid] = index
         elif event.type in {"user_message", "assistant_message", "tool_call_result"}:
             eligible[event.uuid] = index
     candidates = [eligible[item.uuid] for item in prefix if item.uuid in eligible]
@@ -185,7 +188,8 @@ def _business_boundary(comp: Event, events: list[Event], applied: set[str]) -> s
     }:
         return ""
     if any(
-        event.type == "user_input_received" and event.uuid not in applied
+        (event.type == "user_input_received" or event.meta.get("deferred_delivery"))
+        and event.uuid not in applied
         for event in events[: index + 1]
     ):
         return ""

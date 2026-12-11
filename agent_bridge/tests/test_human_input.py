@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -16,9 +18,13 @@ from agent.runtime.steering import RunInputBuffer
 from agent.session_requests.user_input import InputReceipt, UserInput
 from agent.sessions.events import Event, EventType
 from agent.sessions.steering import received_input_event
+from agent.system_prompt import IM_QQ_SURFACE
 from agent_bridge.assembly import BridgeRuntime
 from agent_bridge.protocols.ag_ui.routes import register_routes
+from agent_bridge.protocols.im.provider import OutboundSendResult
 from agent_bridge.routes.meta import register_routes as register_session_routes
+from agent_bridge.session_bridge import PersistentBootstrap
+from agent_bridge.session_delivery.service import SessionDeliveryService
 from agent_bridge.session_requests import SessionRequestService
 from agent_bridge.settings import BridgeSettings
 from fastapi import FastAPI
@@ -75,6 +81,140 @@ def make_runtime(
         agent_runtime=agent_runtime,
     )
     return runtime, manager, agent_runtime
+
+
+@pytest.mark.parametrize("phase", ["prewarmed", "active-sampling", "cold-loading"])
+def test_immediate_qq_reply_sees_persisted_share(
+    tmp_path: Path, phase: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[ModelRequest] = []
+    entered, done, sent, stop = (threading.Event() for _ in range(4))
+
+    class Model:
+        context_window = 128000
+
+        def stream(self, request: ModelRequest) -> Iterator[LLMStreamEvent]:
+            requests.append(request)
+            if phase == "active-sampling" and len(requests) == 1:
+                entered.set()
+                deadline = monotonic() + 10
+                while not stop.wait(0.01):
+                    assert monotonic() < deadline
+                    assert request.control.cancel_check is not None
+                    request.control.cancel_check()
+            yield LLMTextDelta(text="收到。")
+            yield LLMTurnDone(stop_reason="end_turn")
+
+    runtime, manager, engine = make_runtime(tmp_path, lambda _: cast(LanguageModel, Model()))
+    for sid in ("source", "target"):
+        manager.create("default", runtime.default_model, session_id=sid)
+    im = Mock()
+    runtime = replace(runtime, im_runtime=im)
+    inbox = SessionRequestService(runtime)
+    inbox.add_terminal_listener(lambda *_: done.set())
+    delivery = SessionDeliveryService(runtime)
+    if phase == "cold-loading":
+        original_open = manager.open_for_execution
+
+        def slow_loading(sid: str, *, cancel_check: Callable[[], None] | None = None) -> Any:
+            entered.set()
+            deadline = monotonic() + 12
+            while not sent.is_set() and not stop.wait(0.01):
+                assert monotonic() < deadline
+                if cancel_check is not None:
+                    cancel_check()
+            return original_open(sid, cancel_check=cancel_check)
+
+        monkeypatch.setattr(manager, "open_for_execution", slow_loading)
+    im.presence_snapshots.return_value = [
+        SimpleNamespace(
+            destination_id="qq-owner",
+            session_id="target",
+            im_type="qq",
+            chat_scope="c2c",
+            chat_id="owner",
+            provider_bind_id="owner",
+            online=True,
+            last_interaction_at=None,
+        )
+    ]
+
+    def user(mid: str, body: str) -> InputReceipt:
+        return inbox.receive_human(
+            boot=PersistentBootstrap("target", body, "default", runtime.default_model),
+            run_id=f"run-{mid}",
+            user_event_id=mid,
+            surface=IM_QQ_SURFACE,
+            interaction_destination_id="qq-owner",
+            source={"kind": "im"},
+        )
+
+    def qq(
+        destination: str, content: str, *, prepared_event_uuid: str, **_: Any
+    ) -> OutboundSendResult:
+        assert destination == "qq-owner" and content == "海报上的手写字很漂亮。"
+        restored = JsonlSessionStore(runtime.settings.sessions_dir).load("target")
+        fact = next(e for e in restored.events if e.uuid == prepared_event_uuid)
+        assert (
+            fact.payload["content"] == content
+            and fact.meta["message_source"]["kind"] == "agent_initiated"
+        )
+        assert not done.is_set() and len(requests) == int(phase == "active-sampling")
+        receipt = user("reply", "我也这么觉得。")
+        assert receipt.run_id == ("run-reply" if phase == "prewarmed" else "run-original")
+        sent.set()
+        return OutboundSendResult("delivered", "ack")
+
+    im.send_proactive.side_effect = qq
+    engine.start()
+    delivery.start()
+    try:
+        if phase != "prewarmed":
+            user("original", "昨天聊的是电影。")
+            assert entered.wait(5)
+        else:
+            manager.prepare_execution("target")
+            deadline = monotonic() + 5
+            while manager.preparation_status("target") == "preparing":
+                assert monotonic() < deadline
+                stop.wait(0.005)
+            assert manager.preparation_status("target") == "ready"
+        row = delivery.submit(
+            {
+                "__agent_friend_current_session_id": "source",
+                "__agent_friend_run_id": "wake",
+                "__agent_friend_tool_call_id": "share",
+                "target_session_id": "target",
+                "content": "海报上的手写字很漂亮。",
+                "notify_im": True,
+                "destination_id": "qq-owner",
+            }
+        )
+        assert sent.wait(5), delivery.store.get(row["delivery_id"])
+        assert done.wait(5)
+        assert len(requests) == (2 if phase == "active-sampling" else 1)
+        roles = [(m.get("role"), m.get("content")) for m in requests[-1].messages]
+        idx = roles.index(("assistant", "海报上的手写字很漂亮。"))
+        assert roles[idx - 1][0] == "system" and "主动发来" in str(roles[idx - 1][1])
+        assert idx < roles.index(("user", "我也这么觉得。"))
+        saved = manager.open("target")
+        mids = [e.uuid for e in saved.active_events]
+        assert mids.index(f"delivery-{row['delivery_id']}") < mids.index("reply")
+        page = manager.query_page("target", turn_limit=1)
+        pages = list(page.active_events)
+        while page.history_cursor:
+            page = manager.query_page(
+                "target", turn_limit=1, before=page.history_cursor, history_epoch=page.history_epoch
+            )
+            pages[:0] = list(page.active_events)
+        public = [e.uuid for e in pages if e.uuid in {"reply", f"delivery-{row['delivery_id']}"}]
+        assert public == [f"delivery-{row['delivery_id']}", "reply"]
+        assert im.send_proactive.call_count == 1
+    finally:
+        stop.set()
+        delivery.stop()
+        engine.stop()
+        manager.close()
 
 
 def test_input_receipts_survive_lost_ack_and_expired_draft(

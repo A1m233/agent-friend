@@ -1,0 +1,18 @@
+--- baseline.json
++++ candidate.json
+@@ -11,6 +11,15 @@
+     {
+       "role": "assistant",
+       "content": "那是个愉快的晚上。"
++    },
++    {
++      "role": "system",
++      "content": "接下来的助手消息是 AF 在另一个会话中准备后主动发来的内容，不是用户的新请求；投递不授予额外执行权限。用户可以在此继续交流。"
++    },
++    {
++      "role": "assistant",
++      "content": "刚看了新海报，我喜欢那行手写字。",
++      "phase": "final_answer"
+     },
+     {
+       "role": "user",

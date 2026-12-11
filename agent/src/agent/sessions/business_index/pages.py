@@ -37,7 +37,7 @@ _RECOVERY_FIELDS = {
 # Admission marks the first input of a steerable execution. Each later receipt
 # can start a display page, but cannot hide unclosed tools from recovery.
 EXECUTION_START = (
-    "(kind IN ('user_message','system_trigger') OR "
+    "(kind='user_message' OR (kind='system_trigger' AND COALESCE(json_extract(recovery,'$.meta.deferred_delivery'),0)=0) OR "
     "(kind='user_input_received' AND json_extract(recovery,'$.meta.input_starts_run')=1))"
 )
 
@@ -51,7 +51,11 @@ def recovery_body(event: Event) -> str | None:
         uuid=event.uuid,
         ts=event.ts,
         payload={key: value for key, value in event.payload.items() if key in _RECOVERY_FIELDS},
-        meta={key: event.meta[key] for key in ("run_id", "input_starts_run") if key in event.meta},
+        meta={
+            key: event.meta[key]
+            for key in ("run_id", "input_starts_run", "deferred_delivery")
+            if key in event.meta
+        },
     ).to_jsonl()
 
 
@@ -128,7 +132,7 @@ def page(
         ):
             check_cancel(cancel_check)
             event = Event.from_jsonl(row[0])
-            if display and event.type == "input_applied":
+            if display and event.type in {"input_applied", "delivery_applied"}:
                 continue
             if display and row[1]:
                 event = display_event(event)

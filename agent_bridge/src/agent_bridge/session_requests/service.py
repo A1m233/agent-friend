@@ -24,7 +24,7 @@ from agent.runtime import (
     UserEvent,
 )
 from agent.runtime.models import RunRequest
-from agent.runtime.steering import InputNotConfirmed, RunInputBuffer
+from agent.runtime.steering import InputNotConfirmed, RunControl, RunInputBuffer
 from agent.session_requests import RequestOptions, SessionRequestStore
 from agent.session_requests.errors import SessionRequestError
 from agent.session_requests.user_input import InputReceipt, UserInput
@@ -406,13 +406,26 @@ class SessionRequestService:
                     boot.thread_id, manager.append_received_input(boot.thread_id, event)
                 )
 
-            if input_buffer is not None:
-                if allow_create and not manager.exists(boot.thread_id):
-                    bridge.create_persistent(boot)
-                input_buffer.receive(persist)
-            conv = bridge.bind_persistent(boot, post_turn_external=True, cancel_check=cancel_check)
-            if input_buffer is not None:
-                input_buffer.receive(persist)
+            def receive_inputs() -> None:
+                if input_buffer is not None:
+                    input_buffer.receive(persist)
+
+            if input_buffer is not None and allow_create and not manager.exists(boot.thread_id):
+                bridge.create_persistent(boot)
+            if isinstance(cancel_check, RunControl):
+                conv = cancel_check.prepare_with_receipts(
+                    lambda check: bridge.bind_persistent(
+                        boot, post_turn_external=True, cancel_check=check
+                    ),
+                    receive_inputs,
+                    input_buffer.has_unreceived if input_buffer is not None else lambda: False,
+                )
+            else:
+                receive_inputs()
+                conv = bridge.bind_persistent(
+                    boot, post_turn_external=True, cancel_check=cancel_check
+                )
+            receive_inputs()
             prepare_run_attachment_input(
                 [ExistingAttachmentInput(ref) for ref in options.attachments],
                 model_id=options.model.model_id if options.model else conv.current_model,

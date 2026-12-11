@@ -217,6 +217,8 @@ def read_window(
                     continue
                 if event.uuid in inactive:
                     continue
+                if event.type == "delivery_applied":
+                    continue
                 if event.type == "input_applied":
                     applied.update(
                         uid for uid in event.payload.get("message_ids", ()) if isinstance(uid, str)

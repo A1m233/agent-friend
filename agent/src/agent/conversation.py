@@ -1023,6 +1023,7 @@ class Conversation:
             # first request still receives ``new_user_input`` separately, so reading live
             # session history after the append would send the same query twice.
             with observe_run_phase(logger, self._run_latency_context, "history_snapshot"):
+                self._apply_received_deliveries(before=user_event_id)
                 prefix_history = (
                     history_before_rewrite(
                         self._session,
@@ -1204,6 +1205,18 @@ class Conversation:
                     if not first or first[0].message_id != user_event_id:
                         raise AgentError("initial human input is missing from its run")
                     appended_user_id = first[0].message_id
+                    # Receipt polling can run during turn setup after the prefix was frozen.
+                    # Include any prepared facts adopted alongside the first human input.
+                    applied = self._session.events[-1]
+                    if applied.type == "input_applied" and applied.payload.get(
+                        "delivery_event_ids"
+                    ):
+                        items = self._session_model_history.snapshot()
+                        prefix_history = items[
+                            : next(
+                                i for i, item in enumerate(items) if item.uuid == appended_user_id
+                            )
+                        ]
                     user_event_appended = True
                     self._append_skill_context_events(appended_user_id)
                     self._commit_accepted_user_input(prefix_history, appended_user_id)
@@ -1235,6 +1248,8 @@ class Conversation:
                 assert self._inputs is not None
                 self._inputs.resume(resume_inputs)
                 self._adopt_steering_inputs(resume_inputs, tool_run_context, cancel_check)
+            if resume_task:
+                self._apply_received_deliveries()
             self._check_cancel(cancel_check)
             if completed_replay_text is not None:
                 if completed_replay_text:
@@ -5901,6 +5916,31 @@ class Conversation:
         )
         return [e for e in events_at_application(self._session.active_events) if e.uuid in ids]
 
+    def _apply_received_deliveries(self, *, before: str | None = None) -> None:
+        ids = self._session.delivery_events_before(before)
+        if not ids:
+            return
+        event = Event(
+            type="delivery_applied",
+            uuid=str(uuid4()),
+            ts=datetime.now(UTC),
+            payload={"delivery_event_ids": ids},
+            meta={"run_id": self._run_id_override},
+        )
+        self._commit_input_checkpoint(event)
+
+    def _commit_input_checkpoint(self, event: Event) -> None:
+        self._store.append_event(self._session.session_id, event)
+        self._session.append(event)
+        self._session_model_history.reconcile(self._session)
+        if delivered := event.payload.get("delivery_event_ids"):
+            logger.info(
+                "delivery_applied session_id=%s run_id=%s event_ids=%s",
+                self._session.session_id,
+                event.meta.get("run_id"),
+                delivered,
+            )
+
     def _adopt_steering_inputs(
         self,
         messages: tuple[UserInput, ...],
@@ -5982,6 +6022,7 @@ class Conversation:
                     self._adopt_steering_inputs(additions, context, cancel_check)
                     turn_idx = max(1, turn_idx)
             if turn_idx > 0:
+                self._apply_received_deliveries()
                 dimension = runtime.hard_limit(continuation=True)
                 if dimension is not None:
                     runtime.mark_stopped("budget_exhausted", dimension)
@@ -6206,6 +6247,7 @@ class Conversation:
                 if inputs is not None and not inputs.buffer.try_seal():
                     turn_idx += 1
                     continue
+                self._apply_received_deliveries()
                 if self._rollout_recorder is not None:
                     self._rollout_recorder.commit(
                         history=self._session_model_history,
@@ -6599,6 +6641,7 @@ class Conversation:
                 if batch:
                     assert self._active_tool_run_context is not None
                     self._adopt_steering_inputs(batch, self._active_tool_run_context, cancel_check)
+            self._apply_received_deliveries()
             finished = yield from self._stream_tool_run_finalization(
                 persona_name=persona_name,
                 persona_id=persona_id,

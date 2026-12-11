@@ -35,6 +35,14 @@ class SessionDeliveryStore:
                 )
             if "updated_at" not in columns:
                 db.execute("ALTER TABLE deliveries ADD COLUMN updated_at TEXT")
+            if "receipt_order" not in columns:
+                db.execute("ALTER TABLE deliveries ADD COLUMN receipt_order INTEGER")
+                db.execute(
+                    "UPDATE deliveries SET receipt_order=rowid WHERE conversation_state='committed'"
+                )
+                db.execute(
+                    "CREATE UNIQUE INDEX delivery_receipt_order ON deliveries(receipt_order)"
+                )
             db.execute(
                 "UPDATE deliveries SET im_state='unknown',error='interrupted_send', "
                 "feedback_state=CASE WHEN conversation_state='queued' THEN 'none' ELSE 'pending' END, "
@@ -136,6 +144,47 @@ class SessionDeliveryStore:
                 )
             ]
 
+    def pending_stage(self, *, send: bool) -> Iterator[dict[str, Any]]:
+        """Release each SQLite snapshot before session I/O or a provider call."""
+        predicate = (
+            "conversation_state='committed' AND im_state='pending'"
+            if send
+            else "conversation_state='queued'"
+        )
+        after = 0
+        with self.connection() as db:
+            end = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM deliveries").fetchone()[0]
+        while after < end:
+            with self.connection() as db:
+                rows = db.execute(
+                    f"SELECT rowid AS sequence,* FROM deliveries WHERE rowid>? AND rowid<=? AND {predicate} ORDER BY rowid LIMIT 64",
+                    (after, end),
+                ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                yield self._decode(row)
+            after = rows[-1]["sequence"]
+
+    def ready_heads(self, *, send: bool, after: int, limit: int) -> list[dict[str, Any]]:
+        """Round robin over the oldest outstanding work for each distinct destination."""
+        if send:
+            order, key = "receipt_order", "destination_id"
+            predicate = "conversation_state='committed' AND im_state IN ('pending','sending')"
+        else:
+            order, key = "rowid", "target_session_id"
+            predicate = "conversation_state='queued'"
+        with self.connection() as db:
+            rows = db.execute(
+                f"""WITH heads AS (SELECT MIN({order}) AS seq FROM deliveries WHERE {predicate}
+                    GROUP BY json_extract(request_json,'$.{key}'))
+                    SELECT heads.seq AS sequence,d.* FROM heads JOIN deliveries d ON d.{order}=heads.seq
+                    WHERE (?=0 OR d.im_state!='sending')
+                    ORDER BY heads.seq<=?, heads.seq LIMIT ?""",
+                (int(send), after, limit),
+            ).fetchall()
+        return [self._decode(row) for row in rows]
+
     def pending_feedback(self) -> list[dict[str, Any]]:
         with self.connection() as db:
             return [
@@ -162,7 +211,8 @@ class SessionDeliveryStore:
         with self.connection() as db:
             db.execute(
                 """UPDATE deliveries SET request_json=json_set(request_json,
-                   '$.target_session_id', ?, '$.destination_id', ?), im_state=?
+                   '$.target_session_id', ?, '$.destination_id', ?),
+                   im_state=CASE WHEN im_state IN ('not_requested','pending') THEN ? ELSE im_state END
                    WHERE delivery_id=? AND conversation_state='queued'
                    AND json_extract(request_json,'$.target_session_id')=''""",
                 (target, destination, "pending" if destination else "not_requested", delivery_id),
@@ -174,7 +224,7 @@ class SessionDeliveryStore:
                 {
                     key: value
                     for key, value in self._decode(row).items()
-                    if key not in {"request", "fingerprint", "operation_key"}
+                    if key not in {"request", "fingerprint", "operation_key", "receipt_order"}
                 }
                 for row in db.execute(
                     "SELECT * FROM deliveries WHERE json_extract(request_json,'$.source_session_id')=? ORDER BY created_at DESC LIMIT ?",
@@ -185,7 +235,12 @@ class SessionDeliveryStore:
     def cancel_source(self, source_session_id: str) -> None:
         with self.connection() as db:
             db.execute(
-                "UPDATE deliveries SET conversation_state=CASE WHEN conversation_state='queued' THEN 'cancelled' ELSE conversation_state END, im_state=CASE WHEN im_state='pending' THEN 'cancelled' ELSE im_state END,error='contact_paused' WHERE json_extract(request_json,'$.source_session_id')=? AND (conversation_state='queued' OR im_state='pending')",
+                """UPDATE deliveries SET conversation_state=CASE
+                        WHEN conversation_state='queued' AND im_state!='sending' THEN 'cancelled' ELSE conversation_state END,
+                    im_state=CASE WHEN im_state='pending' THEN 'cancelled' ELSE im_state END,error='contact_paused'
+                    WHERE json_extract(request_json,'$.source_session_id')=?
+                    AND (conversation_state='queued' OR im_state IN ('pending','sending'))
+                    AND im_state NOT IN ('unknown','delivered')""",
                 (source_session_id,),
             )
 
@@ -208,6 +263,10 @@ class SessionDeliveryStore:
             if row is None or all(row[key] == value for key, value in values.items()):
                 return
             current = dict(row) | values
+            if values.get("conversation_state") == "committed" and row["receipt_order"] is None:
+                values["receipt_order"] = db.execute(
+                    "SELECT COALESCE(MAX(receipt_order), 0) + 1 FROM deliveries"
+                ).fetchone()[0]
             if (
                 current["feedback_state"] == "none"
                 and current["conversation_state"] != "queued"
@@ -245,7 +304,16 @@ class SessionDeliveryStore:
         with self.connection() as db:
             return (
                 db.execute(
-                    "UPDATE deliveries SET im_state='sending',updated_at=? WHERE delivery_id=? AND conversation_state IN ('queued','committed') AND im_state='pending'",
+                    """UPDATE deliveries AS d SET im_state='sending',updated_at=?
+                    WHERE delivery_id=? AND conversation_state='committed'
+                      AND message_id=('delivery-' || delivery_id) AND im_state='pending'
+                      AND receipt_order IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM deliveries earlier
+                        WHERE earlier.receipt_order < d.receipt_order
+                        AND earlier.im_state IN ('pending','sending')
+                        AND json_extract(earlier.request_json,'$.destination_id')
+                            = json_extract(d.request_json,'$.destination_id')
+                      )""",
                     (datetime.now(UTC).isoformat(), delivery_id),
                 ).rowcount
                 == 1

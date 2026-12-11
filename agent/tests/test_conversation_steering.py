@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -17,9 +18,10 @@ from agent.conversation_events import (
     ToolCallRequest,
     TurnDone,
 )
-from agent.runtime.steering import RunInputBuffer
+from agent.runtime.steering import RunControl, RunInputBuffer
 from agent.session_requests.user_input import UserInput
 from agent.sessions.events import Event
+from agent.sessions.manager import delivered_message_events
 from agent.sessions.steering import received_user_input
 from agent.system_prompt import DESKTOP_CHAT_SURFACE
 
@@ -232,6 +234,8 @@ def test_approval_wait_receives_without_retiring_the_original_proposal(tmp_path:
     tool = Work(broker)
     conv, buf = setup_turn(tmp_path, model, tool)
     pending, received = threading.Event(), threading.Event()
+    delivery_received = threading.Event()
+    owner = RunControl()
     broker.add_listener(lambda item: pending.set() if item["status"] == "pending" else None)
     conv.set_control_event_callback(
         lambda ev: (
@@ -240,6 +244,7 @@ def test_approval_wait_receives_without_retiring_the_original_proposal(tmp_path:
     )
 
     def run() -> list[Any]:
+        owner.bind_receipt_owner()
         return list(
             conv.stream(
                 "initial request",
@@ -247,6 +252,7 @@ def test_approval_wait_receives_without_retiring_the_original_proposal(tmp_path:
                 run_id="r",
                 surface=DESKTOP_CHAT_SURFACE,
                 input_buffer=buf,
+                cancel_check=owner.raise_if_cancelled,
             )
         )
 
@@ -254,6 +260,21 @@ def test_approval_wait_receives_without_retiring_the_original_proposal(tmp_path:
         task = pool.submit(run)
         try:
             assert pending.wait(4)
+            earlier = buf.offer(UserInput("before", "before share", surface=DESKTOP_CHAT_SURFACE))
+            assert earlier and earlier.wait(3).message_id == "before"
+
+            def receive_share() -> None:
+                for raw in delivered_message_events("p", "prepared share", "inner", "wake"):
+                    fact = replace(raw, meta={**raw.meta, "deferred_delivery": True})
+                    conv._store.append_event("s", fact)
+                    conv.session.append(fact)
+                delivery_received.set()
+
+            assert owner.offer_receipt("p", receive_share)
+            assert delivery_received.wait(3)
+            assert not any(
+                m.content == "prepared share" for m in conv.session.business_llm_messages
+            )
             ticket = buf.offer(
                 UserInput("second", "while approval pending", surface=DESKTOP_CHAT_SURFACE)
             )
@@ -273,6 +294,13 @@ def test_approval_wait_receives_without_retiring_the_original_proposal(tmp_path:
             broker.cancel_run("s", "r")
     assert tool.starts == 1 and len(model.requests) == 2
     rows = model.requests[-1].messages
-    assert next(
+    tool_index = next(
         i for i, m in enumerate(rows) if m["role"] == "tool" and "real result" in m["content"]
-    ) < next(i for i, m in enumerate(rows) if m["content"] == "while approval pending")
+    )
+    texts = [m.get("content") for m in rows]
+    assert (
+        tool_index
+        < texts.index("before share")
+        < texts.index("prepared share")
+        < texts.index("while approval pending")
+    )

@@ -451,6 +451,9 @@ class AgentRuntime:
     def activity_snapshot(self) -> RuntimeActivitySnapshot:
         return self._scheduler.activity_snapshot()
 
+    def offer_session_receipt(self, session_id: str, key: str, write: Callable[[], None]) -> bool:
+        return self._scheduler.offer_session_receipt(session_id, key, write)
+
     def try_reserve_session_mutation(
         self, session_id: str, *, cancel_queued: bool = False
     ) -> AbstractContextManager[None]:
@@ -622,7 +625,7 @@ class AgentRuntime:
                 channel=request.channel,
             )
             try:
-                prepared_conv = request.conversation_preparer(handle.token.raise_if_cancelled)
+                prepared_conv = request.conversation_preparer(handle.token)
             finally:
                 reset_session_mutation_context(prepare_mutation_token)
                 log_run_latency(
@@ -774,6 +777,7 @@ class AgentRuntime:
         execution_result: RunExecutionResult | None = None
         events_iter: Iterator[ConversationEvent] | None = None
         conv.set_run_usage_callback(handle.retain_turn_usage)
+        handle.token.bind_receipt_owner()
         try:
             handle.token.raise_if_cancelled()
             if started_at is not None:
@@ -874,6 +878,7 @@ class AgentRuntime:
                     logger.warning("run error callback 失败: %s", request.run_id, exc_info=True)
             raise
         finally:
+            handle.token.release_receipt_owner()
             try:
                 # Cancellation may happen while publishing an already yielded
                 # event, outside Conversation's next(). Close before unbinding

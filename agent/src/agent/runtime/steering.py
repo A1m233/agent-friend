@@ -10,10 +10,78 @@ from typing import TYPE_CHECKING, TypeVar
 
 from llm_providers.errors import ModelSamplingInterrupted
 
+from .cancellation import CancellationToken
+
 if TYPE_CHECKING:
     from ..session_requests.user_input import InputReceipt, UserInput
 
 _T = TypeVar("_T")
+
+
+class _YieldPreparation(Exception):
+    """Unwind a cancellable session load before the owner mutates its journal."""
+
+
+class RunControl(CancellationToken):
+    """Service durable receipts on the one journal owner, even during a cooperative wait."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._receipt_lock = threading.Lock()
+        self._receipt_owner: int | None = None
+        self._receipts: dict[str, Callable[[], None]] = {}
+
+    def __call__(self) -> None:
+        self.raise_if_cancelled()
+
+    def bind_receipt_owner(self) -> None:
+        with self._receipt_lock:
+            self._receipt_owner = threading.get_ident()
+
+    def release_receipt_owner(self) -> None:
+        with self._receipt_lock:
+            self._receipt_owner = None
+            self._receipts.clear()  # Uncommitted offers remain in the durable outbox.
+
+    def offer_receipt(self, key: str, write: Callable[[], None]) -> bool:
+        with self._receipt_lock:
+            if self._receipt_owner is None or self.is_cancelled:
+                return False
+            self._receipts.setdefault(key, write)
+            return True
+
+    def raise_if_cancelled(self) -> None:
+        super().raise_if_cancelled()
+        if not self._receipts or self._receipt_owner != threading.get_ident():
+            return
+        with self._receipt_lock:
+            receipts = tuple(self._receipts.values())
+            self._receipts.clear()
+        for write in receipts:
+            write()
+
+    def prepare_with_receipts(
+        self,
+        load: Callable[[Callable[[], None]], _T],
+        receive_inputs: Callable[[], object],
+        has_inputs: Callable[[], bool],
+    ) -> _T:
+        def check_read() -> None:
+            super(RunControl, self).raise_if_cancelled()
+            if self._receipt_owner == threading.get_ident() and (self._receipts or has_inputs()):
+                raise _YieldPreparation()
+
+        self.bind_receipt_owner()
+        try:
+            while True:
+                receive_inputs()
+                self.raise_if_cancelled()
+                try:
+                    return load(check_read)
+                except _YieldPreparation:
+                    continue
+        finally:
+            self.release_receipt_owner()
 
 
 class SamplingPreempted(ModelSamplingInterrupted):
@@ -84,6 +152,10 @@ class RunInputBuffer:
             self._revision += 1
             self._condition.notify_all()
             return ticket
+
+    def has_unreceived(self) -> bool:
+        with self._condition:
+            return bool(self._waiting)
 
     def wait_for_change(self, revision: int, timeout: float | None = None) -> bool:
         """Wait without missing an offer that raced subscribing to the wakeup."""

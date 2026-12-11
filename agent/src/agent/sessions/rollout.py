@@ -654,7 +654,25 @@ def finish_rollout_restore(
             exact_continuation_candidate=True,
         )
 
-    business_history_matches = committed.active_event_uuids == model_relevant_event_uuids(session)
+    current = model_relevant_event_uuids(session)
+    business_history_matches = committed.active_event_uuids == current
+    if not business_history_matches:
+        # A receipt commits business facts without manufacturing an execution terminal.
+        # Preserve the provider prefix and recover only a suffix made of prepared messages.
+        previous = committed.active_event_uuids
+        suffix = set(current[len(previous) :])
+        if (
+            current[: len(previous)] == previous
+            and suffix
+            and all(
+                e.type in {"system_trigger", "assistant_message"}
+                and isinstance(source := e.meta.get("message_source"), dict)
+                and source.get("kind") == "agent_initiated"
+                for e in session.active_events
+                if e.uuid in suffix
+            )
+        ):
+            history.reconcile(session)
     tail_is_clean = not session.load_diagnostics.unhandled_tail_corruption
     if (
         committed.exact_ineligibility_reason == "legacy_migration"

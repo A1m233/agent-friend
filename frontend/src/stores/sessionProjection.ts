@@ -192,6 +192,7 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
       const visibility = asString(p.output_visibility);
       const presentation = asString(p.presentation);
       const sourceKind = asString(p.source_kind);
+      if (sourceKind === "cross_session_message") currentAssistant = null;
       const hasReminderCard = sourceKind === "todo_reminder" && pendingReminderCard;
       pendingReminderCard = false;
       if (presentation === "none" && runId) {
@@ -295,6 +296,7 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
       }
       // 同一回复段可能包含多个文本 item；时间随该段最后一条持久事件更新。
       message.createdAt = ev.ts;
+      if (message.messageSource) currentAssistant = null;
       if (p.generated_image && typeof p.generated_image === "object") {
         const image = p.generated_image as Record<string, unknown>;
         message.blocks = applyAssistantImage(message, {

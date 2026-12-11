@@ -148,7 +148,7 @@ class CompanionshipService:
             ):
                 inner = self.store.read()["inner_session_id"]
                 if inner:
-                    self.runtime.session_delivery.store.cancel_source(inner)
+                    self.runtime.session_delivery.cancel_source(inner)
             if action in {"disable", "pause_activity"}:
                 self.cancel_active()
             return self.status()

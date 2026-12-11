@@ -131,8 +131,13 @@ class ConversationInputs:
     def _record_application(self, batch: tuple[UserInput, ...], *, from_buffer: bool) -> None:
         message_ids = tuple(m.message_id for m in batch)
         self.generation += 1
-        self._append(applied_input_event(self.buffer.run_id, self.generation, message_ids))
-        self.conv._session_model_history.reconcile(self.conv.session)
+        checkpoint = applied_input_event(self.buffer.run_id, self.generation, message_ids)
+        deliveries = self.conv.session.delivery_events_before(message_ids[-1])
+        if deliveries:
+            checkpoint = replace(
+                checkpoint, payload={**checkpoint.payload, "delivery_event_ids": deliveries}
+            )
+        self.conv._commit_input_checkpoint(checkpoint)
         if from_buffer:
             self.buffer.mark_applied(message_ids)
         self._publish(InputApplied(self.buffer.run_id, message_ids))

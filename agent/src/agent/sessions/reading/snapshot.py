@@ -188,6 +188,14 @@ class SessionRead:
         ).fetchone()
         return str(row[0]) if row else None
 
+    def has_rollout(self) -> bool:
+        return (
+            self._db.execute(
+                "SELECT 1 FROM journal_positions WHERE kind IN ('rollout_segment','rollout_commit') LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+
     def received_input_by_source(self, source_key: str) -> Event | None:
         check_cancel(self._cancel)
         if not self._has_table("input_sources"):
