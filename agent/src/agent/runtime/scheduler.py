@@ -202,6 +202,12 @@ class RunScheduler:
                         return ticket
             return None
 
+    def offer_session_receipt(self, session_id: str, key: str, write: Callable[[], None]) -> bool:
+        with self._condition:
+            active = self._active.get(session_id)
+            handle = self._handles.get(active) if active else None
+            return handle is not None and handle.token.offer_receipt(key, write)
+
     def cancel_run(
         self,
         run_id: str,

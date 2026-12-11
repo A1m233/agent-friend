@@ -18,7 +18,7 @@ import dataclasses
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -39,7 +39,7 @@ from ..session_workspaces.coordination import WorkspaceConflict
 from ..session_workspaces.manager import WorkspaceManager, workspace_name
 from ..time_provider import SystemTimeProvider, TimeProvider
 from .cache_epoch import SessionCacheEpoch
-from .changes import SessionChangeBroker
+from .changes import SessionChangeBroker, session_mutation_context
 from .errors import SessionCorruptError, SessionNotFoundError
 from .events import Event
 from .metadata import SessionMetadataStore
@@ -71,6 +71,7 @@ from .store import (
     navigation_summaries,
     session_cleanup_guard,
 )
+from .store_types import SourceVersion
 from .tool_execution_evidence import ToolExecutionEvidenceError, ToolExecutionEvidenceStore
 
 if TYPE_CHECKING:
@@ -232,6 +233,7 @@ class SessionManager:
         self._skill_service = skill_service
         self._time_provider = time_provider or SystemTimeProvider()
         self._runtime_states: dict[str, _SessionRuntimeState] = {}
+        self._verified_delivery_version: tuple[str, SourceVersion] | None = None
         self._preparation = ExecutionPreparation(
             lambda sid, check: self._load_for_preparation(sid, check),
             lambda sid: acquire_session_writer_lease(self._store, sid),
@@ -697,77 +699,95 @@ class SessionManager:
         source_session_id: str,
         source_run_id: str,
         attachments: list[dict[str, Any]] | None = None,
+        during_execution: bool = False,
+        receipt_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> str:
-        """Append prepared output without a model turn. Caller reserves the idle session."""
+        """Called under an idle reservation or by the active execution's writer."""
         if self.is_archived(session_id):
             raise AgentError("target_session_archived")
         state = self._runtime_states.get(session_id)
-        lease = acquire_session_writer_lease(self._store, session_id) if state is None else None
+        prepared = self._preparation.peek(session_id) if state is None else None
+        lease = None
+        if prepared is not None:
+            lease, current = self._preparation.acquire_for_execution(prepared)
+            if not current:
+                prepared = None
+        elif state is None:
+            lease = self._preparation.acquire_for_mutation(session_id)
         try:
-            session = (
-                state.rollout_recorder.session if state else self.open_for_execution(session_id)
-            )
-            if session.origin_kind == "inner_world":
+            if self.is_inner(session_id):
                 raise AgentError("target_session_read_only")
-            message_id = f"delivery-{delivery_id}"
-            existing = next((e for e in session.events if e.uuid == message_id), None)
-            if existing:
-                if existing.payload.get("content") != content or existing.payload.get(
-                    "attachments", []
-                ) != (attachments or []):
-                    raise AgentError("delivery_content_conflict")
-                return message_id
-            if state:
-                if state.recovery_disposition in {
-                    "corrupt_committed_history",
-                    "incompatible_rollout_schema",
-                }:
-                    raise SessionCorruptError("目标会话历史需要恢复，暂不追加主动消息。")
-                history, context, epoch, recorder = (
-                    state.model_history,
-                    state.model_context,
-                    state.cache_epoch,
-                    state.rollout_recorder,
-                )
-            else:
-                # Execution loading strips journal records from session.events and
-                # already owns the verified replay. Replaying that compact view
-                # would create a new root commit inside the existing journal.
-                restored = session.restored_rollout
-                if restored is None:
-                    restored = restore_rollout(session)
-                if restored.runtime_blocked:
-                    raise SessionCorruptError("目标会话暂不能接受消息，请先恢复会话。")
-                if restored.disposition in {
-                    "corrupt_committed_history",
-                    "incompatible_rollout_schema",
-                }:
-                    raise SessionCorruptError("目标会话历史需要恢复，暂不追加主动消息。")
-                history, context, epoch = (
-                    restored.history,
-                    restored.model_context,
-                    restored.cache_epoch,
-                )
-                recorder = SessionRolloutRecorder(self._store, session, restored.commit)
+            if state is not None:
+                validate = getattr(state.writer_lease, "validate", None)
+                if callable(validate):
+                    validate()
             events = delivered_message_events(
                 delivery_id, content, source_session_id, source_run_id, attachments
             )
-            # A crash after the business append is recovered by existing rollout
-            # reconciliation; the stable message UUID prevents duplicate append.
-            append_session_events(self._store, session_id, events)
-            for event in events:
-                session.append(event)
-            history.reconcile(session)
-            epoch.advance("external_message")
-            recorder.commit(
-                history=history,
-                model_context=context,
-                cache_epoch=epoch,
-                boundary="assistant_completed",
-                turn_terminal=True,
-                exact_ineligibility_reason="external_message",
-            )
-            return message_id
+            trigger, message = events
+            with self.reader.snapshot(session_id) as read:
+                if read.diagnostics.unhandled_tail_corruption:
+                    raise SessionCorruptError("目标会话历史需要恢复，暂不追加主动消息。")
+                marker = read.event(trigger.uuid, active=False)
+                existing = read.event(message.uuid, active=False)
+                last_run = (
+                    read.latest("run_started", "run_terminal", "run_error")
+                    if not during_execution
+                    else None
+                )
+                stopped_or_unfinished = last_run is not None and (
+                    last_run.type != "run_terminal" or last_run.payload.get("status") != "completed"
+                )
+                needs_verification = (
+                    state is None
+                    and prepared is None
+                    and self._verified_delivery_version != (session_id, read.source_version)
+                    and read.has_rollout()
+                )
+            if needs_verification:
+                # The first receipt on an unverified cold journal must still reject a broken
+                # commit chain. Later receipts under the same verified lineage are point reads.
+                self._load_for_preparation(session_id, None)
+            if state is not None and state.recovery_disposition in {
+                "corrupt_committed_history",
+                "incompatible_rollout_schema",
+            }:
+                raise SessionCorruptError("目标会话历史需要恢复，暂不追加主动消息。")
+            for saved, expected in ((marker, trigger), (existing, message)):
+                if saved and (
+                    saved.type != expected.type
+                    or saved.payload != expected.payload
+                    or saved.meta.get("message_source") != expected.meta["message_source"]
+                    or saved.meta.get("run_id") != expected.meta["run_id"]
+                ):
+                    raise AgentError("delivery_content_conflict")
+            with receipt_guard():
+                if existing:
+                    if marker is None:
+                        raise AgentError("delivery_source_missing")
+                    return message.uuid
+                if marker is not None:
+                    events = [message]
+                if (
+                    during_execution
+                    or stopped_or_unfinished
+                    or (marker and marker.meta.get("deferred_delivery"))
+                ):
+                    events = [
+                        dataclasses.replace(e, meta={**e.meta, "deferred_delivery": True})
+                        for e in events
+                    ]
+                with session_mutation_context(origin="prepared_message"):
+                    append_session_events(self._store, session_id, events)
+                if state is not None:
+                    session = state.rollout_recorder.session
+                    for event in events:
+                        session.append(event)
+                    if not during_execution:
+                        state.model_history.reconcile(session)
+                        state.cache_epoch.advance("external_message")
+                self._verified_delivery_version = (session_id, self.reader.version(session_id))
+                return message.uuid
         finally:
             if lease is not None:
                 lease.release()

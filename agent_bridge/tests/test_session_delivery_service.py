@@ -1,8 +1,10 @@
 import base64
 import json
+import threading
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -12,13 +14,14 @@ from agent.attachments import AttachmentStore
 from agent.runtime import SessionBusyError
 from agent.session_delivery import SessionDeliveryStore
 from agent.sessions.access.service import ConversationAccessError, ConversationAccessService
+from agent.sessions.events import EventType
 from agent.sessions.manager import SessionManager
 from agent.tools.builtin.conversation_access.delivery import SendConversationMessageTool
 from agent.tools.registry import ToolRegistry
 from agent_bridge.protocols.im.provider import OutboundSendResult
 from agent_bridge.session_delivery.service import SessionDeliveryService
 
-from agent import JsonlSessionStore, Session, SessionMetadataStore
+from agent import Event, JsonlSessionStore, Session, SessionMetadataStore
 
 
 @pytest.fixture
@@ -45,7 +48,10 @@ def service(tmp_path: Path) -> SessionDeliveryService:
             presence_snapshots=lambda: [presence],
             send_proactive=Mock(return_value=OutboundSendResult("delivered", "provider-id")),
         ),
-        agent_runtime=SimpleNamespace(try_reserve_session_mutation=lambda _: nullcontext()),
+        agent_runtime=SimpleNamespace(
+            try_reserve_session_mutation=lambda _: nullcontext(),
+            offer_session_receipt=lambda *_: False,
+        ),
         attachment_store=None,
         notification_service=None,
     )
@@ -187,15 +193,16 @@ def test_paused_contact_cancels_stale_queue_even_after_resume(
     )
 
 
-def test_binding_change_does_not_redirect_or_append(service: SessionDeliveryService) -> None:
+def test_binding_change_keeps_receipt_without_redirect(service: SessionDeliveryService) -> None:
     row = submit(service)
     service.runtime.im_runtime.presence_snapshots = lambda: ()  # type: ignore[union-attr,method-assign]
     service.deliver_pending()
-    assert service.store.get(row["delivery_id"])["conversation_state"] == "failed"
+    assert service.store.get(row["delivery_id"])["conversation_state"] == "committed"
+    assert service.store.get(row["delivery_id"])["im_state"] == "failed"
     service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
 
 
-def test_target_busy_sends_im_then_commits_once_after_expiry(
+def test_unavailable_writer_never_authorizes_im_and_legacy_sent_row_repairs_after_expiry(
     service: SessionDeliveryService,
 ) -> None:
     row = submit(service)
@@ -204,11 +211,11 @@ def test_target_busy_sends_im_then_commits_once_after_expiry(
     )
     service.deliver_pending()
     assert service.store.get(row["delivery_id"])["conversation_state"] == "queued"
-    assert service.store.get(row["delivery_id"])["im_state"] == "delivered"
-    service.runtime.im_runtime.send_proactive.assert_called_once()  # type: ignore[union-attr]
+    assert service.store.get(row["delivery_id"])["im_state"] == "pending"
+    service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
     with service.store.connection() as db:
         db.execute(
-            "UPDATE deliveries SET expires_at=?",
+            "UPDATE deliveries SET expires_at=?,im_state='delivered'",
             ((datetime.now(UTC) - timedelta(hours=2)).isoformat(),),
         )
     service.store = SessionDeliveryStore(service.store.path)
@@ -216,7 +223,7 @@ def test_target_busy_sends_im_then_commits_once_after_expiry(
     service.deliver_pending()
     service.deliver_pending()
     assert service.store.get(row["delivery_id"])["conversation_state"] == "committed"
-    service.runtime.im_runtime.send_proactive.assert_called_once()  # type: ignore[union-attr]
+    service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
     messages = [
         e
         for e in service.runtime.persistent_session_manager.open("target").events
@@ -231,6 +238,184 @@ def test_deleted_source_purges_retained_prepared_body(service: SessionDeliverySe
     assert service.store.pending() == []
     with pytest.raises(ValueError, match="delivery_not_found"):
         service.store.get(row["delivery_id"])
+
+
+@pytest.mark.parametrize("im_state", ["delivered", "unknown"])
+def test_legacy_external_fact_repairs_while_contact_is_paused(
+    service: SessionDeliveryService, im_state: str
+) -> None:
+    did = submit(service)["delivery_id"]
+    service.store.update(
+        did, im_state=im_state, error="interrupted_send" if im_state == "unknown" else None
+    )
+    service.contact_allowed = lambda _: False
+    service.cancel_source("source")
+    restarted = SessionDeliveryService(service.runtime)
+    restarted.contact_allowed = service.contact_allowed
+    restarted.deliver_pending()
+    row = restarted.store.get(did)
+    assert (row["im_state"], row["conversation_state"], row["message_id"]) == (
+        im_state,
+        "committed",
+        f"delivery-{did}",
+    )
+    service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
+
+
+def test_outbox_cannot_send_a_message_missing_from_the_session(
+    service: SessionDeliveryService,
+) -> None:
+    did = submit(service)["delivery_id"]
+    service.store.update(did, conversation_state="committed", message_id=f"delivery-{did}")
+    service.deliver_pending()
+    row = service.store.get(did)
+    assert (row["im_state"], row["error"]) == ("failed", "delivery_identity_mismatch")
+    service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
+
+
+def test_real_receipt_takes_over_a_continuously_renewed_preparation(
+    service: SessionDeliveryService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.sessions import preparation
+
+    manager = service.runtime.persistent_session_manager
+    manager.prepare_execution("target")
+    try:
+        deadline = monotonic() + 4
+        while manager.preparation_status("target") == "preparing":
+            assert monotonic() < deadline
+            threading.Event().wait(0.005)
+        clock = monotonic()
+        monkeypatch.setattr(preparation, "monotonic", lambda: clock)
+        for _ in range(396):
+            clock += 10
+            assert manager.preparation_status("target") == "ready"
+        row = submit(service)
+        started = monotonic()
+        service.deliver_pending()
+        assert monotonic() - started < 3
+        assert service.store.get(row["delivery_id"])["im_state"] == "delivered"
+        assert manager.preparation_status("target") == "idle"
+        assert not any(e.type == "user_input_received" for e in manager.open("target").events)
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("rebuild_index", [False, True])
+def test_receipt_with_long_history_and_cold_index(
+    service: SessionDeliveryService,
+    prepared: bool,
+    rebuild_index: bool,
+) -> None:
+    manager = service.runtime.persistent_session_manager
+    store = cast(JsonlSessionStore, manager._store)
+    now = datetime.now(UTC)
+    kinds: tuple[EventType, ...] = ("user_message", "assistant_message")
+    events = [
+        Event(kind, f"{kind}-{i}", now, {"content": "fixed history " * 20})
+        for i in range(256)
+        for kind in kinds
+    ]
+    store.append_events("target", events)
+    assert manager.reader.event("target", "assistant_message-255") is not None
+    try:
+        if prepared:
+            manager.prepare_execution("target")
+            until = monotonic() + 10
+            while manager.preparation_status("target") == "preparing":
+                assert monotonic() < until
+                threading.Event().wait(0.01)
+            assert manager.preparation_status("target") == "ready"
+        if rebuild_index:
+            store.discard_business_index("target")
+        did = submit(service)["delivery_id"]
+        started = monotonic()
+        service.deliver_pending()
+        assert monotonic() - started < 5
+        assert service.store.get(did)["im_state"] == "delivered"
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("action", ["expire", "pause"])
+def test_recover_written_message_before_closing_unsent_im(
+    service: SessionDeliveryService,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    did = submit(service)["delivery_id"]
+    update = service.store.update
+
+    def fail_receipt(key: str, **values: Any) -> None:
+        if values.get("conversation_state") == "committed":
+            raise RuntimeError("interrupted after journal fsync")
+        update(key, **values)
+
+    monkeypatch.setattr(service.store, "update", fail_receipt)
+    with pytest.raises(RuntimeError, match="after journal"):
+        service.deliver_pending()
+    restarted = SessionDeliveryService(service.runtime)
+    if action == "expire":
+        with restarted.store.connection() as db:
+            db.execute(
+                "UPDATE deliveries SET expires_at=?",
+                ((datetime.now(UTC) - timedelta(hours=1)).isoformat(),),
+            )
+    else:
+        restarted.cancel_source("source")
+    restarted.deliver_pending()
+    row = restarted.store.get(did)
+    assert (row["conversation_state"], row["message_id"], row["im_state"]) == (
+        "committed",
+        f"delivery-{did}",
+        "cancelled",
+    )
+    service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
+
+
+def test_slow_im_does_not_block_next_receipt(service: SessionDeliveryService) -> None:
+    entered, release = threading.Event(), threading.Event()
+    im = cast(Any, service.runtime.im_runtime)
+    sent: list[str] = []
+
+    def platform(_dest: str, content: str, **_kwargs: Any) -> OutboundSendResult:
+        sent.append(content)
+        entered.set()
+        assert release.wait(8)
+        return OutboundSendResult("delivered", "ack")
+
+    im.send_proactive.side_effect = platform
+    service.start()
+    try:
+        submit(service)
+        assert entered.wait(5)
+        row = service.submit(
+            {
+                "__agent_friend_current_session_id": "source",
+                "__agent_friend_run_id": "wake",
+                "__agent_friend_tool_call_id": "next",
+                "target_session_id": "target",
+                "content": "second share",
+                "notify_im": True,
+                "destination_id": "qq-owner",
+            }
+        )
+        deadline = monotonic() + 3
+        while service.store.get(row["delivery_id"])["conversation_state"] != "committed":
+            assert monotonic() < deadline
+            release.wait(0.01)
+        assert sent == ["Prepared content"]
+        release.set()
+        deadline = monotonic() + 5
+        while service.store.get(row["delivery_id"])["im_state"] != "delivered":
+            assert monotonic() < deadline
+            threading.Event().wait(0.01)
+        assert sent == ["Prepared content", "second share"]
+    finally:
+        release.set()
+        service.stop()
 
 
 @pytest.mark.parametrize("busy", [False, True])
@@ -250,6 +435,10 @@ def test_offline_submit_recovers_without_duplicate_send(
     assert service.store.get(row["delivery_id"])["im_state"] == "pending"
     im.send_proactive.assert_not_called()  # type: ignore[attr-defined]
     presence.online = True  # type: ignore[misc]
+    if busy:
+        service.deliver_pending()
+        im.send_proactive.assert_not_called()  # type: ignore[attr-defined]
+        service.runtime.agent_runtime.try_reserve_session_mutation = lambda _: nullcontext()  # type: ignore[union-attr,method-assign]
     service.deliver_pending()
     service.deliver_pending()
     assert service.store.get(row["delivery_id"])["im_state"] == "delivered"
@@ -320,7 +509,10 @@ def test_uncertain_send_survives_restart_and_reports_once_when_source_idle(
 ) -> None:
     row = submit(service)
     # Crash after claiming an external send while the target is still busy.
-    assert service.store.claim_im(row["delivery_id"])
+    with service.store.connection() as db:
+        db.execute(
+            "UPDATE deliveries SET im_state='sending' WHERE delivery_id=?", (row["delivery_id"],)
+        )
     service.store = SessionDeliveryStore(service.store.path)
 
     def reserve(sid: str) -> Any:

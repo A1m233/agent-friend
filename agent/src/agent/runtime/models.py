@@ -18,6 +18,7 @@ from ..system_prompt.surfaces import InteractionSurfaceId
 from .cancellation import CancellationToken, CancelReason
 from .errors import run_failure_reason_code
 from .inbox import AgentEvent
+from .steering import RunControl
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -189,7 +190,7 @@ class RunHandle:
         on_change: RunChangeCallback | None = None,
     ) -> None:
         self.request = request
-        self.token = CancellationToken()
+        self.token = RunControl()
         self._status = RunStatus.QUEUED
         self._terminal: RunTerminal | None = None
         self._started_at: datetime | None = None

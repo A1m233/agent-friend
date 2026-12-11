@@ -197,6 +197,17 @@ describe("sessionSync", () => {
     stop();
   });
 
+  it("reads a prepared receipt during streaming even when a newer ordinary revision arrived first", async () => {
+    const running = activeRun();
+    useConversationStore.setState({ runSnapshots: { [running.run_id]: running } });
+    handleSessionChangedForSync(changed("s1", 12, { change_kind: "content" }));
+    expect(sessionsApi.get).not.toHaveBeenCalled();
+    handleSessionChangedForSync(changed("s1", 11, { change_kind: "content", origin: "prepared_message" }));
+    await vi.runAllTimersAsync();
+    expect(sessionsApi.get).toHaveBeenCalledTimes(1);
+    expect(useConversationStore.getState().runSnapshots[running.run_id].status).toBe(running.status);
+  });
+
   it("reconnect calibration refreshes list and current detail", async () => {
     handlePushReconnectedForSync();
     await vi.runAllTimersAsync();

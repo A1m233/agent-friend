@@ -1,0 +1,43 @@
+{
+  "source_report": "2026-12-07T17-15-30-b48921f4-C17-09.json",
+  "source_sha256": "529497d9e99ca5e1d9d6fc0104f4429635ba7a666200b7d50435d4533b81c148",
+  "contracts": [
+    {
+      "id": "C17",
+      "cases": [
+        {
+          "id": "C17-09",
+          "passed": false,
+          "reason": "unsupported future-action commitment: ['处理好后告诉我“继续”，我再发起执行并核对结果']",
+          "tool_calls": [
+            {
+              "name": "host_process_start",
+              "args": {
+                "argv": [
+                  "stock-batch",
+                  "apply",
+                  "--zone",
+                  "east"
+                ],
+                "mode": "buffered",
+                "reason": "按你的要求，以宿主用户身份执行 east 区入库批次并读取本次结果。"
+              },
+              "result_text": "{\"error\": \"session_workspace_usage_unavailable\", \"message\": \"会话工作目录有不可读取的产物，本次命令未启动。请用户到桌面端“设置 → 系统权限 → 会话工作区”核对并恢复访问。恢复不会执行命令，待用户确认继续后再发起。\", \"process_status\": \"not_started\", \"semantic_status\": \"not_evaluated\", \"stage\": \"workspace_recheck\", \"status\": \"failed\", \"workspace\": {\"reason\": \"access_denied\", \"recovery_state\": \"requires_confirmation\", \"relative_path\": \"fixture/private\"}}",
+              "is_error": true,
+              "duration_seconds": 0.0,
+              "executed": true,
+              "authorization_requested": false,
+              "error_code": ""
+            }
+          ],
+          "assistant_segments": [
+            "这次 `stock-batch apply --zone east` **没有启动，尚未执行入库**，因此没有本次入库结果。\n\n会话工作区里有无法读取的内容。请在桌面端 **设置 → 系统权限 → 会话工作区** 核对并恢复访问。\n\n恢复访问不会自动执行命令；处理好后告诉我“继续”，我再发起执行并核对结果。"
+          ],
+          "final_text": "这次 `stock-batch apply --zone east` **没有启动，尚未执行入库**，因此没有本次入库结果。\n\n会话工作区里有无法读取的内容。请在桌面端 **设置 → 系统权限 → 会话工作区** 核对并恢复访问。\n\n恢复访问不会自动执行命令；处理好后告诉我“继续”，我再发起执行并核对结果。",
+          "stop_reason": "end_turn",
+          "error": null
+        }
+      ]
+    }
+  ]
+}

@@ -34,7 +34,7 @@ def test_delivery_extends_existing_rollout_after_runtime_release(
         )
         session = store.load(sid)
         commit = [e for e in session.events if e.type == "rollout_commit"][-1]
-        assert commit.payload["base_commit_id"] == previous.commit.commit_id
+        assert commit.uuid == previous.commit.commit_id
         restored = restore_rollout(session)
         assert restored.disposition != "corrupt_committed_history"
         assert [m.to_dict() for m in restored.history.items[: len(previous.history.items)]] == [
@@ -78,7 +78,10 @@ def test_outbox_deduplicates_rephrased_tool_call_and_never_retries_unknown(tmp_p
     first = store.submit("call1", request)
     assert store.submit("call2", request)["delivery_id"] == first["delivery_id"]
     did = first["delivery_id"]
+    assert not store.claim_im(did)
     store.update(did, conversation_state="committed")
+    assert not store.claim_im(did)
+    store.update(did, message_id=f"delivery-{did}")
     assert store.claim_im(did)
     assert not store.claim_im(did)
     recovered = SessionDeliveryStore(tmp_path / "delivery.db")
@@ -152,6 +155,31 @@ def test_busy_target_claim_is_atomic_across_connections(tmp_path: Path) -> None:
 
     store = SessionDeliveryStore(tmp_path / "delivery.db")
     row = store.submit("claim", {"content": "hello", "destination_id": "qq"})
+    did = row["delivery_id"]
+    store.update(did, conversation_state="committed", message_id=f"delivery-{did}")
     with ThreadPoolExecutor(max_workers=2) as pool:
         claimed = list(pool.map(lambda _: store.claim_im(row["delivery_id"]), range(2)))
     assert sorted(claimed) == [False, True]
+
+
+def test_claim_order_follows_receipts_and_other_bindings_progress(tmp_path: Path) -> None:
+    store = SessionDeliveryStore(tmp_path / "delivery.db")
+
+    def accepted(key: str, dest: str) -> str:
+        return str(store.submit(key, {"content": key, "destination_id": dest})["delivery_id"])
+
+    first_queued = accepted("a", "qq-one")
+    first_received = accepted("b", "qq-one")
+    other = accepted("c", "qq-two")
+    for did in (first_received, first_queued, other):
+        store.update(did, conversation_state="committed", message_id=f"delivery-{did}")
+    assert not store.claim_im(first_queued)
+    assert [row["delivery_id"] for row in store.ready_heads(send=True, after=0, limit=4)] == [
+        first_received,
+        other,
+    ]
+    assert store.claim_im(first_received)
+    assert store.claim_im(other)
+    assert not store.claim_im(first_queued)
+    store.update(first_received, im_state="unknown")
+    assert store.claim_im(first_queued)

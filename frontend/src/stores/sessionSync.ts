@@ -323,8 +323,12 @@ export function handleSessionChangedForSync(env: PushEnvelope, activeGeneration 
     }
   }
   const previous = highestRevision.get(env.session_id) ?? 0;
-  if ((revision as number) <= previous) return;
-  highestRevision.set(env.session_id, revision as number);
+  const state = useConversationStore.getState();
+  const activeReceipt = env.origin === "prepared_message" && env.change_kind === "content"
+    && state.currentSessionId === env.session_id && isSessionBusy(state, env.session_id)
+    && (revision as number) > (state.sessionViews[env.session_id]?.revision ?? 0);
+  if ((revision as number) <= previous && !activeReceipt) return;
+  highestRevision.set(env.session_id, Math.max(previous, revision as number));
   useConversationStore.getState().invalidateSessionDetail(env.session_id);
   if (import.meta.env.DEV) {
     console.debug("[session-sync] invalidation accepted", {
@@ -335,6 +339,12 @@ export function handleSessionChangedForSync(env: PushEnvelope, activeGeneration 
     });
   }
   scheduleListRefresh(activeGeneration);
+  if (activeReceipt) {
+    // This independently received row is absent from the active run's text stream.
+    // The recovery read retains unsealed segments and reuses the durable message ID.
+    void state.refreshCurrentSession(env.session_id, true);
+    return;
+  }
   scheduleDetailRefresh(env.session_id, revision as number, activeGeneration);
 }
 

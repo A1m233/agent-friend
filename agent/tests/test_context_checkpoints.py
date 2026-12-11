@@ -68,12 +68,23 @@ def test_business_anchor_is_separate_and_invalidated_by_prefix_edit() -> None:
     assert resolve_prior_summary(rewritten, history, scope="business").prior_summary is None
 
 
-def test_compaction_business_prefix_stops_before_an_interleaved_steer() -> None:
+@pytest.mark.parametrize("prepared", [False, True])
+def test_compaction_business_prefix_stops_before_an_interleaved_receipt(prepared: bool) -> None:
     events, history, record = _fixture()
     receipt = _event("user_input_received", "steer", {"content": "later"})
     events.insert(1, receipt)  # a1 completed while the message was already on screen
     applied = _event("input_applied", "apply", {"message_ids": ["steer"]})
-    history.append(Message(role="user", content="later", uuid=receipt.uuid))
+    if prepared:
+        source = replace(_event("system_trigger", "source"), meta={"deferred_delivery": True})
+        receipt = replace(receipt, type="assistant_message", meta={"deferred_delivery": True})
+        events[1:2] = [source, receipt]
+        applied = _event(
+            "delivery_applied", "apply", {"delivery_event_ids": [source.uuid, receipt.uuid]}
+        )
+        history.append(Message(role="system", content="prepared delivery", uuid=source.uuid))
+    history.append(
+        Message(role="assistant" if prepared else "user", content="later", uuid=receipt.uuid)
+    )
     assert bind_business_boundary(record, history, events).business_covered_through_uuid == "u1"
     assert (
         bind_business_boundary(record, history, [*events, applied]).business_covered_through_uuid

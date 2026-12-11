@@ -371,7 +371,6 @@ def test_fresh_roots_permit_installer_receipt_activation_but_prevent_root_replac
 
     from admin_probe.installation import create_fresh_roots
     from agent.command_runtime.lifecycle.windows import protect_directory
-    from windows_shell_paths import shell_folder
     from workspace_probe.worker import Native
 
     # These are newly allocated test directories; the real profile registration is irrelevant.
@@ -379,9 +378,10 @@ def test_fresh_roots_permit_installer_receipt_activation_but_prevent_root_replac
         raise FileNotFoundError
 
     monkeypatch.setattr(winreg, "OpenKey", absent)
-    # The normal pytest temp tree may grant extra accounts WRITE_DAC. Use the
-    # same per-user shell-folder ancestry as installation, with fresh test roots.
-    fixture = shell_folder(26) / ("af-receipt-pin-" + uuid4().hex)
+    # AppData writes can be redirected by packaged hosts, and the system temp
+    # tree can grant extra accounts WRITE_DAC. Protect a fresh profile child
+    # and exercise the two installer roots with the real ancestry checks.
+    fixture = Path.home() / ("af-receipt-pin-" + uuid4().hex)
     assert not fixture.exists()
     protect_directory(fixture)
     request.addfinalizer(lambda: shutil.rmtree(fixture))

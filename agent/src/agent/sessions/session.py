@@ -12,6 +12,7 @@ import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -1063,6 +1064,28 @@ class Session:
                 return ev
         return None
 
+    @cached_property
+    def pending_delivery_events(self) -> dict[str, int]:
+        """Business positions of prepared receipts awaiting a safe model boundary."""
+        positions: dict[str, int] = {}
+        for index, event in enumerate(self.active_events):
+            if event.meta.get("deferred_delivery"):
+                positions[event.uuid] = index
+            elif event.type in {"delivery_applied", "input_applied"}:
+                for uid in event.payload.get("delivery_event_ids", ()):
+                    positions.pop(uid, None)
+        return positions
+
+    def delivery_events_before(self, message_id: str | None) -> list[str]:
+        pending = self.pending_delivery_events
+        if not pending or message_id is None:
+            return list(pending)
+        limit = next(
+            (i for i, event in enumerate(self.active_events) if event.uuid == message_id),
+            len(self.active_events),
+        )
+        return [uid for uid, pos in pending.items() if pos < limit]
+
     def append(self, event: Event) -> None:
         """仅追加事件到**内存**。
 
@@ -1071,6 +1094,12 @@ class Session:
         ``store.append_event`` 成功后再调本方法）。
         """
         self.events.append(event)
+        if (
+            event.meta.get("deferred_delivery")
+            or event.type == "turn_rewrite"
+            or event.payload.get("delivery_event_ids")
+        ):
+            self.__dict__.pop("pending_delivery_events", None)
         self.loaded_source_version = None
         self.execution_snapshot_digest = None
 

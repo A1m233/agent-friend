@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from agent.attachments import AttachmentError
@@ -15,17 +18,28 @@ from agent.paths import session_delivery_db_path
 from agent.runtime import SessionBusyError
 from agent.session_delivery import SessionDeliveryStore
 from agent.sessions.access.service import ConversationAccessError
-from agent.sessions.errors import SessionNotFoundError, SessionWriterConflictError
+from agent.sessions.errors import (
+    SessionNotFoundError,
+    SessionPersistError,
+    SessionWriterConflictError,
+)
 from agent.sessions.manager import delivered_message_events
 from agent.sessions.reading import EventFilter
 
 from ..protocols.im.delivery.once import DeliveryAttempt, deliver_once
 
 if TYPE_CHECKING:
+    from agent.sessions.events import Event
+
     from ..assembly import BridgeRuntime
     from ..protocols.im.provider import OutboundSendResult
 
 logger = logging.getLogger(__name__)
+_DELIVERY_WORKERS = 4
+
+
+class _ReceiptClosed(Exception):
+    """Pending work changed while its target journal was being verified."""
 
 
 class SessionDeliveryService:
@@ -39,6 +53,9 @@ class SessionDeliveryService:
         self.source_was_read: Callable[[str, str, str, str], bool] = lambda *_args: False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._im_thread: threading.Thread | None = None
+        self._wake_receipts = threading.Event()
+        self._wake_im = threading.Event()
         self._delivery_lock = threading.Lock()
         self.contact_lock = threading.RLock()
 
@@ -98,7 +115,9 @@ class SessionDeliveryService:
             with self.contact_lock:
                 if not self.contact_allowed(source):
                     raise ConversationAccessError("contact_paused", "自主联系已暂停。")
-                return self.receipt(self.store.submit(f"{source}:{run_id}:first-contact", request))
+                row = self.store.submit(f"{source}:{run_id}:first-contact", request)
+                self._wake_receipts.set()
+                return self.receipt(row)
         if target == source:
             raise ConversationAccessError(
                 "same_conversation", "当前会话直接回复即可，无需跨会话发送。"
@@ -173,6 +192,7 @@ class SessionDeliveryService:
             request["auto_qq"] = True
             request["destination_id"] = self._preferred_qq(target)
         row = self.store.submit(f"{source}:{run_id}:{call_id}", request)
+        self._wake_receipts.set()
         return self.receipt(row)
 
     def _preferred_qq(self, target: str) -> str | None:
@@ -223,40 +243,97 @@ class SessionDeliveryService:
     def start(self) -> None:
         if self._thread is None:
             self._stop.clear()
-            self._thread = threading.Thread(target=self._loop, daemon=True, name="SessionDelivery")
+            self._thread = threading.Thread(
+                target=self._loop, args=(False,), daemon=True, name="SessionDelivery"
+            )
+            self._im_thread = threading.Thread(
+                target=self._loop, args=(True,), daemon=True, name="SessionDeliveryIM"
+            )
             self._thread.start()
+            self._im_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake_receipts.set()
+        self._wake_im.set()
         if self._thread:
             self._thread.join()
             self._thread = None
+        if self._im_thread:
+            self._im_thread.join()
+            self._im_thread = None
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self.deliver_pending()
-            except Exception:
-                logger.exception("prepared message delivery failed")
-            self._stop.wait(1)
+    def _loop(self, send: bool) -> None:
+        wake = self._wake_im if send else self._wake_receipts
+        # Serialize writes per session and network I/O per destination. A slow cold
+        # journal or a platform timeout occupies only one of the bounded workers.
+        inflight: dict[str, Future[bool]] = {}
+        after = 0
+
+        def advance(row: dict[str, Any]) -> bool:
+            self._deliver(row)
+            saved = self.store.get(row["delivery_id"])
+            if send:
+                return bool(saved["im_state"] != "pending")
+            return bool(saved["conversation_state"] != "queued")
+
+        def wake_next(completed: Future[bool]) -> None:
+            if completed.exception() is None and completed.result():
+                wake.set()
+
+        with ThreadPoolExecutor(
+            max_workers=_DELIVERY_WORKERS, thread_name_prefix=threading.current_thread().name
+        ) as pool:
+            while not self._stop.is_set():
+                wake.clear()
+                for key in tuple(inflight):
+                    if inflight[key].done():
+                        try:
+                            inflight.pop(key).result()
+                        except Exception:
+                            logger.exception("prepared delivery worker failed")
+                try:
+                    for row in self.store.ready_heads(
+                        send=send, after=after, limit=_DELIVERY_WORKERS
+                    ):
+                        if self._stop.is_set() or len(inflight) == _DELIVERY_WORKERS:
+                            break
+                        request = row["request"]
+                        key = request["destination_id"] if send else request["target_session_id"]
+                        if key not in inflight:
+                            after = row["sequence"]
+                            inflight[key] = pool.submit(advance, row)
+                            inflight[key].add_done_callback(wake_next)
+                    if not send:
+                        self._drain_feedback()
+                except Exception:
+                    logger.exception("prepared message delivery failed")
+                wake.wait(1)
 
     def deliver_pending(self) -> None:
         if not self._delivery_lock.acquire(blocking=False):
             return
         try:
-            for row in self.store.pending():
-                if self._stop.is_set():
-                    return
-                self._deliver(row)
-            for row in self.store.pending_feedback():
-                if self._stop.is_set():
-                    return
-                self._report_failure(row)
+            self._drain(send=False)
+            self._drain(send=True)
+            self._drain_feedback()
         finally:
             self._delivery_lock.release()
 
+    def _drain(self, *, send: bool) -> None:
+        for row in self.store.pending_stage(send=send):
+            if self._stop.is_set():
+                return
+            self._deliver(row)
+
+    def _drain_feedback(self) -> None:
+        for row in self.store.pending_feedback():
+            if self._stop.is_set():
+                return
+            self._report_failure(row)
+
     def _deliver(self, row: dict[str, Any]) -> None:
-        if row["request"].get("first_contact"):
+        if row["conversation_state"] == "queued" and row["request"].get("first_contact"):
             with self.contact_lock:
                 self._deliver_ready(row)
         else:
@@ -293,7 +370,10 @@ class SessionDeliveryService:
             return True
 
     def _deliver_ready(self, row: dict[str, Any]) -> None:
+        expected = row["conversation_state"]
         row = self.store.get(row["delivery_id"])
+        if row["conversation_state"] != expected:
+            return
         if row["conversation_state"] != "queued" and not (
             row["conversation_state"] == "committed" and row["im_state"] == "pending"
         ):
@@ -302,6 +382,8 @@ class SessionDeliveryService:
         did = row["delivery_id"]
 
         def close(reason: str, state: str) -> None:
+            if expected == "queued":
+                self._recover_receipt(row)
             current = self.store.get(did)
             self.store.update(
                 did,
@@ -312,10 +394,13 @@ class SessionDeliveryService:
                 error=reason,
             )
 
-        if not self.contact_allowed(request["source_session_id"]):
+        repair = row["im_state"] in {"delivered", "unknown", "sending"}
+        if not repair and not self.contact_allowed(request["source_session_id"]):
             close("contact_paused", "cancelled")
             return
-        if not self.runtime.persistent_session_manager.exists(request["source_session_id"]):
+        if not repair and not self.runtime.persistent_session_manager.exists(
+            request["source_session_id"]
+        ):
             close("source_missing", "cancelled")
             return
         # A possibly delivered IM still needs its eventual conversation copy.
@@ -329,7 +414,12 @@ class SessionDeliveryService:
         if request.get("first_contact") and not request["target_session_id"]:
             if runtime.agent_runtime is None:
                 return
-            if not self._resolve_first_target(row):
+            if repair:
+                if not runtime.persistent_session_manager.exists(did):
+                    close("legacy_target_unresolved", "failed")
+                    return
+                self.store.bind_first_target(did, did, None)
+            elif not self._resolve_first_target(row):
                 close("only_archived_conversations", "cancelled")
                 return
             row = self.store.get(did)
@@ -343,18 +433,18 @@ class SessionDeliveryService:
                 or manager.is_inner(target)
             ):
                 raise ConversationAccessError("target_missing", "目标会话已不可用。")
-            if (
-                request["destination_id"]
-                and not request.get("auto_qq")
-                and runtime.im_runtime
-                and row["im_state"] == "pending"
-            ):
-                self._validate_destination(target, request["destination_id"], require_online=False)
             if row["conversation_state"] == "queued":
                 self._commit_conversation(row)
-            self._deliver_im(self.store.get(did))
+            else:
+                self._deliver_im(row)
+        except SessionPersistError:
+            logger.warning("delivery_waiting_for_storage delivery_id=%s", did, exc_info=True)
         except (ConversationAccessError, SessionNotFoundError, AgentError, AttachmentError) as exc:
             close(str(exc), "failed")
+        except ValueError as exc:
+            if str(exc) != "history_changed":
+                raise
+            logger.debug("delivery_snapshot_changed delivery_id=%s", did)
 
     def _commit_conversation(self, row: dict[str, Any]) -> None:
         runtime = self.runtime
@@ -362,24 +452,27 @@ class SessionDeliveryService:
             return
         request = row["request"]
         did, target = row["delivery_id"], request["target_session_id"]
-        try:
-            with runtime.agent_runtime.try_reserve_session_mutation(target), self.contact_lock:
-                if not self.contact_allowed(request["source_session_id"]):
-                    return
-                if self.store.get(did)["conversation_state"] != "queued":
-                    return
-                for ref in request.get("attachments", []):
-                    if runtime.attachment_store is None:
-                        raise AttachmentError("attachment_unavailable", "附件原件不可用。")
-                    runtime.attachment_store.verify(ref["asset_id"])
-                message_id = runtime.persistent_session_manager.append_delivered_message(
-                    target,
-                    delivery_id=did,
-                    content=request["content"],
-                    source_session_id=request["source_session_id"],
-                    source_run_id=request["source_run_id"],
-                    attachments=request.get("attachments", []),
-                )
+
+        @contextmanager
+        def guard() -> Iterator[None]:
+            with self.contact_lock:
+                current = self.store.get(did)
+                repair = current["im_state"] in {"delivered", "unknown", "sending"}
+                if (
+                    self._stop.is_set()
+                    or current["conversation_state"] != "queued"
+                    or (
+                        not repair
+                        and (
+                            not self.contact_allowed(request["source_session_id"])
+                            or datetime.now(UTC) >= datetime.fromisoformat(current["expires_at"])
+                        )
+                    )
+                ):
+                    raise _ReceiptClosed()
+                if runtime.persistent_session_manager.is_archived(target):
+                    raise ConversationAccessError("target_missing", "目标会话已归档。")
+                yield
                 if runtime.notification_service is not None:
                     runtime.notification_service.on_prepared_message(
                         target,
@@ -387,18 +480,116 @@ class SessionDeliveryService:
                         request["content"],
                         datetime.fromisoformat(row["created_at"]),
                     )
-                self.store.update(did, conversation_state="committed", message_id=message_id)
-        except (SessionBusyError, SessionWriterConflictError):
-            # IM delivery has its own durable claim and can proceed while this waits.
-            return
+                self.store.update(
+                    did,
+                    conversation_state="committed",
+                    message_id=f"delivery-{did}",
+                    error=current["error"] if repair else None,
+                )
+
+        def receive(*, active: bool) -> None:
+            started = monotonic()
+            for ref in request.get("attachments", []):
+                if runtime.attachment_store is None:
+                    raise AttachmentError("attachment_unavailable", "附件原件不可用。")
+                runtime.attachment_store.verify(ref["asset_id"])
+            try:
+                runtime.persistent_session_manager.append_delivered_message(
+                    target,
+                    delivery_id=did,
+                    content=request["content"],
+                    source_session_id=request["source_session_id"],
+                    source_run_id=request["source_run_id"],
+                    attachments=request.get("attachments", []),
+                    during_execution=active,
+                    receipt_guard=guard,
+                )
+            except _ReceiptClosed:
+                return
+            self._wake_receipts.set()
+            self._wake_im.set()
+            logger.info(
+                "delivery_received delivery_id=%s target=%s active=%s duration_ms=%.1f queue_ms=%.1f",
+                did,
+                target,
+                active,
+                (monotonic() - started) * 1000,
+                (datetime.now(UTC) - datetime.fromisoformat(row["created_at"])).total_seconds()
+                * 1000,
+            )
+
+        def on_owner() -> None:
+            try:
+                receive(active=True)
+            except Exception:
+                # The durable row remains retryable. A receipt cannot fail the target run.
+                logger.exception("delivery_owner_receipt_failed delivery_id=%s", did)
+
+        try:
+            with runtime.agent_runtime.try_reserve_session_mutation(target):
+                receive(active=False)
+        except SessionBusyError:
+            if row["im_state"] not in {"delivered", "unknown", "sending"}:
+                self.store.update(did, error="awaiting_session_writer")
+            runtime.agent_runtime.offer_session_receipt(target, did, on_owner)
+        except SessionWriterConflictError:
+            self.store.update(did, error="awaiting_session_writer")
+
+    def _received_message(self, row: dict[str, Any], *, active: bool) -> Event | None:
+        request, did = row["request"], row["delivery_id"]
+        manager = self.runtime.persistent_session_manager
+        target = request["target_session_id"] or (did if request.get("first_contact") else "")
+        if not target or not manager.exists(target):
+            return None
+        expected = delivered_message_events(
+            did,
+            request["content"],
+            request["source_session_id"],
+            request["source_run_id"],
+            request.get("attachments"),
+        )
+        with manager.reader.snapshot(target) as read:
+            for item in expected:
+                fact = read.event(item.uuid, active=active)
+                if (
+                    fact is None
+                    or fact.type != item.type
+                    or fact.payload != item.payload
+                    or fact.meta.get("message_source") != item.meta["message_source"]
+                    or fact.meta.get("run_id") != item.meta["run_id"]
+                ):
+                    return None
+        return fact
+
+    def cancel_source(self, source: str) -> None:
+        with self.contact_lock:
+            for row in self.store.pending_stage(send=False):
+                if row["request"]["source_session_id"] == source:
+                    self._recover_receipt(row)
+            self.store.cancel_source(source)
+
+    def _recover_receipt(self, row: dict[str, Any]) -> None:
+        fact = self._received_message(row, active=False)
+        if fact is not None:
+            did = row["delivery_id"]
+            if not row["request"]["target_session_id"] and row["request"].get("first_contact"):
+                self.store.bind_first_target(did, did, None)
+            self.store.update(did, conversation_state="committed", message_id=fact.uuid)
 
     def _deliver_im(self, row: dict[str, Any]) -> None:
         from ..protocols.im.content import OutboundImage
 
         im = self.runtime.im_runtime
-        if im is None or row["im_state"] != "pending":
+        if im is None or row["im_state"] != "pending" or row["conversation_state"] != "committed":
             return
         request, did = row["request"], row["delivery_id"]
+        if row["message_id"] != f"delivery-{did}":
+            self.store.update(did, im_state="failed", error="delivery_identity_mismatch")
+            return
+        fact = self._received_message(row, active=True)
+        if fact is None:
+            self.store.update(did, im_state="failed", error="delivery_identity_mismatch")
+            return
         try:
             online = self._validate_destination(
                 request["target_session_id"],
@@ -429,12 +620,14 @@ class SessionDeliveryService:
                 and result.provider_message_id is None
                 and result.error_kind in {"provider_unavailable", "runtime_stopped"}
             )
-            self.store.update(
-                did,
-                im_state="pending" if retry else result.outcome,
-                provider_receipt=result.provider_message_id,
-                error=result.error_kind,
-            )
+            with self.contact_lock:
+                paused = retry and self.store.get(did)["error"] == "contact_paused"
+                self.store.update(
+                    did,
+                    im_state=("cancelled" if paused else "pending") if retry else result.outcome,
+                    provider_receipt=result.provider_message_id,
+                    error="contact_paused" if paused else result.error_kind,
+                )
 
         def claim() -> bool:
             with self.contact_lock:
@@ -445,16 +638,30 @@ class SessionDeliveryService:
                     and self.store.claim_im(did)
                 )
 
+        started = monotonic()
         deliver_once(
             [DeliveryAttempt(claim, settle)],
             lambda: im.send_proactive(
                 request["destination_id"],
-                request["content"],
+                fact.payload["content"],
                 text_format="markdown",
-                can_send=lambda: self.contact_allowed(request["source_session_id"]),
+                can_send=lambda: (
+                    self.contact_allowed(request["source_session_id"])
+                    and self.store.get(did)["error"] != "contact_paused"
+                    and datetime.now(UTC) < datetime.fromisoformat(row["expires_at"])
+                    and self.runtime.persistent_session_manager.exists(request["target_session_id"])
+                    and not self.runtime.persistent_session_manager.is_archived(
+                        request["target_session_id"]
+                    )
+                ),
                 image=image,
                 prepared_event_uuid=row["message_id"],
             ),
+        )
+        logger.info(
+            "delivery_im_attempt delivery_id=%s duration_ms=%.1f",
+            did,
+            (monotonic() - started) * 1000,
         )
 
     def _report_failure(self, row: dict[str, Any]) -> None:
