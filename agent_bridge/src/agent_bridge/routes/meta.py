@@ -38,6 +38,7 @@ from agent.runtime.errors import SessionBusyError
 from agent.runtime.models import RunRequest
 from agent.runtime.steering import RunInputBuffer
 from agent.sessions.continuation import continuation_target
+from agent.sessions.errors import ArchiveSelectionChangedError
 from agent.sessions.query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot
 from agent.sessions.read_views.display import display_event, public_reasoning_payload
 from agent.sessions.reading import EventFilter
@@ -71,6 +72,7 @@ from ..attachment_inputs import (
 from ..attachment_reconciliation import reconcile_attachments
 from ..errors import build_openai_error_envelope, map_exception
 from ..protocols.ag_ui.encoders import encode_stream
+from ..session_turns import SessionTurnCoordinator
 from .runs import DESKTOP_TEXT_CONTROL_SCOPE
 from .session_reads import read_session, stream_session_records
 
@@ -197,6 +199,9 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     """把 meta 路由挂到 :class:`FastAPI` 实例。"""
     router = APIRouter(prefix="/v1", tags=["meta"])
     mgr = runtime.persistent_session_manager
+    # Titles can change during a turn, but not during a hard delete. In particular,
+    # a successful rename must not invalidate a validated archive search.
+    title_edits = SessionTurnCoordinator()
 
     @app.get("/v1/sessions/{session_id}/composer")
     async def get_composer(session_id: str, request: Request) -> dict[str, Any]:
@@ -517,6 +522,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     stack.enter_context(runtime.turn_coordinator.try_hold(session_id))
                 summary = None
                 if body.title is not None:
+                    stack.enter_context(title_edits.try_hold(session_id))
                     summary = mgr.rename(session_id, body.title)
                 if body.archived is True:
                     summary = mgr.archive(session_id)
@@ -900,17 +906,19 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     ) -> Any:
         """删除已归档会话。"""
         try:
-            targets = mgr.list(archived=True, query=q)
             with ExitStack() as stack:
-                for summary in sorted(targets, key=lambda item: item.session_id):
+
+                def reserve(session_id: str) -> None:
                     if runtime.agent_runtime is not None:
                         stack.enter_context(
                             runtime.agent_runtime.try_reserve_session_mutation(
-                                summary.session_id, cancel_queued=True
+                                session_id, cancel_queued=True
                             )
                         )
-                    stack.enter_context(runtime.turn_coordinator.try_hold(summary.session_id))
-                deleted = mgr.delete_archived(query=q)
+                    stack.enter_context(runtime.turn_coordinator.try_hold(session_id))
+                    stack.enter_context(title_edits.try_hold(session_id))
+
+                deleted = mgr.delete_archived(query=q, reserve=reserve)
                 for deleted_id in deleted:
                     if runtime.message_exposure is not None:
                         runtime.message_exposure.store.delete_session(deleted_id)
@@ -923,6 +931,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                         runtime.scheduled_task_store.pause_for_target(
                             deleted_id, "target_session_missing"
                         )
+        except ArchiveSelectionChangedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             error = map_exception(exc)
             return JSONResponse(
@@ -984,6 +994,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                         )
                     )
                 stack.enter_context(runtime.turn_coordinator.try_hold(session_id))
+                stack.enter_context(title_edits.try_hold(session_id))
                 mgr.delete(session_id)
                 if runtime.message_exposure is not None:
                     runtime.message_exposure.store.delete_session(session_id)

@@ -40,7 +40,7 @@ from ..session_workspaces.manager import WorkspaceManager, workspace_name
 from ..time_provider import SystemTimeProvider, TimeProvider
 from .cache_epoch import SessionCacheEpoch
 from .changes import SessionChangeBroker, session_mutation_context
-from .errors import SessionCorruptError, SessionNotFoundError
+from .errors import ArchiveSelectionChangedError, SessionCorruptError, SessionNotFoundError
 from .events import Event
 from .metadata import SessionMetadataStore
 from .model_context import SessionModelContext
@@ -976,9 +976,39 @@ class SessionManager:
                 raise
             return {"status": "unavailable", "error": exc.code}
 
-    def delete_archived(self, *, query: str | None = None) -> builtins.list[str]:
-        """删除当前已归档会话，返回成功删除的 session ids。"""
+    def delete_archived(
+        self,
+        *,
+        query: str | None = None,
+        reserve: Callable[[str], None] | None = None,
+    ) -> builtins.list[str]:
+        """固定归档删除范围。调用方持有各会话的操作锁，直到删除和关联清理结束。"""
         targets = self.list(archived=True, query=query)
+        if reserve is not None:
+            for target in sorted(targets, key=lambda item: item.session_id):
+                reserve(target.session_id)
+
+        # Validate the whole selection under reservation before the first hard delete.
+        # A later archive, even for the same ID, belongs to a different operation.
+        if not targets or self._metadata_store is None:
+            return []
+        metadata = self._metadata_store.load_all()
+        query_text = query.strip().casefold() if query else ""
+        for target in targets:
+            current = self.reader.summary(target.session_id)
+            item = metadata.get(target.session_id)
+            if (
+                item is None
+                or item.archived_at is None
+                or item.archived_at != target.archived_at
+                or current.created_at != target.created_at
+                or (
+                    query_text
+                    and query_text not in (item.display_title or current.title).casefold()
+                )
+            ):
+                raise ArchiveSelectionChangedError("归档列表已变化，请刷新后重试。")
+
         deleted: builtins.list[str] = []
         for summary in targets:
             self.delete(summary.session_id)
