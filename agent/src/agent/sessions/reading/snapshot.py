@@ -6,11 +6,12 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import datetime
 
 from ..business_index.pages import EXECUTION_START
 from ..continuation import ContinuationTarget, continuation_target
 from ..errors import SessionCorruptError
-from ..events import Event
+from ..events import USER_INPUT_EVENT_TYPES, Event
 from ..query import CancelCheck, check_cancel
 from ..store_types import SessionLoadDiagnostics, SourceVersion
 from .observation import ReadCost
@@ -285,6 +286,25 @@ class SessionRead:
             EventFilter(kinds=kinds, run_id=run_id, active=active), limit=1, reverse=True
         )
         return rows[0][1] if rows else None
+
+    def latest_human_input_at(self) -> datetime | None:
+        """Time of the latest active human message, including a receipt awaiting application."""
+        check_cancel(self._cancel)
+        self.cost.requested_limit += len(USER_INPUT_EVENT_TYPES)
+        candidates: list[tuple[int, str]] = []
+        # One seek per kind uses the (active,kind,position) index even after a long tool run.
+        for kind in USER_INPUT_EVENT_TYPES:
+            row = self._db.execute(
+                "SELECT e.position,json_extract(v.body,'$.ts') FROM events e "
+                "JOIN text_views v ON v.uuid=e.uuid "
+                "WHERE e.active=1 AND e.kind=? AND v.request_source=0 "
+                "ORDER BY e.position DESC LIMIT 1",
+                (kind,),
+            ).fetchone()
+            if row is not None:
+                candidates.append((row[0], row[1]))
+        self.cost.rows += len(candidates)
+        return datetime.fromisoformat(max(candidates)[1]) if candidates else None
 
     def continuation(self, source_run_id: str | None = None) -> ContinuationTarget:
         boundary = self._db.execute(

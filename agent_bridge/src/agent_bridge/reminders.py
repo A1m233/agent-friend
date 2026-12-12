@@ -258,8 +258,8 @@ class ReminderDeliveryOrchestrator:
         )
 
     def _latest_user_interaction_at(self, session_id: str) -> datetime | None:
-        event = session_reader(self._sessions).latest(session_id, "user_message")
-        return event.ts.astimezone(UTC) if event else None
+        with session_reader(self._sessions).snapshot(session_id) as read:
+            return read.latest_human_input_at()
 
     def _deliver_fixed_projections(
         self,

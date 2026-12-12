@@ -11,6 +11,7 @@ from typing import Any, Literal, cast
 
 from agent.conversation_events import TextDelta
 from agent.runtime import AgentRuntime, RunOutcome
+from agent.sessions.steering import received_input_event
 from agent.todos import (
     OnceSchedule,
     RecurringSchedule,
@@ -385,11 +386,60 @@ def test_existing_session_history_repairs_missing_binding_interaction_data(tmp_p
     assert saved.persistence_reason == "latest_session_user_interaction"
 
 
+def test_received_input_routes_both_qq_messages_to_recent_human_session(tmp_path: Path) -> None:
+    todo_store, occurrence = _claimed(tmp_path, origin_session_id="im-c")
+    sessions = _sessions(tmp_path, "im-b", "im-c")
+    _append_user_message(sessions, "im-c", at=NOW - timedelta(minutes=10))
+    sessions.append_event(
+        "im-b",
+        received_input_event(
+            "new-input",
+            "run",
+            {"content": "hello"},
+            request_fingerprint="fingerprint",
+            source={"kind": "im"},
+            ts=NOW - timedelta(minutes=1),
+        ),
+    )
+    b, c = _im("im-b", bind="b"), _im("im-c", bind="c")
+    im_runtime = FakeIMRuntime((b, c))
+    orchestrator = ReminderDeliveryOrchestrator(
+        todo_store=todo_store,
+        session_store=sessions,
+        agent_runtime=cast(AgentRuntime, FakeAgentRuntime()),
+        presence_registry=PresenceRegistry(),
+        im_runtime=cast(Any, im_runtime),
+        notification_mode_provider=lambda: ReminderNotificationMode.ALL,
+        clock=lambda: NOW,
+    )
+
+    orchestrator.deliver(occurrence)
+    _wait_status(todo_store, (occurrence.id,), "completed")
+
+    saved = todo_store.get_occurrence(occurrence.id)
+    assert saved.persistence_session_id == "im-b"
+    assert saved.persistence_destination_id == b.destination_id
+    assert saved.persistence_reason == "latest_session_user_interaction"
+    assert [(dest, fmt) for dest, _, fmt in im_runtime.sent] == [
+        (b.destination_id, "plain_text"),
+        (b.destination_id, "markdown"),
+    ]
+
+
 def test_origin_bound_session_is_deterministic_fallback_without_user_history(
     tmp_path: Path,
 ) -> None:
     todo_store, occurrence = _claimed(tmp_path)
     session_store = _sessions(tmp_path, "origin-session", "im-c")
+    session_store.append_event(
+        "im-c",
+        Event(
+            type="user_message",
+            uuid="scheduled-request",
+            ts=NOW,
+            payload={"content": "日报", "request_source": {"kind": "scheduled_task"}},
+        ),
+    )
     origin = _im(
         "origin-session",
         bind="origin",
