@@ -1029,3 +1029,27 @@ def test_user_event_id_retry_rejects_different_content(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="user_event_id_conflict"):
         list(conv.stream("different", user_event_id="stable-message-id"))
+
+
+def test_edit_refuses_an_append_after_planning_without_touching_the_new_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = JsonlSessionStore(tmp_path / "sessions")
+    fake = _ScriptedLLMClient()
+    conv = _conversation(tmp_path, store=store, llm=fake)
+    list(conv.stream("original"))
+    arrived = _event("user_message", {"content": "arrived meanwhile"})
+
+    def append_before_publication() -> None:
+        _append(store, conv.session, arrived)
+
+    monkeypatch.setattr(conv, "_skill_catalog_state_event", append_before_publication)
+    with pytest.raises(AgentError, match="历史已变化"):
+        list(conv.edit_resend_latest("replacement", expected_user_content="original"))
+    reopened = store.load(conv.session.session_id)
+    assert [m.content for m in reopened.messages if m.role == "user"] == [
+        "original",
+        "arrived meanwhile",
+    ]
+    assert not any(event.type == "turn_rewrite" for event in reopened.events)
+    assert len(fake.received) == 1

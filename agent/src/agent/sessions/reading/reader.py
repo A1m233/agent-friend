@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from ..business_index.cancellation import sticky_cancellation
-from ..errors import SessionCorruptError, SessionPersistError
+from ..business_index.reads import is_index_corrupt, read_database, retry_index_read
+from ..errors import SessionCorruptError, SessionHistoryChanged, SessionPersistError
 from ..events import USER_INPUT_EVENT_TYPES, Event
 from ..message_access import MessagePage
 from ..query import CancelCheck, check_cancel
@@ -53,7 +54,7 @@ class SessionReader:
             if result.session_id != session_id:
                 raise SessionCorruptError("session identity mismatch")
             if self.version(session_id) != version:
-                raise ValueError("history_changed")
+                raise SessionHistoryChanged()
             cost.version = version
             cost.rows = 1
             return result
@@ -68,7 +69,7 @@ class SessionReader:
         if summary is None:
             raise SessionCorruptError(f"会话摘要不可读取: {session_id}")
         if self.version(session_id) != version:
-            raise ValueError("history_changed")
+            raise SessionHistoryChanged()
         return summary
 
     def assistant_turn(self, session_id: str, user_event_id: str) -> tuple[Event, ...]:
@@ -109,7 +110,7 @@ class SessionReader:
             if result.session_id != session_id:
                 raise SessionCorruptError("session identity mismatch")
             if self.version(session_id) != version:
-                raise ValueError("history_changed")
+                raise SessionHistoryChanged()
             cost.version = version
             cost.rows = 1
             return result
@@ -126,8 +127,6 @@ class SessionReader:
     def _snapshot(
         self, session_id: str, cancel_check: CancelCheck, cost: ReadCost
     ) -> Iterator[SessionRead]:
-        version = self._store._history_version(session_id, cancel_check)
-        cost.version = version
         path = self._store._business_index.path(session_id)
         cancelled: list[BaseException] = []
 
@@ -140,23 +139,38 @@ class SessionReader:
                 return 1
             return 0
 
-        try:
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-                db.row_factory = sqlite3.Row
+        @contextmanager
+        def pinned(version: SourceVersion) -> Iterator[SessionRead]:
+            with read_database(path) as db:
                 db.set_progress_handler(progress, 1000)
-                db.execute("BEGIN")
                 yield SessionRead(db, version, cancel_check, session_id, cost)
+
+        try:
+            with ExitStack() as resources:
+
+                def acquire(version: SourceVersion) -> SessionRead:
+                    return retry_index_read(
+                        lambda: resources.enter_context(pinned(version)), cancel_check
+                    )
+
+                for attempt in range(3):
+                    version = self._store._history_version(session_id, cancel_check)
+                    try:
+                        read = acquire(version)
+                        break
+                    except SessionHistoryChanged:
+                        if attempt == 2:
+                            raise
+                cost.version = version
+                # Once control passes to the caller, their work must run only once.
+                yield read
                 check_cancel(cancel_check)
                 if self.version(session_id) != version:
-                    raise ValueError("history_changed")
+                    raise SessionHistoryChanged()
         except sqlite3.Error as exc:
             if cancelled:
                 raise cancelled[0] from None
-            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in {
-                sqlite3.SQLITE_CORRUPT,
-                sqlite3.SQLITE_NOTADB,
-                sqlite3.SQLITE_SCHEMA,
-            }:
+            if is_index_corrupt(exc):
                 self._store.discard_business_index(session_id)
             raise SessionPersistError("会话读取索引暂不可用，请重试") from exc
         except (SessionCorruptError, json.JSONDecodeError):

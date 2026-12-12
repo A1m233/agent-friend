@@ -38,6 +38,7 @@ from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 from uuid import uuid4
 
@@ -194,9 +195,11 @@ from .sessions import (
     render_interrupted_evidence,
 )
 from .sessions.continuation import continuation_target
+from .sessions.events import run_terminal_event
 from .sessions.model_context import ModelContextProjection
+from .sessions.mutations import append_to_session, serialized_session
 from .sessions.steering import events_at_application, restore_user_input, steered_rewrite_prefix
-from .sessions.store import append_session_events
+from .sessions.store_types import SourceVersion
 from .sessions.turn_origin import history_before_rewrite
 from .skills import (
     ActivatedSkill,
@@ -235,6 +238,8 @@ from .tools.builtin.skills import (
 from .tools.protocol import IMAGE_INPUT_SUPPORTED_ARG
 
 if TYPE_CHECKING:
+    from memory import MemorySourceOperations
+
     from .runtime.inbox import SystemTriggerEvent
     from .runtime.steering import RunInputBuffer
     from .session_files.service import SessionFileService
@@ -358,6 +363,9 @@ class _RewritePlan:
     target_user_references: list[QuotedTextReference]
     inactive_event_uuids: list[str]
     prefix_events: list[Event]
+    source_version: SourceVersion | None
+    last_event_id: str
+    delivery_checkpoint: Event | None
 
 
 @dataclass(frozen=True)
@@ -469,6 +477,7 @@ class Conversation:
         session_file_service: SessionFileService | None = None,
         tool_run_context_factory: Callable[[str], ToolRunContext] | None = None,
         skill_service: SkillCatalogService | None = None,
+        append_received_input: Callable[[str, Event], Event] | None = None,
         session_model_history: SessionModelHistory | None = None,
         session_model_context: SessionModelContext | None = None,
         prompt_cache_trace_tracker: PromptCacheTraceTracker | None = None,
@@ -478,9 +487,11 @@ class Conversation:
         approval_mode_provider: Callable[[], SessionApprovalModeState] | None = None,
         tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
         message_budget_renderer: MessageRenderer | None = None,
+        source_operations: MemorySourceOperations | None = None,
     ):
         self._session = session
         self._store = store
+        self._append_received_input = append_received_input
         self._llm_client = llm_client
         self._run_model_snapshot: _RunModelSnapshot | None = None
         self.model_guard: Callable[[LanguageModel], LanguageModel] | None = None
@@ -490,6 +501,7 @@ class Conversation:
         self._prompt_builder_factory = prompt_builder_factory
         self._catalog = catalog or PersonaCatalog()
         self._memory = memory
+        self._source_operations = source_operations
         self._tool_registry = tool_registry
         # 014: tool hook 与 PostTurn 外接（由 AgentRuntime 装配时打开）
         self._tool_hook_invoker = tool_hook_invoker
@@ -1023,12 +1035,15 @@ class Conversation:
             # first request still receives ``new_user_input`` separately, so reading live
             # session history after the append would send the same query twice.
             with observe_run_phase(logger, self._run_latency_context, "history_snapshot"):
-                self._apply_received_deliveries(before=user_event_id)
+                if rewrite_plan is None:
+                    self._apply_received_deliveries(before=user_event_id)
+                prefix_identities = self._session_model_history.active_event_uuids
                 prefix_history = (
                     history_before_rewrite(
                         self._session,
                         rewrite_plan.target_user_uuid,
                         rewrite_plan.prefix_events,
+                        history=self._session_model_history,
                         cancel_check=cancel_check,
                     )
                     if rewrite_plan is not None
@@ -1219,16 +1234,30 @@ class Conversation:
                         ]
                     user_event_appended = True
                     self._append_skill_context_events(appended_user_id)
-                    self._commit_accepted_user_input(prefix_history, appended_user_id)
+                    self._commit_accepted_user_input(
+                        prefix_history, appended_user_id, prefix_identities=prefix_identities
+                    )
+                    if self._input_accepted_callback is not None:
+                        self._input_accepted_callback()
+                elif rewrite_plan is not None:
+                    self._check_cancel(cancel_check)
+                    appended_user_id = self._commit_edited_input(
+                        rewrite_plan,
+                        prefix_history,
+                        user_input,
+                        turn_attachments,
+                        turn_references,
+                        cancel_check=cancel_check,
+                    )
+                    user_event_appended = True
                     if self._input_accepted_callback is not None:
                         self._input_accepted_callback()
                 elif not user_event_appended:
                     if self._input_accepted_callback is not None:
                         self._check_cancel(cancel_check)
-                    if rewrite_plan is not None:
-                        self._invalidate_rewrite_memory(rewrite_plan.inactive_event_uuids)
-                        self._append_turn_rewrite_event(rewrite_plan, replacement_text=user_input)
-                    self._append_skill_catalog_state_event()
+                    catalog = self._append_skill_catalog_state_event()
+                    if catalog is not None:
+                        prefix_identities = (*prefix_identities, catalog.uuid)
                     appended_user_id = self._append_user_event(
                         user_input,
                         attachments=turn_attachments,
@@ -1241,7 +1270,9 @@ class Conversation:
                         self._input_accepted_callback()
                     self._append_skill_context_events(appended_user_id)
                     with observe_run_phase(logger, self._run_latency_context, "accepted_rollout"):
-                        self._commit_accepted_user_input(prefix_history, appended_user_id)
+                        self._commit_accepted_user_input(
+                            prefix_history, appended_user_id, prefix_identities=prefix_identities
+                        )
                 elif self._input_accepted_callback is not None:
                     self._input_accepted_callback()
             if resume_inputs:
@@ -1317,7 +1348,7 @@ class Conversation:
             )
         finally:
             try:
-                if turn_start_idx is not None:
+                if turn_start_idx is not None and (rewrite_plan is None or user_event_appended):
                     exc_info = sys.exc_info()
                     if self._run_usage_callback is not None:
                         self._run_usage_callback(self._turn_done(tool_run_state))
@@ -1374,17 +1405,23 @@ class Conversation:
     ) -> Iterator[ConversationEvent]:
         """编辑并重发最后一条 active user 消息。
 
-        原始事件流保持 append-only；通过校验并开始执行后，先追加
-        ``turn_rewrite`` marker 和新 user 事件，让旧最后一轮在 active projection
-        中失活，再进行可能较慢的上下文构建。后续生成失败或取消都保留已提交的新分支。
+        原始事件流保持 append-only。校验后一起提交撤回标记、新输入和模型接受检查点，
+        再构建模型请求。后续生成失败或取消时，重开会话仍可恢复新输入。
         """
-        self._session_model_history.reconcile(self._session)
-        self._repair_incomplete_model_tool_transactions()
-        plan = self._latest_active_user_rewrite_plan(
-            expected_user_uuid=expected_user_uuid,
-            expected_user_content=expected_user_content,
-            expected_reference_fingerprint=expected_reference_fingerprint,
-        )
+        with serialized_session(self._session.session_id):
+            if run_id and any(
+                event.type == "turn_rewrite" and event.meta.get("run_id") == run_id
+                for event in reversed(self._session.events)
+            ):
+                raise AgentError("此操作已有编辑记录，请刷新会话核对结果")
+            self._session_model_history.reconcile(self._session)
+            self._repair_incomplete_model_tool_transactions()
+            plan = self._latest_active_user_rewrite_plan(
+                expected_user_uuid=expected_user_uuid,
+                expected_user_content=expected_user_content,
+                expected_reference_fingerprint=expected_reference_fingerprint,
+                delivery_checkpoint=self._received_delivery_checkpoint(run_id=run_id),
+            )
         replacement_attachments = (
             plan.target_user_attachments if attachments is None else list(attachments)
         )
@@ -1769,6 +1806,7 @@ class Conversation:
         if self._memory is not None and full_text:
             fragment = ConversationFragment(
                 session_id=self._session.session_id,
+                session_creation_identity=self._session.created_at.isoformat(),
                 utterances=[
                     Utterance(
                         speaker="agent",
@@ -1833,8 +1871,7 @@ class Conversation:
                 "to": new_info.name,
             },
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
         self._prompt_builder = new_builder
 
@@ -1886,8 +1923,7 @@ class Conversation:
                 },
             },
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
         self._llm_client = new_client
 
     def switch_channel(self, to: str) -> None:
@@ -1921,8 +1957,7 @@ class Conversation:
             ts=datetime.now(UTC),
             payload={"from": from_channel, "to": to},
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
     # ----- 内部辅助 -----
 
@@ -2267,12 +2302,12 @@ class Conversation:
                 order=int(payload.get("order", 0)),
             )
 
-    def _append_skill_catalog_state_event(self) -> None:
+    def _skill_catalog_state_event(self) -> Event | None:
         snapshot = self._active_skill_turn_snapshot
         message = self._skill_catalog_message()
         if snapshot is None or message is None:
-            return
-        event = Event(
+            return None
+        return Event(
             type="skill_catalog_state",
             uuid=str(uuid4()),
             ts=datetime.now(UTC),
@@ -2287,17 +2322,21 @@ class Conversation:
                 "content_persistence": "metadata_only",
             },
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
 
-    def _append_skill_context_events(self, user_event_id: str) -> None:
+    def _append_skill_catalog_state_event(self) -> Event | None:
+        event = self._skill_catalog_state_event()
+        if event is not None:
+            append_to_session(self._store, self._session, event)
+        return event
+
+    def _skill_context_events(self, user_event_id: str) -> Iterator[Event]:
         for payload in self._skill_context_payloads():
             durable_payload = {
                 key: value
                 for key, value in payload.items()
                 if key not in {"path", "contents", "rendered"}
             }
-            event = Event(
+            yield Event(
                 type="skill_context",
                 uuid=str(uuid4()),
                 ts=datetime.now(UTC),
@@ -2309,8 +2348,16 @@ class Conversation:
                     }
                 ),
             )
-            self._store.append_event(self._session.session_id, event)
-            self._session.append(event)
+
+    def _append_skill_context_events(self, user_event_id: str) -> None:
+        for event in self._skill_context_events(user_event_id):
+            append_to_session(self._store, self._session, event)
+
+    def _edit_base_version(self) -> SourceVersion | None:
+        version = getattr(self._store, "edit_base_version", None)
+        return (
+            cast(SourceVersion, version(self._session.session_id)) if version is not None else None
+        )
 
     def _latest_active_user_rewrite_plan(
         self,
@@ -2318,8 +2365,11 @@ class Conversation:
         expected_user_uuid: str | None,
         expected_user_content: str | None,
         expected_reference_fingerprint: str | None,
+        delivery_checkpoint: Event | None,
     ) -> _RewritePlan:
         active_events = self._session.active_events
+        if delivery_checkpoint is not None:
+            active_events.append(delivery_checkpoint)
         target_idx: int | None = None
         for idx in range(len(active_events) - 1, -1, -1):
             if active_events[idx].type in {"user_message", "user_input_received"}:
@@ -2362,6 +2412,9 @@ class Conversation:
             target_user_references=references,
             inactive_event_uuids=inactive,
             prefix_events=prefix,
+            source_version=self._edit_base_version(),
+            last_event_id=self._session.events[-1].uuid,
+            delivery_checkpoint=delivery_checkpoint,
         )
 
     def _messages_from_events(self, events: list[Event]) -> list[Message]:
@@ -2382,22 +2435,18 @@ class Conversation:
 
         return validate_reference_sources(references, {event.uuid: event for event in events})
 
-    def _invalidate_rewrite_memory(self, inactive_event_uuids: list[str]) -> None:
-        if self._memory is None or not inactive_event_uuids:
-            return
-        self._memory.invalidate_sources(
-            session_id=self._session.session_id,
-            event_uuids=set(inactive_event_uuids),
-            reason="edit_resend_latest",
-        )
-
-    def _append_turn_rewrite_event(
+    def _commit_edited_input(
         self,
         plan: _RewritePlan,
+        prefix: list[Message],
+        text: str,
+        attachments: list[AttachmentRef],
+        references: list[QuotedTextReference],
         *,
-        replacement_text: str,
-    ) -> None:
-        event = Event(
+        cancel_check: Callable[[], None] | None,
+    ) -> str:
+        user_id = str(uuid4())
+        marker = Event(
             type="turn_rewrite",
             uuid=str(uuid4()),
             ts=datetime.now(UTC),
@@ -2405,12 +2454,78 @@ class Conversation:
                 "reason": "edit_resend_latest",
                 "target_user_uuid": plan.target_user_uuid,
                 "inactive_event_uuids": list(plan.inactive_event_uuids),
-                "replacement_text_sha256": sha256(replacement_text.encode("utf-8")).hexdigest(),
+                "replacement_text_sha256": sha256(text.encode("utf-8")).hexdigest(),
+                "replacement_user_uuid": user_id,
             },
             meta=self._run_event_meta({"model": self._active_model_id()}),
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        events = [marker]
+        if plan.delivery_checkpoint is not None:
+            events.append(replace(plan.delivery_checkpoint, ts=datetime.now(UTC)))
+        if catalog := self._skill_catalog_state_event():
+            events.append(catalog)
+        user = self._user_event(
+            text, attachments=attachments, references=references, event_id=user_id
+        )
+        events.extend([user, *self._skill_context_events(user.uuid)])
+        session_id = self._session.session_id
+        with serialized_session(session_id):
+            if (
+                plan.source_version != self._edit_base_version()
+                or plan.last_event_id != self._session.events[-1].uuid
+            ):
+                raise AgentError("会话历史已变化，请刷新后再编辑重发")
+            memory = self._memory if self._memory is not None else self._source_operations
+            if memory is not None:
+                memory.prepare_source_rewrite(
+                    session_id,
+                    marker.uuid,
+                    set(plan.inactive_event_uuids),
+                    source_order=[event.uuid for event in self._session.events],
+                    creation_identity=self._session.created_at.isoformat(),
+                )
+            try:
+                self._commit_accepted_user_input(
+                    prefix, user.uuid, edit_events=events, cancel_check=cancel_check
+                )
+            except BaseException:
+                # An I/O error can follow publication. Only abort a prepared memory
+                # change when the authoritative store proves the intent was absent.
+                if memory is not None:
+                    published = getattr(self._store, "edit_published", None)
+                    if published is not None:
+                        if published(session_id, marker.uuid):
+                            memory.finish_source_rewrite(session_id, marker.uuid)
+                        else:
+                            memory.abort_source_rewrite(session_id, marker.uuid)
+                raise
+            if memory is not None:
+                memory.finish_source_rewrite(session_id, marker.uuid)
+        return user.uuid
+
+    def _user_event(
+        self,
+        content: str,
+        *,
+        attachments: list[AttachmentRef] | None = None,
+        references: list[QuotedTextReference] | None = None,
+        event_id: str | None = None,
+        request_source: dict[str, Any] | None = None,
+    ) -> Event:
+        payload: dict[str, Any] = {"content": content}
+        if request_source is not None:
+            payload["request_source"] = dict(request_source)
+        if attachments:
+            payload["attachments"] = [item.to_dict() for item in attachments]
+        if references:
+            payload["references"] = quoted_text_references_to_dicts(references)
+        return Event(
+            type="user_message",
+            uuid=event_id or str(uuid4()),
+            ts=datetime.now(UTC),
+            payload=payload,
+            meta=self._run_event_meta({"model": self._active_model_id()}),
+        )
 
     def _append_user_event(
         self,
@@ -2421,22 +2536,14 @@ class Conversation:
         event_id: str | None = None,
         request_source: dict[str, Any] | None = None,
     ) -> str:
-        payload: dict[str, Any] = {"content": content}
-        if request_source is not None:
-            payload["request_source"] = dict(request_source)
-        if attachments:
-            payload["attachments"] = [item.to_dict() for item in attachments]
-        if references:
-            payload["references"] = quoted_text_references_to_dicts(references)
-        event = Event(
-            type="user_message",
-            uuid=event_id or str(uuid4()),
-            ts=datetime.now(UTC),
-            payload=payload,
-            meta=self._run_event_meta({"model": self._active_model_id()}),
+        event = self._user_event(
+            content,
+            attachments=attachments,
+            references=references,
+            event_id=event_id,
+            request_source=request_source,
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
         return event.uuid
 
     def _append_assistant_event(
@@ -2533,8 +2640,7 @@ class Conversation:
             payload=payload,
             meta=meta,
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
         return event
 
     def _publish_assistant_phase(self, state: PhaseRun) -> AssistantPhaseStatus:
@@ -2548,8 +2654,7 @@ class Conversation:
             meta={"run_id": state.run_id},
         )
         if state.visible:
-            self._store.append_event(self._session.session_id, event)
-            self._session.append(event)
+            append_to_session(self._store, self._session, event)
         state.published = True
         return status
 
@@ -2728,8 +2833,7 @@ class Conversation:
                 }
             ),
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
     def append_run_error_event(
         self,
@@ -2772,8 +2876,7 @@ class Conversation:
             ts=datetime.now(UTC),
             payload=payload,
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
     def append_run_started_event(
         self,
@@ -2810,8 +2913,7 @@ class Conversation:
             },
             meta={"run_id": run_id, "owner_runtime_instance_id": owner_runtime_instance_id},
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
     def append_run_terminal_event(
         self,
@@ -2832,26 +2934,17 @@ class Conversation:
             for event in self._session.events
         ):
             return False
-        event = Event(
-            type="run_terminal",
-            uuid=str(uuid4()),
-            ts=datetime.now(UTC),
-            payload={
-                "run_id": run_id,
-                "status": status,
-                "reason_code": reason_code,
-                "source": source,
-                "recovered": recovered,
-                "started_at": started_at.isoformat() if started_at is not None else None,
-                "finished_at": finished_at.isoformat() if finished_at is not None else None,
-            },
-            meta={
-                "run_id": run_id,
-                "owner_runtime_instance_id": owner_runtime_instance_id,
-            },
+        event = run_terminal_event(
+            run_id=run_id,
+            status=status,
+            reason_code=reason_code,
+            owner_runtime_instance_id=owner_runtime_instance_id,
+            source=source,
+            recovered=recovered,
+            started_at=started_at,
+            finished_at=finished_at,
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
         if status == "completed":
             self.publish_execution_snapshot()
         return True
@@ -4086,9 +4179,7 @@ class Conversation:
                 context_events=context_events,
             )
         else:
-            append_session_events(self._store, self._session.session_id, context_events)
-            for event in context_events:
-                self._session.append(event)
+            append_to_session(self._store, self._session, context_events)
         # Publish in-process state only after the durable boundary succeeds.
         self._session_model_history.commit(prepared)
         self._session_model_history.note_active_events(self._session)
@@ -4103,13 +4194,27 @@ class Conversation:
         self._pending_cache_epoch = None
         self._pending_filesystem_scope_announcements.clear()
 
-    def _commit_accepted_user_input(self, prefix: list[Message], user_id: str) -> None:
+    def _commit_accepted_user_input(
+        self,
+        prefix: list[Message],
+        user_id: str,
+        *,
+        prefix_identities: tuple[str, ...] | None = None,
+        edit_events: list[Event] | None = None,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> None:
         """Persist the accepted business branch before budget/provider work can fail.
 
         This is not provider acceptance: pending summaries, context plans and wire
         witnesses are still committed exclusively by the provider boundary.
         """
-        business = self._session.business_llm_messages
+        started = perf_counter() if edit_events is not None else None
+        candidate = (
+            replace(self._session, events=[*self._session.events, *edit_events])
+            if edit_events is not None
+            else self._session
+        )
+        business = candidate.business_llm_messages
         user_index = next(i for i, item in enumerate(business) if item.uuid == user_id)
         suffix = business[user_index:]
         history = copy.copy(self._session_model_history)
@@ -4117,7 +4222,14 @@ class Conversation:
             [*prefix, *suffix], stable_system_prompt="", reason="user_input_accepted"
         )
         history.commit(prepared)
-        history.note_active_events(self._session)
+        history.note_active_events(candidate)
+        if edit_events is not None and self._rollout_recorder is not None:
+            boundary = history.active_event_uuids.index(user_id)
+            prefix_identities = history.active_event_uuids[:boundary]
+        if started is not None:
+            logger.debug(
+                "edit_model_history_prepare duration_ms=%.3f", (perf_counter() - started) * 1000
+            )
         if self._rollout_recorder is not None:
             self._rollout_recorder.commit(
                 history=history,
@@ -4125,9 +4237,19 @@ class Conversation:
                 cache_epoch=self._cache_epoch,
                 boundary="user_input_accepted",
                 turn_terminal=False,
+                business_events=edit_events,
+                candidate_session=candidate,
+                cancel_check=cancel_check,
             )
+        elif edit_events is not None:
+            self._check_cancel(cancel_check)
+            append_to_session(self._store, self._session, edit_events)
         self._session_model_history.commit(prepared)
-        self._session_model_history.note_active_events(self._session)
+        self._session_model_history.active_event_uuids = history.active_event_uuids
+        if prefix_identities is not None and self._rollout_recorder is not None:
+            self._session_model_history.remember_edit_prefix(
+                self._session, user_id, prefix_identities, prefix
+            )
 
     def _stage_pending_rollout_request(self) -> None:
         recorder = self._rollout_recorder
@@ -5647,6 +5769,7 @@ class Conversation:
                     if current_turn_start_idx is not None
                     else [],
                     session_id=self._session.session_id,
+                    session_creation_identity=self._session.created_at.isoformat(),
                     persona_id=self._session.current_persona_id or "",
                 )
                 action_memory = self._memory
@@ -5916,22 +6039,27 @@ class Conversation:
         )
         return [e for e in events_at_application(self._session.active_events) if e.uuid in ids]
 
-    def _apply_received_deliveries(self, *, before: str | None = None) -> None:
+    def _received_delivery_checkpoint(
+        self, *, run_id: str | None, before: str | None = None
+    ) -> Event | None:
         ids = self._session.delivery_events_before(before)
         if not ids:
-            return
-        event = Event(
+            return None
+        return Event(
             type="delivery_applied",
             uuid=str(uuid4()),
             ts=datetime.now(UTC),
             payload={"delivery_event_ids": ids},
-            meta={"run_id": self._run_id_override},
+            meta={"run_id": run_id},
         )
-        self._commit_input_checkpoint(event)
+
+    def _apply_received_deliveries(self, *, before: str | None = None) -> None:
+        checkpoint = self._received_delivery_checkpoint(before=before, run_id=self._run_id_override)
+        if checkpoint is not None:
+            self._commit_input_checkpoint(checkpoint)
 
     def _commit_input_checkpoint(self, event: Event) -> None:
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
         self._session_model_history.reconcile(self._session)
         if delivered := event.payload.get("delivery_event_ids"):
             logger.info(
@@ -6835,8 +6963,7 @@ class Conversation:
             },
             meta=meta,
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
         self._session_model_history.note_active_events(self._session)
         return event
@@ -6881,8 +7008,7 @@ class Conversation:
                 }
             ),
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
         return event
 
     def _append_completed_provider_assistant(
@@ -7377,12 +7503,9 @@ class Conversation:
             meta=meta,
         )
         if image_event is None:
-            self._store.append_event(self._session.session_id, event)
-            self._session.append(event)
+            append_to_session(self._store, self._session, event)
         else:
-            append_session_events(self._store, self._session.session_id, [event, image_event])
-            self._session.append(event)
-            self._session.append(image_event)
+            append_to_session(self._store, self._session, [event, image_event])
         append_history_result = (
             self._session_model_history.insert_tool_result_after_call
             if history_insert_after_call
@@ -7464,8 +7587,7 @@ class Conversation:
             },
             meta=meta,
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
         self._session_model_history.append(
             [
                 Message(
@@ -7524,8 +7646,7 @@ class Conversation:
             },
             meta=meta,
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
     def _append_memory_observation_event(
         self,
@@ -7554,8 +7675,7 @@ class Conversation:
             },
             meta=self._run_event_meta(),
         )
-        self._store.append_event(self._session.session_id, event)
-        self._session.append(event)
+        append_to_session(self._store, self._session, event)
 
     # ----- 调试辅助 -----
 

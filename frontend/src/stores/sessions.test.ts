@@ -34,6 +34,8 @@ vi.mock("@/services", () => ({
     delete: vi.fn(),
     workspaceCleanup: vi.fn(),
     deleteArchived: vi.fn(),
+    pendingDeletions: vi.fn(),
+    deletionResult: vi.fn(),
   },
 }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -84,6 +86,7 @@ function deferred<T>() {
 beforeEach(() => {
   vi.clearAllMocks();
   mockListProviders.mockResolvedValue([]);
+  vi.mocked(sessionsApi.pendingDeletions).mockResolvedValue({ operations: [] });
   useSessionsStore.setState({
     list: [],
     imTypesBySession: {},
@@ -100,6 +103,7 @@ beforeEach(() => {
     deletingAll: false,
     pendingCleanups: {},
     deletionUnconfirmed: false,
+    unconfirmedDeletions: {},
   });
 });
 
@@ -358,7 +362,7 @@ describe("archived sessions store", () => {
     const ok = await useArchivedSessionsStore.getState().remove("sid-1");
 
     expect(ok).toBe(true);
-    expect(mockDelete).toHaveBeenCalledWith("sid-1");
+    expect(mockDelete).toHaveBeenCalledWith("sid-1", expect.any(String));
     expect(mockList).toHaveBeenCalledWith({ archived: true, q: "", navigation: true });
     expect(mockList).toHaveBeenCalledWith({ navigation: true });
   });
@@ -399,7 +403,81 @@ describe("archived sessions store", () => {
     const ok = await useArchivedSessionsStore.getState().removeAll();
 
     expect(ok).toBe(true);
-    expect(mockDeleteArchived).toHaveBeenCalledWith();
+    expect(mockDeleteArchived).toHaveBeenCalledWith({ operationId: expect.any(String) });
     expect(useArchivedSessionsStore.getState().deletingAll).toBe(false);
+  });
+
+  it("reuses the original ID after a lost reply and assigns a fresh ID to the next confirmed batch", async () => {
+    mockDeleteArchived.mockRejectedValueOnce(new Error("transport disconnected"))
+      .mockResolvedValue({ deleted: 1, session_ids: ["old"] });
+    mockList.mockResolvedValue([summary("later")]);
+    const state = useArchivedSessionsStore.getState();
+    expect(await state.removeAll()).toBe(false);
+    const original = mockDeleteArchived.mock.calls[0][0]?.operationId;
+    expect(original).toMatch(/^[\da-f-]{36}$/i);
+    expect(await state.removeAll()).toBe(true);
+    expect(mockDeleteArchived.mock.calls[1][0]?.operationId).toBe(original);
+    expect(await state.removeAll()).toBe(true);
+    expect(mockDeleteArchived.mock.calls[2][0]?.operationId).not.toBe(original);
+  });
+
+  it("recovers a single operation from the bridge after the window reopens", async () => {
+    vi.mocked(sessionsApi.pendingDeletions).mockResolvedValue({ operations: [{
+      kind: "single", selection: "room", status: "pending", operation_id: "old-id",
+      targets: [{ session_id: "room", phase: "deleted" }],
+    }] });
+    mockDelete.mockResolvedValue({ session_id: "room", deleted: true, operation_id: "old-id" });
+    mockList.mockResolvedValue([]);
+    expect(await useArchivedSessionsStore.getState().remove("room")).toBe(true);
+    expect(sessionsApi.pendingDeletions).toHaveBeenCalledWith("single", "room");
+    expect(mockDelete).toHaveBeenCalledWith("room", "old-id");
+  });
+
+  it("refuses a stale confirmation dialog when the session ID has been re-created", async () => {
+    const original = summary("room");
+    useArchivedSessionsStore.setState({ list: [{ ...original, created_at: "2026-07-01T12:00:00Z" }] });
+    expect(await useArchivedSessionsStore.getState().remove("room", original)).toBe(false);
+    expect(mockDelete).not.toHaveBeenCalled();
+  });
+
+  it("only a terminally rejected selection releases its ID for a new confirmation", async () => {
+    mockDeleteArchived.mockRejectedValueOnce({ status: 409, code: "session_busy" })
+      .mockRejectedValueOnce({ status: 409, code: "deletion_rejected" })
+      .mockResolvedValueOnce({ deleted: 0, session_ids: [] });
+    mockList.mockResolvedValue([]);
+    const state = useArchivedSessionsStore.getState();
+    expect(await state.removeAll()).toBe(false);
+    const id = mockDeleteArchived.mock.calls[0][0]?.operationId;
+    expect(await state.removeAll()).toBe(false);
+    expect(mockDeleteArchived.mock.calls[1][0]?.operationId).toBe(id);
+    expect(await state.removeAll()).toBe(true);
+    expect(mockDeleteArchived.mock.calls[2][0]?.operationId).not.toBe(id);
+  });
+
+  it("refuses an ambiguous recovery without issuing a new delete request", async () => {
+    const pending = {
+      kind: "single", selection: "room", status: "pending", targets: [],
+    } as const;
+    vi.mocked(sessionsApi.pendingDeletions).mockResolvedValue({
+      operations: ["a", "b"].map(operation_id => ({ ...pending, operation_id, targets: [] })),
+    });
+    mockList.mockResolvedValue([]);
+    expect(await useArchivedSessionsStore.getState().remove("room")).toBe(false);
+    expect(mockDelete).not.toHaveBeenCalled();
+  });
+
+  it("reads the completed original receipt when checking an uncertain deletion", async () => {
+    mockDelete.mockRejectedValue(new Error("timeout"));
+    mockList.mockResolvedValue([]);
+    const state = useArchivedSessionsStore.getState();
+    expect(await state.remove("room")).toBe(false);
+    const original = mockDelete.mock.calls[0][1];
+    vi.mocked(sessionsApi.deletionResult).mockResolvedValue({
+      session_id: "room", deleted: true, operation_id: original, workspace_cleanup: { status: "complete" },
+    });
+    await state.refreshCleanups();
+    expect(sessionsApi.deletionResult).toHaveBeenCalledWith(original);
+    expect(useArchivedSessionsStore.getState().deletionUnconfirmed).toBe(false);
+    expect(mockDelete).toHaveBeenCalledTimes(1);
   });
 });

@@ -131,6 +131,31 @@ def test_soft_delete_by_source_events_deletes_episodic_and_semantic_provenance()
     assert store.pinned(owner_user_id="local", persona_id="p1") == []
 
 
+def test_rewrite_covers_interior_of_historical_episode_range() -> None:
+    store = _store()
+    for label, ref in (("old", "s#first..last"), ("elsewhere", "other#first..last")):
+        store.add_episodic(
+            EpisodicRow(
+                id=label,
+                summary=label,
+                source_ref=ref,
+                persona_id="p",
+                occurred_at=_now(),
+                created_at=_now(),
+            )
+        )
+    store.add_semantic(_semantic("old fact", id="derived", provenance=["old"]))
+    store.sources.prepare(
+        "s", "rewrite", "rewrite", event_uuids={"middle"}, source_order=["first", "middle", "last"]
+    )
+    assert not store.list_active_ordinary_semantic(owner_user_id="local")
+    assert set(store.episodic_by_ids(["old", "elsewhere"])) == {"elsewhere"}
+    store.sources.resolve("s", "rewrite", "rewrite", commit=True)
+    assert store.episodic_by_ids(["old"])["old"].deleted_at is not None
+    assert store.semantic_by_ids(["derived"])["derived"].deleted_at is not None
+    store.close()
+
+
 def test_episodic_persona_isolated() -> None:
     store = _store()
     now = _now()
@@ -379,7 +404,7 @@ def test_v1_to_v5_lazy_migration() -> None:
             meta = store._conn.execute(
                 "SELECT value FROM schema_meta WHERE key='schema_version'"
             ).fetchone()
-            assert meta["value"] == "10"
+            assert meta["value"] == "11"
             assert store._conn.execute("SELECT COUNT(*) FROM semantic_audit").fetchone()[0] == 0
             assert (
                 store._conn.execute("SELECT COUNT(*) FROM semantic_maintenance_batch").fetchone()[0]

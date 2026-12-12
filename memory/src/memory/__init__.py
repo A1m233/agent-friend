@@ -94,6 +94,7 @@ from .search import (
     TimeRange,
     VectorIndex,
 )
+from .source_operations import MemorySourceOperations, existing_memory_sources
 from .store import (
     EpisodicRow,
     SemanticChangeMemberRow,
@@ -144,6 +145,7 @@ __all__ = [
     "MemoryContext",
     "MemoryItem",
     "MemorySearchService",
+    "MemorySourceOperations",
     "MemoryWriteReceipt",
     "OnnxEmbeddingProvider",
     "QueryAnalyzer",
@@ -174,6 +176,7 @@ __all__ = [
     "Utterance",
     "VectorIndex",
     "build_memory",
+    "existing_memory_sources",
     "is_notification_episode_id",
     "notification_episode_id",
     "notification_source_ref",

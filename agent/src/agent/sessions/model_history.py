@@ -76,6 +76,14 @@ class PreparedModelHistory:
 
 
 @dataclass
+class _EditPrefix:
+    session: Session
+    target: str
+    event_ids: tuple[str, ...]
+    items: tuple[Message, ...]
+
+
+@dataclass
 class SessionModelHistory:
     """Canonical model-visible items for the current process epoch."""
 
@@ -85,6 +93,27 @@ class SessionModelHistory:
     provider_request_count: int = 0
     last_relation: HistoryRelation = "baseline"
     last_reason: str | None = "session_start"
+    _edit_prefix: _EditPrefix | None = field(default=None, repr=False, compare=False)
+
+    def remember_edit_prefix(
+        self, session: Session, target: str, event_ids: tuple[str, ...], items: list[Message]
+    ) -> None:
+        # The caller's pre-turn snapshot already owns these messages. A cold
+        # session, a later input or a changed set of surviving facts cannot hit.
+        self._edit_prefix = _EditPrefix(session, target, event_ids, tuple(items))
+
+    def edit_prefix(
+        self, session: Session, target: str, event_ids: tuple[str, ...]
+    ) -> list[Message] | None:
+        cached = self._edit_prefix
+        if (
+            cached is not None
+            and cached.session is session
+            and cached.target == target
+            and cached.event_ids == event_ids
+        ):
+            return copy.deepcopy(list(cached.items))
+        return None
 
     @classmethod
     def from_session(

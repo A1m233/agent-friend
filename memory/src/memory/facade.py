@@ -39,6 +39,7 @@ from .maintenance.service import SemanticMaintenance
 from .retrieval import Renderer, ScoreWeights, rank
 from .search import CurrentSessionRecallScope, MemorySearchService, SearchRequest
 from .search.execution import CancelCheck, check_cancel
+from .source_operations import MemorySourceOperations
 from .store import EpisodicRow, SemanticRow
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,7 @@ _RETRIEVE_TOP_K = 8
 """单次召回（pinned 之外）注入的条目上限。"""
 
 
-class Memory:
+class Memory(MemorySourceOperations):
     """记忆系统门面。
 
     Args:
@@ -92,7 +93,9 @@ class Memory:
         search_service: MemorySearchService | None = None,
         index_manager: EmbeddingIndexManager | None = None,
     ) -> None:
-        self._store = store
+        super().__init__(
+            store, request_backfill=index_manager.request_backfill if index_manager else None
+        )
         self._retrieval = retrieval
         self._renderer = renderer or Renderer()
         self._weights = weights or ScoreWeights()
@@ -219,8 +222,7 @@ class Memory:
     ) -> dict[str, int]:
         """让指定会话事件来源的记忆失活。
 
-        与当前抽取同步并移除待处理的旧来源；不为失效操作补发延后请求。
-        随后按 source_ref / provenance 软删除 episodic 与 semantic。
+        在共享库内同时撤回已形成的事实和待处理素材，迟到结果在抽取提交时复核。
         """
         if not event_uuids:
             return {"episodic": 0, "semantic": 0}
@@ -231,7 +233,6 @@ class Memory:
             len(event_uuids),
             reason,
         )
-        self._worker.invalidate(session_id, event_uuids)
         result = self._store.soft_delete_by_source_events(
             session_id=session_id,
             event_uuids=set(event_uuids),
@@ -243,7 +244,7 @@ class Memory:
 
     def discard_pending_session(self, session_id: str) -> None:
         """Discard unprocessed private material when its source session is deleted."""
-        self._worker.invalidate(session_id)
+        self._store.invalidate_pending_extractions(session_id)
 
     def warmup(self) -> None:
         """Warm read-path dependencies without changing memory semantics."""

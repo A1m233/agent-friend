@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, ClassVar, cast
+from unittest.mock import create_autospec
 
 import pytest
 from agent.messages import Message
@@ -32,6 +33,7 @@ from llm_providers.request_witness import witness_from_body
 
 from agent import (
     BUILTIN_DEFAULT_PERSONA_ID,
+    AgentError,
     JsonlSessionStore,
     MarkdownPromptBuilder,
     NaiveContextManager,
@@ -52,7 +54,7 @@ from llm_providers import (
     ProviderAssistantTurn,
     ProviderToolCall,
 )
-from memory import MemoryContext
+from memory import Memory, MemoryContext
 
 
 @dataclass
@@ -638,6 +640,156 @@ def test_compact_history_rewrite_recovers_same_verified_prefix(tmp_path: Path) -
     assert history_before_rewrite(compact, target.uuid, prefix) == expected
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_edit_batch_recovers_only_the_published_model_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool
+) -> None:
+    store = JsonlSessionStore(tmp_path / "sessions")
+    llm = _RecordingLLM()
+    manager = _manager(tmp_path, llm, store=store)
+    sid = _create(manager)
+    _run(manager, sid, "keep this turn")
+    _run(manager, sid, "old question")
+    conv = manager.start_conversation(manager.open_for_execution(sid))
+    session = conv.session
+    before = [event.uuid for event in session.events]
+    model_calls = len(llm.received)
+    memory = create_autospec(Memory, instance=True)
+    monkeypatch.setattr(conv, "_memory", memory)
+    append = store.append_events
+    batches: list[list[Event]] = []
+
+    def fail_edit(session_id: str, records: list[Event]) -> None:
+        if records[0].type != "turn_rewrite":
+            append(session_id, records)
+            return
+        batches.append(records)
+        assert [event.uuid for event in session.events] == before
+        if published:
+            append(session_id, records)
+        raise OSError("lost edit acknowledgement")
+
+    monkeypatch.setattr(store, "append_events", fail_edit)
+    try:
+        with pytest.raises(OSError, match="lost edit acknowledgement"):
+            list(conv.edit_resend_latest("changed question", expected_user_content="old question"))
+        assert len(batches) == 1
+        marker, *body, commit = batches[0]
+        user = next(event for event in body if event.type == "user_message")
+        assert marker.payload["replacement_user_uuid"] == user.uuid
+        assert commit.type == "rollout_commit"
+        assert commit.payload["boundary"] == "user_input_accepted"
+        assert [event.uuid for event in session.events] == before
+        assert len(llm.received) == model_calls
+        memory.prepare_source_rewrite.assert_called_once_with(
+            sid,
+            marker.uuid,
+            set(marker.payload["inactive_event_uuids"]),
+            source_order=before,
+            creation_identity=session.created_at.isoformat(),
+        )
+        if published:
+            memory.finish_source_rewrite.assert_called_once_with(sid, marker.uuid)
+            memory.abort_source_rewrite.assert_not_called()
+        else:
+            memory.abort_source_rewrite.assert_called_once_with(sid, marker.uuid)
+            memory.finish_source_rewrite.assert_not_called()
+    finally:
+        manager.close()
+    reopened = JsonlSessionStore(tmp_path / "sessions").load_execution(sid)
+    assert reopened.restored_rollout is not None
+    expected = ["keep this turn", "changed question" if published else "old question"]
+    assert [m.content for m in reopened.messages if m.role == "user"] == expected
+    historical_inputs = ["keep this turn", "old question", "changed question"]
+    assert [
+        m.content
+        for m in reopened.restored_rollout.history.items
+        if m.role == "user" and m.content in historical_inputs
+    ] == expected
+    next_llm = _RecordingLLM()
+    restarted = _manager(tmp_path, next_llm)
+    try:
+        _run(restarted, sid, "next")
+        assert [
+            item["content"]
+            for item in next_llm.received[-1]
+            if item["role"] == "user" and item["content"] in historical_inputs
+        ] == expected
+    finally:
+        restarted.close()
+
+
+def test_edit_reuses_verified_prefix_from_accepted_resident_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = JsonlSessionStore(tmp_path / "sessions")
+    manager = _manager(tmp_path, _RecordingLLM(), store=store)
+    sid = _create(manager)
+    try:
+        _run(manager, sid, "first")
+        _run(manager, sid, "second")
+        conv = manager.start_conversation(manager.open_for_execution(sid))
+        session = conv.session
+
+        def forbid_replay() -> Iterator[Event]:
+            raise AssertionError("resident edit unexpectedly replayed the journal")
+
+        monkeypatch.setattr(session, "journal_reader", forbid_replay)
+        list(conv.edit_resend_latest("edited second", run_id="edit-1"))
+        assert [m.content for m in session.messages if m.role == "user"] == [
+            "first",
+            "edited second",
+        ]
+        with pytest.raises(AgentError, match="已有编辑记录"):
+            list(conv.edit_resend_latest("repeat", run_id="edit-1"))
+        list(conv.edit_resend_latest("edited again", run_id="edit-2"))
+        assert len([event for event in session.events if event.type == "turn_rewrite"]) == 2
+        assert [m.content for m in session.messages if m.role == "user"] == [
+            "first",
+            "edited again",
+        ]
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("before_publish", [True, False])
+def test_cancel_edit_at_publication_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before_publish: bool
+) -> None:
+    store = JsonlSessionStore(tmp_path / "sessions")
+    llm = _RecordingLLM()
+    manager = _manager(tmp_path, llm, store=store)
+    sid = _create(manager)
+    try:
+        _run(manager, sid, "old")
+        conv = manager.start_conversation(manager.open_for_execution(sid))
+        memory = create_autospec(Memory, instance=True)
+        monkeypatch.setattr(conv, "_memory", memory)
+        cancelled = threading.Event()
+        if before_publish:
+            memory.prepare_source_rewrite.side_effect = lambda *args, **kwargs: cancelled.set()
+        else:
+            conv.set_input_accepted_callback(cancelled.set)
+
+        def check() -> None:
+            if cancelled.is_set():
+                raise RuntimeError("cancelled edit")
+
+        with pytest.raises(RuntimeError, match="cancelled edit"):
+            list(conv.edit_resend_latest("new", cancel_check=check))
+        assert len(llm.received) == 1
+        session = JsonlSessionStore(tmp_path / "sessions").load_execution(sid)
+        assert [m.content for m in session.messages if m.role == "user"] == [
+            "old" if before_publish else "new"
+        ]
+        if before_publish:
+            memory.abort_source_rewrite.assert_called_once()
+        else:
+            memory.finish_source_rewrite.assert_called_once()
+    finally:
+        manager.close()
+
+
 def test_execution_load_validates_corruption_after_rejected_commit(tmp_path: Path) -> None:
     store = JsonlSessionStore(tmp_path / "sessions")
     manager = _manager(tmp_path, _RecordingLLM(), store=store)
@@ -713,6 +865,36 @@ def test_warm_execution_never_loads_history_and_preserves_turns(
         "third",
         "fourth",
     ]
+
+
+def test_stale_conversation_cannot_write_to_new_generation(tmp_path: Path) -> None:
+    store = JsonlSessionStore(tmp_path / "sessions")
+    llm = _RecordingLLM()
+    manager = _manager(tmp_path, llm, store=store)
+    sid = _create(manager)
+    old = manager.open_for_execution(sid)
+    conv = manager.start_conversation(old)
+    try:
+        manager.delete(sid)
+        successor = manager.create(
+            persona="default",
+            persona_id=BUILTIN_DEFAULT_PERSONA_ID,
+            model="deepseek/deepseek-chat",
+            title="successor",
+            session_id=sid,
+        )
+        with pytest.raises(SessionWriterConflictError):
+            manager.start_conversation(old)
+        manager.start_conversation(successor)
+        with pytest.raises(SessionWriterConflictError):
+            manager.start_conversation(old)
+        before = store.reader.version(sid)
+        with pytest.raises(SessionWriterConflictError):
+            list(conv.stream("stale", surface=DESKTOP_CHAT_SURFACE))
+        assert store.reader.version(sid) == before
+        assert not llm.received
+    finally:
+        manager.close()
 
 
 def test_resident_execution_rejects_external_append(tmp_path: Path) -> None:
@@ -1125,6 +1307,128 @@ def test_torn_tail_is_recovered_before_orphaned_tool_transaction(tmp_path: Path)
             event.uuid for event in loaded.active_events
         ]
     finally:
+        restarted.close()
+
+
+def test_external_observations_share_resident_writer_and_exclude_foreign_owner(
+    tmp_path: Path,
+) -> None:
+    store = JsonlSessionStore(tmp_path / "sessions")
+    owner = _manager(tmp_path, _RecordingLLM(), store=store)
+    other = _manager(tmp_path, _RecordingLLM())
+    try:
+        sid = _create(owner)
+        conv = owner.start_conversation(owner.open_for_execution(sid))
+        event = Event("todo_reminder", "occurrence", datetime.now(UTC), {"title": "reminder"})
+        with pytest.raises(SessionWriterConflictError):
+            other.append_external_event(sid, event, if_absent=True)
+        owner.append_external_event(sid, event, if_absent=True)
+        owner.append_external_event(sid, event, if_absent=True)
+        assert [e.uuid for e in conv.session.events].count("occurrence") == 1
+        assert [e.uuid for e in store.load(sid).events].count("occurrence") == 1
+    finally:
+        owner.close()
+        other.close()
+
+
+@pytest.mark.parametrize("writer", ["conversation", "rollout", "steering"])
+def test_host_append_preserves_journal_order_while_resident_advance_is_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent.runtime.steering import RunInputBuffer
+    from agent.sessions import mutations
+    from agent.steering.conversation import ConversationInputs
+
+    store = JsonlSessionStore(tmp_path / "sessions")
+    manager = _manager(tmp_path, _RecordingLLM(), store=store)
+    sid = _create(manager)
+    conv = manager.start_conversation(manager.open_for_execution(sid))
+    at_resident_append, inspected = threading.Event(), threading.Event()
+    append = conv.session.append
+    first = Event("todo_reminder", "execution", datetime.now(UTC), {"title": "one"})
+    second = Event("todo_reminder", "host", datetime.now(UTC), {"title": "two"})
+
+    def pause_after_log(event: Event) -> None:
+        if event.type == "run_started" or event.uuid == first.uuid:
+            at_resident_append.set()
+            assert inspected.wait(timeout=5)
+        append(event)
+
+    def append_host() -> bool:
+        assert at_resident_append.wait(timeout=5)
+        # Probe without blocking so the test can release the deliberately paused
+        # writer even when exercising a broken implementation.
+        lock = mutations._locks.get(sid)
+        blocked = lock is not None and not lock.acquire(blocking=False)
+        if lock is not None and not blocked:
+            lock.release()
+        inspected.set()
+        manager.append_external_event(sid, second)
+        return blocked
+
+    monkeypatch.setattr(conv.session, "append", pause_after_log)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            competing = executor.submit(append_host)
+            if writer == "rollout":
+                assert conv._rollout_recorder is not None
+                conv._rollout_recorder._append([first])
+            elif writer == "steering":
+                ConversationInputs(conv, RunInputBuffer(sid, "run"), None)._append(first)
+            else:
+                conv.append_run_started_event(
+                    run_id="run", started_at=first.ts, owner_runtime_instance_id="owner"
+                )
+            assert competing.result(timeout=5)
+        persisted = store.load(sid)
+        assert [event.uuid for event in conv.session.events[-2:]] == [
+            event.uuid for event in persisted.events[-2:]
+        ]
+        assert conv.session.events[-1].uuid == "host"
+    finally:
+        manager.close()
+
+
+def test_startup_reconciliation_respects_live_writer_then_repairs_torn_orphan(
+    tmp_path: Path,
+) -> None:
+    first = _manager(tmp_path, _RecordingLLM())
+    sid = _create(first)
+    _run(first, sid, "first")
+    store = JsonlSessionStore(tmp_path / "sessions")
+    probe = ToolTransactionReconciler(store, runtime_instance_id="new-owner")
+    restarted = _manager(tmp_path, _RecordingLLM(), store=store, transaction_reconciler=probe)
+    path = store.base_dir / f"{sid}.jsonl"
+    try:
+        orphan = Event(
+            "tool_call_request",
+            "lost-request",
+            datetime.now(UTC),
+            {"tool_call_id": "lost-call", "tool_name": "example", "args": {}},
+            {"run_id": "orphan", "owner_runtime_instance_id": "old-owner"},
+        )
+        first.append_external_event(sid, orphan)
+        before = path.read_bytes()
+        assert probe.reconcile_known_sessions(mutation=restarted.mutation)[0].failed
+        assert path.read_bytes() == before
+        first.close()
+        with path.open("ab") as file:
+            file.write(b'{"type":"partial')
+        assert not probe.reconcile_known_sessions(mutation=restarted.mutation)[0].failed
+        loaded = store.load(sid)
+        after = next(i for i, e in enumerate(loaded.events) if e.uuid == "lost-request") + 1
+        assert [e.type for e in loaded.events[after:]] == [
+            "rollout_segment",
+            "tool_call_result",
+            "run_terminal",
+        ]
+        assert [
+            e.uuid for e in restarted.open_for_execution(sid).events if e.type == "tool_call_result"
+        ] == [loaded.events[-2].uuid]
+    finally:
+        first.close()
         restarted.close()
 
 

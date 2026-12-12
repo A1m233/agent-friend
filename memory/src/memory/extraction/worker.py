@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from ..contracts import MemoryWriteReceipt
+from ..store.source_lifecycle import ExtractionSourceUnavailable
 
 if TYPE_CHECKING:
     from ..contracts import ConversationFragment
@@ -67,21 +68,28 @@ class AsyncExtractionWorker:
         self._retry_after = 0.0
         self._blocked_code: str | None = None
 
+    def _identity(self, fragment: ConversationFragment) -> str:
+        return self._store.sources.observation_identity(
+            observation_id(fragment), fragment.session_id, fragment.session_creation_identity
+        )
+
     def submit(self, fragment: ConversationFragment) -> MemoryWriteReceipt:
         """Persist material; only fresh non-failed activity can permit a bounded drain."""
+        identity = self._identity(fragment)
         with self._lock:
             if self._closed:
-                return MemoryWriteReceipt(observation_id(fragment), "unknown", "worker_closed")
+                return MemoryWriteReceipt(identity, "unknown", "worker_closed")
             if not fragment.is_empty():
                 refs = [u.source_ref for u in fragment.utterances]
                 if fragment.semantic_update_context:
                     refs.extend(fragment.semantic_update_context.source_refs)
                 added = self._store.enqueue_extraction(
-                    observation_id(fragment),
+                    identity,
                     fragment.session_id,
                     encode(fragment),
                     refs,
                     "turn_failed" if fragment.defer_extraction else "ready",
+                    fragment.session_creation_identity,
                 )
                 logger.info(
                     "memory_observation action=%s reason=%s",
@@ -89,11 +97,11 @@ class AsyncExtractionWorker:
                     "turn_failed" if fragment.defer_extraction else "activity",
                 )
             if fragment.defer_extraction:
-                return self._store.extraction_status(observation_id(fragment))
+                return self._store.extraction_status(identity)
             self._ensure_started()
             # A queued activity must never release material from a later failed turn.
             self._queue.put(self._store.pending_extraction_sequence())
-            return self._store.extraction_status(observation_id(fragment))
+            return self._store.extraction_status(identity)
 
     def ensure_core(
         self,
@@ -111,7 +119,7 @@ class AsyncExtractionWorker:
             u.speaker != "user" for u in fragment.utterances
         ):
             raise ValueError("Core barrier requires host-projected user-only material")
-        identity = observation_id(fragment)
+        identity = self._identity(fragment)
         if self._closed or fragment.defer_extraction or fragment.is_empty():
             return MemoryWriteReceipt(identity, "unknown", "material_unavailable")
         deadline = time.monotonic() + max(0.0, timeout_seconds)
@@ -139,15 +147,26 @@ class AsyncExtractionWorker:
                 encode(fragment),
                 [u.source_ref for u in fragment.utterances],
                 "ready",
+                fragment.session_creation_identity,
             )
             receipt = self._store.extraction_status(identity)
-            if receipt.status != "pending" or self._closed:
+            if (
+                receipt.status != "pending"
+                or receipt.error_code == "source_operation_pending"
+                or self._closed
+            ):
                 return receipt
             if self._clock() < self._store.extraction_cooldown():
                 return receipt
             self._blocked_code = None
             self._retry_after = 0.0
-            if self._process(fragment, recovery=True, cancel_check=cancel_check, deadline=deadline):
+            try:
+                succeeded = self._process(
+                    fragment, recovery=True, cancel_check=cancel_check, deadline=deadline
+                )
+            except ExtractionSourceUnavailable:
+                return self._store.extraction_status(identity)
+            if succeeded:
                 self._store.finish_pending_extraction(identity)
             elif self._blocked_code:
                 self._store.block_pending_extraction(identity, self._blocked_code)
@@ -161,9 +180,8 @@ class AsyncExtractionWorker:
             self._processing.release()
 
     def invalidate(self, session_id: str, event_uuids: set[str] | None = None) -> int:
-        """Synchronize with the active extraction; never drain deferred work here."""
-        with self._processing:
-            return self._store.invalidate_pending_extractions(session_id, event_uuids)
+        """Discard queued material; the applying worker rechecks its row before writing."""
+        return self._store.invalidate_pending_extractions(session_id, event_uuids)
 
     def flush(self) -> None:
         """等待已触发的处理；不主动释放延后素材。"""
@@ -224,7 +242,7 @@ class AsyncExtractionWorker:
             self._blocked_code = None
             try:
                 fragment = decode(payload)
-                if observation_id(fragment) != identity:
+                if self._identity(fragment) != identity:
                     raise DeferredObservationError("observation identity mismatch")
             except DeferredObservationError:
                 self._store.block_pending_extraction(identity, "invalid_deferred_observation")
@@ -232,7 +250,10 @@ class AsyncExtractionWorker:
                     "memory_observation action=blocked reason=invalid_deferred_observation"
                 )
                 continue
-            succeeded = self._process(fragment, recovery=recovery)
+            try:
+                succeeded = self._process(fragment, recovery=recovery)
+            except ExtractionSourceUnavailable:
+                continue
             if self._blocked_code is not None:
                 self._store.block_pending_extraction(identity, self._blocked_code)
                 if self._degraded:
@@ -276,6 +297,10 @@ class AsyncExtractionWorker:
     ) -> bool:
         if fragment.is_empty():
             return True
+        identity = self._identity(fragment)
+        receipt = self._store.extraction_status(identity)
+        if receipt.status != "pending" or receipt.error_code == "source_operation_pending":
+            raise ExtractionSourceUnavailable("observation unavailable before extraction")
         context = self._context_builder.build(fragment)
         if fragment.extraction_scope == "core":
             output = self._extractor.extract(
@@ -294,12 +319,15 @@ class AsyncExtractionWorker:
         if output.retry_after_seconds is not None and math.isfinite(output.retry_after_seconds):
             self._retry_after = max(0.0, output.retry_after_seconds)
         if output.failure_code is not None:
+            receipt = self._store.extraction_status(identity)
+            if receipt.status != "pending" or receipt.error_code == "source_operation_pending":
+                raise ExtractionSourceUnavailable("source changed before extraction failure")
             if self._on_extracted is not None:
                 try:
                     self._on_extracted(
                         ExtractionResult(
                             session_id=fragment.session_id,
-                            observation_id=observation_id(fragment),
+                            observation_id=self._identity(fragment),
                             committed=False,
                             error_code=output.failure_code,
                         )
@@ -310,14 +338,14 @@ class AsyncExtractionWorker:
         # Even a legal empty proposal is committed: observation identity is the
         # idempotency boundary, not whether the model happened to emit writes.
         try:
-            result = self._reconciler.apply(output, fragment, context)
+            result = self._reconciler.apply(output, fragment, context, require_pending=True)
         except ExtractionApplyError as exc:
             if exc.code in {"observation_time_conflict", "invalid_extraction_output"}:
                 self._blocked_code = exc.code
             logger.warning("extraction batch rejected code=%s detail=%s", exc.code, exc)
             result = ExtractionResult(
                 session_id=fragment.session_id,
-                observation_id=observation_id(fragment),
+                observation_id=self._identity(fragment),
                 committed=False,
                 error_code=exc.code,
                 error_message=str(exc),

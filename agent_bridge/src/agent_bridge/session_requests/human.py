@@ -12,7 +12,7 @@ from agent.message_references import parse_quoted_text_references
 from agent.runtime import RunHandle, RunOutcome
 from agent.runtime.steering import InputNotConfirmed
 from agent.session_requests.user_input import InputReceipt, UserInput
-from agent.sessions import SessionNotFoundError, SessionPersistError
+from agent.sessions import SessionCorruptError, SessionNotFoundError, SessionPersistError
 from agent.sessions.events import Event
 
 logger = logging.getLogger(__name__)
@@ -27,11 +27,14 @@ def read_input_fact[T](lookup: Callable[[], T]) -> T | None:
             return lookup()
         except SessionNotFoundError:
             return None
-        except (ValueError, SessionPersistError) as error:
-            if isinstance(error, ValueError) and str(error) != "history_changed":
+        except ValueError as error:
+            if str(error) != "history_changed":
                 raise
             if attempt == 2:
                 raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error
+        except (SessionPersistError, SessionCorruptError, OSError) as error:
+            # The index owner already bounded its busy retry; a failed fsync is uncertain.
+            raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error
     raise AssertionError("unreachable")
 
 

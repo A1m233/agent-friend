@@ -13,8 +13,7 @@ from typing import TYPE_CHECKING
 
 from agent.conversation_events import TextDelta
 from agent.runtime import AgentRuntime, RunOutcome, SystemTriggerEvent
-from agent.sessions.reading import EventFilter, session_reader
-from agent.sessions.store import SessionStore
+from agent.sessions.manager import SessionManager
 from agent.system_prompt import DESKTOP_CHAT_SURFACE, InteractionSurfaceId
 from agent.todos import (
     AgentResponseStatus,
@@ -45,6 +44,7 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class _PersistenceTarget:
     session_id: str
+    created_at: datetime | None
     destination_id: str | None
     interaction_surface: InteractionSurfaceId
     reason: str
@@ -53,6 +53,7 @@ class _PersistenceTarget:
 @dataclass(frozen=True)
 class _AgentResponseTarget:
     session_id: str
+    created_at: datetime | None
     destination_id: str | None
     interaction_surface: InteractionSurfaceId
 
@@ -66,7 +67,7 @@ class ReminderDeliveryOrchestrator:
         self,
         *,
         todo_store: TodoStore,
-        session_store: SessionStore,
+        session_manager: SessionManager,
         agent_runtime: AgentRuntime,
         presence_registry: PresenceRegistry,
         im_runtime: IMRuntime | None = None,
@@ -76,7 +77,7 @@ class ReminderDeliveryOrchestrator:
         pet_notification: Callable[[ReminderOccurrence], str] | None = None,
     ) -> None:
         self._todos = todo_store
-        self._sessions = session_store
+        self._sessions = session_manager
         self._agent_runtime = agent_runtime
         self._presence = presence_registry
         self._im_runtime = im_runtime
@@ -158,6 +159,7 @@ class ReminderDeliveryOrchestrator:
         return (
             _AgentResponseTarget(
                 session_id=target.session_id,
+                created_at=target.created_at,
                 destination_id=target.destination_id,
                 interaction_surface=target.interaction_surface,
             ),
@@ -173,7 +175,6 @@ class ReminderDeliveryOrchestrator:
     ) -> tuple[_PersistenceTarget, ReminderOccurrence]:
         if occurrence.persistence_session_id is not None:
             target = _target_from_frozen(occurrence)
-            session_reader(self._sessions).identity(target.session_id)
             return target, occurrence
 
         valid_im = tuple(
@@ -192,6 +193,7 @@ class ReminderDeliveryOrchestrator:
         current = self._todos.freeze_occurrence_context(
             occurrence.id,
             persistence_session_id=target.session_id,
+            persistence_session_created_at=target.created_at,
             persistence_destination_id=target.destination_id,
             persistence_reason=target.reason,
             notification_mode=mode,
@@ -209,13 +211,12 @@ class ReminderDeliveryOrchestrator:
         for candidate in candidates:
             candidates_by_session.setdefault(candidate.session_id, []).append(candidate)
 
-        session_interactions = {
-            session_id: self._latest_user_interaction_at(session_id)
-            for session_id in candidates_by_session
+        history = {
+            session_id: self._routing_history(session_id) for session_id in candidates_by_session
         }
         interacted_sessions = {
             session_id: interaction_at
-            for session_id, interaction_at in session_interactions.items()
+            for session_id, (_, interaction_at) in history.items()
             if interaction_at is not None
         }
         reason: str
@@ -246,6 +247,7 @@ class ReminderDeliveryOrchestrator:
             )
             return _PersistenceTarget(
                 session_id=selected.session_id,
+                created_at=history[selected.session_id][0],
                 destination_id=selected.destination_id,
                 interaction_surface=InteractionSurfaceId(f"im:{selected.im_type}"),
                 reason=reason,
@@ -256,6 +258,7 @@ class ReminderDeliveryOrchestrator:
         if origin_session_id and self._session_exists(origin_session_id):
             return _PersistenceTarget(
                 session_id=origin_session_id,
+                created_at=self._sessions.reader.identity(origin_session_id).created_at,
                 destination_id=None,
                 interaction_surface=DESKTOP_CHAT_SURFACE,
                 reason="origin_session",
@@ -264,9 +267,12 @@ class ReminderDeliveryOrchestrator:
             f"Reminder occurrence has no valid IM binding or origin session: {occurrence.id}"
         )
 
-    def _latest_user_interaction_at(self, session_id: str) -> datetime | None:
-        with session_reader(self._sessions).snapshot(session_id) as read:
-            return read.latest_human_input_at()
+    def _routing_history(self, session_id: str) -> tuple[datetime, datetime | None]:
+        with self._sessions.reader.snapshot(session_id) as read:
+            head = read.event(session_id, active=False)
+            if head is None or head.type != "session_meta":
+                raise ReminderRoutingError("Reminder destination identity is unavailable")
+            return head.ts, read.latest_human_input_at()
 
     def _deliver_fixed_projections(
         self,
@@ -366,13 +372,8 @@ class ReminderDeliveryOrchestrator:
         *,
         now: datetime,
     ) -> None:
-        with session_reader(self._sessions).snapshot(target.session_id) as read:
-            if read.contains(
-                EventFilter(ids=(occurrence.id,), kinds=("todo_reminder",), active=False)
-            ):
-                return
         facts = occurrence.facts
-        self._sessions.append_event(
+        self._sessions.append_external_event(
             target.session_id,
             Event(
                 type="todo_reminder",
@@ -396,6 +397,8 @@ class ReminderDeliveryOrchestrator:
                     "presentation": "conversation",
                 },
             ),
+            if_absent=True,
+            expected_created_at=target.created_at,
         )
 
     def _deliver_im_fixed(
@@ -467,6 +470,9 @@ class ReminderDeliveryOrchestrator:
             surface=target.interaction_surface,
             metadata={
                 "protocol": "todo_reminder",
+                "expected_session_created_at": target.created_at.isoformat()
+                if target.created_at
+                else None,
                 "batch_id": batch_id,
                 "occurrence_ids": list(occurrence_ids),
                 "interaction_destination_id": target.destination_id or target.session_id,
@@ -627,7 +633,7 @@ class ReminderDeliveryOrchestrator:
         )
 
     def _session_exists(self, session_id: str) -> bool:
-        return session_reader(self._sessions).exists(session_id)
+        return self._sessions.exists(session_id)
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -646,6 +652,7 @@ def _target_from_frozen(occurrence: ReminderOccurrence) -> _PersistenceTarget:
     )
     return _PersistenceTarget(
         session_id=session_id,
+        created_at=occurrence.persistence_session_created_at,
         destination_id=destination_id,
         interaction_surface=surface,
         reason=occurrence.persistence_reason or "frozen",

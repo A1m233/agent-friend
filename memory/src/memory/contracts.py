@@ -129,6 +129,7 @@ class ConversationFragment:
     semantic_update_context: SemanticUpdateContext | None = None
     defer_extraction: bool = False
     extraction_scope: Literal["full", "core"] = "full"
+    session_creation_identity: str | None = None
 
     def is_empty(self) -> bool:
         """没有任何可抽取发言时为真（worker 可直接跳过）。"""

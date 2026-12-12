@@ -44,6 +44,7 @@ def project_core_action_input(
     session_id: str,
     persona_id: str,
     owner_user_id: str = "local",
+    session_creation_identity: str | None = None,
 ) -> ConversationFragment:
     """Only new owner utterances, never an autonomous query or external tool text."""
     if any(event.type == "system_trigger" for event in events):
@@ -72,6 +73,7 @@ def project_core_action_input(
         session_id=session_id,
         persona_id=persona_id,
         owner_user_id=owner_user_id,
+        session_creation_identity=session_creation_identity,
     )
 
 
@@ -81,6 +83,7 @@ def project_turn(
     session_id: str,
     persona_id: str,
     owner_user_id: str = "local",
+    session_creation_identity: str | None = None,
 ) -> ConversationFragment:
     """把一段会话事件投影成可抽取的 :class:`ConversationFragment`。
 
@@ -121,6 +124,7 @@ def project_turn(
     return ConversationFragment(
         session_id=session_id,
         utterances=utterances,
+        session_creation_identity=session_creation_identity,
         persona_id=persona_id,
         owner_user_id=owner_user_id,
     )
@@ -143,6 +147,7 @@ def project_post_turn_observation(
     target = project_turn(
         target_events,
         session_id=session.session_id,
+        session_creation_identity=session.created_at.isoformat(),
         persona_id=persona_id,
         owner_user_id=owner_user_id,
     )
@@ -211,13 +216,9 @@ def project_post_turn_observation(
         len(omitted_turns),
         context.source_refs,
     )
-    return ConversationFragment(
-        session_id=target.session_id,
-        utterances=target.utterances,
-        persona_id=target.persona_id,
-        owner_user_id=target.owner_user_id,
+    return replace(
+        target,
         semantic_update_context=context if not context.is_empty() else None,
-        defer_extraction=target.defer_extraction,
     )
 
 

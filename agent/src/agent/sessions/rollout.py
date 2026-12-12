@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -25,6 +24,7 @@ from .model_context import (
     SessionModelContext,
 )
 from .model_history import SessionModelHistory, model_relevant_event_uuids
+from .mutations import serialized_session
 from .query import CancelCheck, check_cancel
 from .rollout_encoding import RolloutEncoder
 from .rollout_items import RolloutItems
@@ -742,7 +742,6 @@ class SessionRolloutRecorder:
     _pending: _PendingSnapshot | None = field(default=None, init=False, repr=False)
     _pending_witness: ProviderRequestWitness | None = field(default=None, init=False, repr=False)
     _pending_cache_diagnostics: dict[str, Any] | None = field(default=None, init=False, repr=False)
-    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _encoder: RolloutEncoder = field(default_factory=RolloutEncoder, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -758,37 +757,40 @@ class SessionRolloutRecorder:
         # The seed is no longer needed once its current state has been adopted.
         self.restored = None
         if self.starts_after_corruption:
-            self._start_segment(self.recovery_reason, starts_after_corruption=True)
+            segment = self._segment_event(self.recovery_reason, starts_after_corruption=True)
+            self._append([segment])
+            self.segment_id = segment.uuid
 
-    def _append(self, events: list[Event]) -> None:
+    def _append(self, events: list[Event], *, cancel_check: CancelCheck = None) -> None:
         encoder = self._encoder.fork()
         encoded = [record for event in events for record in encoder.encode(event)]
-        append_session_events(self.store, self.session.session_id, encoded)
-        self._encoder = encoder
-        for event in events:
-            if self.session.journal_reader is None or event.type not in ROLLOUT_EVENT_TYPES:
-                self.session.append(event)
-        self.session.loaded_source_version = None
+        check_cancel(cancel_check)
+        with serialized_session(self.session.session_id):
+            append_session_events(self.store, self.session.session_id, encoded)
+            self._encoder = encoder
+            for event in events:
+                if self.session.journal_reader is None or event.type not in ROLLOUT_EVENT_TYPES:
+                    self.session.append(event)
+            self.session.loaded_source_version = None
 
-    def _start_segment(self, reason: str, *, starts_after_corruption: bool = False) -> None:
-        self.segment_id = str(uuid4())
-        event = Event(
+    def _segment_event(self, reason: str, *, starts_after_corruption: bool = False) -> Event:
+        segment_id = str(uuid4())
+        return Event(
             type="rollout_segment",
-            uuid=self.segment_id,
+            uuid=segment_id,
             ts=_utc_now(),
             payload={
                 "schema_version": ROLLOUT_SCHEMA_VERSION,
                 "rollout_id": self.rollout_id,
-                "segment_id": self.segment_id,
+                "segment_id": segment_id,
                 "parent_commit_id": self.commit_id,
                 "reason": reason,
                 "starts_after_corruption": starts_after_corruption,
             },
         )
-        self._append([event])
 
     def _prepare_snapshot(
-        self, messages: list[Message], *, reason: str
+        self, messages: list[Message], *, reason: str, session: Session
     ) -> tuple[_PendingSnapshot, list[Event]]:
         serialized: list[dict[str, Any]] = []
         redacted = 0
@@ -802,11 +804,15 @@ class SessionRolloutRecorder:
         )
         relation: Literal["append", "rewrite"] = "append" if prefix else "rewrite"
         selected = serialized[len(self._committed_serialized) :] if prefix else serialized
-        if not self.segment_id or relation == "rewrite":
-            self._start_segment(reason)
+        segment_id = self.segment_id
+        records: list[Event] = []
+        if not segment_id or relation == "rewrite":
+            segment = self._segment_event(reason)
+            segment_id = segment.uuid
+            records.append(segment)
         start_ordinal = len(self._committed_serialized) if relation == "append" else 0
-        source_ids = {event.uuid for event in self.session.events}
-        item_events: list[Event] = []
+        source_ids = {event.uuid for event in session.events}
+        item_ids: list[str] = []
         for offset, (raw, message) in enumerate(
             zip(
                 selected,
@@ -821,23 +827,24 @@ class SessionRolloutRecorder:
                 payload={
                     "schema_version": ROLLOUT_SCHEMA_VERSION,
                     "rollout_id": self.rollout_id,
-                    "segment_id": self.segment_id,
+                    "segment_id": segment_id,
                     "ordinal": start_ordinal + offset,
                     "message": raw,
                     "message_sha256": _digest("model-message", raw),
                     "source_event_uuids": [message.uuid] if message.uuid in source_ids else [],
                 },
             )
-            item_events.append(event)
+            records.append(event)
+            item_ids.append(event.uuid)
         pending = _PendingSnapshot(
             serialized=serialized,
             relation=relation,
-            item_event_uuids=[event.uuid for event in item_events],
-            segment_id=self.segment_id,
+            item_event_uuids=item_ids,
+            segment_id=segment_id,
             redacted_fields=redacted,
             candidate_hash=_digest("model-transcript", serialized),
         )
-        return pending, item_events
+        return pending, records
 
     def stage_request(
         self,
@@ -848,8 +855,10 @@ class SessionRolloutRecorder:
         history_generation: int,
         run_id: str | None,
     ) -> None:
-        with self._lock:
-            pending, item_events = self._prepare_snapshot(list(history), reason="provider_request")
+        with serialized_session(self.session.session_id):
+            pending, item_events = self._prepare_snapshot(
+                list(history), reason="provider_request", session=self.session
+            )
             compaction = self.session.latest_compaction()
             prepared = Event(
                 type="rollout_request_prepared",
@@ -875,6 +884,7 @@ class SessionRolloutRecorder:
                 },
             )
             self._append([*item_events, prepared])
+            self.segment_id = pending.segment_id
             self._pending = pending
 
     def note_final_wire(
@@ -882,7 +892,7 @@ class SessionRolloutRecorder:
         witness: ProviderRequestWitness | None,
         cache_diagnostics: dict[str, Any] | None,
     ) -> None:
-        with self._lock:
+        with serialized_session(self.session.session_id):
             self._pending_witness = witness
             sanitized, _ = _sanitize_value(cache_diagnostics or {})
             self._pending_cache_diagnostics = cast(dict[str, Any], sanitized)
@@ -897,21 +907,26 @@ class SessionRolloutRecorder:
         turn_terminal: bool,
         exact_ineligibility_reason: str | None = None,
         context_events: list[Event] | None = None,
+        business_events: list[Event] | None = None,
+        candidate_session: Session | None = None,
+        cancel_check: CancelCheck = None,
     ) -> None:
-        with self._lock:
+        with serialized_session(self.session.session_id):
             context_events = list(context_events or [])
+            session = candidate_session or self.session
             serialized_now = [serialize_message(item)[0] for item in history.items]
             candidate_hash = _digest("model-transcript", serialized_now)
             item_events: list[Event] = []
             pending = self._pending
-            if pending is None or pending.candidate_hash != candidate_hash:
+            if business_events or pending is None or pending.candidate_hash != candidate_hash:
                 pending, item_events = self._prepare_snapshot(
                     history.snapshot(),
                     reason="history_rewrite" if history.last_relation == "rewrite" else boundary,
+                    session=session,
                 )
             compaction = next(
                 (event for event in reversed(context_events) if event.type == "compaction"),
-                self.session.latest_compaction(),
+                session.latest_compaction(),
             )
             epoch_manifest = serialize_epoch(
                 cache_epoch,
@@ -956,7 +971,10 @@ class SessionRolloutRecorder:
                     "redacted_fields": redacted_fields,
                 },
             )
-            self._append([*item_events, *context_events, commit])
+            self._append(
+                [*(business_events or ()), *item_events, *context_events, commit],
+                cancel_check=cancel_check,
+            )
             self.segment_id = pending.segment_id
             self.commit_id = new_commit_id
             self._committed_serialized = copy.deepcopy(pending.serialized)

@@ -63,6 +63,7 @@ from .routes.social_auth import register_routes as register_social_auth_routes
 from .routes.todos import register_routes as register_todo_routes
 from .runtime_config import resolve_bridge_runtime_config
 from .runtime_credentials import register_runtime_credential_routes
+from .session_deletion import cleanup_steps as deletion_cleanup_steps
 from .session_residency import maintain as maintain_session_residency
 from .settings import BridgeSettings
 
@@ -207,6 +208,9 @@ def _make_lifespan(runtime: BridgeRuntime):  # type: ignore[no-untyped-def]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await asyncio.to_thread(
+            runtime.persistent_session_manager.deletions.recover, deletion_cleanup_steps(runtime)
+        )
         if runtime.notification_service is not None:
             runtime.notification_service.start()
         if runtime.skill_service is not None:
@@ -217,7 +221,10 @@ def _make_lifespan(runtime: BridgeRuntime):  # type: ignore[no-untyped-def]
             runtime.agent_runtime.start()
         reconciliation_task = (
             asyncio.create_task(
-                asyncio.to_thread(runtime.transaction_reconciler.reconcile_known_sessions)
+                asyncio.to_thread(
+                    runtime.transaction_reconciler.reconcile_known_sessions,
+                    mutation=runtime.persistent_session_manager.mutation,
+                )
             )
             if runtime.transaction_reconciler is not None
             else None

@@ -25,13 +25,30 @@ from ..steering import platform_message_keys
 from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion
 from . import build, chat_tail, text_views
 from .pages import page, recovery_body
+from .reads import is_index_corrupt, read_database, retry_index_read
 
 
 def dump(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-_SCHEMA = 5
+_SCHEMA = 6
+# Readers may wait briefly for an existing builder. A long export or maintenance
+# writer must not hold input admission until the maintenance lock timeout.
+_BOOTSTRAP_LOCK_TIMEOUT = 0.25
+_RUN_LOOKUP = (
+    "CREATE INDEX IF NOT EXISTS run_all_order ON events(json_extract(body,'$.meta.run_id'),position) "
+    "WHERE json_extract(body,'$.meta.run_id') IS NOT NULL"
+)
+_REQUIRED_TABLES = {
+    "state",
+    "events",
+    "inactive",
+    "text_views",
+    "journal_positions",
+    "asset_refs",
+    "attachment_refs",
+}
 _CHAT_BODIES = "CREATE TABLE IF NOT EXISTS chat_bodies (uuid TEXT PRIMARY KEY, body TEXT NOT NULL)"
 # Only the new steering records populate these tables. Existing indexes can
 # gain them without rescanning legacy journals.
@@ -49,6 +66,7 @@ _DDL = (
     "CREATE INDEX turn_order ON events(active,kind,position)",
     "CREATE INDEX kind_order ON events(kind,position)",
     "CREATE INDEX run_order ON events(active,json_extract(body,'$.meta.run_id'),position)",
+    _RUN_LOOKUP,
     "CREATE INDEX evidence_lookup ON events(json_extract(body,'$.payload.evidence_ref'),active)",
     "CREATE INDEX tool_lookup ON events(json_extract(body,'$.payload.event_tool_call_id'),active)",
     "CREATE INDEX provider_tool_lookup ON events(json_extract(body,'$.payload.tool_call_id'),active)",
@@ -79,7 +97,7 @@ class BusinessIndex:
         path: Path,
         cancel_check: CancelCheck,
         *,
-        wait: bool = True,
+        timeout: float = 60,
     ) -> Iterator[None]:
         self.root.mkdir(parents=True, exist_ok=True)
         lock = portalocker.Lock(
@@ -88,7 +106,7 @@ class BusinessIndex:
             timeout=0,
             flags=portalocker.LOCK_EX | portalocker.LOCK_NB,
         )
-        deadline = monotonic() + (60 if wait else 0)
+        deadline = monotonic() + timeout
         while True:
             check_cancel(cancel_check)
             try:
@@ -106,7 +124,11 @@ class BusinessIndex:
             lock.release()
 
     def building(self, session_id: str, cancel_check: CancelCheck = None) -> Any:
-        return self._locked(self.path(session_id).with_suffix(".building.lock"), cancel_check)
+        return self._locked(
+            self.path(session_id).with_suffix(".building.lock"),
+            cancel_check,
+            timeout=_BOOTSTRAP_LOCK_TIMEOUT,
+        )
 
     @contextmanager
     def database(
@@ -114,7 +136,7 @@ class BusinessIndex:
         session_id: str,
         cancel_check: CancelCheck = None,
         *,
-        wait: bool = True,
+        timeout: float = 60,
     ) -> Iterator[sqlite3.Connection]:
         path = self.path(session_id)
         cancelled: list[BaseException] = []
@@ -127,7 +149,7 @@ class BusinessIndex:
                 return 1
             return 0
 
-        with self._locked(path.with_suffix(".lock"), cancel_check, wait=wait):
+        with self._locked(path.with_suffix(".lock"), cancel_check, timeout=timeout):
             try:
                 with closing(sqlite3.connect(path, timeout=0)) as db:
                     db.row_factory = sqlite3.Row
@@ -142,19 +164,12 @@ class BusinessIndex:
                                 "SELECT name FROM sqlite_master WHERE type='table'"
                             )
                         }
-                        if (
-                            version != _SCHEMA
-                            or not {
-                                "state",
-                                "events",
-                                "inactive",
-                                "text_views",
-                                "journal_positions",
-                                "asset_refs",
-                                "attachment_refs",
-                            }
-                            <= tables
-                        ):
+                        if version == 5 and tables >= _REQUIRED_TABLES:
+                            # Existing projected rows contain every run ID, including
+                            # rewritten history. Upgrade without scanning the journal.
+                            db.execute(_RUN_LOOKUP)
+                            db.execute(f"PRAGMA user_version={_SCHEMA}")
+                        elif version != _SCHEMA or not tables >= _REQUIRED_TABLES:
                             for table in (
                                 "state",
                                 "events",
@@ -177,11 +192,7 @@ class BusinessIndex:
             except sqlite3.Error as exc:
                 if cancelled:
                     raise cancelled[0] from None
-                if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in {
-                    sqlite3.SQLITE_CORRUPT,
-                    sqlite3.SQLITE_NOTADB,
-                    sqlite3.SQLITE_SCHEMA,
-                }:
+                if is_index_corrupt(exc):
                     self._remove(path)
                 raise
 
@@ -201,36 +212,38 @@ class BusinessIndex:
         session_id: str,
         version: SourceVersion,
         cancel_check: CancelCheck = None,
+        *,
+        upgrade: bool = False,
     ) -> bool:
         path = self.path(session_id)
         if not path.exists():
             return False
         check_cancel(cancel_check)
+
         # Warm readers use the committed WAL snapshot without waiting behind
         # a full export or derived-index writer's sidecar lock.
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA:
-                return False
-            tables = {
-                row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            }
-            if (
-                not {
-                    "state",
-                    "events",
-                    "inactive",
-                    "text_views",
-                    "journal_positions",
-                    "asset_refs",
-                    "attachment_refs",
+        def probe() -> tuple[int, bool]:
+            with read_database(path, cancel_check) as db:
+                schema = int(db.execute("PRAGMA user_version").fetchone()[0])
+                if schema != _SCHEMA and not (schema == 5 and upgrade):
+                    return schema, False
+                tables = {
+                    row[0]
+                    for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 }
-                <= tables
-            ):
-                return False
-            row = db.execute("SELECT version FROM state WHERE id=1").fetchone()
-            return row is not None and row["version"] == dump(version)
+                if not tables >= _REQUIRED_TABLES:
+                    return schema, False
+                row = db.execute("SELECT version FROM state WHERE id=1").fetchone()
+                return schema, row is not None and row["version"] == dump(version)
+
+        schema, current = retry_index_read(probe, cancel_check)
+        if current and schema == 5:
+            with self.database(session_id, cancel_check, timeout=_BOOTSTRAP_LOCK_TIMEOUT) as db:
+                return (
+                    db.execute("SELECT 1 FROM state WHERE version=?", (dump(version),)).fetchone()
+                    is not None
+                )
+        return current
 
     def rewrite_changes_config(
         self, session_id: str, before: SourceVersion, events: list[Event]
@@ -422,7 +435,7 @@ class BusinessIndex:
         is_current: Callable[[], bool],
         cancel_check: CancelCheck = None,
     ) -> bool:
-        with self.database(session_id, cancel_check) as db:
+        with self.database(session_id, cancel_check, timeout=_BOOTSTRAP_LOCK_TIMEOUT) as db:
             return build.rebuild(db, events, state, version, self._insert, is_current, cancel_check)
 
     @staticmethod
@@ -495,7 +508,7 @@ class BusinessIndex:
     ) -> None:
         if not self.path(session_id).exists():
             return
-        with self.database(session_id, wait=False) as db:
+        with self.database(session_id, timeout=0) as db:
             if not is_current():
                 return
             if encoded is not None:
@@ -528,7 +541,7 @@ class BusinessIndex:
                 db.rollback()
 
     def page(self, session_id: str, version: SourceVersion, **kwargs: Any) -> SessionHistoryPage:
-        with self.database(session_id, kwargs.get("cancel_check")) as db:
+        with read_database(self.path(session_id), kwargs.get("cancel_check")) as db:
             return page(db, version, **kwargs)
 
     def page_nowait(
@@ -551,7 +564,7 @@ class BusinessIndex:
         if missing:
             # Older compatible business index: fill only the rows just requested.
             try:
-                with self.database(session_id, kwargs.get("cancel_check"), wait=False) as db:
+                with self.database(session_id, kwargs.get("cancel_check"), timeout=0) as db:
                     if db.execute(
                         "SELECT 1 FROM state WHERE version=?", (dump(version),)
                     ).fetchone():
@@ -563,7 +576,7 @@ class BusinessIndex:
         return result
 
     def message_page(self, session_id: str, version: SourceVersion, **kwargs: Any) -> MessagePage:
-        with self.database(session_id, kwargs.get("cancel_check")) as db:
+        with read_database(self.path(session_id), kwargs.get("cancel_check")) as db:
             return read_message_page(db, version, **kwargs)
 
     def tail_nowait(
@@ -588,7 +601,7 @@ class BusinessIndex:
         # independent display tables, without migrating or replacing that schema.
         path = self.path(window.session_id)
         with (
-            self._locked(path.with_suffix(".lock"), check, wait=False),
+            self._locked(path.with_suffix(".lock"), check, timeout=0),
             closing(sqlite3.connect(path, timeout=0)) as db,
             db,
         ):

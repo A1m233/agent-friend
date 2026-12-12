@@ -118,6 +118,39 @@ def test_ordinary_queries_never_read_other_layers() -> None:
     repo.commit("local", authorize(batch))
 
 
+def test_withdraw_approval_and_independent_sources_of_merged_fact(tmp_path: Path) -> None:
+    store = SqliteMemoryStore(tmp_path / "memory.db")
+    for sid in ("a", "b", "unrelated"):
+        add(store, sid)
+    repo = store.maintenance_repository()
+    batch = prepare(repo, decision("a", "merge", merge_into="b"))
+    merged = repo.commit("local", authorize(batch))["changes"][0]["new_id"]
+    other = SqliteMemoryStore(tmp_path / "memory.db")
+    other.soft_delete_by_source_events(
+        session_id="current", event_uuids={"approved"}, deleted_at=datetime.now(UTC)
+    )
+    assert repo.detail("local", merged)["source_refs"] == ["s1#a", "s1#b"]
+    other.sources.prepare("s1", "withdraw-a", "rewrite", event_uuids={"a"})
+    assert repo.detail("local", merged)["source_refs"] == ["s1#b"]
+    other.sources.prepare("s1", "withdraw-b", "rewrite", event_uuids={"b"})
+    assert [r.id for r in store.list_active_ordinary_semantic(owner_user_id="local")] == [
+        "unrelated"
+    ]
+    other.sources.resolve("s1", "withdraw-a", "rewrite", commit=False)
+    assert repo.detail("local", merged)["source_refs"] == ["s1#a"]
+    other.sources.resolve("s1", "withdraw-b", "rewrite", commit=True)
+    assert repo.detail("local", merged)["source_refs"] == ["s1#a"]
+    other.soft_delete_by_source_events(
+        session_id="s1", event_uuids={"a"}, deleted_at=datetime.now(UTC)
+    )
+    assert [r.id for r in store.list_active_ordinary_semantic(owner_user_id="local")] == [
+        "unrelated"
+    ]
+    assert repo.detail("local", merged)["state"] == "revoked"
+    other.close()
+    store.close()
+
+
 @pytest.mark.parametrize(
     "action,disposition",
     [

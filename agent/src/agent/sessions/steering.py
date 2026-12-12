@@ -244,17 +244,23 @@ def steered_rewrite_prefix(
     target = active_events[target_index]
     prefix = list(active_events[:target_index])
     tail = active_events[target_index:]
-    if target.type != "user_input_received":
-        return prefix, [e.uuid for e in tail if e.type not in control_types]
     prior_inputs = {e.uuid for e in prefix if e.type in {"user_message", "user_input_received"}}
-    prior_deliveries = {e.uuid for e in prefix if e.meta.get("deferred_delivery")}
+    deliveries_to_keep = {e.uuid for e in active_events if e.meta.get("deferred_delivery")}
     run_id = target.meta.get("run_id")
+    independent_runs = {
+        owner
+        for event in tail
+        if event.type == "system_trigger"
+        and isinstance(owner := event.meta.get("run_id"), str)
+        and owner != run_id
+    }
 
-    def call_key(event: Event) -> str | None:
-        if not run_id or event.meta.get("run_id") != run_id:
+    def call_key(event: Event) -> tuple[str, str] | None:
+        owner = event.meta.get("run_id")
+        if not isinstance(owner, str) or not owner:
             return None
         key = event.payload.get("event_tool_call_id") or event.payload.get("tool_call_id")
-        return key if isinstance(key, str) and key else None
+        return (owner, key) if isinstance(key, str) and key else None
 
     dispatched = {
         key for e in prefix if e.type == "tool_call_request" and (key := call_key(e)) is not None
@@ -263,12 +269,22 @@ def steered_rewrite_prefix(
     for event in tail:
         if event.type in control_types:
             continue
+        source = event.meta.get("message_source")
+        owner = event.meta.get("run_id")
+        if event.type not in {"input_applied", "delivery_applied"} and (
+            event.type == "system_trigger"
+            or event.uuid in deliveries_to_keep
+            or (isinstance(owner, str) and owner in independent_runs)
+            or (isinstance(source, dict) and source.get("kind") == "agent_initiated")
+        ):
+            prefix.append(event)
+            continue
         if event.type in {"input_applied", "delivery_applied"}:
             survivors = [uid for uid in event.payload.get("message_ids", []) if uid in prior_inputs]
             deliveries = [
                 uid
                 for uid in event.payload.get("delivery_event_ids", [])
-                if uid in prior_deliveries
+                if uid in deliveries_to_keep
             ]
             if survivors or deliveries:
                 payload = dict(event.payload)

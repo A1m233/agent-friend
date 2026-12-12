@@ -30,7 +30,7 @@ from agent_bridge.protocols.im.provider import OutboundSendResult
 from agent_bridge.protocols.im.state import IMStateReadError
 from agent_bridge.reminders import ReminderDeliveryOrchestrator
 
-from agent import Event, JsonlSessionStore, Session
+from agent import Event, JsonlSessionStore, Session, SessionManager
 
 NOW = datetime(2026, 7, 28, 1, 5, tzinfo=UTC)
 
@@ -244,7 +244,7 @@ def test_no_usable_im_binding_uses_reminder_origin_and_persists_conversation_fac
         im.presence_snapshots.side_effect = IMStateReadError()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=presence,
         im_runtime=im,
@@ -274,7 +274,7 @@ def test_same_session_batch_submits_one_structured_agent_turn(tmp_path: Path) ->
     runtime = FakeAgentRuntime()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         clock=lambda: NOW,
@@ -296,6 +296,89 @@ def test_same_session_batch_submits_one_structured_agent_turn(tmp_path: Path) ->
     assert str(runtime.submit_kwargs[0]["surface"]) == "desktop_chat"
 
 
+def test_frozen_reminder_rejects_recreated_session_before_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    todo_store, occurrence = _claimed(tmp_path)
+    store = _sessions(tmp_path, "origin-session")
+    manager = SessionManager(store)
+    runtime = FakeAgentRuntime()
+    delivery = ReminderDeliveryOrchestrator(
+        todo_store=todo_store,
+        session_manager=manager,
+        agent_runtime=cast(AgentRuntime, runtime),
+        presence_registry=PresenceRegistry(),
+        clock=lambda: NOW,
+    )
+    state = PresenceRegistry().snapshot(now=NOW, pet_available=False)
+    target, frozen = delivery._resolve_or_freeze(occurrence, state=state, now=NOW)
+    assert target.created_at == manager.reader.identity("origin-session").created_at
+    store.delete("origin-session")
+    new = Session.new("new", "default", "fake", session_id="origin-session")
+    store.create(new)
+    assert target.created_at != new.created_at
+    path = store.base_dir / "origin-session.jsonl"
+    with path.open("ab") as journal:
+        journal.write(b'{"type":')
+    before = path.read_bytes()
+    recovery_attempts = []
+
+    def unexpected_recovery(*args: Any) -> Any:
+        recovery_attempts.append(True)
+        pytest.fail("a stale reminder entered recovery of the new session")
+
+    monkeypatch.setattr(manager, "_load_for_preparation", unexpected_recovery)
+
+    # A later attempt reads the frozen occurrence through another database connection.
+    delivery.deliver(TodoStore(todo_store.path).get_occurrence(frozen.id))
+    assert not recovery_attempts
+    assert path.read_bytes() == before
+    assert todo_store.get_occurrence(frozen.id).state.value == "failed"
+    assert runtime.submitted == []
+
+
+def test_reminder_recreated_between_fact_and_scheduler_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    todo_store, occurrence = _claimed(tmp_path)
+    store = _sessions(tmp_path, "origin-session")
+    manager = SessionManager(store)
+    bound = Mock()
+    bound.session = None
+
+    def bind(sid: str) -> Any:
+        bound.session = store.load(sid)
+        return bound
+
+    runtime = AgentRuntime(conversation_factory=bind)
+    delivery = ReminderDeliveryOrchestrator(
+        todo_store=todo_store,
+        session_manager=manager,
+        agent_runtime=runtime,
+        presence_registry=PresenceRegistry(),
+        clock=lambda: NOW,
+    )
+    submit = runtime.submit
+
+    def recreate_then_submit(*args: Any, **kwargs: Any) -> Any:
+        assert store.reader.event("origin-session", occurrence.id) is not None
+        store.delete("origin-session")
+        store.create(Session.new("new", "default", "fake", session_id="origin-session"))
+        return submit(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "submit", recreate_then_submit)
+    runtime.start()
+    try:
+        delivery.deliver(occurrence)
+        _wait_status(todo_store, (occurrence.id,), "failed")
+    finally:
+        runtime.stop(timeout=2)
+    assert bound.session is not None
+    bound.append_run_started_event.assert_not_called()
+    bound.dispatch_system_turn.assert_not_called()
+    assert [event.type for event in store.load("origin-session").events] == ["session_meta"]
+
+
 def test_pet_delegation_keeps_agent_and_im_contract_and_does_not_replay_old_send(
     tmp_path: Path,
 ) -> None:
@@ -310,7 +393,7 @@ def test_pet_delegation_keeps_agent_and_im_contract_and_does_not_replay_old_send
 
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=sessions,
+        session_manager=SessionManager(sessions),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         pet_notification=notification,
@@ -352,7 +435,7 @@ def test_latest_session_user_interaction_owns_history_even_when_binding_recency_
     runtime = FakeAgentRuntime()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, im_runtime),
@@ -385,7 +468,7 @@ def test_existing_session_history_repairs_missing_binding_interaction_data(tmp_p
     runtime = FakeAgentRuntime()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, FakeIMRuntime((b, c))),
@@ -418,7 +501,7 @@ def test_received_input_routes_both_qq_messages_to_recent_human_session(tmp_path
     im_runtime = FakeIMRuntime((b, c))
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=sessions,
+        session_manager=SessionManager(sessions),
         agent_runtime=cast(AgentRuntime, FakeAgentRuntime()),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, im_runtime),
@@ -462,7 +545,7 @@ def test_origin_bound_session_is_deterministic_fallback_without_user_history(
     runtime = FakeAgentRuntime()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, FakeIMRuntime((origin, c))),
@@ -499,7 +582,7 @@ def test_agent_and_reminder_outputs_do_not_change_session_activity(tmp_path: Pat
     runtime = FakeAgentRuntime()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, FakeIMRuntime((b, c))),
@@ -543,7 +626,7 @@ def test_new_occurrence_reselects_after_another_session_gets_a_user_message(
     clock = [NOW]
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, im_runtime),
@@ -585,7 +668,7 @@ def test_smart_desktop_presence_suppresses_extra_notifications_but_not_im_histor
     runtime = FakeAgentRuntime(subscribers=1)
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=_desktop_presence(),
         im_runtime=cast(Any, im_runtime),
@@ -619,7 +702,7 @@ def test_all_mode_sends_selected_qq_and_pet_even_when_desktop_is_focused(
     runtime = FakeAgentRuntime(subscribers=1)
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=_desktop_presence(),
         im_runtime=cast(Any, im_runtime),
@@ -653,7 +736,7 @@ def test_im_unknown_is_recorded_without_pet_fallback_or_agent_message(tmp_path: 
     runtime = FakeAgentRuntime(subscribers=1)
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, im_runtime),
@@ -680,7 +763,7 @@ def test_binding_changed_does_not_retarget_another_im_binding(tmp_path: Path) ->
     runtime = FakeAgentRuntime()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         im_runtime=cast(Any, im_runtime),
@@ -704,7 +787,7 @@ def test_missing_binding_and_origin_does_not_write_an_arbitrary_session(tmp_path
     runtime = FakeAgentRuntime(subscribers=1)
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=_desktop_presence("arbitrary"),
         clock=lambda: NOW,
@@ -726,7 +809,7 @@ def test_empty_agent_output_keeps_card_and_marks_agent_failed(tmp_path: Path) ->
     runtime = FakeAgentRuntime(response_text="")
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         clock=lambda: NOW,
@@ -748,7 +831,7 @@ def test_cancelled_claim_is_not_persisted_or_notified(tmp_path: Path) -> None:
     runtime = FakeAgentRuntime(subscribers=1)
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=session_store,
+        session_manager=SessionManager(session_store),
         agent_runtime=cast(AgentRuntime, runtime),
         presence_registry=PresenceRegistry(),
         clock=lambda: NOW,

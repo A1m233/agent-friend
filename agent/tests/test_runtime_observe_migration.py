@@ -218,6 +218,7 @@ def test_observe_migration_fragment_field_equivalence(tmp_path: Path) -> None:
         new_events,
         session_id=conv.session.session_id,
         persona_id=persona_id,
+        session_creation_identity=conv.session.created_at.isoformat(),
     )
 
     # --- Path B: AgentRuntime 默认 PostTurn hook ---
@@ -276,6 +277,7 @@ def test_observe_migration_with_assistant_text_round_trip(tmp_path: Path) -> Non
         new_events,
         session_id=conv.session.session_id,
         persona_id=persona_id,
+        session_creation_identity=conv.session.created_at.isoformat(),
     )
 
     from memory import Memory

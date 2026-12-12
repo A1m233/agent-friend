@@ -24,7 +24,7 @@ __all__ = [
     "serialize_ts",
 ]
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 """记忆库 schema 版本。
 
 - v1：semantic/episodic 表，FTS5 `tokenize='trigram'` 直接索引原文列
@@ -37,6 +37,7 @@ SCHEMA_VERSION = 10
 - v6（086）：增加普通 Semantic 多对多 change/member 谱系与抽取输出契约版本。
 - v7（136）：增加可恢复的待抽取素材，冷却时间保存在 schema_meta。
 - v8（147）：待抽取素材增加 blocked 状态、错误码与隔离时间。
+- v11（193）：记录编辑与删除的来源保护、失效事实和抽取等待状态。
 """
 
 MemoryClass = Literal["core", "priority", "normal"]

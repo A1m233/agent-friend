@@ -109,7 +109,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 },
                 meta={"dev_mock": True},
             )
-            runtime.persistent_store.append_event(actual_session_id, event)
+            manager.append_external_event(actual_session_id, event)
         logger.info("dev mock session event: session_id=%s role=%s", actual_session_id, role)
         return {
             "status": "persisted",

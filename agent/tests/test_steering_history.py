@@ -325,3 +325,47 @@ def test_editing_last_of_a_batch_preserves_other_inputs_and_earlier_tool_result(
     assert recovered.llm_messages[-1].uuid == "a"
     assert any(e.uuid == "tr" for e in recovered.active_events)
     assert recovered.events[-3].payload["message_ids"] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "target", [received("edit me"), fact("user_message", "edit me", content="old")]
+)
+def test_edit_preserves_independent_deliveries_and_prior_dispatched_work(target: Event) -> None:
+    session = Session.new("edit", "default", "test/model")
+    preceding = replace(
+        fact("tool_call_request", "start", tool_call_id="shared"), meta={"run_id": "previous"}
+    )
+    previous_result = replace(
+        fact("tool_call_result", "previous-result", tool_call_id="shared"),
+        meta={"run_id": "previous"},
+    )
+    unrelated = replace(
+        fact("system_trigger", "reminder"),
+        meta={"run_id": "reminder-run", "deferred_delivery": True},
+    )
+    reminder = replace(
+        fact("assistant_message", "reminder-answer"),
+        meta={"run_id": "reminder-run", "deferred_delivery": True},
+    )
+    adoption = fact("delivery_applied", "apply", delivery_event_ids=["reminder", "reminder-answer"])
+    events = [
+        session.events[0],
+        preceding,
+        target,
+        previous_result,
+        fact("tool_call_result", "target-result", tool_call_id="shared"),
+        unrelated,
+        reminder,
+        adoption,
+        fact("assistant_message", "target-answer"),
+    ]
+    prefix, inactive = steered_rewrite_prefix(events, 2, control_types=frozenset())
+    assert inactive == ["edit me", "target-result", "target-answer"]
+    assert [e.uuid for e in prefix] == [
+        session.session_id,
+        "start",
+        "previous-result",
+        "reminder",
+        "reminder-answer",
+        "apply",
+    ]

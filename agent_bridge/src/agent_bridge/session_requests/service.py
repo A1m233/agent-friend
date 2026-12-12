@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -23,13 +24,14 @@ from agent.runtime import (
     RunStatus,
     UserEvent,
 )
-from agent.runtime.models import RunRequest
+from agent.runtime.models import RunOutcome, RunRequest, RunTerminal
 from agent.runtime.steering import InputNotConfirmed, RunControl, RunInputBuffer
 from agent.session_requests import RequestOptions, SessionRequestStore
 from agent.session_requests.errors import SessionRequestError
 from agent.session_requests.user_input import InputReceipt, UserInput
 from agent.sessions import SessionNotFoundError
-from agent.sessions.events import Event
+from agent.sessions.events import Event, run_terminal_event
+from agent.sessions.input_receipts import InputAlreadyReceivedError, confirmed_input_event
 from agent.sessions.steering import received_user_input
 from agent.skills import SkillSelection, SkillTurnSnapshot
 from agent.system_prompt.surfaces import DESKTOP_CHAT_SURFACE, InteractionSurfaceId
@@ -59,6 +61,8 @@ if TYPE_CHECKING:
     from ..assembly import BridgeRuntime
     from ..session_bridge import PersistentBootstrap
 
+logger = logging.getLogger(__name__)
+
 
 class SessionRequestService:
     def __init__(self, runtime: BridgeRuntime) -> None:
@@ -84,8 +88,10 @@ class SessionRequestService:
 
     def _input_event(self, session_id: str, message_id: str) -> Event | None:
         return read_input_fact(
-            lambda: self.runtime.persistent_session_manager.reader.event(
-                session_id, message_id, active=False
+            lambda: confirmed_input_event(
+                self.runtime.persistent_store,
+                session_id,
+                lambda read: read.event(message_id, active=False),
             )
         )
 
@@ -97,12 +103,17 @@ class SessionRequestService:
             else None
         )
 
-    def lookup_human_source(self, session_id: str, source_key: str) -> InputReceipt | None:
-        event = read_input_fact(
-            lambda: self.runtime.persistent_session_manager.reader.received_input_by_source(
-                session_id, source_key
+    def _source_event(self, session_id: str, source_key: str) -> Event | None:
+        return read_input_fact(
+            lambda: confirmed_input_event(
+                self.runtime.persistent_store,
+                session_id,
+                lambda read: read.received_input_by_source(source_key),
             )
         )
+
+    def lookup_human_source(self, session_id: str, source_key: str) -> InputReceipt | None:
+        event = self._source_event(session_id, source_key)
         return receipt_for(session_id, event) if event else None
 
     def receive_human(
@@ -163,11 +174,13 @@ class SessionRequestService:
                     )
                 return verified_receipt(sid, existing, message)
             for key in source.get("platform_message_keys", ()):
-                receipt = self.lookup_human_source(sid, key)
-                if receipt is not None:
-                    return receipt
-            if not allow_create or runtime.persistent_session_manager.exists(sid):
-                self.validate_target(sid)
+                source_event = self._source_event(sid, key)
+                if source_event is not None:
+                    return verified_receipt(sid, source_event, message)
+            if not allow_create or read_input_fact(
+                lambda: runtime.persistent_session_manager.exists(sid)
+            ):
+                read_input_fact(lambda: self.validate_target(sid))
             if references:
                 ids = tuple(
                     event_id
@@ -390,9 +403,39 @@ class SessionRequestService:
         runtime = self.runtime
         agent_runtime = runtime.agent_runtime
         assert agent_runtime is not None
+        first_input_attempted = False
+
+        def persist_unbound_terminal(terminal: RunTerminal) -> None:
+            if not first_input_attempted:
+                return
+            try:
+                receipt = self._input_event(boot.thread_id, user_event_id)
+                if (
+                    receipt is None
+                    or receipt.type != "user_input_received"
+                    or receipt.meta.get("run_id") != run_id
+                    or receipt.meta.get("owner_runtime_instance_id")
+                    != agent_runtime.runtime_identity.bridge_instance_id
+                ):
+                    return
+                event = run_terminal_event(
+                    run_id=run_id,
+                    status="failed" if terminal.outcome is RunOutcome.FAILED else "interrupted",
+                    reason_code=terminal.reason_code,
+                    owner_runtime_instance_id=agent_runtime.runtime_identity.bridge_instance_id,
+                    finished_at=terminal.finished_at,
+                )
+                runtime.persistent_session_manager.append_unbound_input_terminal(
+                    boot.thread_id, user_event_id, event
+                )
+            except (InputNotConfirmed, AgentError, OSError, ValueError):
+                # The owner could not certify an append. Keep the original failure and
+                # leave any receipt without an application/terminal as unresolved evidence.
+                logger.warning("Unconfirmed pre-bind terminal for run %s", run_id, exc_info=True)
 
         def prepare(cancel_check: Any) -> Conversation:
             cancel_check()
+            runtime.persistent_session_manager.retire_unconfirmed_writer(boot.thread_id)
             if not allow_create or runtime.persistent_session_manager.exists(boot.thread_id):
                 self.validate_target(boot.thread_id)
             from ..session_bridge import SessionBridge
@@ -401,10 +444,24 @@ class SessionRequestService:
             manager = runtime.persistent_session_manager
 
             def persist(message: UserInput) -> InputReceipt:
+                nonlocal first_input_attempted
+                if message.message_id == user_event_id:
+                    first_input_attempted = True
                 event = received_user_input(message, run_id)
-                return receipt_for(
-                    boot.thread_id, manager.append_received_input(boot.thread_id, event)
+                event = replace(
+                    event,
+                    meta={
+                        **event.meta,
+                        "owner_runtime_instance_id": agent_runtime.runtime_identity.bridge_instance_id,
+                    },
                 )
+                try:
+                    stored = manager.append_received_input(boot.thread_id, event, require_new=True)
+                except InputAlreadyReceivedError:
+                    if message.message_id == user_event_id:
+                        first_input_attempted = False
+                    raise
+                return receipt_for(boot.thread_id, stored)
 
             def receive_inputs() -> None:
                 if input_buffer is not None:
@@ -515,6 +572,9 @@ class SessionRequestService:
             conversation_preparer=prepare,
             conversation_runner=run,
             error_callback=persist_error,
+            unbound_terminal_callback=persist_unbound_terminal
+            if input_buffer is not None
+            else None,
             consumer_abandon_policy=ConsumerAbandonPolicy.DETACH,
             metadata={
                 "protocol": "human_input" if human else "session_request",

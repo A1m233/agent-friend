@@ -7,6 +7,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { imApi, sessionsApi, type IMType, type ProviderInfo } from "@/services";
 import type { SessionSummary } from "@/types/meta";
 import type { WorkspaceCleanupReceipt } from "@/services/api/workspaceRecovery";
+import type { DeleteArchivedResult, DeleteSessionResult, PendingDeletion } from "@/services/api/sessions";
 import { isTauri } from "@/utils/tauri";
 
 const SESSIONS_CHANGED_EVENT = "sessions://changed";
@@ -35,6 +36,8 @@ interface SessionsState {
 
 let refreshSeq = 0;
 
+type ArchivedIdentity = Pick<SessionSummary, "created_at" | "archived_at">;
+
 interface ArchivedSessionsState {
   list: SessionSummary[];
   query: string;
@@ -44,11 +47,12 @@ interface ArchivedSessionsState {
   deletingAll: boolean;
   pendingCleanups: Record<string, WorkspaceCleanupReceipt>;
   deletionUnconfirmed: boolean;
+  unconfirmedDeletions: Record<string, { operationId: string; sessionId?: string }>;
   refreshCleanups: () => Promise<void>;
   setQuery: (query: string) => void;
   refresh: () => Promise<void>;
   unarchive: (sessionId: string) => Promise<boolean>;
-  remove: (sessionId: string) => Promise<boolean>;
+  remove: (sessionId: string, confirmed?: ArchivedIdentity) => Promise<boolean>;
   removeAll: () => Promise<boolean>;
 }
 
@@ -138,7 +142,19 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
   deletingAll: false,
   pendingCleanups: {},
   deletionUnconfirmed: false,
+  unconfirmedDeletions: {},
   async refreshCleanups() {
+    for (const { operationId, sessionId } of Object.values(get().unconfirmedDeletions)) {
+      try {
+        const result = await sessionsApi.deletionResult(operationId);
+        if ("status" in result || get().unconfirmedDeletions[deletionKey(sessionId)]?.operationId !== operationId) continue;
+        acceptDeletionReceipt(sessionId, operationId, result);
+        forgetDeletion(sessionId, operationId);
+      } catch (error) {
+        if (deletionRejected(error)) forgetDeletion(sessionId, operationId);
+        // A missing operation can also mean its original request is still in transit.
+      }
+    }
     for (const [sessionId, previous] of Object.entries(get().pendingCleanups)) {
       try {
         const result = await sessionsApi.workspaceCleanup(sessionId);
@@ -161,6 +177,9 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
       const list = await sessionsApi.list({ archived: true, q: query, navigation: true });
       if (seq === archivedRefreshSeq) {
         set({ list, loading: false, loaded: true });
+        if (get().deletionUnconfirmed && !get().deletingAll && get().pendingIds.length === 0) {
+          await get().refreshCleanups();
+        }
       }
     } catch {
       if (seq === archivedRefreshSeq) {
@@ -184,50 +203,113 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
       setPending(sessionId, false);
     }
   },
-  async remove(sessionId) {
+  async remove(sessionId, confirmed) {
     if (get().pendingIds.includes(sessionId) || get().deletingAll) return false;
     setPending(sessionId, true);
-    set({ deletionUnconfirmed: false });
     try {
-      const result = await sessionsApi.delete(sessionId);
-      if (result.deleted !== true || result.session_id !== sessionId) throw new Error("delete_identity_mismatch");
-      recordCleanups([sessionId], result.workspace_cleanup ? { [sessionId]: result.workspace_cleanup } : {});
-      await emitSessionsChanged({ sessionId, action: "delete" });
-      await Promise.all([
-        useArchivedSessionsStore.getState().refresh(),
-        useSessionsStore.getState().refresh(),
-      ]);
-      return true;
-    } catch {
-      set({ deletionUnconfirmed: true });
-      await Promise.all([get().refresh(), useSessionsStore.getState().refresh()]);
-      return false;
+      return await submitDeletion(sessionId, confirmed);
     } finally {
       setPending(sessionId, false);
     }
   },
   async removeAll() {
     if (get().deletingAll || get().pendingIds.length) return false;
-    set({ deletingAll: true, deletionUnconfirmed: false });
+    set({ deletingAll: true });
     try {
-      const result = await sessionsApi.deleteArchived();
-      if (result.deleted !== result.session_ids.length) throw new Error("delete_count_mismatch");
-      recordCleanups(result.session_ids, result.workspace_cleanup ?? {});
-      await emitSessionsChanged({ action: "delete-archived" });
-      await Promise.all([
-        useArchivedSessionsStore.getState().refresh(),
-        useSessionsStore.getState().refresh(),
-      ]);
-      return true;
-    } catch {
-      set({ deletionUnconfirmed: true });
-      await Promise.all([get().refresh(), useSessionsStore.getState().refresh()]);
-      return false;
+      return await submitDeletion();
     } finally {
       set({ deletingAll: false });
     }
   },
 }));
+
+async function submitDeletion(sessionId?: string, confirmed?: ArchivedIdentity): Promise<boolean> {
+  let operationId: string | undefined;
+  try {
+    operationId = await deletionOperation(sessionId);
+    if (confirmed) {
+      const current = useArchivedSessionsStore.getState().list.find((session) => session.session_id === sessionId);
+      if (!current || current.created_at !== confirmed.created_at
+        || current.archived_at !== confirmed.archived_at) return false;
+    }
+    const result = sessionId === undefined
+      ? await sessionsApi.deleteArchived({ operationId })
+      : await sessionsApi.delete(sessionId, operationId);
+    acceptDeletionReceipt(sessionId, operationId, result);
+  } catch (error) {
+    if (operationId && deletionRejected(error)) forgetDeletion(sessionId, operationId);
+    else rememberUnconfirmed(sessionId, operationId);
+    await refreshSessionLists();
+    return false;
+  }
+  forgetDeletion(sessionId, operationId);
+  await emitSessionsChanged(sessionId === undefined
+    ? { action: "delete-archived" } : { sessionId, action: "delete" });
+  await refreshSessionLists();
+  return true;
+}
+
+function refreshSessionLists() {
+  return Promise.all([useArchivedSessionsStore.getState().refresh(), useSessionsStore.getState().refresh()]);
+}
+
+function deletionKey(sessionId?: string) {
+  return sessionId === undefined ? "archived" : `session:${sessionId}`;
+}
+
+async function deletionOperation(sessionId?: string): Promise<string> {
+  const known = useArchivedSessionsStore.getState().unconfirmedDeletions[deletionKey(sessionId)];
+  if (known) return known.operationId;
+  // A reopened settings window can discover unfinished work from the bridge journal.
+  const kind: PendingDeletion["kind"] = sessionId === undefined ? "archived" : "single";
+  const selection = sessionId ?? "";
+  const { operations } = await sessionsApi.pendingDeletions(kind, selection);
+  if (operations.length === 0) return crypto.randomUUID();
+  const [operation] = operations;
+  if (operations.length !== 1 || operation.kind !== kind || operation.selection !== selection
+    || operation.status !== "pending" || !operation.operation_id) throw new Error("deletion_scope_mismatch");
+  return operation.operation_id;
+}
+
+function rememberUnconfirmed(sessionId: string | undefined, operationId: string | undefined) {
+  useArchivedSessionsStore.setState((state) => ({
+    deletionUnconfirmed: true,
+    unconfirmedDeletions: operationId
+      ? { ...state.unconfirmedDeletions, [deletionKey(sessionId)]: { operationId, sessionId } }
+      : state.unconfirmedDeletions,
+  }));
+}
+
+function forgetDeletion(sessionId: string | undefined, operationId: string) {
+  useArchivedSessionsStore.setState((state) => {
+    const key = deletionKey(sessionId);
+    const known = state.unconfirmedDeletions[key];
+    if (known && known.operationId !== operationId) return state;
+    const unconfirmedDeletions = { ...state.unconfirmedDeletions };
+    delete unconfirmedDeletions[key];
+    return { unconfirmedDeletions, deletionUnconfirmed: Object.keys(unconfirmedDeletions).length > 0 };
+  });
+}
+
+function deletionRejected(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "deletion_rejected";
+}
+
+function acceptDeletionReceipt(
+  sessionId: string | undefined,
+  operationId: string,
+  result: DeleteArchivedResult | DeleteSessionResult,
+) {
+  if (result.operation_id !== undefined && result.operation_id !== operationId) {
+    throw new Error("deletion_operation_mismatch");
+  }
+  if (sessionId === undefined && "session_ids" in result && result.deleted === result.session_ids.length
+    && result.deleted === new Set(result.session_ids).size) {
+    recordCleanups(result.session_ids, result.workspace_cleanup ?? {});
+  } else if (sessionId !== undefined && "session_id" in result && result.deleted === true && result.session_id === sessionId) {
+    recordCleanups([sessionId], result.workspace_cleanup ? { [sessionId]: result.workspace_cleanup } : {});
+  } else throw new Error("delete_identity_mismatch");
+}
 
 function recordCleanups(sessionIds: string[], results: Record<string, WorkspaceCleanupReceipt>) {
   useArchivedSessionsStore.setState((state) => {

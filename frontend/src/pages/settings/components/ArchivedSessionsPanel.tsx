@@ -200,7 +200,7 @@ export function ArchivedSessionsPanel() {
         onConfirm={() => {
           const target = deleteTarget;
           if (!target) return;
-          void remove(target.session_id).then(() => setDeleteTarget(null));
+          void remove(target.session_id, target).then(() => setDeleteTarget(null));
         }}
       />
       <ConfirmDialog

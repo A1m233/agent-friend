@@ -180,6 +180,11 @@ class RunInputBuffer:
                 self._writing = ticket
             try:
                 receipt = persist(message)
+                if (receipt.session_id, receipt.message_id) == (
+                    self.session_id,
+                    message.message_id,
+                ) and receipt.run_id != self.run_id:
+                    raise InputNotConfirmed("input_already_owned_by_another_run")
                 if (receipt.session_id, receipt.run_id, receipt.message_id) != (
                     self.session_id,
                     self.run_id,

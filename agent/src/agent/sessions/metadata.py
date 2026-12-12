@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,7 +56,9 @@ class SessionMetadataStore:
     def get(self, session_id: str) -> SessionMetadata:
         return self._read().get(session_id, SessionMetadata())
 
-    def set_display_title(self, session_id: str, title: str | None) -> SessionMetadata:
+    def set_display_title(
+        self, session_id: str, title: str | None, *, check: Callable[[], None] | None = None
+    ) -> SessionMetadata:
         def mutate(items: dict[str, SessionMetadata]) -> SessionMetadata:
             current = items.get(session_id, SessionMetadata())
             next_item = SessionMetadata(
@@ -67,12 +70,14 @@ class SessionMetadataStore:
             _set_or_delete(items, session_id, next_item)
             return next_item
 
-        return self._mutate(mutate)
+        return self._mutate(mutate, check=check)
 
     def set_archived_at(
         self,
         session_id: str,
         archived_at: datetime | None,
+        *,
+        check: Callable[[], None] | None = None,
     ) -> SessionMetadata:
         def mutate(items: dict[str, SessionMetadata]) -> SessionMetadata:
             current = items.get(session_id, SessionMetadata())
@@ -85,7 +90,7 @@ class SessionMetadataStore:
             _set_or_delete(items, session_id, next_item)
             return next_item
 
-        return self._mutate(mutate)
+        return self._mutate(mutate, check=check)
 
     def compare_and_set_approval_mode(
         self,
@@ -150,7 +155,8 @@ class SessionMetadataStore:
 
         self._mutate(mutate)
 
-    def _mutate(self, fn: Callable[[dict[str, SessionMetadata]], _T]) -> _T:
+    @contextmanager
+    def mutation_lock(self) -> Iterator[None]:
         self._ensure_parent()
         try:
             with portalocker.Lock(
@@ -159,14 +165,25 @@ class SessionMetadataStore:
                 encoding="utf-8",
                 timeout=_LOCK_TIMEOUT_SECONDS,
             ):
-                items = self._read_unlocked()
-                result = fn(items)
-                self._write_unlocked(items)
-                return result
+                yield
         except LockException as e:
             raise SessionPersistError(
                 f"获取会话 metadata 文件锁超时 ({_LOCK_TIMEOUT_SECONDS}s): {self._path}: {e}"
             ) from e
+
+    def _mutate(
+        self,
+        fn: Callable[[dict[str, SessionMetadata]], _T],
+        *,
+        check: Callable[[], None] | None = None,
+    ) -> _T:
+        with self.mutation_lock():
+            if check is not None:
+                check()
+            items = self._read_unlocked()
+            result = fn(items)
+            self._write_unlocked(items)
+            return result
 
     def _read(self) -> dict[str, SessionMetadata]:
         try:

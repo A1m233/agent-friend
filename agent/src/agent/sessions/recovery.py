@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -12,11 +13,12 @@ from threading import Lock
 from typing import Protocol
 from uuid import uuid4
 
+from .errors import SessionWriterConflictError
 from .events import Event
 from .query import CancelCheck, check_cancel
 from .reading.maintenance import maintenance_session
 from .session import Session
-from .store import SessionStore, navigation_summaries
+from .store import SessionStore, acquire_session_writer_lease, navigation_summaries
 from .tool_execution_evidence import (
     ToolExecutionEvidenceError,
     ToolExecutionEvidenceStore,
@@ -31,6 +33,12 @@ class RecoveryProbeOutcome(StrEnum):
     COMPLETED = "completed"
     LOST = "lost"
     UNKNOWN = "unknown"
+
+
+class _MutationGuard(Protocol):
+    def __call__(
+        self, session_id: str, *, expected_created_at: datetime
+    ) -> AbstractContextManager[Session | None]: ...
 
 
 @dataclass(frozen=True)
@@ -85,6 +93,20 @@ class ReconciliationSummary:
     failed: bool = False
 
 
+@dataclass
+class _Transactions:
+    requests: dict[tuple[str, str], Event]
+    results: set[tuple[str, str]]
+    checkpoints: dict[tuple[str, str], Event]
+    terminal_runs: set[str]
+    prior_owner_runs: set[str]
+
+    def needs_recovery(self) -> bool:
+        return bool(
+            self.requests.keys() - self.results or self.prior_owner_runs - self.terminal_runs
+        )
+
+
 class ToolTransactionReconciler:
     """Close only transactions that have decisive loss or recovered results."""
 
@@ -126,13 +148,17 @@ class ToolTransactionReconciler:
         finally:
             lock.release()
 
-    def reconcile_known_sessions(self) -> tuple[ReconciliationSummary, ...]:
+    def reconcile_known_sessions(
+        self,
+        *,
+        mutation: _MutationGuard | None = None,
+    ) -> tuple[ReconciliationSummary, ...]:
         """Best-effort startup scan sharing the same per-session idempotency guard."""
 
         reports: list[ReconciliationSummary] = []
         for summary in navigation_summaries(self._store):
             try:
-                reports.append(self._reconcile_summary(summary.session_id))
+                reports.append(self._reconcile_summary(summary.session_id, mutation))
             except Exception:
                 reports.append(ReconciliationSummary(summary.session_id, failed=True))
                 logger.exception(
@@ -141,10 +167,28 @@ class ToolTransactionReconciler:
                 )
         return tuple(reports)
 
-    def _reconcile_summary(self, session_id: str) -> ReconciliationSummary:
+    def _reconcile_summary(
+        self,
+        session_id: str,
+        mutation: _MutationGuard | None,
+    ) -> ReconciliationSummary:
         # Scope the full result to this call, including the last scanned session.
         session = maintenance_session(self._store, session_id, purpose="tool_transaction_recovery")
-        report = self.reconcile_session(session_id, loaded_session=session)
+        if not self.needs_reconciliation(session):
+            return ReconciliationSummary(session_id)
+        with ExitStack() as owner:
+            if mutation is not None:
+                resident = owner.enter_context(
+                    mutation(session_id, expected_created_at=session.created_at)
+                )
+                if resident is not None:
+                    # Runtime binding already reconciled the previous owner.
+                    # Let the live executor finish its own pending operations.
+                    return ReconciliationSummary(session_id)
+            else:
+                lease = acquire_session_writer_lease(self._store, session_id)
+                owner.callback(lease.release)
+            report = self.reconcile_session(session_id, loaded_session=session)
         return ReconciliationSummary(
             session_id=session_id,
             interrupted_tool_calls=report.interrupted_tool_calls,
@@ -158,40 +202,32 @@ class ToolTransactionReconciler:
         with self._locks_guard:
             return self._session_locks.setdefault(session_id, Lock())
 
-    def _reconcile_session_once(
-        self,
-        session_id: str,
-        *,
-        cancel_check: CancelCheck = None,
-        loaded_session: Session | None = None,
-    ) -> ReconciliationReport:
-        can_reuse = getattr(self._store, "can_reuse_loaded", None)
-        # Check inside the reconciliation guard, after the manager's writer lease.
-        # Unknown stores and changed files retain the full-load fallback.
-        if (
-            loaded_session is not None
-            and loaded_session.session_id == session_id
-            and callable(can_reuse)
-            and can_reuse(loaded_session)
-        ):
-            session = loaded_session
-        else:
-            session = maintenance_session(
-                self._store,
-                session_id,
-                purpose="tool_transaction_recovery",
-                raw=True,
-                cancel_check=cancel_check,
-            )
+    def needs_reconciliation(self, session: Session, cancel_check: CancelCheck = None) -> bool:
+        return self._transactions(session, cancel_check).needs_recovery()
+
+    def _transactions(self, session: Session, cancel_check: CancelCheck) -> _Transactions:
         requests: dict[tuple[str, str], Event] = {}
         results: set[tuple[str, str]] = set()
         checkpoints: dict[tuple[str, str], Event] = {}
         terminal_runs: set[str] = set()
         request_aliases: dict[tuple[str, str], tuple[str, str]] = {}
+        prior_owner_runs: set[str] = set()
 
-        for event in session.active_events:
+        active = session.active_events
+        for event in active:
             check_cancel(cancel_check)
             run_id = self._run_id(event)
+            if event.type == "run_started":
+                started = event.payload.get("run_id")
+                owner = event.meta.get("owner_runtime_instance_id")
+                if (
+                    isinstance(started, str)
+                    and started
+                    and owner
+                    and owner != self._runtime_instance_id
+                ):
+                    prior_owner_runs.add(started)
+                continue
             if event.type == "run_terminal":
                 payload_run_id = event.payload.get("run_id")
                 if isinstance(payload_run_id, str) and payload_run_id:
@@ -209,7 +245,7 @@ class ToolTransactionReconciler:
             if isinstance(provider_call_id, str) and provider_call_id:
                 request_aliases[(run_id, provider_call_id)] = key
 
-        for event in session.active_events:
+        for event in active:
             check_cancel(cancel_check)
             if event.type not in {"tool_call_result", "tool_execution_checkpoint"}:
                 continue
@@ -228,34 +264,54 @@ class ToolTransactionReconciler:
             else:
                 checkpoints[key] = event
 
+        prior_owner_runs.update(
+            run_id
+            for (run_id, _), request in requests.items()
+            if (owner := request.meta.get("owner_runtime_instance_id"))
+            and owner != self._runtime_instance_id
+        )
+        return _Transactions(requests, results, checkpoints, terminal_runs, prior_owner_runs)
+
+    def _reconcile_session_once(
+        self,
+        session_id: str,
+        *,
+        cancel_check: CancelCheck = None,
+        loaded_session: Session | None = None,
+    ) -> ReconciliationReport:
+        can_reuse = getattr(self._store, "can_reuse_loaded", None)
+        # Check inside the reconciliation guard, after the manager's writer lease.
+        if (
+            loaded_session is not None
+            and loaded_session.session_id == session_id
+            and callable(can_reuse)
+            and can_reuse(loaded_session)
+        ):
+            session = loaded_session
+        else:
+            session = maintenance_session(
+                self._store,
+                session_id,
+                purpose="tool_transaction_recovery",
+                raw=True,
+                cancel_check=cancel_check,
+            )
+            if loaded_session is not None and session.created_at != loaded_session.created_at:
+                raise SessionWriterConflictError("会话已重建，旧恢复任务不能继续")
+        work = self._transactions(session, cancel_check)
+        requests, results = work.requests, work.results
         interrupted = 0
         recovered = 0
         reattachable = 0
         unknown = 0
         touched_runs: set[str] = set()
-        prior_owner_runs = {
-            run_id
-            for (run_id, _tool_call_id), request in requests.items()
-            if (owner := request.meta.get("owner_runtime_instance_id"))
-            and owner != self._runtime_instance_id
-        }
-        # A model-only run can lose its owner before issuing any tool request.
-        prior_owner_runs.update(
-            started_run_id
-            for event in session.active_events
-            if event.type == "run_started"
-            and isinstance((started_run_id := event.payload.get("run_id")), str)
-            and started_run_id
-            and (owner := event.meta.get("owner_runtime_instance_id"))
-            and owner != self._runtime_instance_id
-        )
 
         for key, request in requests.items():
             check_cancel(cancel_check)
             if key in results:
                 continue
             run_id, _tool_call_id = key
-            checkpoint = checkpoints.get(key)
+            checkpoint = work.checkpoints.get(key)
             adapter = self._adapters.get(str(request.payload.get("tool_name") or ""))
             probe = (
                 adapter.probe(
@@ -320,9 +376,9 @@ class ToolTransactionReconciler:
                 interrupted += 1
 
         appended_terminals = 0
-        for run_id in sorted(touched_runs | prior_owner_runs):
+        for run_id in sorted(touched_runs | work.prior_owner_runs):
             run_keys = [key for key in requests if key[0] == run_id]
-            if run_id in terminal_runs or not all(key in results for key in run_keys):
+            if run_id in work.terminal_runs or not all(key in results for key in run_keys):
                 continue
             terminal = Event(
                 type="run_terminal",
@@ -346,7 +402,7 @@ class ToolTransactionReconciler:
                     observer(session, terminal)
                 except Exception:
                     logger.exception("recovered terminal observer failed: %s", run_id)
-            terminal_runs.add(run_id)
+            work.terminal_runs.add(run_id)
             appended_terminals += 1
 
         report = ReconciliationReport(
