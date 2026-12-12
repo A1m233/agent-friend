@@ -6,6 +6,7 @@ mod source;
 mod supervisor;
 
 pub use model::{RuntimeServiceKind, RuntimeServicePhase, RuntimeServiceSnapshot};
+pub(crate) use supervisor::MigrationServices;
 pub use supervisor::RuntimeServiceSupervisor;
 
 use crate::settings::Settings;

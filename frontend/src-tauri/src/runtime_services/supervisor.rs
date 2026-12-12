@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock, RwLockWriteGuard};
 
 const EVENT_CHANGED: &str = "runtime-service://changed";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -92,6 +92,8 @@ impl ServiceSlot {
 }
 
 pub struct RuntimeServiceSupervisor {
+    migration: RwLock<()>,
+    migration_work_dir: PathBuf,
     slots: HashMap<RuntimeServiceKind, Arc<Mutex<ServiceSlot>>>,
     operations: HashMap<RuntimeServiceKind, Arc<Mutex<()>>>,
     launch_context: RuntimeLaunchContext,
@@ -117,6 +119,39 @@ enum RuntimeLaunchContext {
     Unavailable(String),
 }
 
+/// Serializes directory replacement with in-flight desktop service operations.
+pub(crate) struct MigrationServices<'a> {
+    supervisor: &'a RuntimeServiceSupervisor,
+    _reservation: RwLockWriteGuard<'a, ()>,
+}
+
+impl std::ops::Deref for MigrationServices<'_> {
+    type Target = RuntimeServiceSupervisor;
+    fn deref(&self) -> &Self::Target {
+        self.supervisor
+    }
+}
+
+impl MigrationServices<'_> {
+    pub(crate) async fn start(
+        &self,
+        app: Option<&AppHandle>,
+        service: RuntimeServiceKind,
+    ) -> Result<RuntimeServiceSnapshot, String> {
+        self.supervisor
+            .start_owned(app, service, DEFAULT_RUNTIME_START_REASON)
+            .await
+    }
+
+    pub(crate) async fn stop(
+        &self,
+        app: Option<&AppHandle>,
+        service: RuntimeServiceKind,
+    ) -> Result<RuntimeServiceSnapshot, String> {
+        self.supervisor.stop_owned(app, service).await
+    }
+}
+
 impl RuntimeServiceSupervisor {
     pub(crate) fn from_environment(
         resource_dir: Option<PathBuf>,
@@ -139,7 +174,7 @@ impl RuntimeServiceSupervisor {
                 }
             },
         };
-        let mut supervisor = Self::new(launch_context);
+        let mut supervisor = Self::new(launch_context, paths::migration_work_dir());
         phase.finish(!matches!(
             supervisor.launch_context,
             RuntimeLaunchContext::Unavailable(_)
@@ -148,7 +183,7 @@ impl RuntimeServiceSupervisor {
         supervisor
     }
 
-    fn new(launch_context: RuntimeLaunchContext) -> Self {
+    fn new(launch_context: RuntimeLaunchContext, migration_work_dir: PathBuf) -> Self {
         let (launch_context, process_job) =
             if matches!(launch_context, RuntimeLaunchContext::Packaged { .. }) {
                 match PackagedProcessJob::new() {
@@ -172,6 +207,8 @@ impl RuntimeServiceSupervisor {
             .map(|service| (service, Arc::new(Mutex::new(()))))
             .collect();
         Self {
+            migration: RwLock::new(()),
+            migration_work_dir,
             slots,
             operations,
             launch_context,
@@ -181,6 +218,13 @@ impl RuntimeServiceSupervisor {
             process_job,
             observed_readiness: Mutex::new(HashMap::new()),
             observer: None,
+        }
+    }
+
+    pub(crate) async fn reserve_data_migration(&self) -> MigrationServices<'_> {
+        MigrationServices {
+            supervisor: self,
+            _reservation: self.migration.write().await,
         }
     }
 
@@ -475,6 +519,17 @@ impl RuntimeServiceSupervisor {
         service: RuntimeServiceKind,
         start_reason: &str,
     ) -> Result<RuntimeServiceSnapshot, String> {
+        let _admission = self.migration.read().await;
+        crate::data_migration::journal::require_settled(&self.migration_work_dir)?;
+        self.start_owned(app, service, start_reason).await
+    }
+
+    async fn start_owned(
+        &self,
+        app: Option<&AppHandle>,
+        service: RuntimeServiceKind,
+        start_reason: &str,
+    ) -> Result<RuntimeServiceSnapshot, String> {
         let start_reason = validate_runtime_start_reason(start_reason)?;
         let operation_ref = self.operation(service);
         let _operation = operation_ref.lock().await;
@@ -663,6 +718,15 @@ impl RuntimeServiceSupervisor {
         app: Option<&AppHandle>,
         service: RuntimeServiceKind,
     ) -> Result<RuntimeServiceSnapshot, String> {
+        let _admission = self.migration.read().await;
+        self.stop_owned(app, service).await
+    }
+
+    async fn stop_owned(
+        &self,
+        app: Option<&AppHandle>,
+        service: RuntimeServiceKind,
+    ) -> Result<RuntimeServiceSnapshot, String> {
         let operation_ref = self.operation(service);
         let _operation = operation_ref.lock().await;
         self.stop_locked(app, service).await
@@ -796,8 +860,10 @@ impl RuntimeServiceSupervisor {
         start_reason: &str,
     ) -> Result<RuntimeServiceSnapshot, String> {
         validate_runtime_start_reason(start_reason)?;
-        self.stop(app, service).await?;
-        self.start_with_reason(app, service, start_reason).await
+        let _admission = self.migration.read().await;
+        crate::data_migration::journal::require_settled(&self.migration_work_dir)?;
+        self.stop_owned(app, service).await?;
+        self.start_owned(app, service, start_reason).await
     }
 
     pub async fn cleanup_owned_children(&self) {
@@ -1433,9 +1499,10 @@ mod tests {
     #[test]
     fn missing_source_root_is_explicitly_unavailable() {
         tauri::async_runtime::block_on(async {
-            let supervisor = RuntimeServiceSupervisor::new(RuntimeLaunchContext::Unavailable(
-                "runtime_unavailable".to_string(),
-            ));
+            let supervisor = RuntimeServiceSupervisor::new(
+                RuntimeLaunchContext::Unavailable("runtime_unavailable".to_string()),
+                std::env::temp_dir().join(format!("af-no-migration-{}", rand::random::<u64>())),
+            );
             let error = supervisor
                 .start(None, RuntimeServiceKind::Bridge)
                 .await
@@ -1446,6 +1513,74 @@ mod tests {
                 RuntimeServicePhase::Unavailable
             );
         });
+    }
+
+    #[tokio::test]
+    async fn migration_waits_for_in_flight_starts_and_blocks_restart_until_recovery() {
+        let work =
+            std::env::temp_dir().join(format!("af-runtime-migration-{}", rand::random::<u64>()));
+        let supervisor = RuntimeServiceSupervisor::new(
+            RuntimeLaunchContext::Unavailable("fixture runtime unavailable".into()),
+            work.clone(),
+        );
+        let operation = supervisor.operation(RuntimeServiceKind::Bridge);
+        let hold = operation.lock().await;
+        let start = supervisor.start(None, RuntimeServiceKind::Bridge);
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            result = &mut start => panic!("in-flight start unexpectedly finished: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let migration = supervisor.reserve_data_migration();
+        tokio::pin!(migration);
+        tokio::select! {
+            biased;
+            _ = &mut migration => panic!("migration overtook the in-flight start"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(hold);
+        assert!(start
+            .await
+            .unwrap_err()
+            .contains("fixture runtime unavailable"));
+        let guard = migration.await;
+        let restart = supervisor.restart(None, RuntimeServiceKind::Bridge);
+        tokio::pin!(restart);
+        tokio::select! {
+            biased;
+            result = &mut restart => panic!("restart during migration: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let previous_generation = supervisor
+            .snapshot(RuntimeServiceKind::Bridge)
+            .await
+            .generation;
+        let operation = work.join("op");
+        std::fs::create_dir_all(&operation).unwrap();
+        std::fs::write(
+            operation.join("journal.json"),
+            br#"{"schemaVersion":1,"phase":"filesSwapping"}"#,
+        )
+        .unwrap();
+        drop(guard);
+        assert!(restart
+            .await
+            .unwrap_err()
+            .contains("migration_recovery_required"));
+        assert!(supervisor
+            .start(None, RuntimeServiceKind::Bridge)
+            .await
+            .unwrap_err()
+            .contains("migration_recovery_required"));
+        assert_eq!(
+            supervisor
+                .snapshot(RuntimeServiceKind::Bridge)
+                .await
+                .generation,
+            previous_generation
+        );
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     #[test]
