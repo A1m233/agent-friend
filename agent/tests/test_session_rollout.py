@@ -26,6 +26,7 @@ from agent.sessions import (
     restore_rollout,
 )
 from agent.sessions.query import CancelCheck
+from agent.sessions.recovery import ToolTransactionReconciler
 from agent.system_prompt import DESKTOP_CHAT_SURFACE, IM_QQ_SURFACE
 from llm_providers.request_witness import witness_from_body
 
@@ -581,6 +582,7 @@ def test_warm_turn_maintains_source_hash_without_reading_history(
 
     monkeypatch.setattr(store, "iter_events", no_read)
     monkeypatch.setattr(store, "_hash_source", no_read)
+    monkeypatch.setattr(store, "_validate_append_tail", no_read)
     conversation = manager.start_conversation(manager.open_for_execution(sid))
     list(conversation.stream("second", surface=DESKTOP_CHAT_SURFACE))
     manager.close()
@@ -1032,6 +1034,98 @@ def test_same_manager_windows_share_one_resident_history_and_session(tmp_path: P
 
     assert first.session is second.session
     assert first._session_model_history is second._session_model_history
+
+
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n \n"])
+def test_ordinary_append_leaves_an_unrecovered_tail_intact(tmp_path: Path, ending: bytes) -> None:
+    first = _manager(tmp_path, _RecordingLLM(["reply"]))
+    sid = _create(first)
+    _run(first, sid, "first")
+    first.close()
+    path = tmp_path / "sessions" / f"{sid}.jsonl"
+    with path.open("ab") as journal:
+        journal.write(b'{"type":"partial' + ending)
+    before = path.read_bytes()
+    store = JsonlSessionStore(tmp_path / "sessions")
+    with pytest.raises(SessionCorruptError):
+        store.append_event(sid, Event("user_message", "later", datetime.now(UTC), {"content": "x"}))
+    assert path.read_bytes() == before
+
+
+def test_append_to_valid_unterminated_record_preserves_both_events(tmp_path: Path) -> None:
+    store = JsonlSessionStore(tmp_path / "sessions")
+    manager = _manager(tmp_path, _RecordingLLM(), store=store)
+    sid = _create(manager)
+    manager.close()
+    path = store.base_dir / f"{sid}.jsonl"
+    path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+
+    store.append_event(sid, Event("user_message", "later", datetime.now(UTC), {"content": "x"}))
+    events = store.load(sid).events
+    assert events[0].type == "session_meta"
+    assert events[-1].uuid == "later"
+
+
+def test_new_torn_tail_cannot_hide_an_earlier_unrecovered_gap(tmp_path: Path) -> None:
+    first = _manager(tmp_path, _RecordingLLM())
+    sid = _create(first)
+    _run(first, sid, "first")
+    first.close()
+    path = tmp_path / "sessions" / f"{sid}.jsonl"
+    ordinary = Event("user_message", "stranded", datetime.now(UTC), {"content": "x"})
+    with path.open("ab") as journal:
+        journal.write(b"partial\n" + ordinary.to_jsonl().encode() + b"\npartial")
+    before = path.read_bytes()
+    restarted = _manager(tmp_path, _RecordingLLM())
+    try:
+        with pytest.raises(SessionCorruptError, match="中间损坏"):
+            restarted.start_conversation(restarted.open_for_execution(sid))
+        assert path.read_bytes() == before
+    finally:
+        restarted.close()
+
+
+def test_torn_tail_is_recovered_before_orphaned_tool_transaction(tmp_path: Path) -> None:
+    first = _manager(tmp_path, _RecordingLLM())
+    sid = _create(first)
+    _run(first, sid, "first")
+    first.close()
+    store = JsonlSessionStore(tmp_path / "sessions")
+    store.append_event(
+        sid,
+        Event(
+            "tool_call_request",
+            "lost-request",
+            datetime.now(UTC),
+            {"tool_call_id": "lost-call", "tool_name": "example", "args": {}},
+            {"run_id": "lost-run", "owner_runtime_instance_id": "old-owner"},
+        ),
+    )
+    path = store.base_dir / f"{sid}.jsonl"
+    with path.open("ab") as journal:
+        journal.write(b'{"type":"partial')
+    before = path.read_bytes()
+    reconciler = ToolTransactionReconciler(store, runtime_instance_id="new-owner")
+    reconciler.reconcile_known_sessions()
+    assert path.read_bytes() == before
+
+    restarted = _manager(tmp_path, _RecordingLLM(), store=store, transaction_reconciler=reconciler)
+    try:
+        conv = restarted.start_conversation(restarted.open_for_execution(sid))
+        assert conv.cache_epoch_diagnostics["recovery_disposition"] == "truncated_tail"
+        loaded = store.load(sid)
+        types = [event.type for event in loaded.events]
+        assert types[types.index("tool_call_request") + 1 :] == [
+            "rollout_segment",
+            "tool_call_result",
+            "run_terminal",
+        ]
+        assert loaded.events[-2].payload["tool_call_id"] == "lost-call"
+        assert [event.uuid for event in restarted.open_for_execution(sid).active_events] == [
+            event.uuid for event in loaded.active_events
+        ]
+    finally:
+        restarted.close()
 
 
 def test_truncated_tail_recovers_last_commit_and_starts_new_epoch(tmp_path: Path) -> None:

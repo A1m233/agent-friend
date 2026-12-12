@@ -18,7 +18,7 @@ import dataclasses
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -635,7 +635,22 @@ class SessionManager:
                 validate = getattr(state.writer_lease, "validate", None)
                 if callable(validate):
                     validate()
-            with self.reader.snapshot(session_id) as read:
+            with ExitStack() as snapshots:
+                read = snapshots.enter_context(self.reader.snapshot(session_id))
+                if read.diagnostics.unhandled_tail_corruption:
+                    # Only the cold execution owner can recover a torn journal. Release
+                    # the pinned read before writing, then derive receipt provenance
+                    # from the repaired journal under the same writer lease.
+                    if lease is None:
+                        raise SessionCorruptError("运行中会话的写入边界已损坏")
+                    snapshots.close()
+                    session = self._load_for_preparation(session_id, None)
+                    _, state = self._restore_runtime_state(
+                        session, lease, prepared_under_lease=True
+                    )
+                    self._runtime_states[session_id] = state
+                    lease = None
+                    read = snapshots.enter_context(self.reader.snapshot(session_id))
                 existing = read.event(event.uuid, active=False)
                 if existing is not None:
                     if (
@@ -1205,6 +1220,22 @@ class SessionManager:
                 f"会话 {session.session_id} 的历史未通过完整性校验，"
                 f"无法建立可写 runtime: {session.restored_rollout.reason}"
             )
+        # Reconciliation may append tool results or terminals. Establish the
+        # recovery segment before giving any writer access to a truncated journal.
+        tail_restore = None
+        recovery_recorder = None
+        if session.restored_rollout.disposition == "truncated_tail":
+            tail_restore = session.restored_rollout
+            recovery_recorder = SessionRolloutRecorder(
+                store=self._store,
+                session=session,
+                restored=tail_restore.commit,
+                recovery_reason=tail_restore.reason,
+                starts_after_corruption=True,
+            )
+            session.load_diagnostics = dataclasses.replace(
+                session.load_diagnostics, unhandled_tail_corruption=False
+            )
         if self._transaction_reconciler is not None and any(
             event.type == "tool_call_request" for event in session.events
         ):
@@ -1212,11 +1243,11 @@ class SessionManager:
                 session.session_id, cancel_check=cancel_check, loaded_session=session
             ).session
         check_cancel(cancel_check)
-        restored = session.restored_rollout
+        restored = tail_restore or session.restored_rollout
         session.restored_rollout = None
         if restored is None:
             restored = restore_rollout(session, cancel_check=cancel_check)
-        elif restored.disposition not in {
+        elif tail_restore is None and restored.disposition not in {
             "incompatible_rollout_schema",
             "corrupt_committed_history",
         }:
@@ -1258,13 +1289,13 @@ class SessionManager:
                 input_tokens=input_tokens if isinstance(input_tokens, int) else None,
                 response_model=(response_model if isinstance(response_model, str) else None),
             )
-        recorder = SessionRolloutRecorder(
+        recorder = recovery_recorder or SessionRolloutRecorder(
             store=self._store,
             session=session,
             restored=restored.commit,
             recovery_reason=restored.reason,
-            starts_after_corruption=(restored.disposition == "truncated_tail"),
         )
+        recorder.session = session
         recovery_disposition = restored.disposition
         if restored.migration_required:
             recorder.commit_legacy_migration(

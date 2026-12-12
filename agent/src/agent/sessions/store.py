@@ -72,6 +72,7 @@ from .read_views import HistoryWindow, read_configuration, read_window
 from .read_views.activity import ActivityTimes, latest_timestamp
 from .read_views.configuration import ConfigurationCache
 from .read_views.journal import read_assistant_messages_by_id
+from .read_views.lines import reverse_lines
 from .recall import RecallBuilder, SessionRecallSnapshot, query_session_recall
 from .recall.index import RecallIndex
 from .rollout_encoding import RolloutDecoder
@@ -308,7 +309,8 @@ class JsonlSessionStore:
             OrderedDict()
         )
         self._summary_lock = Lock()
-        self._writer_versions: dict[str, SourceVersion] = {}
+        # Each lease also remembers whether its current tail has been checked.
+        self._writer_versions: dict[str, tuple[SourceVersion, bool]] = {}
         try:
             self._base_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -446,6 +448,17 @@ class JsonlSessionStore:
             with portalocker.Lock(path, "a+b", timeout=_LOCK_TIMEOUT_SECONDS) as handle:
                 yield cast(BinaryIO, handle)
 
+    @staticmethod
+    def _validate_append_tail(binary: BinaryIO) -> None:
+        """An ordinary append must not strand a torn record inside the journal."""
+        end = binary.seek(0, os.SEEK_END)
+        last = next(reverse_lines(binary, end), None)
+        if last is not None:
+            try:
+                Event.from_jsonl(last[1].decode("utf-8"))
+            except (UnicodeDecodeError, SessionCorruptError) as exc:
+                raise SessionCorruptError("会话尾部需要恢复，暂时不能追加事件") from exc
+
     def _append_events(self, session_id: str, events: list[Event]) -> None:
         path = self._existing_path(session_id)
         if path is None:
@@ -461,6 +474,13 @@ class JsonlSessionStore:
                 with observation.phase("boundary"):
                     before = self._handle_version(binary, path)
                     self._validate_writer_version(session_id, before)
+                    known_clean = self._writer_versions.get(session_id) == (before, True)
+                    recovery = (
+                        events[0].type == "rollout_segment"
+                        and events[0].payload.get("starts_after_corruption") is True
+                    )
+                    if not known_clean and not recovery:
+                        self._validate_append_tail(binary)
                     binary.seek(0, os.SEEK_END)
                     clean_boundary = True
                     if binary.tell():
@@ -485,7 +505,7 @@ class JsonlSessionStore:
                     except Exception as exc:
                         observe_query_maintenance_failure(session_id, exc)
                     if session_id in self._writer_versions:
-                        self._writer_versions[session_id] = after
+                        self._writer_versions[session_id] = (after, True)
                     # Capture durable bytes before another local append can overtake them.
                     try:
                         self._source_digests.advance(
@@ -629,7 +649,7 @@ class JsonlSessionStore:
             source = self._existing_path(session_id)
             if source is None:
                 raise SessionNotFoundError(f"会话不存在: {session_id}")
-            self._writer_versions[session_id] = self._source_version(source)
+            self._writer_versions[session_id] = (self._source_version(source), False)
         except BaseException:
             lock.release()
             raise
@@ -650,7 +670,7 @@ class JsonlSessionStore:
 
     def _validate_writer_version(self, session_id: str, actual: SourceVersion) -> None:
         expected = self._writer_versions.get(session_id)
-        if expected is not None and expected != actual:
+        if expected is not None and expected[0] != actual:
             raise SessionWriterConflictError(
                 f"驻留会话文件已被外部修改，拒绝继续使用旧运行态: {session_id}"
             )
@@ -1457,31 +1477,32 @@ class JsonlSessionStore:
     ) -> SessionLoadDiagnostics:
         if not parse_errors:
             return SessionLoadDiagnostics()
-        first_error_line = min(line for line, _ in parse_errors)
-        last_error_line = max(line for line, _ in parse_errors)
-        has_commit_before_error = any(
-            line < first_error_line and event.type == "rollout_commit"
-            for line, event in parsed_records
-        )
-        records_after_error = [event for line, event in parsed_records if line > last_error_line]
-        handled = bool(
-            records_after_error
-            and records_after_error[0].type == "rollout_segment"
-            and records_after_error[0].payload.get("starts_after_corruption") is True
-        )
-        if not has_commit_before_error:
-            raise SessionCorruptError(
-                f"会话文件 {path} 在任何 rollout commit 之前损坏，无法安全恢复"
-            )
-        if records_after_error and not handled:
-            raise SessionCorruptError(
-                f"会话文件 {path} committed chain 中间损坏，且没有恢复 segment"
-            )
+        records = iter(parsed_records)
+        following = next(records, None)
+        has_commit = False
+        for broken_line, _ in parse_errors:
+            while following is not None and following[0] < broken_line:
+                has_commit = has_commit or following[1].type == "rollout_commit"
+                following = next(records, None)
+            if not has_commit:
+                raise SessionCorruptError(
+                    f"会话文件 {path} 在任何 rollout commit 之前损坏，无法安全恢复"
+                )
+            if following is None:
+                break
+            event = following[1]
+            if (
+                event.type != "rollout_segment"
+                or event.payload.get("starts_after_corruption") is not True
+            ):
+                raise SessionCorruptError(
+                    f"会话文件 {path} committed chain 中间损坏，且没有恢复 segment"
+                )
         return SessionLoadDiagnostics(
             parse_error_count=len(parse_errors),
             malformed_bytes=sum(size for _, size in parse_errors),
-            last_error_line=last_error_line,
-            unhandled_tail_corruption=not handled,
+            last_error_line=parse_errors[-1][0],
+            unhandled_tail_corruption=following is None,
         )
 
     def list_navigation(self) -> list[SessionSummary]:
