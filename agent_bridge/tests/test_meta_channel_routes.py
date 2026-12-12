@@ -37,6 +37,7 @@ from agent import (
     SessionManager,
     SessionMetadataStore,
     SessionNotFoundError,
+    SessionSummary,
     make_default_registry,
 )
 from llm_providers import (
@@ -542,6 +543,103 @@ class TestSessionLifecycleEndpoint:
         with pytest.raises(SessionNotFoundError, match="会话不存在"):
             runtime.persistent_session_manager.open(archived_sid)
         assert runtime.persistent_session_manager.open(normal_sid).session_id == normal_sid
+
+    @pytest.mark.parametrize("initially_empty", [False, True])
+    def test_delete_archived_never_expands_the_reserved_batch(
+        self,
+        client: TestClient,
+        runtime: BridgeRuntime,
+        monkeypatch: pytest.MonkeyPatch,
+        initially_empty: bool,
+    ) -> None:
+        manager = runtime.persistent_session_manager
+        first = client.post("/v1/sessions", json={}).json()["session_id"]
+        late = client.post("/v1/sessions", json={}).json()["session_id"]
+        if not initially_empty:
+            manager.archive(first)
+        original = manager.list
+
+        def list_then_archive(**kwargs: Any) -> list[SessionSummary]:
+            targets = original(**kwargs)
+            # Another request archives a session just after selection, before reservations.
+            monkeypatch.setattr(manager, "list", original)
+            manager.archive(late)
+            return targets
+
+        monkeypatch.setattr(manager, "list", list_then_archive)
+        response = client.delete("/v1/sessions/archived")
+        assert response.status_code == 200
+        assert response.json()["session_ids"] == ([] if initially_empty else [first])
+        assert manager.exists(late) and manager.is_archived(late)
+
+    @pytest.mark.parametrize("change", ["unarchive", "rename"])
+    def test_delete_archived_rechecks_selection_before_deleting_any_session(
+        self,
+        client: TestClient,
+        runtime: BridgeRuntime,
+        monkeypatch: pytest.MonkeyPatch,
+        change: str,
+    ) -> None:
+        manager = runtime.persistent_session_manager
+        ids = [client.post("/v1/sessions", json={}).json()["session_id"] for _ in range(2)]
+        for sid in ids:
+            manager.rename(sid, "Selected")
+            manager.archive(sid)
+        original = manager.list
+
+        def list_then_change(**kwargs: Any) -> list[SessionSummary]:
+            targets = original(**kwargs)
+            monkeypatch.setattr(manager, "list", original)
+            if change == "unarchive":
+                manager.unarchive(targets[-1].session_id)
+            else:
+                manager.rename(targets[-1].session_id, "No longer matches")
+            return targets
+
+        monkeypatch.setattr(manager, "list", list_then_change)
+        response = client.delete("/v1/sessions/archived", params={"q": "selected"})
+        assert response.status_code == 409
+        assert all(manager.exists(sid) for sid in ids)
+
+    def test_delete_archived_rejects_rename_after_selection_is_validated(
+        self,
+        client: TestClient,
+        runtime: BridgeRuntime,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        manager = runtime.persistent_session_manager
+        sid = client.post("/v1/sessions", json={}).json()["session_id"]
+        # Ordinary turns must not prevent title edits.
+        with runtime.turn_coordinator.try_hold(sid):
+            renamed = client.patch(f"/v1/sessions/{sid}", json={"title": "Selected"})
+            assert renamed.status_code == 200
+        manager.archive(sid)
+        original = manager.delete
+        responses: list[int] = []
+
+        def rename_then_delete(session_id: str) -> None:
+            response = client.patch(f"/v1/sessions/{session_id}", json={"title": "Keep"})
+            responses.append(response.status_code)
+            original(session_id)
+
+        monkeypatch.setattr(manager, "delete", rename_then_delete)
+        response = client.delete("/v1/sessions/archived", params={"q": "selected"})
+        assert response.status_code == 200
+        assert responses == [409]
+        assert not manager.exists(sid)
+
+    def test_delete_archived_reserves_all_targets_before_first_delete(
+        self, client: TestClient, runtime: BridgeRuntime
+    ) -> None:
+        manager = runtime.persistent_session_manager
+        ids = sorted(client.post("/v1/sessions", json={}).json()["session_id"] for _ in range(2))
+        for sid in ids:
+            manager.archive(sid)
+        with runtime.turn_coordinator.try_hold(ids[-1]):
+            response = client.delete("/v1/sessions/archived")
+        assert response.status_code == 409
+        assert all(manager.exists(sid) for sid in ids)
+        assert client.delete("/v1/sessions/archived").json()["deleted"] == 2
 
 
 # ===== POST /v1/sessions/{id}/edit-resend-latest =====

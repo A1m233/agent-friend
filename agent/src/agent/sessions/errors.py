@@ -20,6 +20,10 @@ class SessionNotFoundError(SessionError):
     """目标 ``session_id`` 对应的会话不存在（文件被删 / id 错）。"""
 
 
+class ArchiveSelectionChangedError(SessionError):
+    """清空归档前，选中的会话已不再符合删除条件。"""
+
+
 class SessionPersistError(SessionError):
     """持久化 IO 失败（磁盘满、权限不足、网络盘断连等）。
 
