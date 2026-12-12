@@ -11,51 +11,10 @@ from typing import Any, BinaryIO
 
 from .events import ROLLOUT_EVENT_TYPES
 from .query import CancelCheck, check_cancel
+from .read_views.lines import CHUNK_BYTES, SnapshotReadError, reverse_lines
 
-CHUNK_BYTES = 64 * 1024
 TURN_TYPES = {"user_message", "user_input_received", "system_trigger"}
 SUMMARY_TYPES = ROLLOUT_EVENT_TYPES | {"model_context", "skill_catalog_state"}
-
-
-class SnapshotReadError(OSError):
-    """Only source read failures may produce a partial diagnostic projection."""
-
-
-def _reverse_lines(
-    source: BinaryIO, length: int, metrics: dict[str, int], cancel_check: CancelCheck = None
-) -> Iterator[tuple[int, bytes, bool]]:
-    position = length
-    # Keep fragments separately: concatenating a large record on every chunk is quadratic.
-    pending: list[bytes] = []
-    while position:
-        check_cancel(cancel_check)
-        size = min(CHUNK_BYTES, position)
-        position -= size
-        try:
-            source.seek(position)
-            chunk = source.read(size)
-        except OSError as exc:
-            raise SnapshotReadError(str(exc)) from exc
-        metrics["readBytes"] += len(chunk)
-        if len(chunk) != size:
-            raise SnapshotReadError("diagnostic snapshot truncated")
-        pieces = chunk.split(b"\n")
-        # The rightmost piece continues the partial record from the next chunk.
-        pending.append(pieces.pop())
-        if pieces:
-            tail = b"".join(reversed(pending))
-            offset = position + sum(len(p) + 1 for p in pieces)
-            if tail.strip():
-                yield offset, tail, False
-            for index in range(len(pieces) - 1, 0, -1):
-                offset -= len(pieces[index]) + 1
-                if pieces[index].strip():
-                    yield offset, pieces[index], False
-            pending = [pieces[0]]
-    tail = b"".join(reversed(pending))
-    if tail.strip():
-        yield 0, tail, False
-    metrics["scanStart"] = position
 
 
 def _project(event: dict[str, Any]) -> dict[str, Any]:
@@ -136,7 +95,7 @@ def stream_prefix(
     with TemporaryFile() as spool:
         last_progress = 0
         try:
-            for offset, raw, _ in _reverse_lines(source, length, metrics, cancel_check):
+            for offset, raw, _ in reverse_lines(source, length, metrics, cancel_check):
                 check_cancel(cancel_check)
                 start_offset = offset
                 try:

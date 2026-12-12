@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from agent.sessions import diagnostic_export as export
+from agent.sessions.read_views.lines import CHUNK_BYTES, reverse_lines
 
 
 def event(kind: str, identity: str, **payload: object) -> dict[str, object]:
@@ -109,10 +110,10 @@ def test_invalid_range_rejected(limit: object) -> None:
 
 
 def test_reverse_chunks_match_forward_lines() -> None:
-    records = [b"a" * 123, b"b" * (export.CHUNK_BYTES * 2 + 10), b"c" * 32]
+    records = [b"a" * 123, b"b" * (CHUNK_BYTES * 2 + 10), b"c" * 32]
     raw = b"\r\n".join(records) + b"\r\n"
     metrics = {"readBytes": 0}
-    actual = list(export._reverse_lines(io.BytesIO(raw), len(raw), metrics))
+    actual = list(reverse_lines(io.BytesIO(raw), len(raw), metrics))
     assert [line.rstrip(b"\r") for _, line, large in actual if not large] == list(reversed(records))
 
 
@@ -126,7 +127,7 @@ def test_recent_read_cost_independent_of_old_history() -> None:
                 *tail,
             ]
         )
-        assert result["coverage"]["readBytes"] < 2 * export.CHUNK_BYTES
+        assert result["coverage"]["readBytes"] < 2 * CHUNK_BYTES
         assert result["coverage"]["eventBytes"] < 1000
 
 

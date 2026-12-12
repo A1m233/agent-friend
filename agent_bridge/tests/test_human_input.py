@@ -83,6 +83,71 @@ def make_runtime(
     return runtime, manager, agent_runtime
 
 
+def test_first_http_input_after_a_torn_write_recovers_and_completes(tmp_path: Path) -> None:
+    calls: list[ModelRequest] = []
+
+    class Model:
+        context_window = 128_000
+
+        def stream(self, request: ModelRequest) -> Iterator[LLMStreamEvent]:
+            calls.append(request)
+            yield LLMTextDelta(text="reply")
+            yield LLMTurnDone(stop_reason="end_turn")
+
+    def factory(_: ModelRuntimeConfig) -> LanguageModel:
+        return cast(LanguageModel, Model())
+
+    runtime, first, _ = make_runtime(tmp_path, factory)
+    session = first.create("default", runtime.default_model, session_id="room")
+    list(first.start_conversation(session).stream("before the crash"))
+    first.close()
+    path = runtime.settings.sessions_dir / "room.jsonl"
+    fragment = b'{"type":"model_transcript_item","uuid":"partial'
+    with path.open("ab") as journal:
+        journal.write(fragment)
+
+    runtime, manager, engine = make_runtime(tmp_path, factory)
+    service = SessionRequestService(runtime)
+    done = threading.Event()
+    outcomes: list[RunOutcome] = []
+
+    def on_terminal(sid: str, run_id: str, outcome: RunOutcome, reason: str) -> None:
+        outcomes.append(outcome)
+        done.set()
+
+    service.add_terminal_listener(on_terminal)
+    app = FastAPI()
+    register_routes(app, replace(runtime, session_request_service=service))
+    body = {
+        "thread_id": "room",
+        "run_id": "after-restart",
+        "messages": [{"id": "new-input", "role": "user", "content": "continue"}],
+        "tools": [],
+        "context": [],
+        "state": {},
+        "forwarded_props": {},
+    }
+    engine.start()
+    try:
+        with TestClient(app) as http:
+            receipt = http.post("/ag-ui/input", json=body)
+            assert receipt.status_code == 200, receipt.text
+            assert done.wait(5)
+            assert outcomes == [RunOutcome.COMPLETED]
+            assert http.post("/ag-ui/input", json=body).json() == receipt.json()
+        assert len(calls) == 2
+        events = JsonlSessionStore(runtime.settings.sessions_dir).load("room").events
+        recovery = next(e for e in events if e.payload.get("starts_after_corruption"))
+        inputs = [e for e in events if e.uuid == "new-input"]
+        assert len(inputs) == 1
+        assert inputs[0].meta["previous_event_id"] == recovery.uuid
+        assert events.index(recovery) < events.index(inputs[0])
+        assert fragment in path.read_bytes()
+    finally:
+        engine.stop()
+        manager.close()
+
+
 @pytest.mark.parametrize("phase", ["prewarmed", "active-sampling", "cold-loading"])
 def test_immediate_qq_reply_sees_persisted_share(
     tmp_path: Path, phase: str, monkeypatch: pytest.MonkeyPatch
