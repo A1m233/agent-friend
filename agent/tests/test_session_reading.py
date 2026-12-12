@@ -131,7 +131,9 @@ def test_point_and_latest_sql_cost_does_not_grow_with_unrelated_bodies(tmp_path:
 
             read._db.set_progress_handler(progress, 1)
             assert read.event("u0") is not None
-            assert read.latest("user_message").uuid == "u1"  # type: ignore[union-attr]
+            latest = read.latest("user_message")
+            assert latest and latest.uuid == "u1"
+            assert read.latest_human_input_at() == latest.ts
             return steps
 
     before = measure()
