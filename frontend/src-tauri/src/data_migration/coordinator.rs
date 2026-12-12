@@ -1,11 +1,14 @@
 use super::{
     archive::{self, ArchivePayload, ArchiveSource},
-    backup, crypto, disk, inventory,
+    asset_swap::{swap_import_assets, swap_managed_assets_from, SwappedAssets},
+    backup, crypto, disk, inventory, journal,
     model::{AssetGroup, Manifest},
 };
 use crate::{
     paths, runtime_config,
-    runtime_services::{RuntimeServiceKind, RuntimeServicePhase, RuntimeServiceSupervisor},
+    runtime_services::{
+        MigrationServices, RuntimeServiceKind, RuntimeServicePhase, RuntimeServiceSupervisor,
+    },
     settings::{self, Settings},
     ui_state::{self, ChatUiPersistence},
 };
@@ -17,7 +20,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tokio::sync::Mutex;
 
 pub struct MigrationCoordinator {
@@ -38,9 +41,12 @@ impl MigrationCoordinator {
     pub(crate) fn sound_asset_update_guard(
         &self,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-        self.operation
+        let guard = self
+            .operation
             .try_lock()
-            .map_err(|_| "正在备份或迁移数据，请稍后更换提示音".into())
+            .map_err(|_| "正在备份或迁移数据，请稍后更换提示音".to_string())?;
+        journal::require_settled(&paths::migration_work_dir())?;
+        Ok(guard)
     }
 }
 
@@ -160,6 +166,8 @@ pub async fn export_migration_package(
         .operation
         .try_lock()
         .map_err(|_| "migration_operation_in_progress".to_string())?;
+    let supervisor = supervisor.reserve_data_migration().await;
+    journal::require_settled(&paths::migration_work_dir())?;
     let output = PathBuf::from(&payload.output_path);
     if output.extension().and_then(|value| value.to_str()) != Some("agentfriend-transfer") {
         return Err("migration_output_extension_invalid".to_string());
@@ -183,13 +191,10 @@ pub async fn export_migration_package(
             return Err(error);
         }
     };
-    if voice_before.phase == RuntimeServicePhase::Ready {
-        if let Err(error) = supervisor.stop(Some(&app), RuntimeServiceKind::Voice).await {
-            let _ =
-                restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase)
-                    .await;
-            return Err(error);
-        }
+    if let Err(error) = supervisor.stop(Some(&app), RuntimeServiceKind::Voice).await {
+        let _ =
+            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
+        return Err(error);
     }
     if let Err(error) = supervisor
         .stop(Some(&app), RuntimeServiceKind::Bridge)
@@ -470,6 +475,8 @@ pub async fn commit_migration_package(
         .operation
         .try_lock()
         .map_err(|_| "migration_operation_in_progress".to_string())?;
+    let supervisor = supervisor.reserve_data_migration().await;
+    journal::require_settled(&paths::migration_work_dir())?;
     let staged = coordinator
         .staged
         .lock()
@@ -505,13 +512,10 @@ pub async fn commit_migration_package(
             return Err(error);
         }
     };
-    if voice_before.phase == RuntimeServicePhase::Ready {
-        if let Err(error) = supervisor.stop(Some(&app), RuntimeServiceKind::Voice).await {
-            let _ =
-                restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase)
-                    .await;
-            return Err(error);
-        }
+    if let Err(error) = supervisor.stop(Some(&app), RuntimeServiceKind::Voice).await {
+        let _ =
+            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
+        return Err(error);
     }
     if let Err(error) = supervisor
         .stop(Some(&app), RuntimeServiceKind::Bridge)
@@ -540,47 +544,59 @@ pub async fn commit_migration_package(
         return Err(format!("migration_transaction_prepare_failed: {error}"));
     }
     let journal = root.join("journal.json");
-    if let Err(error) = write_journal(&journal, "filesSwapping") {
+    if let Err(error) = journal::write(&journal, "filesSwapping") {
         let _ =
             restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
         return Err(error);
     }
-    let mut files_swapped = false;
-    let mut settings_applied = false;
-    let mut ui_applied = false;
-    let mut secrets_applied = false;
+    let swapped = match swap_import_assets(
+        &paths::user_data_dir(),
+        &staging.join("assets"),
+        &old,
+        &journal,
+    ) {
+        Ok(swapped) => swapped,
+        Err(failure) => {
+            if failure.restored {
+                restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase)
+                    .await?;
+                let _ = fs::remove_dir_all(&root);
+            }
+            return Err(failure.reason);
+        }
+    };
+
+    let mut settings_touched = false;
+    let mut ui_touched = false;
+    let mut secrets_touched = false;
     let result = (|| -> Result<(), String> {
-        swap_managed_assets(&staging.join("assets"), &old)?;
-        files_swapped = true;
-        write_journal(&journal, "settingsApplied")?;
+        journal::write(&journal, "settingsApplied")?;
+        settings_touched = true;
         settings::migration_replace(&app, &settings_state, imported_settings)?;
-        settings_applied = true;
+        ui_touched = true;
         ui_state::migration_replace(&app, imported_ui)?;
-        ui_applied = true;
+        secrets_touched = true;
         runtime_config::migration_replace_managed_secrets(&imported_secrets)?;
-        secrets_applied = true;
         Ok(())
     })();
     if let Err(error) = result {
         rollback_local(
             &app,
             &settings_state,
-            &previous_settings,
-            &previous_ui,
-            &previous_secrets,
-            &old,
-            files_swapped,
-            settings_applied,
-            ui_applied,
-            secrets_applied,
-        );
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
+            swapped,
+            settings_touched.then_some(&previous_settings),
+            ui_touched.then_some(&previous_ui),
+            secrets_touched.then_some(&previous_secrets),
+        )
+        .map_err(|rollback| format!("{error}; migration_rollback_failed: {rollback}"))?;
+        journal::write(&journal, "rolledBack")?;
+        restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await?;
+        let _ = fs::remove_dir_all(&root);
         return Err(error);
     }
 
     let finalize_result = async {
-        write_journal(&journal, "servicesStarting")?;
+        journal::write(&journal, "servicesStarting")?;
         supervisor
             .start(Some(&app), RuntimeServiceKind::Bridge)
             .await?;
@@ -588,40 +604,50 @@ pub async fn commit_migration_package(
         supervisor
             .migration_replace_im_credentials(&imported_im)
             .await?;
-        write_journal(&journal, "credentialsApplied")?;
-        write_journal(&journal, "completed")?;
+        journal::write(&journal, "credentialsApplied")?;
+        journal::write(&journal, "completed")?;
         Ok::<(), String>(())
     }
     .await;
     if let Err(error) = finalize_result {
-        let _ = supervisor
-            .stop(Some(&app), RuntimeServiceKind::Bridge)
-            .await;
-        rollback_local(
-            &app,
-            &settings_state,
-            &previous_settings,
-            &previous_ui,
-            &previous_secrets,
-            &old,
-            true,
-            true,
-            true,
-            true,
-        );
-        let _ = supervisor
-            .start(Some(&app), RuntimeServiceKind::Bridge)
-            .await;
-        let _ = supervisor.migration_rebuild_memory_index().await;
-        let _ = supervisor
-            .migration_replace_im_credentials(&previous_im)
-            .await;
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
+        let rollback = async {
+            supervisor
+                .stop(Some(&app), RuntimeServiceKind::Bridge)
+                .await?;
+            rollback_local(
+                &app,
+                &settings_state,
+                swapped,
+                Some(&previous_settings),
+                Some(&previous_ui),
+                Some(&previous_secrets),
+            )?;
+            supervisor
+                .start(Some(&app), RuntimeServiceKind::Bridge)
+                .await?;
+            supervisor.migration_rebuild_memory_index().await?;
+            supervisor
+                .migration_replace_im_credentials(&previous_im)
+                .await?;
+            journal::write(&journal, "rolledBack")?;
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(rollback_error) = rollback {
+            // A failed stop must never be followed by another filesystem swap.
+            let mut message = format!("{error}; migration_rollback_failed: {rollback_error}");
+            if let Err(stop) = supervisor
+                .stop(Some(&app), RuntimeServiceKind::Bridge)
+                .await
+            {
+                message.push_str(&format!("; migration_stop_failed: {stop}"));
+            }
+            return Err(message);
+        }
+        restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await?;
+        let _ = fs::remove_dir_all(&root);
         return Err(error);
     }
-    let _ = fs::remove_dir_all(&old);
-    let _ = fs::remove_file(&journal);
     if voice_before.phase == RuntimeServicePhase::Ready {
         if let Err(error) = supervisor
             .start(Some(&app), RuntimeServiceKind::Voice)
@@ -654,8 +680,15 @@ pub fn get_latest_migration_backup() -> Result<Option<backup::BackupMetadata>, S
 }
 
 #[tauri::command]
-pub fn delete_latest_migration_backup() -> Result<(), String> {
+pub async fn delete_latest_migration_backup(
+    coordinator: State<'_, Arc<MigrationCoordinator>>,
+) -> Result<(), String> {
     ensure_supported_platform()?;
+    let _operation = coordinator
+        .operation
+        .try_lock()
+        .map_err(|_| "migration_operation_in_progress".to_string())?;
+    journal::require_settled(&paths::migration_work_dir())?;
     backup::delete_latest()
 }
 
@@ -684,26 +717,35 @@ pub async fn recover_incomplete_transaction(
     supervisor: &RuntimeServiceSupervisor,
     settings_state: &Arc<std::sync::Mutex<Settings>>,
 ) -> Result<bool, String> {
+    let coordinator = app.state::<Arc<MigrationCoordinator>>();
+    let _operation = coordinator.operation.lock().await;
+    let supervisor = supervisor.reserve_data_migration().await;
     let work_root = paths::migration_work_dir();
-    if !work_root.exists() {
-        return Ok(false);
+    let keep = coordinator
+        .staged
+        .lock()
+        .await
+        .values()
+        .next()
+        .map(|item| item.root.clone());
+    let transactions = journal::scan(&work_root)?;
+    for settled in transactions.settled {
+        let _ = fs::remove_dir_all(settled);
     }
-    let mut pending = fs::read_dir(&work_root)
-        .map_err(|error| format!("migration_recovery_scan_failed: {error}"))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.join("journal.json").is_file())
-        .collect::<Vec<_>>();
-    pending.sort();
-    let Some(operation_root) = pending.pop() else {
-        cleanup_orphaned_staging(&work_root, None);
+    let Some(operation_root) = transactions.pending else {
+        cleanup_orphaned_staging(&work_root, keep.as_deref());
         return Ok(false);
     };
 
     let recovery_staging = operation_root.join("recovery-staging");
     let discarded = operation_root.join("recovery-discarded");
-    let _ = fs::remove_dir_all(&recovery_staging);
-    let _ = fs::remove_dir_all(&discarded);
+    for path in [&recovery_staging, &discarded] {
+        match fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("migration_recovery_prepare_failed: {error}")),
+        }
+    }
     fs::create_dir_all(&recovery_staging)
         .map_err(|error| format!("migration_recovery_prepare_failed: {error}"))?;
     let mut extracted = backup::extract_latest(&recovery_staging)?;
@@ -714,26 +756,40 @@ pub async fn recover_incomplete_transaction(
     let restored_secrets = take_secret_json(&mut extracted.secrets, "secrets/runtime.json")?;
     let restored_im = take_secret_json(&mut extracted.secrets, "secrets/im.json")?;
 
-    let _ = supervisor.stop(Some(app), RuntimeServiceKind::Voice).await;
-    let _ = supervisor.stop(Some(app), RuntimeServiceKind::Bridge).await;
-    swap_managed_assets(&recovery_staging.join("assets"), &discarded)?;
+    supervisor
+        .stop(Some(app), RuntimeServiceKind::Voice)
+        .await?;
+    supervisor
+        .stop(Some(app), RuntimeServiceKind::Bridge)
+        .await?;
+    swap_managed_assets_from(
+        &paths::user_data_dir(),
+        &recovery_staging.join("assets"),
+        &discarded,
+    )
+    .map_err(|failure| failure.reason)?;
     settings::migration_replace(app, settings_state, restored_settings)?;
     ui_state::migration_replace(app, restored_ui)?;
     runtime_config::migration_replace_managed_secrets(&restored_secrets)?;
-    supervisor
-        .start(Some(app), RuntimeServiceKind::Bridge)
-        .await?;
-    supervisor.migration_rebuild_memory_index().await?;
-    supervisor
-        .migration_replace_im_credentials(&restored_im)
-        .await?;
-
-    fs::remove_dir_all(&operation_root)
-        .map_err(|error| format!("migration_recovery_cleanup_failed: {error}"))?;
-    for stale in pending {
-        let _ = fs::remove_dir_all(stale);
+    let finalize = async {
+        supervisor
+            .start(Some(app), RuntimeServiceKind::Bridge)
+            .await?;
+        supervisor.migration_rebuild_memory_index().await?;
+        supervisor
+            .migration_replace_im_credentials(&restored_im)
+            .await?;
+        journal::write(&operation_root.join("journal.json"), "rolledBack")
     }
-    cleanup_orphaned_staging(&work_root, None);
+    .await;
+    if let Err(error) = finalize {
+        supervisor
+            .stop(Some(app), RuntimeServiceKind::Bridge)
+            .await?;
+        return Err(error);
+    }
+    let _ = fs::remove_dir_all(&operation_root);
+    cleanup_orphaned_staging(&work_root, keep.as_deref());
     Ok(true)
 }
 
@@ -973,13 +1029,19 @@ fn build_commit_result(
 
 async fn restore_runtime_state(
     app: &AppHandle,
-    supervisor: &RuntimeServiceSupervisor,
+    supervisor: &MigrationServices<'_>,
     bridge: RuntimeServicePhase,
     voice: RuntimeServicePhase,
 ) -> Result<(), String> {
     if bridge == RuntimeServicePhase::Ready {
         supervisor
             .start(Some(app), RuntimeServiceKind::Bridge)
+            .await?;
+    } else if supervisor.snapshot(RuntimeServiceKind::Bridge).await.phase
+        == RuntimeServicePhase::Ready
+    {
+        supervisor
+            .stop(Some(app), RuntimeServiceKind::Bridge)
             .await?;
     }
     if voice == RuntimeServicePhase::Ready {
@@ -1057,157 +1119,31 @@ fn parse_app_version(value: &str) -> Result<(u64, u64, u64), String> {
     Ok((major, minor, patch))
 }
 
-fn swap_managed_assets(staging: &Path, old: &Path) -> Result<(), String> {
-    let root = paths::user_data_dir();
-    for name in [
-        "sessions",
-        "attachments",
-        "memory",
-        "personas",
-        paths::NOTIFICATION_SOUNDS_DIR,
-    ] {
-        rotate_path(&root.join(name), &staging.join(name), &old.join(name))?;
-    }
-    rotate_path(
-        &root.join(".cli_history"),
-        &staging.join(".cli_history"),
-        &old.join(".cli_history"),
-    )?;
-
-    let active_models = root.join("avatar-models");
-    let staged_models = staging.join("avatar-models");
-    let old_models = old.join("avatar-models");
-    fs::create_dir_all(&active_models)
-        .map_err(|error| format!("migration_avatar_prepare_failed: {error}"))?;
-    fs::create_dir_all(&old_models)
-        .map_err(|error| format!("migration_avatar_backup_failed: {error}"))?;
-    for entry in fs::read_dir(&active_models)
-        .map_err(|error| format!("migration_avatar_read_failed: {error}"))?
-    {
-        let entry = entry.map_err(|error| format!("migration_avatar_read_failed: {error}"))?;
-        if entry.file_name() != "builtin" {
-            fs::rename(entry.path(), old_models.join(entry.file_name()))
-                .map_err(|error| format!("migration_avatar_swap_failed: {error}"))?;
-        }
-    }
-    if staged_models.exists() {
-        for entry in fs::read_dir(staged_models)
-            .map_err(|error| format!("migration_avatar_staging_read_failed: {error}"))?
-        {
-            let entry =
-                entry.map_err(|error| format!("migration_avatar_staging_read_failed: {error}"))?;
-            if entry.file_name() == "builtin" {
-                return Err("migration_builtin_avatar_rejected".to_string());
-            }
-            fs::rename(entry.path(), active_models.join(entry.file_name()))
-                .map_err(|error| format!("migration_avatar_commit_failed: {error}"))?;
-        }
-    }
-    Ok(())
-}
-
-fn rotate_path(active: &Path, staged: &Path, old: &Path) -> Result<(), String> {
-    if active.exists() {
-        if let Some(parent) = old.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("migration_old_prepare_failed: {error}"))?;
-        }
-        fs::rename(active, old).map_err(|error| format!("migration_old_rotate_failed: {error}"))?;
-    }
-    if staged.exists() {
-        if let Some(parent) = active.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("migration_active_prepare_failed: {error}"))?;
-        }
-        fs::rename(staged, active)
-            .map_err(|error| format!("migration_active_commit_failed: {error}"))?;
-    }
-    Ok(())
-}
-
 fn rollback_local(
     app: &AppHandle,
     settings_state: &Arc<std::sync::Mutex<Settings>>,
-    previous_settings: &Settings,
-    previous_ui: &ChatUiPersistence,
-    previous_secrets: &BTreeMap<String, String>,
-    old: &Path,
-    files_swapped: bool,
-    settings_applied: bool,
-    ui_applied: bool,
-    secrets_applied: bool,
-) {
-    if secrets_applied {
-        let _ = runtime_config::migration_restore_managed_secrets(previous_secrets);
+    swapped: SwappedAssets,
+    settings: Option<&Settings>,
+    ui: Option<&ChatUiPersistence>,
+    secrets: Option<&BTreeMap<String, String>>,
+) -> Result<(), String> {
+    swapped.restore()?;
+    if let Some(value) = settings {
+        settings::migration_replace(app, settings_state, value.clone())?;
     }
-    if settings_applied {
-        let _ = settings::migration_replace(app, settings_state, previous_settings.clone());
+    if let Some(value) = ui {
+        ui_state::migration_replace(app, value.clone())?;
     }
-    if files_swapped {
-        let root = paths::user_data_dir();
-        for name in [
-            "sessions",
-            "attachments",
-            "memory",
-            "personas",
-            paths::NOTIFICATION_SOUNDS_DIR,
-            ".cli_history",
-        ] {
-            let active = root.join(name);
-            if active.is_dir() {
-                let _ = fs::remove_dir_all(&active);
-            } else {
-                let _ = fs::remove_file(&active);
-            }
-            let previous = old.join(name);
-            if previous.exists() {
-                let _ = fs::rename(previous, active);
-            }
-        }
-        let active_models = root.join("avatar-models");
-        if let Ok(entries) = fs::read_dir(&active_models) {
-            for entry in entries.flatten() {
-                if entry.file_name() != "builtin" {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        let _ = fs::remove_dir_all(path);
-                    } else {
-                        let _ = fs::remove_file(path);
-                    }
-                }
-            }
-        }
-        let old_models = old.join("avatar-models");
-        if let Ok(entries) = fs::read_dir(old_models) {
-            for entry in entries.flatten() {
-                let _ = fs::rename(entry.path(), active_models.join(entry.file_name()));
-            }
-        }
+    if let Some(value) = secrets {
+        runtime_config::migration_restore_managed_secrets(value)?;
     }
-    if ui_applied {
-        let _ = ui_state::migration_replace(app, previous_ui.clone());
-    }
+    Ok(())
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes =
         fs::read(path).map_err(|error| format!("migration_payload_read_failed: {error}"))?;
     serde_json::from_slice(&bytes).map_err(|error| format!("migration_payload_invalid: {error}"))
-}
-
-fn write_journal(path: &Path, phase: &str) -> Result<(), String> {
-    let partial = path.with_extension("part");
-    fs::write(
-        &partial,
-        serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
-            "phase": phase,
-            "updatedAt": chrono::Utc::now().to_rfc3339(),
-        }))
-        .map_err(|error| format!("migration_journal_serialize_failed: {error}"))?,
-    )
-    .map_err(|error| format!("migration_journal_write_failed: {error}"))?;
-    fs::rename(partial, path).map_err(|error| format!("migration_journal_commit_failed: {error}"))
 }
 
 #[cfg(test)]
