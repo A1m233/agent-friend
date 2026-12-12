@@ -401,30 +401,44 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
 
   // A started user run may have crashed before producing any body. Keep a
   // header-only row after its user message; orphan/hidden metadata creates none.
+  const lastAssistant = new Map<string, ChatMessage>();
+  const lastRunRow = new Map<string, ChatMessage>();
+  for (const row of messages) {
+    if (!row.runId) continue;
+    lastRunRow.set(row.runId, row);
+    if (row.role === "assistant") lastAssistant.set(row.runId, row);
+  }
   for (const ev of events) {
     const runId = asString(ev.meta?.run_id);
-    if (ev.type !== "run_started" || !runId || hiddenRunIds.has(runId)
-      || messages.some((message) => message.role === "assistant" && message.runId === runId)) continue;
-    const userEvent = events.find((candidate) => candidate.type === "user_message" && candidate.meta?.run_id === runId);
+    if (ev.type !== "run_started" || !runId || hiddenRunIds.has(runId) || lastAssistant.has(runId)) continue;
+    const userEvent = events.find((candidate) => (candidate.type === "user_message"
+      || candidate.type === "user_input_received") && candidate.meta?.run_id === runId);
     const userIndex = messages.findIndex((message) => message.id === userEvent?.uuid);
-    const sourceRunId = asString(ev.payload?.source_run_id);
-    const sourceIndex = sourceRunId
-      ? messages.findIndex((message) => message.role === "assistant" && message.runId === sourceRunId)
-      : -1;
-    const anchorIndex = userIndex >= 0 ? userIndex : sourceIndex;
+    const source = lastRunRow.get(asString(ev.payload?.source_run_id));
+    const anchorIndex = userIndex >= 0 ? userIndex : source ? messages.indexOf(source) : -1;
     if (anchorIndex < 0) continue;
-    messages.splice(anchorIndex + 1, 0, { ...assistantMessage(`run:${runId}`, ev.ts, runId), status: "interrupted" });
+    const row = assistantMessage(`run:${runId}`, ev.ts, runId);
+    row.status = "interrupted";
+    messages.splice(anchorIndex + 1, 0, row);
+    lastAssistant.set(runId, row);
+    if (!lastRunRow.has(runId) || lastRunRow.get(runId) === messages[anchorIndex]) lastRunRow.set(runId, row);
   }
   // Apply durable facts to their own runs, never the currently selected model.
   for (const ev of events) {
     const runId = asString(ev.meta?.run_id);
-    if (!runId) continue;
-    if (ev.type === "run_terminal") messages = addMissingTerminalSegment(messages, runId, asString(ev.payload?.status));
+    if (!runId || (ev.type !== "run_started" && ev.type !== "assistant_phase" && ev.type !== "run_terminal")) continue;
+    if (ev.type === "run_terminal") {
+      const next = addMissingTerminalSegment(messages, runId, asString(ev.payload?.status));
+      if (next !== messages) {
+        messages = next;
+        for (const row of next) if (row.role === "assistant" && row.runId === runId) lastAssistant.set(runId, row);
+      }
+    }
     for (const message of messages) {
       if (ev.type === "run_terminal" && message.role === "user" && message.runId === runId
         && message.inputStatus === "received") message.unprocessedAtEnd = true;
       if (message.role !== "assistant" || message.runId !== runId) continue;
-      if (message.segmentClosed && (ev.type === "assistant_phase" || ev.type === "run_terminal" || ev.type === "run_started")) continue;
+      if (message.segmentClosed && (message !== lastAssistant.get(runId) || ev.type === "assistant_phase")) continue;
       if (ev.type === "assistant_phase" && ev.meta?.assistant_segment_id
         && ev.meta.assistant_segment_id !== message.assistantSegmentId) continue;
       if (ev.type === "assistant_phase") message.assistantPhase = parseAssistantPhaseState(ev.payload);

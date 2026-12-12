@@ -16,6 +16,7 @@ from agent.sessions.errors import (
 )
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from .attachment_reconciliation import reconcile_attachments
 from .errors import build_openai_error_envelope, map_exception
@@ -77,8 +78,13 @@ def _pending(operation: DeleteOperation) -> dict[str, Any]:
     }
 
 
+class EmptyVoiceCleanup(BaseModel):
+    creation_identity: UUID
+    operation_id: UUID
+
+
 def _receipt(operation: DeleteOperation) -> dict[str, Any]:
-    if operation.kind == "single":
+    if operation.kind in {"single", "empty_voice"}:
         (target,) = operation.targets
         return {
             "session_id": target.session_id,
@@ -97,7 +103,9 @@ def register_delete_routes(
 ) -> None:
     manager = runtime.persistent_session_manager
 
-    def execute(kind: str, selection: str, operation_id: UUID | None) -> Any:
+    def execute(
+        kind: str, selection: str, operation_id: UUID | None, expected_creation: UUID | None = None
+    ) -> Any:
         try:
             with ExitStack() as stack:
 
@@ -105,7 +113,7 @@ def register_delete_routes(
                     if runtime.agent_runtime is not None:
                         stack.enter_context(
                             runtime.agent_runtime.try_reserve_session_mutation(
-                                sid, cancel_queued=True
+                                sid, cancel_queued=kind != "empty_voice"
                             )
                         )
                     stack.enter_context(runtime.turn_coordinator.try_hold(sid))
@@ -115,6 +123,7 @@ def register_delete_routes(
                     kind,
                     selection,
                     operation_id=str(operation_id) if operation_id else None,
+                    expected_creation=expected_creation,
                     reserve=reserve,
                     cleanup=cleanup_steps(runtime),
                 )
@@ -145,6 +154,10 @@ def register_delete_routes(
     @router.delete("/sessions/{session_id}")
     def delete_session(session_id: str, operation_id: UUID | None = None) -> Any:
         return execute("single", session_id, operation_id)
+
+    @router.post("/sessions/{session_id}/cleanup-empty-voice")
+    def cleanup_empty_voice(session_id: str, body: EmptyVoiceCleanup) -> Any:
+        return execute("empty_voice", session_id, body.operation_id, body.creation_identity)
 
     @router.get("/session-deletions/{operation_id}")
     def status(operation_id: UUID) -> Any:

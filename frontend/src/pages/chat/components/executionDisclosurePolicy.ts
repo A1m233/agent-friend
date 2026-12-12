@@ -23,7 +23,7 @@ export interface ExecutionDisclosurePolicy {
   collapse: boolean;
 }
 
-export function executionDisclosurePolicy(message: ChatMessage): ExecutionDisclosurePolicy {
+export function executionDisclosurePolicy(message: ChatMessage, hasLaterAnswer = false): ExecutionDisclosurePolicy {
   const unavailable: ExecutionDisclosurePolicy = { source: "none", processTextIds: [], collapse: false };
   // Unsuccessful runs remain expanded by default. Only known progress text and
   // tools are foldable; keep the last text and all unclassified output visible.
@@ -65,15 +65,18 @@ export function executionDisclosurePolicy(message: ChatMessage): ExecutionDisclo
   // First appearance defines logical item order, not the arrival of late fragments.
   const ordered = [...items.entries()].filter(([, item]) => item.hasText);
   const last = ordered.at(-1);
-  if (!last || (completed && runningTool)) return unavailable;
+  if ((!last && !hasLaterAnswer) || (completed && runningTool)) return unavailable;
   const firstFinal = ordered.findIndex(([, item]) => item.phase === "final_answer");
   if (firstFinal >= 0 && (ordered[firstFinal][1].firstIndex < lastToolIndex
     || ordered.slice(firstFinal).some(([, item]) => item.phase !== "final_answer"))) {
     return unavailable;
   }
   const hasNativePhase = ordered.some(([, item]) => item.phase !== "unknown");
-  const retainedTextId = firstFinal < 0 ? last[0] : undefined;
-  const hasClosingText = last[1].firstIndex > lastToolIndex;
+  // In an earlier segment an explicitly marked commentary is process. Keep
+  // unclassified closing text at its original position beside the user's input.
+  const retainedTextId = firstFinal < 0 && !(hasLaterAnswer && last?.[1].phase === "commentary")
+    ? last?.[0] : undefined;
+  const hasClosingText = hasLaterAnswer || (last !== undefined && last[1].firstIndex > lastToolIndex);
   const collapse = completed && hasClosingText && message.assistantPhase?.validation !== "pending";
   // Keep mixed unknown text visible. Infer earlier text only for entirely phase-less
   // completed runs; explicit commentary never becomes a final answer in stored facts.

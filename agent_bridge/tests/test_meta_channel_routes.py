@@ -122,6 +122,93 @@ def client(runtime: BridgeRuntime) -> TestClient:
     return TestClient(app)
 
 
+@pytest.mark.parametrize(
+    "history", ["empty", "receipt", "old-message", "assistant", "inactive-receipt", "late-receipt"]
+)
+async def test_voice_hangup_checks_saved_dialog(
+    runtime: BridgeRuntime, history: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.session_requests.user_input import UserInput
+    from agent.sessions.steering import received_user_input
+    from voice_bridge.app import create_app_with_runtime as create_voice_app
+    from voice_bridge.assembly import build_runtime
+    from voice_bridge.clients import AgentBridgeClient
+    from voice_bridge.settings import VoiceBridgeSettings
+
+    # Connect the two real HTTP apps in memory. Deferred start keeps the call local.
+    agent_url = "http://agent.test"
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app_with_runtime(runtime)), base_url=agent_url
+    ) as agent_http:
+        voice = build_runtime(
+            VoiceBridgeSettings(
+                public_url="https://voice.test",
+                volc_access_key="test",
+                volc_secret_key="test",
+                volc_rtc_app_id="test",
+                volc_rtc_app_key="test",
+                volc_speech_app_id="test",
+                volc_speech_access_token="test",
+            )
+        )
+        voice = replace(voice, agent_bridge=AgentBridgeClient(agent_url, http_client=agent_http))
+        async with AsyncClient(
+            transport=ASGITransport(app=create_voice_app(voice)), base_url="http://voice.test"
+        ) as voice_http:
+            start = await voice_http.post("/voice/calls", json={"defer_start": True})
+            assert start.status_code == 200, start.text
+            call = start.json()
+            sid = call["session_id"]
+            if history in {"receipt", "inactive-receipt"}:
+                runtime.persistent_session_manager.append_received_input(
+                    sid, received_user_input(UserInput("message", "Hello"), "run")
+                )
+            elif history in {"old-message", "assistant"}:
+                runtime.persistent_store.append_event(
+                    sid,
+                    Event(
+                        type="user_message" if history == "old-message" else "assistant_message",
+                        uuid="message",
+                        ts=datetime.now(UTC),
+                        payload={"content": "Hello"},
+                    ),
+                )
+            if history == "inactive-receipt":
+                runtime.persistent_store.append_event(
+                    sid,
+                    Event(
+                        type="turn_rewrite",
+                        uuid="rewrite",
+                        ts=datetime.now(UTC),
+                        payload={"inactive_event_uuids": ["message"]},
+                    ),
+                )
+                with runtime.persistent_session_manager.reader.snapshot(sid) as read:
+                    assert read.event("message") is None
+
+            status_url = f"/v1/sessions/{sid}/dialog-status"
+            status = await agent_http.get(status_url)
+            assert status.status_code == 200
+            assert status.json() == {"has_dialog": history not in {"empty", "late-receipt"}}
+            if history == "late-receipt":
+                has_dialog = voice.agent_bridge.has_dialog
+
+                async def receive_before_cleanup(session_id: str) -> bool:
+                    assert not await has_dialog(session_id)
+                    runtime.persistent_session_manager.append_received_input(
+                        sid, received_user_input(UserInput("late", "Keep this input"), "later")
+                    )
+                    return False
+
+                monkeypatch.setattr(voice.agent_bridge, "has_dialog", receive_before_cleanup)
+            stop = await voice_http.post(f"/voice/calls/{call['call_id']}/stop")
+            assert stop.status_code == 200 and stop.json()["state"] == "stopped"
+            after = await agent_http.get(status_url)
+            assert after.status_code == (404 if history == "empty" else 200)
+            if history == "late-receipt":
+                assert after.json() == {"has_dialog": True}
+
+
 # ===== POST /v1/sessions =====
 
 
@@ -403,6 +490,82 @@ class TestGetSessionEndpoint:
 
 
 class TestDeleteSessionEndpoint:
+    def test_voice_cleanup_retry_is_scoped_to_its_condition_and_creation(
+        self, client: TestClient, runtime: BridgeRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sid = str(uuid4())
+        create = {"channel": "voice", "creation_id": sid}
+        original = client.post("/v1/sessions", json=create).json()["creation_identity"]
+        url = f"/v1/sessions/{sid}/cleanup-empty-voice"
+        args = {"creation_identity": original, "operation_id": str(uuid4())}
+        # The first attempt fails before unlink, leaving an operation that can be retried.
+        with monkeypatch.context() as failed:
+            failed.setattr(runtime.persistent_store, "delete", Mock(side_effect=OSError("busy")))
+            assert client.post(url, json=args).is_error
+        assert (
+            client.delete(
+                f"/v1/sessions/{sid}", params={"operation_id": args["operation_id"]}
+            ).status_code
+            == 409
+        )
+        runtime.persistent_store.append_event(
+            sid, Event("user_message", "m", datetime.now(UTC), {"content": "new"})
+        )
+        assert client.post(url, json=args).status_code == 409
+        assert runtime.persistent_session_manager.exists(sid)
+        # Manual deletion is still unconditional; reusing the old cleanup token cannot remove
+        # a new session even if a client chooses a fresh operation ID.
+        assert client.delete(f"/v1/sessions/{sid}").status_code == 200
+        replacement = client.post("/v1/sessions", json=create).json()["creation_identity"]
+        assert replacement != original
+        args["operation_id"] = str(uuid4())
+        assert client.post(url, json=args).status_code == 409
+        assert runtime.persistent_session_manager.exists(sid)
+        args["creation_identity"] = replacement
+        assert client.post(url, json=args).json()["deleted"] is True
+        assert client.post(url, json=args).json()["deleted"] is True
+
+    def test_voice_cleanup_preserves_queued_run(self, runtime: BridgeRuntime) -> None:
+        from agent.runtime import RunHandle, RunOutcome, RunRequest, UserEvent
+        from agent.runtime.scheduler import RunScheduler
+
+        started, release = ThreadEvent(), ThreadEvent()
+
+        def execute(request: RunRequest, _handle: RunHandle) -> None:
+            if request.session_id == "worker":
+                started.set()
+                assert release.wait(15)
+
+        scheduler = RunScheduler(execute, max_workers=1)
+        engine = Mock()
+        engine.try_reserve_session_mutation = scheduler.try_reserve_session_mutation
+        client = TestClient(create_app_with_runtime(replace(runtime, agent_runtime=engine)))
+        session = client.post("/v1/sessions", json={"channel": "voice"}).json()
+        sid = session["session_id"]
+        scheduler.start()
+        try:
+            scheduler.submit(RunRequest(event=UserEvent("worker", "")))
+            assert started.wait(5)
+            queued = scheduler.submit(RunRequest(event=UserEvent(sid, "")))
+            response = client.post(
+                f"/v1/sessions/{sid}/cleanup-empty-voice",
+                json={
+                    "operation_id": str(uuid4()),
+                    "creation_identity": session["creation_identity"],
+                },
+            )
+            assert response.status_code == 409
+            assert runtime.persistent_session_manager.exists(sid)
+            release.set()
+            assert (
+                queued.wait(5)
+                and queued.terminal
+                and queued.terminal.outcome == RunOutcome.COMPLETED
+            )
+        finally:
+            release.set()
+            scheduler.stop()
+
     def test_restart_finishes_original_cleanup_before_allowing_same_id_creation(
         self, runtime: BridgeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -61,6 +61,7 @@ class CallBinding:
     """端到端 latency trace id；为空时调用方可回退到 call_id。"""
     round_seq: int = 0
     """同一通话内 LLM proxy inbound 的轮次计数。"""
+    creation_identity: str | None = None
 
 
 class CallRegistry:

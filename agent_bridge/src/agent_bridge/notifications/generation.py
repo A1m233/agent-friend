@@ -35,7 +35,13 @@ logger = logging.getLogger(__name__)
 
 def recall_query(fact: NotificationFact) -> str:
     parts = [fact.title, fact.detail if fact.kind == "todo_due" else fact.task]
-    return " ".join(dict.fromkeys(" ".join(part.split()) for part in parts if part.strip()))[:400]
+    title, subject = (" ".join(part.split()) for part in parts)
+    if not subject or title == subject:
+        return title[:400]
+    if fact.kind != "todo_due":
+        # Keep the task's latest correction, even with a long display title.
+        title = title[: max(0, 399 - len(subject))].rstrip()
+    return " ".join(filter(None, (title, subject)))[:400]
 
 
 def memory_block(context: MemoryContext, *, budget: int = 1200) -> tuple[str, int, int]:

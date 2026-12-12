@@ -97,7 +97,7 @@ def _mock_volc_stop_voice_chat_success(respx_mock: respx.MockRouter) -> Any:
 
 
 def _mock_agent_bridge_create_session(
-    respx_mock: respx.MockRouter, session_id: str = "sess-test-1"
+    respx_mock: respx.MockRouter, session_id: str = "sess-test-1", *, supports_cleanup: bool = True
 ) -> Any:
     return respx_mock.post("http://test-agent-bridge/v1/sessions").mock(
         return_value=httpx.Response(
@@ -107,6 +107,11 @@ def _mock_agent_bridge_create_session(
                 "persona": "default",
                 "model": "deepseek/deepseek-chat",
                 "channel": "voice",
+                **(
+                    {"creation_identity": "295a3ea6-dee8-4588-8eca-4c6946cbda48"}
+                    if supports_cleanup
+                    else {}
+                ),
             },
         )
     )
@@ -121,32 +126,31 @@ def _mock_agent_bridge_switch_channel(respx_mock: respx.MockRouter, session_id: 
     )
 
 
-def _mock_agent_bridge_get_session(
+def _mock_dialog_status(
     respx_mock: respx.MockRouter,
     session_id: str,
     *,
-    event_types: list[str] | None = None,
+    has_dialog: bool = False,
 ) -> Any:
-    events = [{"type": event_type} for event_type in (event_types or [])]
     return respx_mock.get(f"http://test-agent-bridge/v1/sessions/{session_id}/dialog-status").mock(
-        return_value=httpx.Response(
+        return_value=httpx.Response(200, json={"has_dialog": has_dialog})
+    )
+
+
+def _mock_voice_cleanup(respx_mock: respx.MockRouter, session_id: str) -> Any:
+    def receipt(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
             200,
             json={
-                "has_dialog": any(
-                    e["type"] in {"user_message", "assistant_message"} for e in events
-                )
+                "session_id": session_id,
+                "deleted": True,
+                "operation_id": json.loads(request.content)["operation_id"],
             },
         )
-    )
 
-
-def _mock_agent_bridge_delete_session(respx_mock: respx.MockRouter, session_id: str) -> Any:
-    return respx_mock.delete(f"http://test-agent-bridge/v1/sessions/{session_id}").mock(
-        return_value=httpx.Response(
-            200,
-            json={"session_id": session_id, "deleted": True},
-        )
-    )
+    return respx_mock.post(
+        f"http://test-agent-bridge/v1/sessions/{session_id}/cleanup-empty-voice"
+    ).mock(side_effect=receipt)
 
 
 # ----------------------------------------------------------------------------
@@ -222,8 +226,8 @@ class TestAC2CallStop:
         respx_mock.post("http://test-agent-bridge/v1/sessions/sess-test-1/channel").mock(
             return_value=httpx.Response(200, json={})
         )
-        _mock_agent_bridge_get_session(respx_mock, "sess-test-1")
-        _mock_agent_bridge_delete_session(respx_mock, "sess-test-1")
+        _mock_dialog_status(respx_mock, "sess-test-1")
+        _mock_voice_cleanup(respx_mock, "sess-test-1")
 
         start_resp = client.post("/voice/calls", json={}).json()
         call_id = start_resp["call_id"]
@@ -245,8 +249,8 @@ class TestAC2CallStop:
         respx_mock.post("http://test-agent-bridge/v1/sessions/sess-test-1/channel").mock(
             return_value=httpx.Response(200, json={})
         )
-        _mock_agent_bridge_get_session(respx_mock, "sess-test-1")
-        _mock_agent_bridge_delete_session(respx_mock, "sess-test-1")
+        _mock_dialog_status(respx_mock, "sess-test-1")
+        _mock_voice_cleanup(respx_mock, "sess-test-1")
 
         call_id = client.post("/voice/calls", json={}).json()["call_id"]
         a = client.post(f"/voice/calls/{call_id}/stop").json()
@@ -282,8 +286,8 @@ class TestAC3StateMachine:
         respx_mock.post("http://test-agent-bridge/v1/sessions/sess-test-1/channel").mock(
             return_value=httpx.Response(200, json={})
         )
-        _mock_agent_bridge_get_session(respx_mock, "sess-test-1")
-        _mock_agent_bridge_delete_session(respx_mock, "sess-test-1")
+        _mock_dialog_status(respx_mock, "sess-test-1")
+        _mock_voice_cleanup(respx_mock, "sess-test-1")
 
         call_id = client.post("/voice/calls", json={"trace_id": "trace-llm-1"}).json()["call_id"]
         client.post(f"/voice/calls/{call_id}/stop")
@@ -449,8 +453,8 @@ class TestAC6ChannelSwitch:
         downgrade_route = respx_mock.post(
             "http://test-agent-bridge/v1/sessions/sess-stop-1/channel"
         ).mock(return_value=httpx.Response(200, json={}))
-        _mock_agent_bridge_get_session(respx_mock, "sess-stop-1")
-        _mock_agent_bridge_delete_session(respx_mock, "sess-stop-1")
+        _mock_dialog_status(respx_mock, "sess-stop-1")
+        _mock_voice_cleanup(respx_mock, "sess-stop-1")
 
         call_id = client.post("/voice/calls", json={}).json()["call_id"]
         client.post(f"/voice/calls/{call_id}/stop")
@@ -468,14 +472,48 @@ class TestAC6ChannelSwitch:
         respx_mock.post("http://test-agent-bridge/v1/sessions/sess-empty-1/channel").mock(
             return_value=httpx.Response(200, json={})
         )
-        _mock_agent_bridge_get_session(respx_mock, "sess-empty-1")
-        delete_route = _mock_agent_bridge_delete_session(respx_mock, "sess-empty-1")
+        _mock_dialog_status(respx_mock, "sess-empty-1")
+        delete_route = _mock_voice_cleanup(respx_mock, "sess-empty-1")
 
         call_id = client.post("/voice/calls", json={}).json()["call_id"]
         resp = client.post(f"/voice/calls/{call_id}/stop")
 
         assert resp.status_code == 200
         assert delete_route.called
+        assert json.loads(delete_route.calls[0].request.content) == {
+            "operation_id": call_id,
+            "creation_identity": "295a3ea6-dee8-4588-8eca-4c6946cbda48",
+        }
+
+    @respx.mock
+    def test_stop_keeps_session_from_older_bridge(
+        self, client: TestClient, respx_mock: respx.MockRouter
+    ) -> None:
+        _mock_agent_bridge_create_session(respx_mock, supports_cleanup=False)
+        _mock_agent_bridge_switch_channel(respx_mock, "sess-test-1")
+        call = client.post("/voice/calls", json={"defer_start": True}).json()
+        response = client.post(f"/voice/calls/{call['call_id']}/stop")
+        assert response.status_code == 200
+        assert [item.request.method for item in respx_mock.calls] == ["POST", "POST"]
+
+    @pytest.mark.parametrize("status_readable", [True, False])
+    @respx.mock
+    def test_stop_keeps_session_if_cleanup_cannot_be_verified(
+        self, client: TestClient, respx_mock: respx.MockRouter, status_readable: bool
+    ) -> None:
+        _mock_agent_bridge_create_session(respx_mock)
+        _mock_agent_bridge_switch_channel(respx_mock, "sess-test-1")
+        base = "http://test-agent-bridge/v1/sessions/sess-test-1"
+        if status_readable:
+            _mock_dialog_status(respx_mock, "sess-test-1")
+            # An older Bridge may take over after the call already received its identity.
+            respx_mock.post(f"{base}/cleanup-empty-voice").mock(return_value=httpx.Response(404))
+        else:
+            respx_mock.get(f"{base}/dialog-status").mock(return_value=httpx.Response(503))
+        call = client.post("/voice/calls", json={"defer_start": True}).json()
+        response = client.post(f"/voice/calls/{call['call_id']}/stop")
+        assert response.status_code == 200
+        assert all(item.request.method != "DELETE" for item in respx_mock.calls)
 
     @respx.mock
     def test_stop_keeps_created_session_after_dialog_messages(
@@ -487,11 +525,7 @@ class TestAC6ChannelSwitch:
         respx_mock.post("http://test-agent-bridge/v1/sessions/sess-dialog-1/channel").mock(
             return_value=httpx.Response(200, json={})
         )
-        _mock_agent_bridge_get_session(
-            respx_mock,
-            "sess-dialog-1",
-            event_types=["session_meta", "user_message"],
-        )
+        _mock_dialog_status(respx_mock, "sess-dialog-1", has_dialog=True)
 
         call_id = client.post("/voice/calls", json={}).json()["call_id"]
         resp = client.post(f"/voice/calls/{call_id}/stop")

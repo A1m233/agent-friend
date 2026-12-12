@@ -147,7 +147,7 @@ def register_control_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None:
 
     async def cleanup_empty_created_session(binding: CallBinding) -> None:
         """删除 voice_bridge 自建且没有实际对话消息的空 session。"""
-        if not binding.created_session:
+        if not binding.created_session or not binding.creation_identity:
             return
 
         try:
@@ -165,7 +165,11 @@ def register_control_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None:
             return
 
         try:
-            await runtime.agent_bridge.delete_session(binding.session_id)
+            await runtime.agent_bridge.cleanup_empty_voice(
+                binding.session_id,
+                creation_identity=binding.creation_identity,
+                operation_id=binding.call_id,
+            )
             logger.info(
                 "已清理空语音 session: call_id=%s session_id=%s",
                 binding.call_id,
@@ -196,6 +200,7 @@ def register_control_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None:
             ensure_voice_credentials_configured()
             ensure_chat_credentials_configured()
             created_session = body.session_id is None
+            creation_identity = None
             if body.session_id is None:
                 created = await runtime.agent_bridge.create_session(
                     channel="voice",
@@ -203,6 +208,7 @@ def register_control_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None:
                     model=body.model,
                 )
                 session_id = created.session_id
+                creation_identity = created.creation_identity
             else:
                 await runtime.agent_bridge.switch_channel(body.session_id, "voice")
                 session_id = body.session_id
@@ -236,6 +242,7 @@ def register_control_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None:
                 bot_user_id=bot_user_id,
                 target_user_id=target_user_id,
                 created_session=created_session,
+                creation_identity=creation_identity,
                 trace_id=trace_id,
             )
             runtime.call_registry.bind(binding)

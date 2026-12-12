@@ -173,6 +173,8 @@ class Session:
         default=None, repr=False, compare=False
     )
     restored_rollout: RolloutRestoreResult | None = field(default=None, repr=False, compare=False)
+    # Issued from the open file at creation. Never inferred later for an existing session.
+    creation_identity: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
     def new(

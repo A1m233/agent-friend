@@ -9,9 +9,10 @@ from dataclasses import replace
 from datetime import datetime
 
 from ..business_index.pages import EXECUTION_START
+from ..business_index.text_views import ACTIVE_HUMAN_INPUT
 from ..continuation import ContinuationTarget, continuation_target
 from ..errors import SessionCorruptError, SessionHistoryChanged
-from ..events import USER_INPUT_EVENT_TYPES, Event
+from ..events import USER_INPUT_EVENT_TYPES, Event, EventType
 from ..query import CancelCheck, check_cancel
 from ..store_types import SessionLoadDiagnostics, SourceVersion
 from .observation import ReadCost
@@ -106,6 +107,26 @@ class SessionRead:
             self._db.execute(f"SELECT 1 FROM events WHERE {where} LIMIT 1", params).fetchone()
             is not None
         )
+
+    def has_dialog_history(self) -> bool:
+        """Whether the journal ever recorded a user input or an assistant message."""
+        return self.contains(
+            EventFilter(kinds=(*USER_INPUT_EVENT_TYPES, "assistant_message"), active=False)
+        )
+
+    def run_events(self, run_id: str, kind: EventType, *, reverse: bool = False) -> Iterator[Event]:
+        """Stream active business events of one kind in this run's journal order."""
+        check_cancel(self._cancel)
+        order = "DESC" if reverse else "ASC"
+        for (body,) in self._db.execute(
+            "SELECT body FROM events WHERE active=1 AND json_extract(body,'$.meta.run_id')=? "
+            f"AND kind=? ORDER BY position {order}",
+            (run_id, kind),
+        ):
+            check_cancel(self._cancel)
+            self.cost.rows += 1
+            self.cost.body_chars += len(body)
+            yield Event.from_jsonl(body)
 
     def has_attachment(self, asset_id: str) -> bool:
         check_cancel(self._cancel)
@@ -301,21 +322,15 @@ class SessionRead:
     def latest_human_input_at(self) -> datetime | None:
         """Time of the latest active human message, including a receipt awaiting application."""
         check_cancel(self._cancel)
-        self.cost.requested_limit += len(USER_INPUT_EVENT_TYPES)
-        candidates: list[tuple[int, str]] = []
-        # One seek per kind uses the (active,kind,position) index even after a long tool run.
-        for kind in USER_INPUT_EVENT_TYPES:
-            row = self._db.execute(
-                "SELECT e.position,json_extract(v.body,'$.ts') FROM events e "
-                "JOIN text_views v ON v.uuid=e.uuid "
-                "WHERE e.active=1 AND e.kind=? AND v.request_source=0 "
-                "ORDER BY e.position DESC LIMIT 1",
-                (kind,),
-            ).fetchone()
-            if row is not None:
-                candidates.append((row[0], row[1]))
-        self.cost.rows += len(candidates)
-        return datetime.fromisoformat(max(candidates)[1]) if candidates else None
+        self.cost.requested_limit += 1
+        row = self._db.execute(
+            f"SELECT json_extract(body,'$.ts') FROM events WHERE {ACTIVE_HUMAN_INPUT} "
+            "ORDER BY position DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        self.cost.rows += 1
+        return datetime.fromisoformat(row[0])
 
     def continuation(self, source_run_id: str | None = None) -> ContinuationTarget:
         boundary = self._db.execute(

@@ -7,6 +7,8 @@ import { useConversationStore } from "@/stores";
 import { useSocialAuthRequestsStore } from "@/stores/socialAuthRequests";
 import type { SocialAuthRequestSnapshot, SocialAuthRequestStatus } from "@/services";
 import type { ChatAttachment, ChatMessage, ChatTextReference } from "@/types/chat";
+import type { SessionEvent } from "@/types/meta";
+import { applyTimelineEvent } from "@/stores/chatTimeline";
 import { projectSessionEvents } from "@/stores/sessionProjection";
 import { MessageList, MessageTimeline } from "./MessageList";
 
@@ -16,8 +18,8 @@ vi.mock("@tdesign-react/chat", () => ({
   ChatMessage: ({ children, content }: {
     children?: ReactNode;
     content?: Array<{ data?: unknown }>;
-  }) => createElement("div", null,
-    content?.map((item) => typeof item.data === "string" ? item.data : "").join(""), children),
+  }) => createElement("div", null, createElement("div", { className: "cherry-previewer" },
+    content?.map((item) => typeof item.data === "string" ? item.data : "").join("")), children),
 }));
 vi.mock("./MessageAttachments", () => ({
   MessageAttachments: ({ attachments }: { attachments: ChatAttachment[] }) => createElement("div",
@@ -35,6 +37,26 @@ vi.mock("@/services", async (importOriginal) => ({
 const VIEWPORT_HEIGHT = 400;
 const ROW_HEIGHT = 180;
 const EXPANDED_ROW_HEIGHT = 520;
+const turnStart = "2026-09-06T12:00:00Z";
+
+function steeredTurnHistory(runId = "turn", count = 2): SessionEvent[] {
+  const meta = { run_id: runId };
+  const events: SessionEvent[] = [];
+  for (let n = 1; n <= count; n++) {
+    const userId = `${runId}-user-${n}`;
+    const owner = { ...meta, assistant_segment_id: `${runId}-segment-${n}`, reply_to_user_message_id: userId };
+    events.push({ type: "user_input_received", uuid: userId, ts: turnStart, meta, payload: { content: userId } });
+    if (n === 1) events.push({ type: "run_started", uuid: `${runId}-start`, ts: turnStart, meta,
+      payload: { started_at: turnStart } });
+    for (const phase of ["commentary", "final_answer"] as const) {
+      const id = `${runId}-${phase}-${n}`;
+      events.push({ type: "assistant_message", uuid: id, ts: turnStart, meta: owner, payload: { content: id, phase } });
+    }
+  }
+  events.push({ type: "run_terminal", uuid: `${runId}-end`, ts: "2026-09-06T12:00:12Z", meta,
+    payload: { status: "completed", started_at: turnStart, finished_at: "2026-09-06T12:00:12Z" } });
+  return events;
+}
 
 function messages(prefix = "session-a"): ChatMessage[] {
   return Array.from({ length: 6 }, (_, index) => ({
@@ -293,6 +315,202 @@ describe("MessageTimeline disclosure scrolling", () => {
     expect(element.scrollHeight).toBeGreaterThan(element.clientHeight);
     expect(element.scrollTop).toBe(element.scrollHeight - element.clientHeight);
   }
+
+  function durationHeaders() {
+    return [...container.querySelectorAll("[data-run-duration]")].map(label => [
+      label.closest<HTMLElement>("[data-message-id]")?.dataset.messageId, label.textContent,
+    ]);
+  }
+
+  it("keeps one running clock while receipts seal earlier replies and new segments appear", async () => {
+    vi.setSystemTime(new Date("2026-09-06T12:00:05Z"));
+    useConversationStore.setState({ runSnapshots: { turn: {
+      run_id: "turn", session_id: "session", status: "running", outcome: null, reason_code: "", channel: "text",
+      origin: null, control_scope: null, created_at: turnStart, started_at: turnStart, finished_at: null, version: 1,
+    } } });
+    let items: ChatMessage[] = [];
+    for (let n = 1; n <= 3; n++) {
+      items = applyTimelineEvent(items, "turn", { type: "input_received", message_id: `user-${n}`,
+        text: `input ${n}`, previous_event_id: n === 1 ? null : `text-${n - 1}` });
+      await renderTimeline(items, true, false, { activeRunId: "turn" });
+      if (n > 1) expect(durationHeaders()).toEqual([["segment-1", "已进行 5秒"]]);
+      const owner = { assistant_segment_id: `segment-${n}`, reply_to_user_message_id: `user-${n}` };
+      items = applyTimelineEvent(items, "turn", { type: "assistant_segment_started", ...owner });
+      items = applyTimelineEvent(items, "turn", { type: "text_delta", message_id: `text-${n}`, text: `reply ${n}`, ...owner });
+      await renderTimeline(items, true, false, { activeRunId: "turn" });
+      expect(durationHeaders()).toEqual([["segment-1", "已进行 5秒"]]);
+    }
+    expect(container.querySelector('[aria-label="收起执行过程"]')).toBeNull();
+    await act(async () => { vi.advanceTimersByTime(1_000); });
+    expect(durationHeaders()).toEqual([["segment-1", "已进行 6秒"]]);
+  });
+
+  it("moves the only header when an older page arrives and applies its manual choice to all segments", async () => {
+    const events = steeredTurnHistory();
+    const secondInput = events.findIndex(event => event.uuid === "turn-user-2");
+    const next = steeredTurnHistory("next", 1);
+    await renderTimeline(projectSessionEvents([...events.slice(secondInput), ...next]));
+    expect(durationHeaders()).toEqual([["turn-segment-2", "用时 12秒"], ["next-segment-1", "用时 12秒"]]);
+    const toggle = (id: string) => row(id).querySelector<HTMLButtonElement>('button[aria-label$="执行过程"]')!;
+    await act(async () => toggle("turn-segment-2").click());
+    const items = projectSessionEvents([...events, ...next]);
+    await renderTimeline(items);
+    expect(durationHeaders()).toEqual([["turn-segment-1", "用时 12秒"], ["next-segment-1", "用时 12秒"]]);
+    expect(toggle("turn-segment-2")).toBeNull();
+    expect(toggle("turn-segment-1").getAttribute("aria-expanded")).toBe("true");
+    for (const n of [1, 2]) expect(row(`turn-segment-${n}`).textContent).toContain(`turn-commentary-${n}`);
+    expect(row("next-segment-1").textContent).not.toContain("next-commentary-1");
+    await act(async () => toggle("turn-segment-1").click());
+    for (const n of [1, 2]) {
+      expect(row(`turn-segment-${n}`).textContent).not.toContain(`turn-commentary-${n}`);
+      expect(row(`turn-segment-${n}`).textContent).toContain(`turn-final_answer-${n}`);
+      expect(row(`turn-user-${n}`).textContent).toContain(`turn-user-${n}`);
+    }
+
+    overrideProperty("scrollBy", { value: vi.fn() });
+    const handled = vi.fn();
+    await renderTimeline(items, false, false, {
+      searchTarget: { token: 51, sessionId: "session", query: "commentary", anchorEventUuid: "turn-commentary-2", loading: false },
+      onSearchTargetHandled: handled,
+    });
+    await flushFrames();
+    expect(handled).toHaveBeenCalledExactlyOnceWith(51, true);
+    expect(row("turn-segment-2").querySelector('[data-search-anchor="turn-commentary-2"]')).not.toBeNull();
+    expect(toggle("turn-segment-1").getAttribute("aria-expanded")).toBe("true");
+    await act(async () => { vi.advanceTimersByTime(3_000); });
+    expect(toggle("turn-segment-1").getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it.each([false, true])("adds an explicit continuation's execution time once (steering during continuation=%s)", async (steerAgain) => {
+    const original = steeredTurnHistory();
+    const end = original.at(-1)!;
+    end.payload = { ...end.payload, status: "cancelled" };
+    const continued = { run_id: "continued" };
+    const resumedAt = "2026-09-06T15:00:00Z";
+    const finishedAt = "2026-09-06T15:00:03Z";
+    const items = projectSessionEvents([...original,
+      { type: "run_started", uuid: "resume", ts: resumedAt, meta: continued,
+        payload: { source_run_id: "turn", root_run_id: "turn", started_at: resumedAt } },
+      ...(steerAgain ? [
+        { type: "assistant_message", uuid: "resumed-text", ts: resumedAt,
+          meta: { ...continued, assistant_segment_id: "resumed-first" }, payload: { content: "progress", phase: "commentary" } },
+        { type: "user_input_received", uuid: "later-input", ts: resumedAt, meta: continued, payload: { content: "one more detail" } },
+      ] : []),
+      { type: "assistant_message", uuid: "resumed-answer", ts: finishedAt,
+        meta: { ...continued, assistant_segment_id: "resumed-final" },
+        payload: { content: "resumed answer", phase: "final_answer" } },
+      { type: "run_terminal", uuid: "completed", ts: finishedAt, meta: continued,
+        payload: { status: "completed", started_at: resumedAt, finished_at: finishedAt } },
+    ]);
+    await renderTimeline(items);
+    expect(durationHeaders()).toEqual([["turn-segment-1", "用时 15秒"]]);
+    expect(container.textContent).toContain("resumed answer");
+  });
+
+  it("keeps the header assigned to the first loaded segment when that segment scrolls out of the virtual window", async () => {
+    const items = projectSessionEvents(steeredTurnHistory("long", 16));
+    await mountTimeline(items);
+    expect(container.querySelector('[data-message-id="long-segment-1"]')).toBeNull();
+    expect(row("long-segment-16").textContent).toContain("long-final_answer-16");
+    expect(durationHeaders()).toEqual([]);
+    await scrollUp(viewport().scrollTop);
+    await flushFrames();
+    expect(durationHeaders()).toEqual([["long-segment-1", "用时 12秒"]]);
+  });
+
+  it.each([false, true])("places an empty stopped continuation after the last source segment (recovered=%s)", async (recovered) => {
+    const source = steeredTurnHistory();
+    const end = source.at(-1)!;
+    end.payload = { ...end.payload, status: "cancelled" };
+    const continued = { run_id: "continued" };
+    const started = "2026-09-06T15:00:00Z";
+    const finished = "2026-09-06T15:00:03Z";
+    const items = projectSessionEvents([...source,
+      { type: "run_started", uuid: "resume", ts: started, meta: continued,
+        payload: { source_run_id: "turn", root_run_id: "turn", started_at: started } },
+      { type: "run_terminal", uuid: "stop", ts: finished, meta: continued,
+        payload: { status: "cancelled", started_at: started, finished_at: finished, recovered } },
+    ]);
+    const continuedRow = items.at(-1)!;
+    expect(continuedRow).toMatchObject({ role: "assistant", runId: "continued", blocks: [] });
+    expect(items.slice(0, -1).map(item => item.id)).toEqual(["turn-user-1", "turn-segment-1", "turn-user-2", "turn-segment-2"]);
+    await renderTimeline(items);
+    expect(durationHeaders()).toEqual([["turn-segment-1", recovered ? "已停止，用时未知" : "15秒 后被停止"]]);
+    const displayed = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map(el => el.dataset.messageId);
+    expect(displayed).toEqual(["turn-user-1", "turn-segment-1", "turn-user-2", continuedRow.id]);
+    expect(row(continuedRow.id).textContent).toContain("turn-final_answer-2");
+  });
+
+  it("keeps terminal timing on the last sealed reply when a received input was never handled", async () => {
+    const history = steeredTurnHistory("turn", 1);
+    const items = projectSessionEvents([...history.slice(0, -1),
+      { type: "user_input_received", uuid: "late-input", ts: turnStart,
+        meta: { run_id: "turn", input_status: "received" }, payload: { content: "unprocessed addition" } },
+      history.at(-1)!,
+    ]);
+    await renderTimeline(items);
+    expect(items.map(item => item.id)).toEqual(["turn-user-1", "turn-segment-1", "late-input"]);
+    expect(durationHeaders()).toEqual([["turn-segment-1", "用时 12秒"]]);
+    expect(row("turn-segment-1").textContent).toContain("turn-final_answer-1");
+    expect(row("late-input").textContent).toContain("unprocessed addition");
+    expect(row("late-input").textContent).toContain("这次执行结束前未处理这条消息");
+  });
+
+  it("retains a local find hit after closing find, then restores the turn's manual collapse when navigating away", async () => {
+    const items = projectSessionEvents([...steeredTurnHistory(), ...steeredTurnHistory("next", 1)]);
+    const highlights = new Map<string, { range: Range }>();
+    vi.stubGlobal("CSS", { highlights });
+    vi.stubGlobal("Highlight", class { constructor(public range: Range) {} });
+    vi.spyOn(document, "createRange").mockImplementation(() => {
+      const range = new Range();
+      range.getBoundingClientRect = () => new DOMRect(0, 100, 60, 20);
+      return range;
+    });
+    overrideProperty("scrollBy", { value: vi.fn() });
+    await mountTimeline(items);
+    const turnButton = () => row("turn-segment-1").querySelector<HTMLButtonElement>('button[aria-label$="执行过程"]')!;
+    await act(async () => turnButton().click());
+    await act(async () => turnButton().click());
+    expect(turnButton().getAttribute("aria-expanded")).toBe("false");
+
+    const find = (token: number, anchorEventUuid: string) => renderTimeline(items, false, false, {
+      searchTarget: { token, sessionId: "session", query: "commentary", occurrence: 0, anchorEventUuid, loading: false },
+    });
+    await find(61, "turn-commentary-2");
+    await flushFrames();
+    const firstHit = highlights.get("agent-friend-search-hit")!.range;
+    expect(firstHit.toString()).toBe("commentary");
+    expect(row("turn-segment-2").contains(firstHit.startContainer)).toBe(true);
+    const readingPosition = viewport().scrollTop;
+    await renderTimeline(items);
+    await flushFrames();
+    expect(highlights.has("agent-friend-search-hit")).toBe(false);
+    expect(viewport().scrollTop).toBe(readingPosition);
+    expect(row("turn-segment-2").textContent).toContain("turn-commentary-2");
+
+    await find(62, "next-commentary-1");
+    await flushFrames();
+    expect(row("next-segment-1").contains(highlights.get("agent-friend-search-hit")!.range.startContainer)).toBe(true);
+    expect(turnButton().getAttribute("aria-expanded")).toBe("false");
+    expect(row("turn-segment-2").textContent).not.toContain("turn-commentary-2");
+  });
+
+  it("holds the reader's visible header while a single toggle changes several measured rows", async () => {
+    const items = projectSessionEvents(steeredTurnHistory("turn", 3));
+    await mountTimeline(items);
+    await scrollUp(viewport().scrollTop - 100);
+    const offset = () => Number.parseFloat(row("turn-segment-1").style.transform.replace("translateY(", ""))
+      - viewport().scrollTop;
+    const before = offset();
+    expect(before).toBeGreaterThanOrEqual(0);
+    expect(before).toBeLessThan(VIEWPORT_HEIGHT);
+    await act(async () => row("turn-segment-1").querySelector<HTMLButtonElement>('button[aria-label="展开执行过程"]')!.click());
+    for (const n of [1, 2, 3]) {
+      await resize(`turn-segment-${n}`, EXPANDED_ROW_HEIGHT);
+      await flushFrames();
+      expect(offset()).toBe(before);
+    }
+  });
 
   it.each(["commentary", "final_answer"] as const)(
     "removes the compaction notice as soon as it finishes while %s is streaming",

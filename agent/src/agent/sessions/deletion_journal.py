@@ -9,11 +9,23 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import portalocker
 
 from .errors import ArchiveSelectionChangedError, SessionWriterConflictError
+from .store_types import SourceVersion
+
+
+def file_identity(version: SourceVersion) -> str:
+    return f"{version[0]}:{version[1]}"
+
+
+def creation_identity(session_id: str, created_at: str, file_id: str) -> UUID:
+    """Opaque equality token shared by creation receipts and frozen deletion targets."""
+    return uuid5(
+        NAMESPACE_URL, json.dumps(["agent-friend/session", session_id, created_at, file_id])
+    )
 
 
 @dataclass(frozen=True)

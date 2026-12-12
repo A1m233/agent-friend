@@ -40,7 +40,6 @@ from agent.runtime.steering import RunInputBuffer
 from agent.sessions.continuation import continuation_target
 from agent.sessions.query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot
 from agent.sessions.read_views.display import display_event, public_reasoning_payload
-from agent.sessions.reading import EventFilter
 from agent.system_prompt import DESKTOP_CHAT_SURFACE
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -336,6 +335,13 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             "model": session.current_model,
             "reasoningPreset": session.current_model_config.reasoning_preset,
             "channel": session.current_channel,
+            **(
+                {"creation_identity": session.creation_identity}
+                if body.channel == "voice"
+                and isinstance(session, Session)
+                and session.creation_identity
+                else {}
+            ),
         }
 
     @router.get("/sessions/search")
@@ -376,13 +382,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     def get_dialog_status(session_id: str) -> dict[str, bool]:
         try:
             with mgr.reader.snapshot(session_id) as read:
-                # Empty-session cleanup considers raw audit history, including
-                # messages subsequently rewritten out of the active conversation.
-                return {
-                    "has_dialog": read.contains(
-                        EventFilter(kinds=("user_message", "assistant_message"), active=False)
-                    )
-                }
+                return {"has_dialog": read.has_dialog_history()}
         except SessionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -22,7 +22,8 @@ from agent.personas import BUILTIN_DEFAULT_PERSONA_ID
 from agent.runtime.models import RunOutcome, RunSnapshot
 from agent.sessions import Session, SessionPersistError
 from agent.sessions.metadata import SessionMetadataStore
-from agent.sessions.reading import SessionState, session_reader
+from agent.sessions.reading import SessionRead, SessionState, session_reader
+from agent.sessions.reading.turns import RecoveredEvents, completed_reply, turn_inputs
 from agent.sessions.store import SessionStore
 from agent.todos import ReminderOccurrence, TodoStore
 
@@ -36,6 +37,29 @@ from .generation import NotificationGenerator
 from .workspace import WORKSPACE_EVENT_PREFIX, WORKSPACE_NOTICE
 
 logger = logging.getLogger(__name__)
+
+
+def _run_context(
+    history: SessionRead | RecoveredEvents, run_id: str, *, include_reply: bool
+) -> tuple[str, str]:
+    inputs = turn_inputs(history, run_id)
+    original = str(inputs.initial.payload.get("content", "")) if inputs.initial else ""
+    # Read newest corrections first, then restore application order. Bound both
+    # the intermediate excerpts and the number of nonempty messages retrieved.
+    parts: list[str] = []
+    size = 0
+    for message in inputs.supplements:
+        text = str(message.payload.get("content", ""))
+        if text:
+            parts.append(text[-301:])
+            size += len(text) + 1
+            if size > 300:
+                break
+    task = "\n".join(filter(None, (original, *reversed(parts))))
+    if len(task) > 300:
+        head = min(len(original), 100)
+        task = task[:head] + "…\n" + task[-(298 - head) :]
+    return task, completed_reply(history, run_id) if include_reply else ""
 
 
 class NotificationService:
@@ -417,6 +441,7 @@ class NotificationService:
         run_id: str | None = None,
         approval_id: str | None = None,
         include_history: bool = True,
+        recovered: RecoveredEvents | None = None,
     ) -> NotificationFact:
         title = session.initial_title
         if self.session_metadata_store is not None:
@@ -429,26 +454,16 @@ class NotificationService:
                     exc_info=True,
                 )
         task = reply = ""
-        if include_history:
+        if include_history and run_id:
             if isinstance(session, Session):
-                # Recovery already owns this validated projection; do not read it again.
-                events = session.active_events
-                user = next((e for e in reversed(events) if e.type == "user_message"), None)
-                answer = next(
-                    (
-                        e
-                        for e in reversed(events)
-                        if e.type == "assistant_message"
-                        and (run_id is None or e.meta.get("run_id") == run_id)
-                    ),
-                    None,
+                task, reply = _run_context(
+                    recovered or RecoveredEvents(session.active_events, run_id),
+                    run_id,
+                    include_reply=kind == "reply_ready",
                 )
             else:
                 with session_reader(self.sessions).snapshot(session.session_id) as read:
-                    user = read.latest("user_message")
-                    answer = read.latest("assistant_message", run_id=run_id)
-            task = str(user.payload.get("content", "")) if user else ""
-            reply = str(answer.payload.get("content", "")) if answer else ""
+                    task, reply = _run_context(read, run_id, include_reply=kind == "reply_ready")
         return NotificationFact(
             event_key=event_key,
             kind=kind,
@@ -519,14 +534,8 @@ class NotificationService:
         if self._stopping.is_set():
             return
         run_id = str(terminal.payload["run_id"])
-        start = next(
-            (
-                event
-                for event in session.active_events
-                if event.type == "run_started" and event.payload.get("run_id") == run_id
-            ),
-            None,
-        )
+        history = RecoveredEvents(session.active_events, run_id)
+        start = next(history.run_events(run_id, "run_started"), None)
         if start is not None and (
             start.payload.get("source_kind") == "todo_reminder"
             or start.payload.get("output_visibility") == "memory_only"
@@ -539,6 +548,7 @@ class NotificationService:
                 event_key=f"run:{session.session_id}:{run_id}",
                 kind="run_interrupted",
                 run_id=run_id,
+                recovered=history,
             )
         )
 
