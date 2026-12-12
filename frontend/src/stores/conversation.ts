@@ -1961,6 +1961,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           text: trimmed,
           expectedUserMessageId: editing.messageId,
           expectedUserContent: editing.originalText,
+          originalReferences: editing.originalReferences ?? [],
           attachments,
           ...(references !== undefined ? { references: effectiveReferences } : {}),
         },

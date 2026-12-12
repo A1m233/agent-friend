@@ -121,6 +121,19 @@ class NotificationStore:
         with self._transaction(write=False, operation="get") as conn:
             return self._record(conn, notification_id)
 
+    def pending_for_session(self, session_id: str) -> list[str]:
+        with self._transaction(write=False, operation="pending_for_session") as conn:
+            return [
+                row[0]
+                for row in conn.execute(
+                    "SELECT notification_id FROM notifications JOIN notification_deliveries "
+                    "USING(notification_id) WHERE channel='pet' AND json_extract(facts_json, "
+                    "'$.session_id')=? AND json_extract(state_json, '$.status') "
+                    "NOT IN ('presented','dismissed','invalidated')",
+                    (session_id,),
+                )
+            ]
+
     def list(self, *, limit: int | None = None) -> list[NotificationRecord]:
         with self._transaction(write=False, operation="list") as conn:
             query = "SELECT notification_id FROM notifications ORDER BY created_at DESC"

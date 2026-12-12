@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -90,6 +91,34 @@ def test_backfill_is_idempotent_and_activates_complete_generation() -> None:
     assert provider.calls == 1
     assert manager.search("第一条", owner_user_id="local", limit=2)[0].evidence_id == "semantic:one"
     manager.close()
+    store.close()
+
+
+def test_backfill_uses_cross_instance_rewrite_state(tmp_path: Path) -> None:
+    path = tmp_path / "memory.db"
+    store, edits = SqliteMemoryStore(path), SqliteMemoryStore(path)
+    index = FakeIndex()
+    manager = EmbeddingIndexManager(store, FakeProvider(), index)
+    store.add_semantic(replace(_row("old", "a fact"), provenance=["s#old"]))
+    store.add_semantic(replace(_row("other", "another fact"), provenance=["other#valid"]))
+
+    def indexed() -> set[str]:
+        assert manager.backfill_once().status == "ready"
+        return {item for _, item in index.records}
+
+    assert indexed() == {"semantic:old", "semantic:other"}
+    edits.sources.prepare("s", "rewrite", "rewrite", event_uuids={"old"})
+    edits.close()
+    assert indexed() == {"semantic:other"}
+    edits = SqliteMemoryStore(path)
+    edits.sources.resolve("s", "rewrite", "rewrite", commit=False)
+    assert indexed() == {"semantic:old", "semantic:other"}
+    edits.soft_delete_by_source_events(
+        session_id="s", event_uuids={"old"}, deleted_at=datetime.now(UTC)
+    )
+    assert indexed() == {"semantic:other"}
+    manager.close()
+    edits.close()
     store.close()
 
 

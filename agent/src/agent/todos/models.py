@@ -144,6 +144,7 @@ class ReminderOccurrence:
     persistence_reason: str | None = None
     notification_mode: ReminderNotificationMode | None = None
     notification_decision_kind: str | None = None
+    persistence_session_created_at: datetime | None = None
 
 
 @dataclass(frozen=True)

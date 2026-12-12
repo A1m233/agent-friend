@@ -583,6 +583,7 @@ class TodoStore:
         occurrence_id: str,
         *,
         persistence_session_id: str,
+        persistence_session_created_at: datetime | None = None,
         persistence_destination_id: str | None,
         persistence_reason: str,
         notification_mode: ReminderNotificationMode,
@@ -601,13 +602,15 @@ class TodoStore:
                 conn.execute(
                     """
                     UPDATE reminder_occurrences
-                    SET persistence_session_id = ?, persistence_destination_id = ?,
+                    SET persistence_session_id = ?, persistence_session_created_at = ?,
+                        persistence_destination_id = ?,
                         persistence_reason = ?, notification_mode = ?,
                         notification_decision_kind = ?, updated_at = ?
                     WHERE id = ? AND persistence_session_id IS NULL
                     """,
                     (
                         persistence_session_id,
+                        _dump_dt(persistence_session_created_at),
                         persistence_destination_id,
                         persistence_reason,
                         notification_mode.value,
@@ -857,6 +860,7 @@ class TodoStore:
                     invalidated_at TEXT,
                     invalidation_reason TEXT,
                     persistence_session_id TEXT,
+                    persistence_session_created_at TEXT,
                     persistence_destination_id TEXT,
                     persistence_reason TEXT,
                     notification_mode TEXT CHECK (
@@ -916,6 +920,10 @@ class TodoStore:
             if "persistence_destination_id" not in columns:
                 conn.execute(
                     "ALTER TABLE reminder_occurrences ADD COLUMN persistence_destination_id TEXT"
+                )
+            if "persistence_session_created_at" not in columns:
+                conn.execute(
+                    "ALTER TABLE reminder_occurrences ADD COLUMN persistence_session_created_at TEXT"
                 )
             if "persistence_reason" not in columns:
                 conn.execute("ALTER TABLE reminder_occurrences ADD COLUMN persistence_reason TEXT")
@@ -1091,6 +1099,7 @@ def _occurrence_from_row(row: sqlite3.Row) -> ReminderOccurrence:
             if row["persistence_destination_id"] is not None
             else None
         ),
+        persistence_session_created_at=_load_dt(row["persistence_session_created_at"]),
         persistence_reason=(
             str(row["persistence_reason"]) if row["persistence_reason"] is not None else None
         ),

@@ -1,6 +1,8 @@
 """Select a verified model prefix before replacing a business user turn."""
 
+import logging
 from collections.abc import Callable
+from time import perf_counter
 
 from ..messages import Message
 from .events import Event
@@ -70,6 +72,7 @@ def history_before_rewrite(
     target_user_uuid: str,
     prefix_events: list[Event],
     *,
+    history: SessionModelHistory | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> list[Message]:
     """Select a committed prefix using business identities, then verify its rollout.
@@ -81,8 +84,17 @@ def history_before_rewrite(
     """
     if not prefix_events:
         return []
+    started = perf_counter()
     prefix = Session.from_events([event for event in prefix_events if event.type != "turn_rewrite"])
     allowed = model_relevant_event_uuids(prefix)
+    if history is not None:
+        cached = history.edit_prefix(session, target_user_uuid, allowed)
+        if cached is not None:
+            logging.getLogger(__name__).debug(
+                "edit_history_prefix source=resident selection_ms=%.3f",
+                (perf_counter() - started) * 1000,
+            )
+            return cached
     marker_ids = {event.uuid for event in session.events if event.type == "turn_rewrite"}
     cutoff: int | None = None
     commit_uuid = ""
@@ -107,6 +119,13 @@ def history_before_rewrite(
         if relevant == allowed[: len(relevant)]:
             cutoff = index
             commit_uuid = event.uuid
+    selected = perf_counter()
+    logging.getLogger(__name__).debug(
+        "edit_history_prefix source=%s selection_ms=%.3f matched=%s",
+        "journal" if session.journal_reader else "loaded_events",
+        (selected - started) * 1000,
+        cutoff is not None,
+    )
     if cutoff is None:
         return prefix.llm_messages
     restored = (
@@ -115,6 +134,11 @@ def history_before_rewrite(
         else restore_rollout(
             Session.from_events(session.events[: cutoff + 1]), cancel_check=cancel_check
         )
+    )
+    logging.getLogger(__name__).debug(
+        "edit_history_prefix verification_ms=%.3f disposition=%s",
+        (perf_counter() - selected) * 1000,
+        restored.disposition,
     )
     if restored.runtime_blocked:
         return prefix.llm_messages

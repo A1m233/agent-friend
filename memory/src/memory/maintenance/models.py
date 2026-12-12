@@ -28,7 +28,10 @@ def digest(value: object) -> str:
 def fact(raw: Any) -> dict[str, Any]:
     value = dict(raw)
     value.pop("statement_tokens", None)
-    value["provenance"] = json.loads(value.get("provenance") or "[]")
+    value.pop("rowid", None)
+    value["provenance"] = json.loads(
+        value.pop("visible_provenance", None) or value.get("provenance") or "[]"
+    )
     return value
 
 

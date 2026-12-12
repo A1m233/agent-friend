@@ -19,7 +19,7 @@ import logging
 import re
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,6 +52,8 @@ from .schema import (
     parse_ts,
     serialize_ts,
 )
+from .source_lifecycle import DDL as SOURCE_DDL
+from .source_lifecycle import ExtractionSourceUnavailable, SourceLifecycle
 
 __all__ = ["ExtractionTransaction", "SqliteMemoryStore"]
 
@@ -66,13 +68,21 @@ _RELATED_DEFAULT_LIMIT = 200
 class ExtractionTransaction:
     """Write facade used only inside :meth:`SqliteMemoryStore.extraction_batch`."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, creation_identity: str | None = None) -> None:
         self._conn = conn
+        self._creation_identity = creation_identity
+
+    def _bind_source(self, layer: str, item_id: str) -> None:
+        if self._creation_identity is not None:
+            self._conn.execute(
+                "INSERT INTO memory_fact_generation VALUES (?,?,?)",
+                (layer, item_id, self._creation_identity),
+            )
 
     def core_is_active(self, entry_id: str) -> bool:
         return (
             self._conn.execute(
-                """SELECT 1 FROM core_profile_entry
+                """SELECT 1 FROM available_core_profile_entry
                WHERE id = ? AND valid_until IS NULL AND deleted_at IS NULL""",
                 (entry_id,),
             ).fetchone()
@@ -82,7 +92,7 @@ class ExtractionTransaction:
     def semantic_is_active(self, semantic_id: str) -> bool:
         return (
             self._conn.execute(
-                """SELECT 1 FROM semantic
+                """SELECT 1 FROM available_semantic
                WHERE id = ? AND valid_until IS NULL AND deleted_at IS NULL""",
                 (semantic_id,),
             ).fetchone()
@@ -99,6 +109,7 @@ class ExtractionTransaction:
     def add_core(self, row: CoreProfileEntry) -> None:
         validate_core_value(row.field_key, row.value)
         _insert_core_profile_entry(self._conn, row)
+        self._bind_source("core_profile_entry", row.id)
 
     def core_has_later_boundary(
         self, *, owner_user_id: str, persona_id: str, field_key: str, observed_at: datetime
@@ -182,6 +193,7 @@ class ExtractionTransaction:
             "INSERT INTO semantic_fts(rowid, statement_tokens) VALUES (?, ?)",
             (cur.lastrowid, tokens),
         )
+        self._bind_source("semantic", row.id)
 
     def end_semantic(self, semantic_id: str, ended_at: datetime, *, written_at: datetime) -> bool:
         cur = self._conn.execute(
@@ -231,8 +243,13 @@ class ExtractionTransaction:
             (change_id, semantic_id, role, reason),
         )
 
-    def add_episodic(self, row: EpisodicRow) -> None:
+    def add_episodic(self, row: EpisodicRow, source_refs: Sequence[str] = ()) -> None:
         _insert_episodic(self._conn, row, _tokenize(row.summary))
+        self._bind_source("episodic", row.id)
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO memory_episode_source VALUES (?,?)",
+            ((row.id, ref) for ref in source_refs),
+        )
 
 
 class SqliteMemoryStore:
@@ -242,18 +259,26 @@ class SqliteMemoryStore:
         db_path: 库文件路径；父目录不存在会自动创建。``":memory:"`` 用于测试。
     """
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, existing_only: bool = False) -> None:
         self._lock = threading.RLock()
         is_mem = str(db_path) == ":memory:"
-        if not is_mem:
+        if not is_mem and not existing_only:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
-            str(db_path),
+            Path(db_path).resolve().as_uri() + "?mode=rw" if existing_only else str(db_path),
+            uri=existing_only,
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        self.sources = SourceLifecycle(self._conn, self._lock)
         try:
             with self._lock:
+                if existing_only and not (
+                    _table_exists(self._conn, "semantic")
+                    and _table_exists(self._conn, "episodic")
+                    and 0 < _schema_version(self._conn) <= SCHEMA_VERSION
+                ):
+                    raise sqlite3.DatabaseError("expected an existing memory database")
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 previous_version = _schema_version(self._conn)
@@ -269,6 +294,8 @@ class SqliteMemoryStore:
                 from .maintenance_schema import DDL as maintenance_ddl
 
                 for ddl in maintenance_ddl:
+                    self._conn.execute(ddl)
+                for ddl in SOURCE_DDL:
                     self._conn.execute(ddl)
                 if need_backfill:
                     _backfill_tokens_and_rebuild_fts(self._conn)
@@ -287,6 +314,7 @@ class SqliteMemoryStore:
                 )
                 self._conn.commit()
         except sqlite3.Error:
+            self._conn.close()
             logger.exception("sqlite store initialization failed for %s", db_path)
             raise
 
@@ -317,9 +345,14 @@ class SqliteMemoryStore:
         payload: str,
         source_refs: list[str],
         reason: str,
+        creation_identity: str | None = None,
     ) -> bool:
         """Persist once before waking the worker; completed observations stay completed."""
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            operations = self.sources.matching(session_id, source_refs, creation_identity)
+            if any(row["state"] == "finished" for row in operations):
+                return False
             cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO extraction_pending "
                 "(observation_id, session_id, payload, source_refs, reason) "
@@ -334,6 +367,11 @@ class SqliteMemoryStore:
                     observation_id,
                 ),
             )
+            if cursor.rowcount:
+                self._conn.executemany(
+                    "INSERT INTO extraction_pending_hold VALUES (?,?,?)",
+                    ((observation_id, session_id, row["operation_id"]) for row in operations),
+                )
             return cursor.rowcount > 0
 
     def pending_extraction_sequence(self) -> int:
@@ -353,6 +391,10 @@ class SqliteMemoryStore:
             ).fetchone()
             if row is None:
                 return MemoryWriteReceipt(observation_id, "unknown")
+            if self._conn.execute(
+                "SELECT 1 FROM extraction_pending_hold WHERE observation_id=?", (observation_id,)
+            ).fetchone():
+                return MemoryWriteReceipt(observation_id, "pending", "source_operation_pending")
             return MemoryWriteReceipt(
                 observation_id, row[0], row[1] or (row[2] if row[2] != "ready" else None)
             )
@@ -368,7 +410,9 @@ class SqliteMemoryStore:
             )
             rows = self._conn.execute(
                 "SELECT observation_id, payload, reason FROM extraction_pending "
-                "WHERE state = 'pending' AND (? IS NULL OR sequence <= ?) ORDER BY sequence LIMIT ?",
+                "WHERE state = 'pending' AND NOT EXISTS (SELECT 1 FROM extraction_pending_hold h "
+                "WHERE h.observation_id=extraction_pending.observation_id) "
+                "AND (? IS NULL OR sequence <= ?) ORDER BY sequence LIMIT ?",
                 (through, through, limit),
             ).fetchall()
             return [(row[0], row[1], row[2]) for row in rows]
@@ -409,6 +453,7 @@ class SqliteMemoryStore:
         self, session_id: str, event_uuids: set[str] | None = None
     ) -> int:
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             rows = self._conn.execute(
                 "SELECT observation_id, source_refs FROM extraction_pending WHERE session_id = ?",
                 (session_id,),
@@ -436,9 +481,13 @@ class SqliteMemoryStore:
         output_sha256: str,
         output_contract_version: int,
         committed_at: datetime,
+        source_refs: Sequence[str] = (),
+        creation_identity: str | None = None,
+        require_pending: bool = False,
     ) -> Iterator[ExtractionTransaction | None]:
         """Open the all-or-nothing/idempotent boundary for one extraction output."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             duplicate = self._conn.execute(
                 "SELECT 1 FROM extraction_commit WHERE observation_id = ?",
                 (observation_id,),
@@ -446,9 +495,19 @@ class SqliteMemoryStore:
             if duplicate is not None:
                 yield None
                 return
+            refs = source_refs or [ref for ref in (first_source_ref, last_source_ref) if ref]
+            if self.sources.matching(session_id, refs, creation_identity):
+                raise ExtractionSourceUnavailable("source changed during extraction")
+            if (
+                require_pending
+                and not self._conn.execute(
+                    "SELECT 1 FROM extraction_pending WHERE observation_id=? AND state='pending'",
+                    (observation_id,),
+                ).fetchone()
+            ):
+                raise ExtractionSourceUnavailable("observation no longer pending")
             try:
-                self._conn.execute("BEGIN IMMEDIATE")
-                yield ExtractionTransaction(self._conn)
+                yield ExtractionTransaction(self._conn, creation_identity)
                 self._conn.execute(
                     """INSERT INTO extraction_commit
                            (observation_id, session_id, first_source_ref, last_source_ref,
@@ -723,120 +782,15 @@ class SqliteMemoryStore:
         event_uuids: set[str],
         deleted_at: datetime,
     ) -> dict[str, int]:
-        """软删除来源命中指定 session event 的记忆。
-
-        情节记忆按 ``source_ref`` 的首尾事件 uuid 匹配；Core / Semantic 同时
-        识别直接 fragment source refs 与关联 episodic ids，避免没有 episodic
-        摘要时丢失分支撤回能力。
-        """
+        """Commit a standalone source withdrawal for existing callers."""
         if not session_id or not event_uuids:
             return {"episodic": 0, "semantic": 0, "core": 0}
-
-        deleted_at_s = serialize_ts(deleted_at)
-        try:
-            with self._lock:
-                episodic_rows = self._conn.execute(
-                    """
-                    SELECT id, source_ref FROM episodic
-                    WHERE deleted_at IS NULL AND source_ref LIKE ?
-                    """,
-                    (f"{session_id}#%",),
-                ).fetchall()
-                episodic_ids = [
-                    str(row["id"])
-                    for row in episodic_rows
-                    if _source_ref_touches(str(row["source_ref"]), session_id, event_uuids)
-                ]
-
-                episodic_count = 0
-                if episodic_ids:
-                    placeholders = ",".join("?" for _ in episodic_ids)
-                    cur = self._conn.execute(
-                        f"""
-                        UPDATE episodic SET deleted_at = ?
-                        WHERE deleted_at IS NULL AND id IN ({placeholders})
-                        """,
-                        [deleted_at_s, *episodic_ids],
-                    )
-                    episodic_count = cur.rowcount
-
-                semantic_count = 0
-                core_count = 0
-                episodic_id_set = set(episodic_ids)
-                semantic_rows = self._conn.execute(
-                    """
-                    SELECT id, provenance FROM semantic
-                    WHERE deleted_at IS NULL
-                    """
-                ).fetchall()
-                semantic_ids: list[str] = []
-                for row in semantic_rows:
-                    try:
-                        provenance = json.loads(row["provenance"])
-                    except (TypeError, json.JSONDecodeError):
-                        provenance = []
-                    if isinstance(provenance, list) and any(
-                        isinstance(item, str)
-                        and (
-                            item in episodic_id_set
-                            or _source_ref_touches(item, session_id, event_uuids)
-                        )
-                        for item in provenance
-                    ):
-                        semantic_ids.append(str(row["id"]))
-
-                if semantic_ids:
-                    placeholders = ",".join("?" for _ in semantic_ids)
-                    cur = self._conn.execute(
-                        f"""
-                        UPDATE semantic SET deleted_at = ?, updated_at = ?
-                        WHERE deleted_at IS NULL AND id IN ({placeholders})
-                        """,
-                        [deleted_at_s, deleted_at_s, *semantic_ids],
-                    )
-                    semantic_count = cur.rowcount
-
-                core_rows = self._conn.execute(
-                    """SELECT id, provenance FROM core_profile_entry
-                       WHERE deleted_at IS NULL"""
-                ).fetchall()
-                core_ids: list[str] = []
-                for row in core_rows:
-                    try:
-                        provenance = json.loads(row["provenance"])
-                    except (TypeError, json.JSONDecodeError):
-                        provenance = []
-                    if isinstance(provenance, list) and any(
-                        isinstance(item, str)
-                        and (
-                            item in episodic_id_set
-                            or _source_ref_touches(item, session_id, event_uuids)
-                        )
-                        for item in provenance
-                    ):
-                        core_ids.append(str(row["id"]))
-                if core_ids:
-                    placeholders = ",".join("?" for _ in core_ids)
-                    cur = self._conn.execute(
-                        f"""UPDATE core_profile_entry SET deleted_at = ?, updated_at = ?
-                            WHERE deleted_at IS NULL AND id IN ({placeholders})""",
-                        [deleted_at_s, deleted_at_s, *core_ids],
-                    )
-                    core_count = cur.rowcount
-
-                self._conn.commit()
-                return {
-                    "episodic": episodic_count,
-                    "semantic": semantic_count,
-                    "core": core_count,
-                }
-        except sqlite3.Error:
-            logger.exception(
-                "soft_delete_by_source_events failed session=%s events=%d",
-                session_id,
-                len(event_uuids),
+        operation = str(uuid4())
+        with self.sources.transaction():
+            self.sources.prepare(session_id, operation, "rewrite", event_uuids=event_uuids)
+            return self.sources.resolve(
+                session_id, operation, "rewrite", commit=True, deleted_at=deleted_at
             )
-            raise
 
     # ----- 读 -----
 
@@ -856,7 +810,7 @@ class SqliteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT * FROM core_profile_entry
+                SELECT * FROM available_core_profile_entry
                 WHERE owner_user_id = ?
                   {scope}
                   {active}
@@ -879,7 +833,7 @@ class SqliteMemoryStore:
         placeholders = ",".join("?" for _ in ids)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM core_profile_entry WHERE id IN ({placeholders})", ids
+                f"SELECT * FROM available_core_profile_entry WHERE id IN ({placeholders})", ids
             ).fetchall()
         return {str(row["id"]): _to_core_profile_entry(row) for row in rows}
 
@@ -892,7 +846,7 @@ class SqliteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT * FROM semantic
+                SELECT * FROM available_semantic
                 WHERE pinned = 1 AND deleted_at IS NULL AND valid_until IS NULL
                   AND owner_user_id = ?
                 ORDER BY importance DESC
@@ -907,7 +861,7 @@ class SqliteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT * FROM semantic
+                SELECT * FROM available_semantic
                 WHERE memory_class = 'core' AND deleted_at IS NULL AND valid_until IS NULL
                   AND owner_user_id = ?
                 ORDER BY importance DESC, updated_at DESC
@@ -927,7 +881,7 @@ class SqliteMemoryStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT * FROM semantic
+                SELECT * FROM available_semantic
                 WHERE fact_key = ? AND owner_user_id = ?
                   AND deleted_at IS NULL AND valid_until IS NULL
                 ORDER BY updated_at DESC LIMIT 1
@@ -959,7 +913,7 @@ class SqliteMemoryStore:
         sql = """
             SELECT s.*, bm25(semantic_fts) AS _bm25
             FROM semantic_fts
-            JOIN semantic s ON s.rowid = semantic_fts.rowid
+            JOIN available_semantic s ON s.rowid = semantic_fts.rowid
             WHERE semantic_fts MATCH ?
               AND s.deleted_at IS NULL AND s.owner_user_id = ?
         """
@@ -985,7 +939,7 @@ class SqliteMemoryStore:
         placeholders = ",".join("?" for _ in ids)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM semantic WHERE id IN ({placeholders})",
+                f"SELECT * FROM available_semantic WHERE id IN ({placeholders})",
                 ids,
             ).fetchall()
         return {str(row["id"]): _to_semantic(row) for row in rows}
@@ -996,7 +950,7 @@ class SqliteMemoryStore:
         placeholders = ",".join("?" for _ in ids)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM episodic WHERE id IN ({placeholders})",
+                f"SELECT * FROM available_episodic WHERE id IN ({placeholders})",
                 ids,
             ).fetchall()
         return {str(row["id"]): _to_episodic(row) for row in rows}
@@ -1017,7 +971,7 @@ class SqliteMemoryStore:
                     """
                     SELECT e.*, bm25(episodic_fts) AS _bm25
                     FROM episodic_fts
-                    JOIN episodic e ON e.rowid = episodic_fts.rowid
+                    JOIN available_episodic e ON e.rowid = episodic_fts.rowid
                     WHERE episodic_fts MATCH ?
                       AND e.deleted_at IS NULL
                       AND e.owner_user_id = ?
@@ -1031,7 +985,7 @@ class SqliteMemoryStore:
                     """
                     SELECT e.*, bm25(episodic_fts) AS _bm25
                     FROM episodic_fts
-                    JOIN episodic e ON e.rowid = episodic_fts.rowid
+                    JOIN available_episodic e ON e.rowid = episodic_fts.rowid
                     WHERE episodic_fts MATCH ?
                       AND e.deleted_at IS NULL
                       AND e.owner_user_id = ? AND e.persona_id = ?
@@ -1061,7 +1015,7 @@ class SqliteMemoryStore:
                 """
                 SELECT s.id
                 FROM semantic_fts
-                JOIN semantic s ON s.rowid = semantic_fts.rowid
+                JOIN available_semantic s ON s.rowid = semantic_fts.rowid
                 WHERE semantic_fts MATCH ?
                   AND s.pinned = 1 AND s.deleted_at IS NULL AND s.valid_until IS NULL
                   AND s.owner_user_id = ?
@@ -1081,7 +1035,7 @@ class SqliteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT * FROM semantic
+                SELECT * FROM available_semantic
                 WHERE deleted_at IS NULL AND valid_until IS NULL
                   AND owner_user_id = ?
                 ORDER BY updated_at DESC
@@ -1096,7 +1050,7 @@ class SqliteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT * FROM semantic
+                SELECT * FROM available_semantic
                 WHERE deleted_at IS NULL AND valid_until IS NULL
                   AND owner_user_id = ? AND memory_class = 'normal' AND pinned = 0
                 ORDER BY updated_at DESC, id ASC
@@ -1112,7 +1066,7 @@ class SqliteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT * FROM semantic
+                SELECT * FROM available_semantic
                 WHERE deleted_at IS NULL AND valid_until IS NULL
                   AND owner_user_id = ?
                 ORDER BY created_at DESC, id DESC
@@ -1155,7 +1109,7 @@ class SqliteMemoryStore:
             members = self._conn.execute(
                 f"""SELECT scm.*, s.statement, s.valid_from, s.valid_until
                     FROM semantic_change_member scm
-                    JOIN semantic s ON s.id = scm.semantic_id
+                    JOIN available_semantic s ON s.id = scm.semantic_id
                     WHERE scm.change_id IN ({placeholders})
                     ORDER BY scm.change_id, scm.role, scm.semantic_id""",
                 change_ids,
@@ -1197,7 +1151,7 @@ class SqliteMemoryStore:
     ) -> list[EpisodicRow]:
         """按 occurred_at DESC 列活跃情节记忆。``persona_id=None`` 时不加 persona 过滤。"""
         base = """
-            SELECT * FROM episodic
+            SELECT * FROM available_episodic
             WHERE deleted_at IS NULL AND owner_user_id = ?
         """
         params: list[Any] = [owner_user_id]
@@ -1383,18 +1337,6 @@ def _episodic_fact_data(row: EpisodicRow) -> tuple[object, ...]:
     )
 
 
-def _source_ref_touches(source_ref: str, session_id: str, event_uuids: set[str]) -> bool:
-    """判断 ``source_ref`` 的事件端点是否命中给定 uuid 集合。"""
-    prefix = f"{session_id}#"
-    if not source_ref.startswith(prefix):
-        return False
-    tail = source_ref[len(prefix) :]
-    if not tail:
-        return False
-    start, sep, end = tail.partition("..")
-    return start in event_uuids or (bool(sep) and end in event_uuids)
-
-
 # ----- 行映射 -----
 
 
@@ -1411,7 +1353,7 @@ def _to_semantic(r: sqlite3.Row) -> SemanticRow:
         speaker_origin=r["speaker_origin"],
         valid_from=parse_ts(r["valid_from"]),
         valid_until=parse_ts(r["valid_until"]),
-        provenance=json.loads(r["provenance"]),
+        provenance=json.loads(r["visible_provenance"]),
         deleted_at=parse_ts(r["deleted_at"]),
         owner_user_id=r["owner_user_id"],
         memory_class=r["memory_class"],

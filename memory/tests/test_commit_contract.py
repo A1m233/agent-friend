@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -11,7 +13,13 @@ from memory.extraction import AsyncExtractionWorker, ExtractionContextBuilder, E
 from memory.extraction.deferred import decode, encode, observation_id
 
 from llm_providers import ModelRequest, ModelResponse
-from memory import ConversationFragment, Memory, SqliteMemoryStore, Utterance
+from memory import (
+    ConversationFragment,
+    Memory,
+    SqliteMemoryStore,
+    Utterance,
+    existing_memory_sources,
+)
 
 
 class Model:
@@ -189,3 +197,152 @@ def test_deleted_source_cannot_be_recreated_by_same_core_receipt() -> None:
     assert len(model.requests) == 1
     memory.close()
     store.close()
+
+
+@pytest.mark.parametrize("kind", ["delete", "rewrite"])
+def test_second_instance_prevents_inflight_result_and_stale_reenqueue(
+    tmp_path: Path, kind: str
+) -> None:
+    starting, release = Event(), Event()
+
+    class WaitingModel(Model):
+        def generate(self, request: ModelRequest) -> ModelResponse:
+            starting.set()
+            assert release.wait(timeout=15)
+            return super().generate(request)
+
+    db = tmp_path / "memory.db"
+    first = SqliteMemoryStore(db)
+    model = WaitingModel(proposal(episode="stale"))
+    memory = Memory(first, Extractor(model), Reconciler(first))  # type: ignore[arg-type]
+    changes = existing_memory_sources(db)
+    assert changes is not None
+    original = replace(material(10), session_creation_identity="first")
+    receipt = memory.observe(original)
+    try:
+        assert starting.wait(timeout=10)
+        # Even the instance performing a blocked model call can change another session.
+        memory.prepare_session_delete("unrelated", "op", "first")
+        memory.abort_session_delete("unrelated", "op")
+        if kind == "rewrite":
+            changes.prepare_source_rewrite("s", "op", {"10"})
+            changes.finish_source_rewrite("s", "op")
+        else:
+            changes.prepare_session_delete("s", "op", "first")
+            changes.finish_session_delete("s", "op")
+    finally:
+        release.set()
+        memory.flush()
+    assert first.extraction_status(receipt.observation_id).status == "unknown"
+    assert memory.observe(original).status == "unknown"
+    memory.flush()
+    assert len(model.requests) == 1
+    assert not first.list_episodic(owner_user_id="local", persona_id="p")
+    assert first.extraction_cooldown() == 0
+    changes.close()
+    memory.close()
+
+
+def test_restart_restores_or_finishes_partial_source_change(tmp_path: Path) -> None:
+    db = tmp_path / "memory.db"
+    store = SqliteMemoryStore(db)
+    model = Model(proposal(episode="kept on deletion"))
+    memory = Memory(store, Extractor(model), Reconciler(store))  # type: ignore[arg-type]
+    memory.observe(material(0))
+    memory.flush()
+    pending = replace(material(1), defer_extraction=True)
+    receipt = memory.observe(pending)
+    memory.prepare_session_delete("s", "delete", "old")
+    assert memory.all_pending_source_operations() == [("s", "delete", "delete")]
+    assert not store.pending_extractions()
+    assert store.list_episodic(owner_user_id="local", persona_id="p")
+    memory.close()
+
+    store = SqliteMemoryStore(db)
+    memory = Memory(store, Extractor(Model()), Reconciler(store))  # type: ignore[arg-type]
+    assert memory.pending_source_operations("s") == [("delete", "delete")]
+    memory.abort_session_delete("s", "delete")
+    assert store.pending_extractions()[0][0] == receipt.observation_id
+    memory.prepare_session_delete("s", "delete", "old")
+    memory.finish_session_delete("s", "delete")
+    memory.finish_session_delete("s", "delete")
+    assert not store.pending_extractions()
+    assert store.list_episodic(owner_user_id="local", persona_id="p")
+    for old_identity in (None, "old"):
+        assert (
+            memory.observe(replace(pending, session_creation_identity=old_identity)).status
+            == "unknown"
+        )
+    assert memory.observe(replace(pending, session_creation_identity="new")).status == "pending"
+    reused_input = replace(material(0), session_creation_identity="new", defer_extraction=True)
+    assert memory.observe(reused_input).status == "pending"
+
+    memory.prepare_source_rewrite("s", "rewrite", {"0"})
+    assert not store.list_episodic(owner_user_id="local", persona_id="p")
+    assert not store.search_episodic("kept", owner_user_id="local", persona_id="p", limit=5)
+    memory.abort_source_rewrite("s", "rewrite")
+    assert store.search_episodic("kept", owner_user_id="local", persona_id="p", limit=5)
+    memory.prepare_source_rewrite("s", "rewrite", {"0"})
+    memory.finish_source_rewrite("s", "rewrite")
+    assert not store.list_episodic(owner_user_id="local", persona_id="p")
+    memory.close()
+
+
+def test_recreated_session_edits_its_own_generation_only(tmp_path: Path) -> None:
+    db = tmp_path / "memory.db"
+    store = SqliteMemoryStore(db)
+    model = Model(proposal(episode="first generation"), proposal(episode="second generation"))
+    memory = Memory(store, Extractor(model), Reconciler(store))  # type: ignore[arg-type]
+    first = replace(material(), session_creation_identity="first")
+    second = replace(first, session_creation_identity="second")
+    old_receipt = memory.observe(first)
+    memory.flush()
+    memory.prepare_session_delete("s", "delete", "first")
+    memory.finish_session_delete("s", "delete")
+    new_receipt = memory.observe(second)
+    memory.flush()
+    assert new_receipt.observation_id != old_receipt.observation_id
+    assert store.extraction_status(new_receipt.observation_id).status == "committed"
+    memory.prepare_source_rewrite("s", "rewrite", {"0"}, creation_identity="second")
+    memory.finish_source_rewrite("s", "rewrite")
+    assert [r.summary for r in store.list_episodic(owner_user_id="local", persona_id="p")] == [
+        "first generation"
+    ]
+    memory.close()
+
+
+def test_disabled_memory_opens_only_existing_private_store(tmp_path: Path) -> None:
+    missing = tmp_path / "absent" / "memory.db"
+    assert existing_memory_sources(missing) is None
+    assert not missing.parent.exists()
+    wrong = tmp_path / "other.db"
+    with sqlite3.connect(wrong) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER)")
+    conn.close()
+    with pytest.raises(sqlite3.DatabaseError):
+        existing_memory_sources(wrong)
+    with sqlite3.connect(wrong) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master").fetchall() == [("unrelated",)]
+    conn.close()
+
+    path = tmp_path / "memory.db"
+    store = SqliteMemoryStore(path)
+    ops = existing_memory_sources(path)
+    assert ops is not None
+    ops.prepare_source_rewrite("s", "edit", {"10"})
+    ops.close()
+    assert store.sources.pending() == [("s", "rewrite", "edit")]
+    ops = existing_memory_sources(path)
+    assert ops is not None
+    ops.finish_source_rewrite("s", "edit")
+    assert len(store.sources.matching("s", ["s#10"], None)) == 1
+    ops.close()
+    store.close()
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE schema_meta SET value='999' WHERE key='schema_version'")
+    with pytest.raises(sqlite3.DatabaseError):
+        existing_memory_sources(path)
+    assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone() == (
+        "999",
+    )
+    conn.close()

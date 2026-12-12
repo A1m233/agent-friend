@@ -12,6 +12,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
+from uuid import uuid4
 
 from .errors import SessionCorruptError
 
@@ -260,3 +261,31 @@ class Event:
             payload=obj["payload"],
             meta=meta,
         )
+
+
+def run_terminal_event(
+    *,
+    run_id: str,
+    status: Literal["completed", "interrupted", "failed"],
+    reason_code: str,
+    owner_runtime_instance_id: str,
+    source: Literal["runtime", "startup_reconciliation"] = "runtime",
+    recovered: bool = False,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+) -> Event:
+    return Event(
+        type="run_terminal",
+        uuid=str(uuid4()),
+        ts=datetime.now(UTC),
+        payload={
+            "run_id": run_id,
+            "status": status,
+            "reason_code": reason_code,
+            "source": source,
+            "recovered": recovered,
+            "started_at": started_at.isoformat() if started_at is not None else None,
+            "finished_at": finished_at.isoformat() if finished_at is not None else None,
+        },
+        meta={"run_id": run_id, "owner_runtime_instance_id": owner_runtime_instance_id},
+    )

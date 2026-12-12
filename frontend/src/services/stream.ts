@@ -49,6 +49,8 @@ export interface EditResendLatestInput {
   expectedUserMessageId?: string;
   /** 前端当前看到的旧最后一条 user 内容，用于后端并发保护。 */
   expectedUserContent?: string;
+  /** Frozen when editing starts. The bridge compares these against the current target. */
+  originalReferences?: ChatTextReference[];
   /** 编辑稿最终完整附件集；空数组表示删除全部附件。 */
   attachments: EditResendAttachmentInput[];
   references?: ChatTextReference[];
@@ -110,6 +112,17 @@ function referenceToWire(reference: ChatTextReference) {
       end: reference.locator.end,
     },
   };
+}
+
+/** SHA-256 of the sorted UTF-8 wire JSON, as used by quoted_text_references_fingerprint. */
+async function referenceFingerprint(references: ChatTextReference[]): Promise<string> {
+  const json = JSON.stringify(references.map(referenceToWire), (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0));
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /**
@@ -240,6 +253,8 @@ export async function* editResendLatestStream(
         text: input.text,
         expectedUserMessageId: input.expectedUserMessageId,
         expectedUserContent: input.expectedUserContent,
+        expectedReferenceFingerprint: input.originalReferences === undefined
+          ? undefined : await referenceFingerprint(input.originalReferences),
         attachments: input.attachments,
         ...(input.references
           ? { references: input.references.map(referenceToWire) }

@@ -50,8 +50,11 @@ class ActivityTimes:
         self.path(sid).unlink(missing_ok=True)
 
 
-def latest_timestamp(path: Path, fallback: datetime, check: CancelCheck) -> datetime:
-    with path.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+def latest_timestamp(path: Path, fallback: datetime, check: CancelCheck, size: int) -> datetime:
+    with (
+        path.open("rb") as source,
+        mmap.mmap(source.fileno(), size, access=mmap.ACCESS_READ) as data,
+    ):
         for start, stop, kind in records_reverse(data, len(data), check, _STARTS):
             if kind is not None and kind not in _MESSAGES:
                 continue

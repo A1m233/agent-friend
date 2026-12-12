@@ -17,18 +17,29 @@ interface ListSessionsOptions {
 
 interface DeleteArchivedSessionsOptions {
   q?: string;
+  operationId?: string;
 }
 
-interface DeleteSessionResult {
+export interface DeleteSessionResult {
+  operation_id?: string;
   session_id: string;
   deleted: true;
   workspace_cleanup?: WorkspaceCleanupReceipt;
 }
 
-interface DeleteArchivedResult {
+export interface DeleteArchivedResult {
+  operation_id?: string;
   deleted: number;
   session_ids: string[];
   workspace_cleanup?: Record<string, WorkspaceCleanupReceipt>;
+}
+
+export interface PendingDeletion {
+  operation_id: string;
+  kind: "single" | "archived";
+  selection: string;
+  status: "pending";
+  targets: { session_id: string; phase: "selected" | "started" | "deleted" | "done" | "rejected" }[];
 }
 
 interface SearchSessionsOptions {
@@ -71,6 +82,9 @@ function sessionQuery(options?: ListSessionsOptions | DeleteArchivedSessionsOpti
   }
   const query = options?.q?.trim();
   if (query) params.set("q", query);
+  if (options && "operationId" in options && options.operationId) {
+    params.set("operation_id", options.operationId);
+  }
   const raw = params.toString();
   return raw ? `?${raw}` : "";
 }
@@ -226,8 +240,21 @@ export const sessionsApi = {
     return http.patch<unknown, SessionSummary>(`/v1/sessions/${sessionId}`, { archived: false });
   },
 
-  delete(sessionId: string): Promise<DeleteSessionResult> {
-    return http.delete<unknown, DeleteSessionResult>(`/v1/sessions/${encodeURIComponent(sessionId)}`);
+  delete(sessionId: string, operationId?: string): Promise<DeleteSessionResult> {
+    return http.delete<unknown, DeleteSessionResult>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}${sessionQuery({ operationId })}`,
+    );
+  },
+
+  pendingDeletions(kind: PendingDeletion["kind"], selection: string) {
+    const query = new URLSearchParams({ kind, selection });
+    return http.get<unknown, { operations: PendingDeletion[] }>(`/v1/session-deletions?${query}`);
+  },
+
+  deletionResult(operationId: string) {
+    return http.get<unknown, PendingDeletion | DeleteSessionResult | DeleteArchivedResult>(
+      `/v1/session-deletions/${encodeURIComponent(operationId)}`,
+    );
   },
 
   workspaceCleanup(sessionId: string) {

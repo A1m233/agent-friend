@@ -48,6 +48,9 @@ from agent.paths import (
     tool_execution_evidence_dir,
     workspace_state_dir,
 )
+from agent.paths import (
+    sessions_dir as default_sessions_dir,
+)
 from agent.runtime import (
     AgentRuntime,
     HookKind,
@@ -104,7 +107,13 @@ from llm_providers import (
     ModelRuntimeConfig,
     MultimodalInputAdapter,
 )
-from memory import Memory, MemorySearchService, build_memory
+from memory import (
+    Memory,
+    MemorySearchService,
+    MemorySourceOperations,
+    build_memory,
+    existing_memory_sources,
+)
 from runtime_config import (
     DesktopSettingsReader,
     config_mode_from_env,
@@ -394,6 +403,7 @@ def _make_persistent_session_manager(
     attachment_store: AttachmentStore | None = None,
     workspace_manager: WorkspaceManager | None = None,
     workspace_recovery: WorkspaceRecoveryService | None = None,
+    source_operations: MemorySourceOperations | None = None,
 ) -> SessionManager:
     from agent.session_files import SessionFileService
 
@@ -406,6 +416,7 @@ def _make_persistent_session_manager(
         context_manager_factory=default_context_manager,
         tool_registry=tool_registry,
         memory=memory,
+        source_operations=source_operations,
         metadata_store=metadata_store,
         session_change_broker=session_change_broker,
         message_renderer=(multimodal_adapter.render_message if multimodal_adapter else None),
@@ -769,6 +780,15 @@ def build_runtime(
         runtime_instance_id=runtime_identity.bridge_instance_id,
         tool_execution_evidence_store=tool_evidence_store,
     )
+    # Disabling extraction/recall must not let a second instance commit an
+    # obsolete fragment. An isolated sessions override never inherits the
+    # default user's memory database implicitly.
+    source_operations = None
+    if memory is None and (
+        "memory_db" in settings.model_fields_set
+        or settings.sessions_dir.resolve() == default_sessions_dir().resolve()
+    ):
+        source_operations = existing_memory_sources(settings.memory_db)
     persistent_session_manager = _make_persistent_session_manager(
         persistent_store,
         tool_registry,
@@ -786,6 +806,7 @@ def build_runtime(
         attachment_store,
         workspace_manager,
         workspace_recovery,
+        source_operations=source_operations,
     )
 
     turn_coordinator = SessionTurnCoordinator()
@@ -1053,7 +1074,7 @@ def build_runtime(
         im_onboard_registry = _OnboardSessionRegistry(im_runtime=im_runtime)
     reminder_delivery = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
-        session_store=persistent_store,
+        session_manager=persistent_session_manager,
         agent_runtime=agent_runtime,
         presence_registry=presence_registry,
         im_runtime=im_runtime,

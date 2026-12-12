@@ -11,6 +11,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from ..maintenance.models import ACTIONS, MaintenanceError, canonical, fact, revision
+from .source_lifecycle import available_refs
 
 ORDINARY = "owner_user_id=? AND memory_class='normal' AND pinned=0"
 ACTIVE = "deleted_at IS NULL AND valid_until IS NULL"
@@ -34,7 +35,7 @@ class MaintenanceQueries:
 
     def current(self, owner: str, semantic_id: str, *, active: bool = False) -> dict[str, Any]:
         row = self.conn.execute(
-            f"SELECT * FROM semantic WHERE {ORDINARY} AND id=?"
+            f"SELECT * FROM available_semantic WHERE {ORDINARY} AND id=?"
             + (f" AND {ACTIVE}" if active else ""),
             (owner, semantic_id),
         ).fetchone()
@@ -51,7 +52,10 @@ class MaintenanceQueries:
             (semantic_id, owner),
         ):
             refs.update(json.loads(row[0]))
-        return sorted(ref for ref in refs if isinstance(ref, str))
+        effective = set(available_refs(self.conn, (ref for ref in refs if isinstance(ref, str))))
+        if value["deleted_at"] is None:
+            effective.update(value["provenance"])
+        return sorted(effective)
 
     def detail(
         self, owner: str, semantic_id: str, *, offset: int = 0, limit: int = 4000
@@ -83,7 +87,7 @@ class MaintenanceQueries:
             raise MaintenanceError("invalid_page_size")
         with self.lock:
             rows = self.conn.execute(
-                f"SELECT * FROM semantic WHERE {ORDINARY} AND {ACTIVE} "
+                f"SELECT * FROM available_semantic WHERE {ORDINARY} AND {ACTIVE} "
                 "AND id>? AND instr(lower(statement),lower(?))>0 ORDER BY id LIMIT ?",
                 (owner, after_id, query, limit + 1),
             ).fetchall()
@@ -129,7 +133,7 @@ class MaintenanceQueries:
                 values = [
                     fact(row)
                     for row in self.conn.execute(
-                        f"SELECT * FROM semantic WHERE {ORDINARY} AND {ACTIVE} "
+                        f"SELECT * FROM available_semantic WHERE {ORDINARY} AND {ACTIVE} "
                         "AND instr(lower(statement),lower(?))>0 ORDER BY id",
                         (owner, query),
                     )

@@ -259,6 +259,10 @@ class NotificationService:
         self._sync_workspace()
         return [self._revalidate(item).to_wire() for item in self.store.list()]
 
+    def invalidate_session(self, session_id: str) -> None:
+        for notification_id in self.store.pending_for_session(session_id):
+            self._publish(self.store.suppress(notification_id))
+
     def _check_presentation(self, notification_id: str) -> None:
         item = self.store.get(notification_id)
         if item.fact.event_key.startswith(WORKSPACE_EVENT_PREFIX):

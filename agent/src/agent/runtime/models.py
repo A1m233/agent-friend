@@ -136,6 +136,7 @@ class RunRequest:
     scheduler_submitted_ms: int = field(default_factory=monotonic_ms)
     input_buffer: RunInputBuffer | None = None
     control_event_callback: Callable[[ConversationEvent], None] | None = None
+    unbound_terminal_callback: Callable[[RunTerminal], None] | None = None
 
     @property
     def session_id(self) -> str:
@@ -202,7 +203,7 @@ class RunHandle:
         self._primary_consumer = primary_consumer
         self._consumer_attached = primary_consumer
         self._on_change = on_change
-        self._before_finish: Callable[[RunTerminal], None] | None = None
+        self._before_finish = request.unbound_terminal_callback
         self._finishing = False
         self._retained_usage: TurnDone | None = None
 

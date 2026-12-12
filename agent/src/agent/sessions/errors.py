@@ -36,6 +36,17 @@ class SessionWriterConflictError(SessionPersistError):
     """另一个 Bridge 已持有目标 session 的可写运行时 lease。"""
 
 
+class SessionIndexBusyError(SessionPersistError):
+    """The current business index could not be read within its contention budget."""
+
+
+class SessionHistoryChanged(ValueError):
+    """A journal advanced before its pinned index snapshot could be consumed."""
+
+    def __init__(self) -> None:
+        super().__init__("history_changed")
+
+
 class SessionCorruptError(SessionError):
     """会话文件结构损坏。
 

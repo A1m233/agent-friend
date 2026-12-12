@@ -55,6 +55,7 @@ class Reconciler:
         context: ExtractionContext | list[SemanticRow],
         *,
         scope: Literal["full", "core"] | None = None,
+        require_pending: bool = False,
     ) -> ExtractionResult:
         extraction_context = (
             context
@@ -74,6 +75,9 @@ class Reconciler:
         first_ref = source_refs[0] if source_refs else None
         last_ref = source_refs[-1] if source_refs else None
         observation_id = _observation_id(fragment, first_ref, last_ref, scope=scope)
+        observation_id = self._store.sources.observation_identity(  # type: ignore[attr-defined]
+            observation_id, fragment.session_id, fragment.session_creation_identity
+        )
         output_sha256 = hashlib.sha256(
             json.dumps(asdict(output), ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -96,6 +100,14 @@ class Reconciler:
             output_sha256=output_sha256,
             output_contract_version=output.output_contract_version,
             committed_at=now,
+            creation_identity=fragment.session_creation_identity,
+            source_refs=source_refs
+            + (
+                list(fragment.semantic_update_context.source_refs)
+                if fragment.semantic_update_context
+                else []
+            ),
+            require_pending=require_pending,
         ) as tx:
             if tx is None:
                 return ExtractionResult(
@@ -253,7 +265,7 @@ class Reconciler:
                     added_semantic.append(fact.statement)
 
             for row in episodic_rows:
-                tx.add_episodic(row)
+                tx.add_episodic(row, source_refs)
 
         return ExtractionResult(
             session_id=fragment.session_id,

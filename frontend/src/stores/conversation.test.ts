@@ -1552,6 +1552,7 @@ describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
         text: "新问题",
         expectedUserMessageId: "old-user",
         expectedUserContent: "旧问题",
+        originalReferences: [],
         attachments: [],
       },
       expect.objectContaining({

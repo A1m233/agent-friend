@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -16,9 +17,10 @@ from agent.conversation_events import ConversationEvent, TextDelta, TurnDone
 from agent.runtime import AgentRuntime, RunOutcome
 from agent.runtime.steering import RunInputBuffer
 from agent.session_requests.user_input import InputReceipt, UserInput
+from agent.sessions import SessionPersistError
 from agent.sessions.events import Event, EventType
-from agent.sessions.steering import received_input_event
-from agent.system_prompt import IM_QQ_SURFACE
+from agent.sessions.steering import received_input_event, received_user_input
+from agent.system_prompt import DESKTOP_CHAT_SURFACE, IM_QQ_SURFACE
 from agent_bridge.assembly import BridgeRuntime
 from agent_bridge.protocols.ag_ui.routes import register_routes
 from agent_bridge.protocols.im.provider import OutboundSendResult
@@ -143,6 +145,278 @@ def test_first_http_input_after_a_torn_write_recovers_and_completes(tmp_path: Pa
         assert inputs[0].meta["previous_event_id"] == recovery.uuid
         assert events.index(recovery) < events.index(inputs[0])
         assert fragment in path.read_bytes()
+    finally:
+        engine.stop()
+        manager.close()
+
+
+@pytest.mark.parametrize("fault", ("fsync", "lost_ack", "binding", "other_owner"))
+def test_recover_original_receipt_without_replaying_failed_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    model = Mock(context_window=128_000)
+    runtime, manager, engine = make_runtime(tmp_path, lambda _: cast(LanguageModel, model))
+    manager.create("default", runtime.default_model, session_id="room")
+    path = runtime.settings.sessions_dir / "room.jsonl"
+    initial = path.stat()
+    original_sync = os.fsync
+    sync_failures = []
+
+    def fail_journal_sync(fd: int) -> None:
+        info = os.fstat(fd)
+        if fault == "fsync" and os.path.samestat(initial, info) and info.st_size > initial.st_size:
+            sync_failures.append(info.st_size)
+            raise OSError("journal synchronization failed")
+        original_sync(fd)
+
+    service = SessionRequestService(runtime)
+    terminal = threading.Event()
+    service.add_terminal_listener(lambda *_: terminal.set())
+    app = FastAPI()
+    register_routes(app, replace(runtime, session_request_service=service))
+    body = {
+        "thread_id": "room",
+        "run_id": "original",
+        "messages": [{"id": "input-a", "role": "user", "content": "one input"}],
+        "tools": [],
+        "context": [],
+        "state": {},
+        "forwarded_props": {},
+    }
+    lookup = "/v1/sessions/room/inputs/input-a"
+    engine.start()
+    try:
+        with monkeypatch.context() as failing, TestClient(app) as http:
+            if fault == "fsync":
+                failing.setattr(os, "fsync", fail_journal_sync)
+            elif fault == "lost_ack":
+                append = manager.append_received_input
+
+                def lose_ack(session_id: str, event: Event, *, require_new: bool) -> Event:
+                    append(session_id, event, require_new=require_new)
+                    raise SessionPersistError("lost acknowledgement after commit")
+
+                failing.setattr(manager, "append_received_input", lose_ack)
+            elif fault == "binding":
+                from agent_bridge.session_bridge import SessionBridge
+
+                def fail_binding(*args: object, **kwargs: object) -> None:
+                    raise SessionPersistError("failed to bind after receiving input")
+
+                failing.setattr(SessionBridge, "bind_persistent", fail_binding)
+            else:
+                append = manager.append_received_input
+
+                def race_other_owner(session_id: str, event: Event, *, require_new: bool) -> Event:
+                    # A separate owner won after our last admission read, using both original IDs.
+                    other = SessionManager(JsonlSessionStore(runtime.settings.sessions_dir))
+                    try:
+                        other.append_received_input(
+                            session_id,
+                            replace(
+                                event, meta={**event.meta, "owner_runtime_instance_id": "other"}
+                            ),
+                        )
+                    finally:
+                        other.close()
+                    return append(session_id, event, require_new=require_new)
+
+                failing.setattr(manager, "append_received_input", race_other_owner)
+
+            response = http.post("/ag-ui/input", json=body)
+            assert response.status_code == (503 if fault == "fsync" else 200), response.text
+            assert terminal.wait(5)
+            assert http.get(lookup).status_code == response.status_code
+            assert http.post("/ag-ui/input", json=body).status_code == response.status_code
+            if fault == "fsync":
+                assert len(sync_failures) >= 3  # Writer, confirmation and later GET all failed.
+            snapshot = engine.get_run_snapshot("original")
+            assert snapshot and snapshot.outcome is (
+                RunOutcome.SKIPPED if fault == "other_owner" else RunOutcome.FAILED
+            )
+            assert len(engine.list_run_snapshots()) == 1
+    finally:
+        engine.stop()
+        manager.close()
+
+    runtime, reopened, restarted = make_runtime(tmp_path, lambda _: cast(LanguageModel, model))
+    app = FastAPI()
+    register_routes(app, replace(runtime, session_request_service=SessionRequestService(runtime)))
+    restarted.start()
+    try:
+        with TestClient(app) as http:
+            receipt = http.get(lookup)
+            assert receipt.status_code == 200, receipt.text
+            assert receipt.json()["ownerRunId"] == "original"
+            assert (
+                http.post("/ag-ui/input", json={**body, "run_id": "retry"}).json() == receipt.json()
+            )
+            assert restarted.list_run_snapshots() == []
+        events = JsonlSessionStore(runtime.settings.sessions_dir).load("room").events
+        assert [e.uuid for e in events if e.type == "user_input_received"] == ["input-a"]
+        assert not any(e.type == "input_applied" for e in events)
+        terminals = [e for e in events if e.type == "run_terminal"]
+        if fault in {"fsync", "other_owner"}:
+            # Neither an uncertain write nor another owner's receipt authorizes a terminal.
+            assert not terminals
+        else:
+            assert len(terminals) == 1
+            assert terminals[0].payload["status"] == "failed"
+            assert terminals[0].payload["reason_code"] == snapshot.reason_code
+        model.stream.assert_not_called()
+    finally:
+        restarted.stop()
+        reopened.close()
+
+
+def test_platform_source_replay_checks_the_original_input_fingerprint(tmp_path: Path) -> None:
+    model = Mock()
+    runtime, manager, engine = make_runtime(tmp_path, lambda _: cast(LanguageModel, model))
+    manager.create("default", runtime.default_model, session_id="room")
+    service = SessionRequestService(runtime)
+    source = {"platform_message_keys": ["QQ/private:room:one"]}
+    original = UserInput("original", "hello", source=source, surface=DESKTOP_CHAT_SURFACE)
+    manager.append_received_input("room", received_user_input(original, "owner"))
+    boot = PersistentBootstrap(
+        thread_id="room",
+        new_user_input="hello",
+        default_persona="default",
+        default_model=runtime.default_model,
+    )
+    try:
+        receipt = service.receive_human(
+            boot=boot, run_id="candidate", user_event_id="alias", source=source
+        )
+        assert (receipt.message_id, receipt.run_id) == ("original", "owner")
+        with pytest.raises(ValueError, match="user_input_id_conflict"):
+            service.receive_human(
+                boot=replace(boot, new_user_input="different"),
+                run_id="candidate",
+                user_event_id="alias",
+                source=source,
+            )
+        assert not engine.list_run_snapshots()
+        model.stream.assert_not_called()
+    finally:
+        manager.close()
+
+
+def test_bound_failure_keeps_original_reason_when_terminal_write_also_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.sessions.errors import SessionWriterConflictError
+
+    class FailedExecution(RuntimeError):
+        reason_code = "execution_failed_after_binding"
+
+    original = FailedExecution("failed before the model call")
+
+    def fail_execution(*args: object, **kwargs: object) -> Iterator[ConversationEvent]:
+        raise original
+
+    def fail_terminal(*args: object, **kwargs: object) -> bool:
+        raise SessionWriterConflictError("resident writer is stale")
+
+    monkeypatch.setattr(Conversation, "stream", fail_execution)
+    monkeypatch.setattr(Conversation, "append_run_terminal_event", fail_terminal)
+    runtime, manager, engine = make_runtime(
+        tmp_path, lambda _: cast(LanguageModel, Mock(context_window=128_000))
+    )
+    service = SessionRequestService(runtime)
+    done = threading.Event()
+    service.add_terminal_listener(lambda *_: done.set())
+    engine.start()
+    try:
+        boot = PersistentBootstrap(
+            thread_id="room",
+            new_user_input="hello",
+            default_persona="default",
+            default_model=runtime.default_model,
+        )
+        receipt = service.receive_human(
+            boot=boot, run_id="bound", user_event_id="input", allow_create=True
+        )
+        assert done.wait(5)
+        assert receipt == service.lookup_human_input("room", "input")
+        snapshot = engine.get_run_snapshot("bound")
+        assert snapshot and snapshot.outcome is RunOutcome.FAILED
+        assert snapshot.reason_code == original.reason_code
+        assert any("SessionWriterConflictError" in note for note in original.__notes__)
+    finally:
+        engine.stop()
+        manager.close()
+
+
+@pytest.mark.parametrize("changed_after_failure", [False, True])
+def test_next_execution_retires_only_its_own_unconfirmed_resident_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_after_failure: bool
+) -> None:
+    calls: list[ModelRequest] = []
+
+    class Model:
+        context_window = 128_000
+
+        def stream(self, request: ModelRequest) -> Iterator[LLMStreamEvent]:
+            calls.append(request)
+            yield LLMTextDelta(text="reply")
+            yield LLMTurnDone(stop_reason="end_turn")
+
+    runtime, manager, engine = make_runtime(tmp_path, lambda _: cast(LanguageModel, Model()))
+    session = manager.create("default", runtime.default_model, session_id="room")
+    manager.start_conversation(session)
+    resident = manager.resident_states()["room"]
+    path = runtime.settings.sessions_dir / "room.jsonl"
+    before = path.stat()
+    original_sync = os.fsync
+
+    def fail_sync(fd: int) -> None:
+        info = os.fstat(fd)
+        if os.path.samestat(before, info) and info.st_size > before.st_size:
+            raise OSError("could not sync receipt on the resident writer")
+        original_sync(fd)
+
+    done = threading.Event()
+    service = SessionRequestService(runtime)
+    service.add_terminal_listener(lambda *_: done.set())
+    app = FastAPI()
+    register_routes(app, replace(runtime, session_request_service=service))
+
+    def body(uid: str) -> dict[str, Any]:
+        return {
+            "thread_id": "room",
+            "run_id": f"run-{uid}",
+            "messages": [{"id": uid, "role": "user", "content": uid}],
+            "tools": [],
+            "context": [],
+            "state": {},
+            "forwarded_props": {},
+        }
+
+    engine.start()
+    try:
+        with TestClient(app) as http:
+            with monkeypatch.context() as failing:
+                failing.setattr(os, "fsync", fail_sync)
+                assert http.post("/ag-ui/input", json=body("uncertain")).status_code == 503
+                assert done.wait(5)
+            assert http.get("/v1/sessions/room/inputs/uncertain").status_code == 200
+            assert manager.resident_states()["room"] is resident
+            if changed_after_failure:
+                JsonlSessionStore(path.parent).append_event(
+                    "room",
+                    Event("user_message", "external", datetime.now(UTC), {"content": "other"}),
+                )
+            done.clear()
+            response = http.post("/ag-ui/input", json=body("new"))
+            assert response.status_code == (503 if changed_after_failure else 200), response.text
+            assert done.wait(5)
+            assert bool(calls) is not changed_after_failure
+            if calls:
+                assert len(calls) == 1
+                users = [
+                    item.get("content") for item in calls[0].messages if item.get("role") == "user"
+                ]
+                assert "new" in users and "uncertain" not in users
     finally:
         engine.stop()
         manager.close()
@@ -434,9 +708,9 @@ def test_input_receipts_survive_lost_ack_and_expired_draft(
 
         original = manager.append_received_input
 
-        def fail_append(sid: str, event: Event) -> Event:
+        def fail_append(sid: str, event: Event, *, require_new: bool = False) -> Event:
             if event.uuid == "ack-lost":
-                original(sid, event)
+                original(sid, event, require_new=require_new)
             raise OSError("simulated receipt write failure")
 
         monkeypatch.setattr(manager, "append_received_input", fail_append)

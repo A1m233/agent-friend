@@ -728,6 +728,7 @@ class IMRouter:
                     session_id,
                     run_id=run_id,
                     source=source,
+                    anchor_message_id=image_events[0].uuid,
                     part_index=index,
                     outcome=receipt.outcome,
                     error_kind=receipt.error_kind,

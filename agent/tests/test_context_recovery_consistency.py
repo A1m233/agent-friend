@@ -145,8 +145,21 @@ def test_failed_edit_preserves_compacted_prefix_warm_and_cold(
     before = len(conv._session_model_history.items)
     conv._context_manager = _UnavailableContext()
     if legacy:
-        # Reproduce an old-version failure: only the business rewrite was committed.
-        monkeypatch.setattr(conv, "_commit_accepted_user_input", lambda *_: None)
+        # Older versions wrote both business events separately before trying
+        # to persist the accepted model history. Recreate the actual old log.
+        def commit_business_only(
+            prefix: list[Message], user_id: str, *, edit_events: list[Event], **_: Any
+        ) -> None:
+            assert edit_events[0].payload["replacement_user_uuid"] == user_id
+            for event in edit_events:
+                if event.type == "turn_rewrite":
+                    old_payload = dict(event.payload)
+                    del old_payload["replacement_user_uuid"]
+                    event = replace(event, payload=old_payload)
+                store.append_event(session.session_id, event)
+                session.append(event)
+
+        monkeypatch.setattr(conv, "_commit_accepted_user_input", commit_business_only)
     with pytest.raises(ContextCompactionUnavailableError):
         list(conv.edit_resend_latest("replacement task", run_id="edit"))
     conv._session_model_history.reconcile(session)

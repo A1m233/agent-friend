@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from agent.errors import AgentError
 from agent.sessions.reading.snapshot import SessionRead
 from agent_bridge.attachment_reconciliation import reconcile_attachments
 from agent_bridge.session_bridge import SessionBridge
@@ -160,3 +161,30 @@ def test_generated_image_ownership_integrity_gc_and_receipt(tmp_path: Path) -> N
     path.write_bytes(b"\x89PNG\r\n\x1a\nmodified")
     with pytest.raises(ValueError, match="image_integrity_failed"):
         bridge.generated_image_path(session.session_id, "image")
+
+
+@pytest.mark.parametrize("source", ["image", None])
+def test_late_image_receipt_cannot_attach_to_recreated_session(
+    tmp_path: Path, source: str | None
+) -> None:
+    store = JsonlSessionStore(tmp_path)
+    original = Session.new("old", "default", "test/model")
+    store.create(original)
+    store.append_event(
+        original.session_id,
+        Event("assistant_message", "image", original.created_at, {"content": "image"}),
+    )
+    bridge = SessionBridge(MagicMock(persistent_session_manager=SessionManager(store)))
+    store.delete(original.session_id)
+    store.create(Session.new("new", "default", "test/model", session_id=original.session_id))
+    with pytest.raises(AgentError, match="delivery_source_missing"):
+        bridge.record_image_delivery(
+            original.session_id,
+            run_id="old-run",
+            source=source,
+            anchor_message_id="image",
+            part_index=0 if source else -1,
+            outcome="delivered",
+            error_kind=None,
+        )
+    assert [event.type for event in store.load(original.session_id).events] == ["session_meta"]

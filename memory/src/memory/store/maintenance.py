@@ -17,6 +17,7 @@ from ..maintenance.models import (
 )
 from .maintenance_queries import MaintenanceQueries, timestamp
 from .schema import SemanticRow
+from .source_lifecycle import available_refs
 
 
 class MaintenanceRepository(MaintenanceQueries):
@@ -221,6 +222,11 @@ class MaintenanceRepository(MaintenanceQueries):
                 refs = list(operation["source_refs"])
                 if authorization.source_ref and authorization.source_ref not in refs:
                     refs.append(authorization.source_ref)
+                # Keep the original approval in the change audit. A delayed
+                # commit may only attach currently usable sources to a new fact.
+                effective = set(available_refs(self.conn, refs))
+                for target in operation["targets"]:
+                    effective.update(self.current(owner, target["semantic_id"])["provenance"])
                 first = self.current(owner, operation["targets"][0]["semantic_id"])
                 tx.add_semantic_change(
                     change_id=change_id,
@@ -270,7 +276,7 @@ class MaintenanceRepository(MaintenanceQueries):
                             created_at=now,
                             updated_at=now,
                             valid_from=now,
-                            provenance=refs,
+                            provenance=[ref for ref in refs if ref in effective],
                         )
                     )
                     tx.add_semantic_change_member(

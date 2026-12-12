@@ -38,7 +38,6 @@ from agent.runtime.errors import SessionBusyError
 from agent.runtime.models import RunRequest
 from agent.runtime.steering import RunInputBuffer
 from agent.sessions.continuation import continuation_target
-from agent.sessions.errors import ArchiveSelectionChangedError
 from agent.sessions.query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot
 from agent.sessions.read_views.display import display_event, public_reasoning_payload
 from agent.sessions.reading import EventFilter
@@ -69,9 +68,9 @@ from ..attachment_inputs import (
     ExistingAttachmentInput,
     prepare_attachment_input,
 )
-from ..attachment_reconciliation import reconcile_attachments
 from ..errors import build_openai_error_envelope, map_exception
 from ..protocols.ag_ui.encoders import encode_stream
+from ..session_deletion import register_delete_routes
 from ..session_turns import SessionTurnCoordinator
 from .runs import DESKTOP_TEXT_CONTROL_SCOPE
 from .session_reads import read_session, stream_session_records
@@ -562,7 +561,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             with mgr.reader.snapshot(session_id, cancel_check=cancel) as read:
                 if read.source_version != config.source_version:
                     raise ValueError("history_changed")
-                return read.latest("user_message"), config.current_model
+                return read.latest_editable_input(), config.current_model
 
         target, model = await read_session(request, read_edit_target)
         if target is None:
@@ -713,6 +712,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     ),
                     channel="text",
                     surface=DESKTOP_CHAT_SURFACE,
+                    run_id=run_id,
                 ),
                 channel="text",
                 surface=DESKTOP_CHAT_SURFACE,
@@ -900,60 +900,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @router.delete("/sessions/archived")
-    def delete_archived_sessions(
-        q: str | None = Query(None, description="可选：只删除标题搜索命中的归档会话"),
-    ) -> Any:
-        """删除已归档会话。"""
-        try:
-            with ExitStack() as stack:
-
-                def reserve(session_id: str) -> None:
-                    if runtime.agent_runtime is not None:
-                        stack.enter_context(
-                            runtime.agent_runtime.try_reserve_session_mutation(
-                                session_id, cancel_queued=True
-                            )
-                        )
-                    stack.enter_context(runtime.turn_coordinator.try_hold(session_id))
-                    stack.enter_context(title_edits.try_hold(session_id))
-
-                deleted = mgr.delete_archived(query=q, reserve=reserve)
-                for deleted_id in deleted:
-                    if runtime.message_exposure is not None:
-                        runtime.message_exposure.store.delete_session(deleted_id)
-                    if runtime.companionship is not None:
-                        runtime.companionship.store.forget_session(deleted_id)
-                    if runtime.session_delivery is not None:
-                        runtime.session_delivery.store.forget_session(deleted_id)
-                if runtime.scheduled_task_store:
-                    for deleted_id in deleted:
-                        runtime.scheduled_task_store.pause_for_target(
-                            deleted_id, "target_session_missing"
-                        )
-        except ArchiveSelectionChangedError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except Exception as exc:
-            error = map_exception(exc)
-            return JSONResponse(
-                status_code=error.http_status,
-                content=build_openai_error_envelope(error),
-            )
-        reconcile_attachments(runtime)
-        if runtime.execution_environment_manager is not None:
-            for session_id in deleted:
-                try:
-                    runtime.execution_environment_manager.delete_session(session_id)
-                except Exception:
-                    logger.warning(
-                        "execution environment cleanup failed for deleted archived session",
-                        exc_info=True,
-                    )
-        return {
-            "deleted": len(deleted),
-            "session_ids": deleted,
-            "workspace_cleanup": {sid: mgr.workspace_cleanup_status(sid) for sid in deleted},
-        }
+    register_delete_routes(router, runtime, title_edits)
 
     @router.get("/sessions/{session_id}/workspace-cleanup")
     def workspace_cleanup_status(session_id: str) -> Any:
@@ -971,63 +918,6 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         if cleanup["status"] == "unavailable":
             raise HTTPException(status_code=503, detail="Workspace cleanup state is unavailable")
         return {"session_id": session_id, "workspace_cleanup": cleanup}
-
-    @router.delete("/sessions/{session_id}")
-    def delete_session(session_id: str) -> Any:
-        """删除 session（内部清理用）。
-
-        当前唯一调用方是 voice_bridge：如果它为一次语音通话临时创建了 session，
-        但挂断时发现没有产生任何 user / assistant 消息，就删除这条空记录，避免
-        历史列表被无内容通话污染。
-        """
-        if (
-            runtime.companionship is not None
-            and runtime.companionship.store.read()["inner_session_id"] == session_id
-        ):
-            runtime.companionship.control("disable", user_initiated=True)
-        try:
-            with ExitStack() as stack:
-                if runtime.agent_runtime is not None:
-                    stack.enter_context(
-                        runtime.agent_runtime.try_reserve_session_mutation(
-                            session_id, cancel_queued=True
-                        )
-                    )
-                stack.enter_context(runtime.turn_coordinator.try_hold(session_id))
-                stack.enter_context(title_edits.try_hold(session_id))
-                mgr.delete(session_id)
-                if runtime.message_exposure is not None:
-                    runtime.message_exposure.store.delete_session(session_id)
-                if runtime.companionship is not None:
-                    runtime.companionship.store.forget_session(session_id)
-                if runtime.session_delivery is not None:
-                    runtime.session_delivery.store.forget_session(session_id)
-                if runtime.scheduled_task_store:
-                    runtime.scheduled_task_store.pause_for_target(
-                        session_id, "target_session_missing"
-                    )
-        except SessionNotFoundError as e:
-            raise HTTPException(status_code=404, detail=str(e)) from e
-        except Exception as exc:
-            error = map_exception(exc)
-            return JSONResponse(
-                status_code=error.http_status,
-                content=build_openai_error_envelope(error),
-            )
-        reconcile_attachments(runtime)
-        if runtime.execution_environment_manager is not None:
-            try:
-                runtime.execution_environment_manager.delete_session(session_id)
-            except Exception:
-                logger.warning(
-                    "execution environment cleanup failed for deleted session",
-                    exc_info=True,
-                )
-        return {
-            "session_id": session_id,
-            "deleted": True,
-            "workspace_cleanup": mgr.workspace_cleanup_status(session_id),
-        }
 
     @router.post("/sessions/{session_id}/persona")
     def switch_persona(session_id: str, body: PersonaSwitchBody) -> Any:

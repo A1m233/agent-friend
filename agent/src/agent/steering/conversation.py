@@ -18,6 +18,7 @@ from ..conversation_events import (
 from ..runtime.steering import RunInputBuffer, SamplingPreempted
 from ..session_requests.user_input import InputReceipt, UserInput
 from ..sessions.events import Event
+from ..sessions.mutations import append_to_session, serialized_session
 from ..sessions.steering import applied_input_event, received_user_input
 
 if TYPE_CHECKING:
@@ -43,8 +44,9 @@ class ConversationInputs:
         self._events: deque[ConversationEvent] = deque()
 
     def _append(self, event: Event) -> Event:
-        self.conv._store.append_event(self.buffer.session_id, event)
-        self.conv.session.append(event)
+        if self.buffer.session_id != self.conv.session.session_id:
+            raise ValueError("input buffer belongs to a different session")
+        append_to_session(self.conv._store, self.conv.session, event)
         return event
 
     def _publish(self, event: ConversationEvent) -> None:
@@ -68,19 +70,26 @@ class ConversationInputs:
             else []
         )
         event = received_user_input(replace(message, references=tuple(refs)), self.buffer.run_id)
-        previous = session.events[-1].uuid if session.events else None
-        self._append(
-            replace(
-                event,
-                meta={
-                    **event.meta,
-                    "previous_event_id": previous,
-                    "input_starts_run": self.reply_to is None
-                    and not self._announced
-                    and not self.buffer.pending_inputs(),
-                },
-            )
+        event = replace(
+            event,
+            meta={
+                **event.meta,
+                "input_starts_run": self.reply_to is None
+                and not self._announced
+                and not self.buffer.pending_inputs(),
+            },
         )
+        if self.conv._append_received_input is not None:
+            stored = self.conv._append_received_input(session.session_id, event)
+            return InputReceipt(
+                session.session_id,
+                stored.meta["run_id"],
+                stored.uuid,
+                stored.meta["previous_event_id"],
+            )
+        with serialized_session(session.session_id):
+            previous = session.events[-1].uuid if session.events else None
+            self._append(replace(event, meta={**event.meta, "previous_event_id": previous}))
         return InputReceipt(session.session_id, self.buffer.run_id, event.uuid, previous)
 
     def check(self) -> None:

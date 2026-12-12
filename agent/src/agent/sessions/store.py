@@ -35,12 +35,17 @@ from llm_providers import (
 )
 
 from ..message_exposure import content_version
+from . import edit_journal
 from .business_index import BusinessIndex
 from .business_index.builds import BusinessBuilds
 from .business_index.cancellation import sticky_cancellation
+from .business_index.reads import is_index_busy, is_index_corrupt, retry_index_read
 from .changes import SessionChangeBroker
+from .deletion_journal import DeletionJournal
 from .errors import (
     SessionCorruptError,
+    SessionHistoryChanged,
+    SessionIndexBusyError,
     SessionNotFoundError,
     SessionPersistError,
     SessionWriterConflictError,
@@ -112,9 +117,12 @@ class _PortalockerWriterLease:
         self._validate = validate
         self._on_release = on_release
 
-    def validate(self) -> None:
+    def check_open(self) -> None:
         if self._handle is None:
             raise SessionWriterConflictError("session writer lease 已释放")
+
+    def validate(self) -> None:
+        self.check_open()
         self._validate()
 
     def release(self) -> None:
@@ -311,6 +319,7 @@ class JsonlSessionStore:
         self._summary_lock = Lock()
         # Each lease also remembers whether its current tail has been checked.
         self._writer_versions: dict[str, tuple[SourceVersion, bool]] = {}
+        self._uncertain_writes: dict[str, tuple[SourceVersion, str | None]] = {}
         try:
             self._base_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -377,6 +386,8 @@ class JsonlSessionStore:
     def _create_lock(self, path: Path, session_id: str) -> Iterator[BinaryIO]:
         # Keep an absent session stable while its prior workspace is being cleaned up.
         with self.maintenance_guard(session_id):
+            if DeletionJournal(self._base_dir).blocks_creation(session_id):
+                raise SessionWriterConflictError("原会话尚在清理，暂时不能重建")
             existing = self._existing_path(session_id)
             if existing is not None:
                 raise SessionPersistError(f"会话文件已存在，不允许覆盖: {existing}")
@@ -438,6 +449,8 @@ class JsonlSessionStore:
         """Serialize file replacement with appends, including the open/rename gap."""
         path = self._base_dir / f"{_session_filename_stem(session_id)}.maintenance.lock"
         with portalocker.Lock(path, "a+b", timeout=_LOCK_TIMEOUT_SECONDS):
+            # Complete the original operation before append, replacement or deletion.
+            edit_journal.recover_if_needed(self._path(session_id), timeout=_LOCK_TIMEOUT_SECONDS)
             yield
 
     @contextmanager
@@ -459,6 +472,80 @@ class JsonlSessionStore:
             except (UnicodeDecodeError, SessionCorruptError) as exc:
                 raise SessionCorruptError("会话尾部需要恢复，暂时不能追加事件") from exc
 
+    def confirm_journal_version(self, session_id: str, version: SourceVersion) -> None:
+        """A positive lookup can see flushed bytes even if the writer's fsync failed."""
+        path = self._existing_path(session_id)
+        if path is None or self._source_version(path) != version:
+            raise ValueError("history_changed")
+        if self._writer_versions.get(session_id) == (version, True):
+            return  # This owner already synced this exact file version.
+        try:
+            with self._append_lock(path, session_id) as handle:
+                if self._handle_version(handle, path) != version:
+                    raise ValueError("history_changed")
+                os.fsync(handle.fileno())
+        except SessionNotFoundError as exc:
+            raise ValueError("history_changed") from exc
+        except (LockException, OSError) as exc:
+            raise SessionPersistError("无法确认会话写入已同步") from exc
+
+    def edit_base_version(self, session_id: str) -> SourceVersion:
+        version = self.reader.version(session_id)
+        self._validate_writer_version(session_id, version)
+        return version
+
+    def edit_published(self, session_id: str, operation_id: str) -> bool:
+        """Resolve a prepared edit from the journal under its owner's lease."""
+        with self.reader.snapshot(session_id) as read:
+            marker = read.event(operation_id, active=False)
+            return marker is not None and marker.type == "turn_rewrite"
+
+    def has_unconfirmed_write(self, session_id: str) -> bool:
+        failed = self._uncertain_writes.get(session_id)
+        if failed is None:
+            return False
+        version, expected = failed
+        source = self._existing_path(session_id)
+        if source is None:
+            return False
+        current = self._source_version(source)
+        if current == version:
+            return True
+        if expected is None or version[:2] != current[:2]:
+            return False
+        # Only an interrupted edit can legitimately grow after the failed write.
+        # Recovery must match the complete candidate, not just its byte count.
+        actual, digest = self._hash_source(source, None)
+        return actual == current and digest.hexdigest() == expected
+
+    def _note_write_failure(
+        self,
+        session_id: str,
+        path: Path,
+        binary: BinaryIO,
+        before: SourceVersion,
+        chunks: list[bytes],
+        is_edit: bool,
+    ) -> None:
+        if session_id not in self._writer_versions:
+            return
+        with suppress(OSError):
+            binary.flush()
+        with suppress(OSError):
+            actual = self._handle_version(binary, path)
+            pending = is_edit and edit_journal.pending_path(path).exists()
+            if pending or actual != before:
+                self._uncertain_writes[session_id] = (actual, None)
+                if pending:
+                    # Only this exceptional path re-hashes the original prefix.
+                    digest = sha256()
+                    binary.seek(0)
+                    for chunk in self._read_snapshot_bytes(binary, before[2], None):
+                        digest.update(chunk)
+                    for chunk in chunks:
+                        digest.update(chunk)
+                    self._uncertain_writes[session_id] = (actual, digest.hexdigest())
+
     def _append_events(self, session_id: str, events: list[Event]) -> None:
         path = self._existing_path(session_id)
         if path is None:
@@ -466,6 +553,12 @@ class JsonlSessionStore:
         try:
             # Encode before the OS lock; preserve missing-session/error semantics.
             encoded = [(item.to_jsonl().encode("utf-8") + b"\n") for item in events]
+            replacement = events[0].payload.get("replacement_user_uuid")
+            is_edit = events[0].type == "turn_rewrite" and replacement is not None
+            if is_edit and not any(
+                e.type == "user_message" and e.uuid == replacement for e in events[1:]
+            ):
+                raise SessionPersistError("编辑缺少对应的新输入")
             with (
                 observe_session_file("append", session_id) as observation,
                 observation.locked(self._append_lock(path, session_id)) as f,
@@ -487,15 +580,31 @@ class JsonlSessionStore:
                         binary.seek(-1, os.SEEK_END)
                         if binary.read(1) != b"\n":
                             clean_boundary = False
-                            binary.seek(0, os.SEEK_END)
-                            observation.byte_count += binary.write(b"\n")
                     binary.seek(0, os.SEEK_END)
-                with observation.phase("write_flush"):
-                    for data in encoded:
-                        observation.byte_count += binary.write(data)
-                    binary.flush()
-                with observation.phase("fsync"):
-                    os.fsync(binary.fileno())
+                    chunks = encoded if clean_boundary else [b"\n", *encoded]
+                try:
+                    intent = None
+                    if is_edit:
+                        intent = edit_journal.publish(
+                            path,
+                            binary,
+                            session_id=session_id,
+                            operation=events[0].uuid,
+                            size=before[2],
+                            verified_digest=self._source_digests.digest(session_id, before),
+                            chunks=chunks,
+                        )
+                    with observation.phase("write_flush"):
+                        for data in chunks:
+                            observation.byte_count += binary.write(data)
+                        binary.flush()
+                    with observation.phase("fsync"):
+                        os.fsync(binary.fileno())
+                        if intent is not None:
+                            edit_journal.complete(intent)
+                except OSError:
+                    self._note_write_failure(session_id, path, binary, before, chunks, is_edit)
+                    raise
                 with observation.phase("version"):
                     after = self._handle_version(binary, path)
                     try:
@@ -513,8 +622,7 @@ class JsonlSessionStore:
                             before,
                             after,
                             encoded,
-                            clean_boundary=clean_boundary
-                            and not any(e.type == "turn_rewrite" for e in events),
+                            clean_boundary=clean_boundary,
                         )
                         self._business_builds.appended(
                             session_id, before, after, events, encoded, clean_boundary
@@ -665,10 +773,13 @@ class JsonlSessionStore:
 
         def released() -> None:
             self._writer_versions.pop(session_id, None)
+            self._uncertain_writes.pop(session_id, None)
 
         return _PortalockerWriterLease(lock, handle, validate, released)
 
     def _validate_writer_version(self, session_id: str, actual: SourceVersion) -> None:
+        if session_id in self._uncertain_writes:
+            raise SessionWriterConflictError("本地写入尚未确认，请重新打开会话")
         expected = self._writer_versions.get(session_id)
         if expected is not None and expected[0] != actual:
             raise SessionWriterConflictError(
@@ -978,7 +1089,15 @@ class JsonlSessionStore:
 
     def _source_version(self, path: Path) -> SourceVersion:
         try:
-            return self._version(path.stat())
+            # A size captured halfway through an edit is not a valid snapshot.
+            # Bracket the intent check with two stats, including the race where
+            # the writer removed the intent just after the first stat.
+            before = self._version(path.stat())
+            edit_journal.recover_if_needed(path, timeout=_LOCK_TIMEOUT_SECONDS)
+            if self._version(path.stat()) == before:
+                return before
+            with self._read_lock(path, None) as handle:
+                return self._handle_version(handle, path)
         except FileNotFoundError as exc:
             raise SessionNotFoundError("会话文件已删除") from exc
         except OSError as exc:
@@ -993,6 +1112,16 @@ class JsonlSessionStore:
 
     @contextmanager
     def _read_lock(self, path: Path, cancel_check: CancelCheck) -> Iterator[BinaryIO]:
+        edit_journal.recover_if_needed(path, timeout=_LOCK_TIMEOUT_SECONDS)
+        with self._shared_file(path, cancel_check) as handle:
+            if edit_journal.pending_path(path).exists():
+                # A writer exited between recovery and acquiring the shared lock.
+                # Never upgrade a reader lock in-place or expose the torn edit.
+                raise SessionPersistError("会话编辑尚未完成，请重试")
+            yield handle
+
+    @contextmanager
+    def _shared_file(self, path: Path, cancel_check: CancelCheck) -> Iterator[BinaryIO]:
         if cancel_check is None:
             with portalocker.Lock(
                 path,
@@ -1352,12 +1481,23 @@ class JsonlSessionStore:
         cancel_check: CancelCheck,
         observation: SessionQueryObservation | None = None,
     ) -> SourceVersion:
-        if observation is not None:
-            return self._ensure_history_version(session_id, cancel_check, observation)
-        with observe_session_query(session_id) as own:
-            own.action = "hit"
-            own.cache_source = "persistent"
-            return self._ensure_history_version(session_id, cancel_check, own)
+        try:
+            if observation is not None:
+                return self._ensure_history_version(session_id, cancel_check, observation)
+            with observe_session_query(session_id) as own:
+                own.action = "hit"
+                own.cache_source = "persistent"
+                return self._ensure_history_version(session_id, cancel_check, own)
+        except AlreadyLocked as exc:
+            check_cancel(cancel_check)
+            raise SessionIndexBusyError("会话索引正在维护，请重试") from exc
+        except sqlite3.Error as exc:
+            check_cancel(cancel_check)
+            if is_index_busy(exc):
+                # A genuine miss can contend during the write-side bootstrap.
+                # Leave its transaction rolled back and allow the caller to retry.
+                raise SessionIndexBusyError("会话索引暂时繁忙，请重试") from exc
+            raise SessionPersistError("会话索引暂不可用，请重试") from exc
 
     def _ensure_history_version(
         self, session_id: str, cancel_check: CancelCheck, observation: SessionQueryObservation
@@ -1369,20 +1509,17 @@ class JsonlSessionStore:
         try:
             if self._business_index.matches(session_id, version, cancel_check):
                 return version
-        except (sqlite3.Error, OSError, LockException) as exc:
+        except sqlite3.Error as exc:
             check_cancel(cancel_check)
+            if not is_index_corrupt(exc):
+                raise
             observe_query_maintenance_failure(session_id, exc)
-            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in {
-                sqlite3.SQLITE_CORRUPT,
-                sqlite3.SQLITE_NOTADB,
-                sqlite3.SQLITE_SCHEMA,
-            }:
-                self.discard_business_index(session_id)
+            self.discard_business_index(session_id)
         # An ordinary point/page miss may bootstrap one session, but must not
         # allocate a full SessionQuerySnapshot or expand historical rollout.
         with self._business_index.building(session_id, cancel_check):
             version = self._source_version(path)
-            if self._business_index.matches(session_id, version, cancel_check):
+            if self._business_index.matches(session_id, version, cancel_check, upgrade=True):
                 return version
             state = SessionReadState()
             with self._business_builds.capture(session_id) as tail:
@@ -1405,7 +1542,7 @@ class JsonlSessionStore:
                 )
                 observation.publish_reason = "stored" if observation.published else "source_changed"
                 if not observation.published:
-                    raise ValueError("history_changed")
+                    raise SessionHistoryChanged()
             assert state.source_version is not None
             return state.source_version
 
@@ -1419,54 +1556,56 @@ class JsonlSessionStore:
         cancel_check: CancelCheck = None,
     ) -> SessionHistoryPage:
         cancel_check = sticky_cancellation(cancel_check)
-        version = self._history_version(session_id, cancel_check)
-        for attempt in range(2):
-            try:
-                result = self._business_index.page(
-                    session_id,
-                    version,
-                    turn_limit=turn_limit,
-                    before=before,
-                    history_epoch=history_epoch,
-                    cancel_check=cancel_check,
-                )
-                break
-            except (sqlite3.Error, OSError, LockException, SessionCorruptError) as exc:
-                check_cancel(cancel_check)
-                if attempt:
-                    raise
-                observe_query_maintenance_failure(session_id, exc)
-                self.discard_business_index(session_id)
-                version = self._history_version(session_id, cancel_check)
-        path = self._existing_path(session_id)
-        if path is None:
-            raise SessionNotFoundError(f"会话不存在: {session_id}")
-        if self._source_version(path) != version:
-            raise ValueError("History changed; reload the latest page")
-        return result
+        return self._read_index_page(
+            session_id,
+            cancel_check,
+            lambda version: self._business_index.page(
+                session_id,
+                version,
+                turn_limit=turn_limit,
+                before=before,
+                history_epoch=history_epoch,
+                cancel_check=cancel_check,
+            ),
+            changed="History changed; reload the latest page",
+        )
 
     def query_messages(self, session_id: str, **kwargs: Any) -> MessagePage:
         """Read/count messages through the disposable index, without loading all bodies."""
         cancel_check = sticky_cancellation(kwargs.pop("cancel_check", None))
+        return self._read_index_page(
+            session_id,
+            cancel_check,
+            lambda version: self._business_index.message_page(
+                session_id, version, cancel_check=cancel_check, **kwargs
+            ),
+            changed="history_changed",
+        )
+
+    def _read_index_page[T](
+        self,
+        session_id: str,
+        cancel_check: CancelCheck,
+        read: Callable[[SourceVersion], T],
+        *,
+        changed: str,
+    ) -> T:
         version = self._history_version(session_id, cancel_check)
-        for attempt in range(2):
-            try:
-                result = self._business_index.message_page(
-                    session_id, version, cancel_check=cancel_check, **kwargs
-                )
-                break
-            except (sqlite3.Error, OSError, LockException, SessionCorruptError) as exc:
-                check_cancel(cancel_check)
-                if attempt:
-                    raise
-                observe_query_maintenance_failure(session_id, exc)
-                self.discard_business_index(session_id)
-                version = self._history_version(session_id, cancel_check)
+        try:
+            result = retry_index_read(lambda: read(version), cancel_check)
+        except (sqlite3.Error, SessionCorruptError) as exc:
+            check_cancel(cancel_check)
+            if isinstance(exc, sqlite3.Error) and not is_index_corrupt(exc):
+                raise
+            observe_query_maintenance_failure(session_id, exc)
+            self.discard_business_index(session_id)
+            version = self._history_version(session_id, cancel_check)
+            result = retry_index_read(lambda: read(version), cancel_check)
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
         if self._source_version(path) != version:
-            raise ValueError("history_changed")
+            raise ValueError(changed)
         return result
 
     @staticmethod
@@ -1546,6 +1685,18 @@ class JsonlSessionStore:
                 self._activity_cache.pop(path, None)
         except OSError as e:
             raise SessionPersistError(f"删除会话文件失败: {path}: {e}") from e
+        self._source_digests.discard(session_id)
+        self._delete_projections(session_id, strict=False)
+
+    def retry_deleted_projections(self, session_id: str) -> None:
+        with self.maintenance_guard(session_id):
+            if self.exists(session_id):
+                raise SessionWriterConflictError("会话已存在，拒绝清理旧索引")
+            self._source_digests.discard(session_id)
+            self._query_cache.discard(session_id)
+            self._delete_projections(session_id, strict=True)
+
+    def _delete_projections(self, session_id: str, *, strict: bool) -> None:
         for projection in (
             self._recall_index,
             self._business_index,
@@ -1557,6 +1708,8 @@ class JsonlSessionStore:
                 projection.delete(session_id)
             except Exception as exc:
                 observe_query_maintenance_failure(session_id, exc)
+                if strict:
+                    raise
 
     def latest(self) -> SessionSummary | None:
         summaries = self.list()
@@ -1732,7 +1885,11 @@ class JsonlSessionStore:
             cached = self._activity_times.read(sid, version)
             if cached is not None:
                 return cached
-            stamp = latest_timestamp(path, fallback, cancel_check) if version[2] else fallback
+            stamp = (
+                latest_timestamp(path, fallback, cancel_check, version[2])
+                if version[2]
+                else fallback
+            )
             if self._source_version(path) == version:
                 with suppress(OSError):
                     self._activity_times.publish(sid, version, stamp)
@@ -1866,8 +2023,36 @@ class NotifyingSessionStore:
         return session_reader(self._inner)
 
     @property
+    def base_dir(self) -> Path | None:
+        return getattr(self._inner, "base_dir", None)
+
+    def has_unconfirmed_write(self, session_id: str) -> bool:
+        check = getattr(self._inner, "has_unconfirmed_write", None)
+        return bool(check and check(session_id))
+
+    def retry_deleted_projections(self, session_id: str) -> None:
+        cleanup = getattr(self._inner, "retry_deleted_projections", None)
+        if callable(cleanup):
+            cleanup(session_id)
+
+    def edit_base_version(self, session_id: str) -> SourceVersion | None:
+        version = getattr(self._inner, "edit_base_version", None)
+        return version(session_id) if callable(version) else None
+
+    def edit_published(self, session_id: str, operation_id: str) -> bool:
+        published = getattr(self._inner, "edit_published", None)
+        if not callable(published):
+            raise SessionPersistError("当前存储无法确认编辑结果")
+        return bool(published(session_id, operation_id))
+
+    @property
     def inner(self) -> SessionStore:
         return self._inner
+
+    def confirm_journal_version(self, session_id: str, version: SourceVersion) -> None:
+        from .input_receipts import confirm_journal_version
+
+        confirm_journal_version(self._inner, session_id, version)
 
     def create(self, session: Session) -> None:
         self._inner.create(session)
@@ -2038,6 +2223,8 @@ def append_session_events(store: SessionStore, session_id: str, events: list[Eve
     if callable(method):
         method(session_id, events)
         return
+    if events and events[0].type == "turn_rewrite" and "replacement_user_uuid" in events[0].payload:
+        raise SessionPersistError("当前存储无法一次提交编辑内容")
     for event in events:
         store.append_event(session_id, event)
 

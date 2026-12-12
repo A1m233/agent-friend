@@ -10,7 +10,7 @@ from datetime import datetime
 
 from ..business_index.pages import EXECUTION_START
 from ..continuation import ContinuationTarget, continuation_target
-from ..errors import SessionCorruptError
+from ..errors import SessionCorruptError, SessionHistoryChanged
 from ..events import USER_INPUT_EVENT_TYPES, Event
 from ..query import CancelCheck, check_cancel
 from ..store_types import SessionLoadDiagnostics, SourceVersion
@@ -66,7 +66,7 @@ class SessionRead:
         self.source_version = version
         state = db.execute("SELECT * FROM state WHERE id=1").fetchone()
         if state is None or tuple(json.loads(state["version"])) != version:
-            raise ValueError("history_changed")
+            raise SessionHistoryChanged()
         if json.loads(state["metadata"])["session_id"] != session_id:
             raise SessionCorruptError("session index identity mismatch")
         self.event_count = int(state["count"])
@@ -286,6 +286,17 @@ class SessionRead:
             EventFilter(kinds=kinds, run_id=run_id, active=active), limit=1, reverse=True
         )
         return rows[0][1] if rows else None
+
+    def latest_editable_input(self) -> Event | None:
+        """Last active user input by journal position, preserving its original event type."""
+        # One indexed seek per kind also bounds work after a long series of tool events.
+        candidates = (
+            row
+            for kind in USER_INPUT_EVENT_TYPES
+            for row in self.events(EventFilter(kinds=(kind,)), limit=1, reverse=True)
+        )
+        latest = max(candidates, key=lambda row: row[0], default=None)
+        return latest[1] if latest is not None else None
 
     def latest_human_input_at(self) -> datetime | None:
         """Time of the latest active human message, including a receipt awaiting application."""

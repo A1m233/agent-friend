@@ -45,6 +45,38 @@ def test_delivery_extends_existing_rollout_after_runtime_release(
         manager.close()
 
 
+def test_cold_delivery_recovers_torn_tail_before_persisting(tmp_path: Path) -> None:
+    manager = _manager(tmp_path, _RecordingLLM())
+    sid = _create(manager)
+    _run(manager, sid, "earlier")
+    manager.close()
+    with (tmp_path / "sessions" / f"{sid}.jsonl").open("ab") as log:
+        log.write(b'{"type":"assistant')
+    model = _RecordingLLM()
+    manager = _manager(tmp_path, model)
+    try:
+        for _ in range(2):
+            manager.append_delivered_message(
+                sid,
+                delivery_id="stable",
+                content="after",
+                source_session_id="inner",
+                source_run_id="wake",
+            )
+        saved = manager.open(sid)
+        repair = next(
+            i
+            for i, e in enumerate(saved.events)
+            if e.type == "rollout_segment" and e.payload.get("starts_after_corruption")
+        )
+        deliveries = [i for i, e in enumerate(saved.events) if e.payload.get("content") == "after"]
+        assert len(deliveries) == 1 and deliveries[0] > repair
+        assert not saved.load_diagnostics.unhandled_tail_corruption
+        assert not model.received
+    finally:
+        manager.close()
+
+
 def test_prepared_message_persists_source_and_recovers_without_model_call(tmp_path: Path) -> None:
     store = JsonlSessionStore(tmp_path / "sessions")
     store.create(Session.new("Target", "default", "test/model", session_id="target"))

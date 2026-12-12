@@ -17,8 +17,8 @@ import builtins
 import dataclasses
 import logging
 import threading
-from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -40,11 +40,15 @@ from ..session_workspaces.manager import WorkspaceManager, workspace_name
 from ..time_provider import SystemTimeProvider, TimeProvider
 from .cache_epoch import SessionCacheEpoch
 from .changes import SessionChangeBroker, session_mutation_context
-from .errors import ArchiveSelectionChangedError, SessionCorruptError, SessionNotFoundError
+from .deletion import CleanupSteps, DeletionPendingError, SessionDeletions
+from .deletion_journal import DeleteOperation, DeleteTarget, DeletionJournal
+from .errors import SessionCorruptError, SessionPersistError, SessionWriterConflictError
 from .events import Event
-from .metadata import SessionMetadataStore
+from .input_receipts import InputAlreadyReceivedError, confirm_journal_version
+from .metadata import SessionMetadata, SessionMetadataStore
 from .model_context import SessionModelContext
 from .model_history import SessionModelHistory
+from .mutations import ExecutionWriter, serialized_binding, serialized_mutation, serialized_session
 from .preparation import ExecutionPreparation
 from .query import (
     CancelCheck,
@@ -72,10 +76,10 @@ from .store import (
     session_cleanup_guard,
 )
 from .store_types import SourceVersion
-from .tool_execution_evidence import ToolExecutionEvidenceError, ToolExecutionEvidenceStore
+from .tool_execution_evidence import ToolExecutionEvidenceStore
 
 if TYPE_CHECKING:
-    from memory import Memory
+    from memory import Memory, MemorySourceOperations
 
     from ..context import ContextManager
     from ..conversation import (
@@ -115,6 +119,17 @@ class _SessionRuntimeState:
     exact_continuation_candidate: bool = False
     runtime_instance_id: str = ""
     runtime_start_reason: str = "direct_start"
+
+
+@dataclasses.dataclass
+class _MutationOwner:
+    state: _SessionRuntimeState | None
+    temporary: SessionWriterLease | None
+    prepared: Session | None = None
+
+    @property
+    def session(self) -> Session | None:
+        return self.state.rollout_recorder.session if self.state else None
 
 
 def _default_title(now: datetime | None = None) -> str:
@@ -214,6 +229,7 @@ class SessionManager:
         tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
         runtime_instance_id: str = "",
         runtime_start_reason: str = "direct_start",
+        source_operations: MemorySourceOperations | None = None,
     ) -> None:
         self.creation_lock = threading.RLock()
         self._store = store
@@ -224,6 +240,8 @@ class SessionManager:
         self._title_generator = title_generator
         self._tool_registry = tool_registry
         self._memory = memory
+        self._source_operations = source_operations
+        self._memory_sources = memory if memory is not None else source_operations
         self._metadata_store = metadata_store
         self._session_change_broker = session_change_broker
         self._message_renderer = message_renderer
@@ -233,7 +251,7 @@ class SessionManager:
         self._skill_service = skill_service
         self._time_provider = time_provider or SystemTimeProvider()
         self._runtime_states: dict[str, _SessionRuntimeState] = {}
-        self._verified_delivery_version: tuple[str, SourceVersion] | None = None
+        self._verified_mutation_version: tuple[str, SourceVersion] | None = None
         self._preparation = ExecutionPreparation(
             lambda sid, check: self._load_for_preparation(sid, check),
             lambda sid: acquire_session_writer_lease(self._store, sid),
@@ -257,6 +275,45 @@ class SessionManager:
             else None
         )
         self._workspace_recovery = workspace_recovery
+        self._resume_pending_edits()
+
+    def _resume_pending_edits(self) -> None:
+        """Do not infer that a live editor has aborted from a missing marker."""
+        pending = getattr(self._memory_sources, "all_pending_source_operations", None)
+        if not callable(pending) or not callable(getattr(self._store, "edit_published", None)):
+            return
+        try:
+            session_ids = {sid for sid, kind, _ in pending() if kind == "rewrite"}
+        except Exception:
+            logger.exception("cannot enumerate interrupted session edits")
+            return
+        for sid in session_ids:
+            try:
+                lease = acquire_session_writer_lease(self._store, sid)
+                try:
+                    self._reconcile_edit_memory(sid)
+                finally:
+                    lease.release()
+            except Exception:
+                # A concurrent owner, unavailable file or busy database must leave
+                # the source protection in place. Retry under the next owner.
+                logger.warning("session edit recovery deferred sid=%s", sid, exc_info=True)
+
+    def _reconcile_edit_memory(self, session_id: str) -> None:
+        memory = self._memory_sources
+        published = getattr(self._store, "edit_published", None)
+        if (
+            memory is None
+            or not callable(published)
+            or not hasattr(memory, "pending_source_operations")
+        ):
+            return
+        for kind, operation in memory.pending_source_operations(session_id):
+            if kind == "rewrite":
+                if published(session_id, operation):
+                    memory.finish_source_rewrite(session_id, operation)
+                else:
+                    memory.abort_source_rewrite(session_id, operation)
 
     def runtime_state_diagnostics(self, session_id: str) -> dict[str, object] | None:
         """Return content-free process-local state for desktop reattachment."""
@@ -285,6 +342,9 @@ class SessionManager:
         self._runtime_states.clear()
         for state in states:
             state.writer_lease.release()
+        if self._source_operations is not None:
+            self._source_operations.close()
+            self._source_operations = None
 
     def resident_states(self) -> dict[str, object]:
         return dict(self._runtime_states)
@@ -324,6 +384,7 @@ class SessionManager:
             )
         )
 
+    @serialized_mutation
     def release_idle_runtime(self, session_id: str, expected: object) -> bool:
         """Caller owns the run/turn mutation reservation and current-use guard."""
         state = self._runtime_states.get(session_id)
@@ -334,6 +395,16 @@ class SessionManager:
             return False
         del self._runtime_states[session_id]
         return True
+
+    @serialized_mutation
+    def retire_unconfirmed_writer(self, session_id: str) -> None:
+        """The next execution owner can reload a proven local incomplete write."""
+        state = self._runtime_states.get(session_id)
+        if state is None:
+            return
+        unconfirmed = getattr(self._store, "has_unconfirmed_write", None)
+        if callable(unconfirmed) and unconfirmed(session_id):
+            self.release_idle_runtime(session_id, state)
 
     # ----- 会话 CRUD -----
 
@@ -516,6 +587,7 @@ class SessionManager:
         continue to use ``open``.
         """
         check_cancel(cancel_check)
+        self.retire_unconfirmed_writer(session_id)
         state = self._runtime_states.get(session_id)
         if state is not None:
             validate = getattr(state.writer_lease, "validate", None)
@@ -565,6 +637,99 @@ class SessionManager:
             return cast(Session, loader(session_id, cancel_check=cancel_check))
         raise NotImplementedError("store does not support configuration reads")
 
+    @contextmanager
+    def _mutation_owner(
+        self, session_id: str, *, claim_prepared: bool = False
+    ) -> Iterator[_MutationOwner]:
+        """One foreground writer, including handoff of a repaired lease to residency."""
+        with serialized_session(session_id):
+            state = self._runtime_states.get(session_id)
+            if state is not None:
+                validate = getattr(state.writer_lease, "validate", None)
+                if callable(validate):
+                    validate()
+                if state.recovery_disposition in {
+                    "corrupt_committed_history",
+                    "incompatible_rollout_schema",
+                }:
+                    raise SessionCorruptError("会话历史未通过完整性校验")
+            owner = _MutationOwner(state, None)
+            if state is None:
+                prepared = self._preparation.peek(session_id) if claim_prepared else None
+                if prepared is not None:
+                    owner.temporary, current = self._preparation.acquire_for_execution(prepared)
+                    if current:
+                        owner.prepared = prepared
+                else:
+                    owner.temporary = self._preparation.acquire_for_mutation(session_id)
+            try:
+                yield owner
+            finally:
+                if owner.temporary is not None:
+                    owner.temporary.release()
+
+    def _recover_tail(self, owner: _MutationOwner, session: Session) -> None:
+        if owner.temporary is None:
+            raise SessionCorruptError("运行中会话的写入边界已损坏")
+        _, state = self._restore_runtime_state(session, owner.temporary, prepared_under_lease=True)
+        self._runtime_states[session.session_id] = owner.state = state
+        owner.temporary = None
+
+    @contextmanager
+    def mutation(
+        self,
+        session_id: str,
+        *,
+        expected_created_at: datetime | None = None,
+        delivery: bool = False,
+    ) -> Iterator[Session | None]:
+        """Guard an idle or owner-authorized change. Never hold across a model request."""
+        with self._mutation_owner(session_id, claim_prepared=True) as owner:
+            if delivery:
+                if self.is_archived(session_id):
+                    raise AgentError("target_session_archived")
+                if self.is_inner(session_id):
+                    raise AgentError("target_session_read_only")
+            if expected_created_at is not None:
+                current = owner.session
+                created_at = (
+                    current.created_at
+                    if current is not None
+                    else self.reader.identity(session_id).created_at
+                )
+                if created_at != expected_created_at:
+                    raise SessionWriterConflictError("会话已重建，旧操作不能继续")
+            if owner.state is None:
+                if owner.prepared is not None:
+                    if owner.prepared.load_diagnostics.unhandled_tail_corruption:
+                        self._recover_tail(owner, owner.prepared)
+                else:
+                    with self.reader.snapshot(session_id) as read:
+                        torn = read.diagnostics.unhandled_tail_corruption
+                        verify = (
+                            self._verified_mutation_version != (session_id, read.source_version)
+                            and read.has_rollout()
+                        )
+                    if torn or verify:
+                        loaded = self._load_for_preparation(session_id, None)
+                        if torn:
+                            self._recover_tail(owner, loaded)
+            yield owner.session
+            if owner.temporary is not None:
+                self._remember_verified(session_id, owner.temporary)
+
+    def _remember_verified(self, session_id: str, lease: SessionWriterLease) -> None:
+        """Only reuse a version that still belongs to the verified writer."""
+        try:
+            validate = getattr(lease, "validate", None)
+            if callable(validate):
+                version = self.reader.version(session_id)
+                validate()
+                self._verified_mutation_version = (session_id, version)
+        except Exception:
+            self._verified_mutation_version = None
+            logger.debug("unable to retain verified version sid=%s", session_id, exc_info=True)
+
     def update_model_config(
         self, session_id: str, *, model: str | None, reasoning_preset: str | None
     ) -> ModelRuntimeConfig:
@@ -573,11 +738,7 @@ class SessionManager:
         The caller owns the session mutation reservation. A cold session also needs
         the cross-process writer lease; resident state already owns that lease.
         """
-        self.cancel_preparation(session_id)
-        state = self._runtime_states.get(session_id)
-        lease = acquire_session_writer_lease(self._store, session_id) if state is None else None
-        try:
-            session = state.rollout_recorder.session if state is not None else None
+        with self.mutation(session_id) as session:
             current = (
                 session.current_model_config
                 if session is not None
@@ -609,15 +770,14 @@ class SessionManager:
             if session is not None:
                 session.append(event)
             return target
-        finally:
-            if lease is not None:
-                lease.release()
 
-    def append_received_input(self, session_id: str, event: Event) -> Event:
+    def append_received_input(
+        self, session_id: str, event: Event, *, require_new: bool = False
+    ) -> Event:
         """Called by the session owner, or under the caller's idle mutation reservation."""
         if event.type != "user_input_received" or not event.meta.get("request_fingerprint"):
             raise ValueError("expected a fingerprinted human input")
-        return self._append_input_fact(session_id, event)
+        return self._append_input_fact(session_id, event, require_new=require_new)
 
     def append_applied_inputs(self, session_id: str, event: Event) -> Event:
         """Persist a model-bound batch only after all of its inputs have been received."""
@@ -625,31 +785,48 @@ class SessionManager:
             raise ValueError("expected an input application checkpoint")
         return self._append_input_fact(session_id, event)
 
-    def _append_input_fact(self, session_id: str, event: Event) -> Event:
+    def append_unbound_input_terminal(
+        self, session_id: str, message_id: str, terminal: Event
+    ) -> None:
+        """Record the owner's outcome if its first receipt survived a failure before binding."""
+        if terminal.type != "run_terminal":
+            raise ValueError("expected a run terminal")
+        run_id = terminal.meta["run_id"]
+        with self._mutation_owner(session_id) as owner:
+            with self.reader.snapshot(session_id) as read:
+                if read.diagnostics.unhandled_tail_corruption:
+                    raise SessionCorruptError("会话尾部需要恢复，暂时不能确认运行终态")
+                receipt = read.event(message_id, active=False)
+                if (
+                    receipt is None
+                    or receipt.type != "user_input_received"
+                    or receipt.meta.get("run_id") != run_id
+                    or receipt.meta.get("owner_runtime_instance_id")
+                    != terminal.meta["owner_runtime_instance_id"]
+                ):
+                    raise AgentError("input_receipt_missing")
+                previous = read.latest("run_terminal", run_id=run_id, active=False)
+                version = read.source_version
+            confirm_journal_version(self._store, session_id, version)
+            if previous is None:
+                self._store.append_event(session_id, terminal)
+                if owner.session is not None:
+                    owner.session.append(terminal)
+
+    def _append_input_fact(
+        self, session_id: str, event: Event, *, require_new: bool = False
+    ) -> Event:
         from .steering import platform_message_keys
 
-        state = self._runtime_states.get(session_id)
-        lease = self._preparation.acquire_for_mutation(session_id) if state is None else None
-        try:
-            if state is not None:
-                validate = getattr(state.writer_lease, "validate", None)
-                if callable(validate):
-                    validate()
+        with self._mutation_owner(session_id) as owner:
             with ExitStack() as snapshots:
                 read = snapshots.enter_context(self.reader.snapshot(session_id))
                 if read.diagnostics.unhandled_tail_corruption:
                     # Only the cold execution owner can recover a torn journal. Release
                     # the pinned read before writing, then derive receipt provenance
                     # from the repaired journal under the same writer lease.
-                    if lease is None:
-                        raise SessionCorruptError("运行中会话的写入边界已损坏")
                     snapshots.close()
-                    session = self._load_for_preparation(session_id, None)
-                    _, state = self._restore_runtime_state(
-                        session, lease, prepared_under_lease=True
-                    )
-                    self._runtime_states[session_id] = state
-                    lease = None
+                    self._recover_tail(owner, self._load_for_preparation(session_id, None))
                     read = snapshots.enter_context(self.reader.snapshot(session_id))
                 existing = read.event(event.uuid, active=False)
                 if existing is not None:
@@ -664,6 +841,11 @@ class SessionManager:
                             )
                         )
                     ):
+                        if existing.type == "user_input_received":
+                            snapshots.close()
+                            confirm_journal_version(self._store, session_id, read.source_version)
+                            if require_new:
+                                raise InputAlreadyReceivedError("input_already_received")
                         return existing
                     raise AgentError("input_identity_conflict")
                 if event.type == "user_input_received":
@@ -672,16 +854,18 @@ class SessionManager:
                     ):
                         raise AgentError("input_source_conflict")
                     run_id = event.meta["run_id"]
-                    prior = read.latest("user_message", "user_input_received", run_id=run_id)
+                    starts_run = event.meta.get("input_starts_run", True) and (
+                        read.latest("user_message", "user_input_received", run_id=run_id) is None
+                    )
                     event = dataclasses.replace(
                         event,
                         meta={
                             **event.meta,
                             "previous_event_id": read.last_journal_id(),
-                            "input_starts_run": prior is None,
+                            "input_starts_run": starts_run,
                         },
                     )
-                else:
+                elif event.type == "input_applied":
                     ids = event.payload["message_ids"]
                     started = read.latest("run_started", run_id=event.meta["run_id"])
                     allowed = {event.meta["run_id"]}
@@ -698,12 +882,9 @@ class SessionManager:
                         if read.applied_checkpoint_id(uid) is not None:
                             raise AgentError("input_already_applied")
             self._store.append_event(session_id, event)
-            if state is not None:
-                state.rollout_recorder.session.append(event)
+            if owner.session is not None:
+                owner.session.append(event)
             return event
-        finally:
-            if lease is not None:
-                lease.release()
 
     def append_delivered_message(
         self,
@@ -718,24 +899,7 @@ class SessionManager:
         receipt_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> str:
         """Called under an idle reservation or by the active execution's writer."""
-        if self.is_archived(session_id):
-            raise AgentError("target_session_archived")
-        state = self._runtime_states.get(session_id)
-        prepared = self._preparation.peek(session_id) if state is None else None
-        lease = None
-        if prepared is not None:
-            lease, current = self._preparation.acquire_for_execution(prepared)
-            if not current:
-                prepared = None
-        elif state is None:
-            lease = self._preparation.acquire_for_mutation(session_id)
-        try:
-            if self.is_inner(session_id):
-                raise AgentError("target_session_read_only")
-            if state is not None:
-                validate = getattr(state.writer_lease, "validate", None)
-                if callable(validate):
-                    validate()
+        with self.mutation(session_id, delivery=True) as session:
             events = delivered_message_events(
                 delivery_id, content, source_session_id, source_run_id, attachments
             )
@@ -753,21 +917,6 @@ class SessionManager:
                 stopped_or_unfinished = last_run is not None and (
                     last_run.type != "run_terminal" or last_run.payload.get("status") != "completed"
                 )
-                needs_verification = (
-                    state is None
-                    and prepared is None
-                    and self._verified_delivery_version != (session_id, read.source_version)
-                    and read.has_rollout()
-                )
-            if needs_verification:
-                # The first receipt on an unverified cold journal must still reject a broken
-                # commit chain. Later receipts under the same verified lineage are point reads.
-                self._load_for_preparation(session_id, None)
-            if state is not None and state.recovery_disposition in {
-                "corrupt_committed_history",
-                "incompatible_rollout_schema",
-            }:
-                raise SessionCorruptError("目标会话历史需要恢复，暂不追加主动消息。")
             for saved, expected in ((marker, trigger), (existing, message)):
                 if saved and (
                     saved.type != expected.type
@@ -794,18 +943,43 @@ class SessionManager:
                     ]
                 with session_mutation_context(origin="prepared_message"):
                     append_session_events(self._store, session_id, events)
-                if state is not None:
-                    session = state.rollout_recorder.session
+                if session is not None:
                     for event in events:
                         session.append(event)
                     if not during_execution:
+                        state = self._runtime_states[session_id]
                         state.model_history.reconcile(session)
                         state.cache_epoch.advance("external_message")
-                self._verified_delivery_version = (session_id, self.reader.version(session_id))
                 return message.uuid
-        finally:
-            if lease is not None:
-                lease.release()
+
+    def append_external_event(
+        self,
+        session_id: str,
+        event: Event,
+        *,
+        if_absent: bool = False,
+        source_message_id: str | None = None,
+        expected_created_at: datetime | None = None,
+    ) -> None:
+        """Commit a host observation and advance the resident session under one owner."""
+        with self.mutation(session_id, expected_created_at=expected_created_at) as resident:
+            if if_absent or source_message_id is not None:
+                with self.reader.snapshot(session_id) as read:
+                    if if_absent:
+                        saved = read.event(event.uuid, active=False)
+                        if saved is not None:
+                            if saved.type != event.type:
+                                raise AgentError("external_event_id_conflict")
+                            return
+                    # An image send may finish after a rewrite. Its original
+                    # message must still belong to this journal, even if inactive.
+                    if source_message_id is not None:
+                        original = read.event(source_message_id, active=False)
+                        if original is None or original.type != "assistant_message":
+                            raise AgentError("delivery_source_missing")
+            self._store.append_event(session_id, event)
+            if resident is not None:
+                resident.append(event)
 
     def list(
         self,
@@ -850,6 +1024,7 @@ class SessionManager:
             result.append(summary)
         return result
 
+    @serialized_mutation
     def rename(self, session_id: str, title: str) -> SessionSummary:
         """更新会话展示标题，不修改 JSONL 首行。"""
         normalized = title.strip()
@@ -857,9 +1032,9 @@ class SessionManager:
             raise ValueError("title 不能为空")
         if len(normalized) > 80:
             raise ValueError("title 不能超过 80 个字符")
-        session_reader(self._store).identity(session_id)
+        check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
-            self._metadata_store.set_display_title(session_id, normalized)
+            self._metadata_store.set_display_title(session_id, normalized, check=check)
         if self._session_change_broker is not None:
             self._session_change_broker.record_change(
                 session_id, change_kind="metadata", origin="session_management"
@@ -872,42 +1047,83 @@ class SessionManager:
             and self._metadata_store.get(session_id).archived_at is not None
         )
 
+    @serialized_mutation
     def archive(self, session_id: str) -> SessionSummary:
         """归档会话。"""
-        session_reader(self._store).identity(session_id)
+        check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
-            self._metadata_store.set_archived_at(session_id, datetime.now(UTC))
+            self._metadata_store.set_archived_at(session_id, datetime.now(UTC), check=check)
         if self._session_change_broker is not None:
             self._session_change_broker.record_change(
                 session_id, change_kind="archived", origin="session_management"
             )
         return self._summary(session_id)
 
+    @serialized_mutation
     def unarchive(self, session_id: str) -> SessionSummary:
         """取消归档会话。"""
-        session_reader(self._store).identity(session_id)
+        check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
-            self._metadata_store.set_archived_at(session_id, None)
+            self._metadata_store.set_archived_at(session_id, None, check=check)
         if self._session_change_broker is not None:
             self._session_change_broker.record_change(
                 session_id, change_kind="unarchived", origin="session_management"
             )
         return self._summary(session_id)
 
+    def _metadata_change_check(self, session_id: str) -> Callable[[], None]:
+        original = self.reader.identity(session_id)
+
+        def check() -> None:
+            if self.deletions.journal.blocks_creation(session_id):
+                raise SessionWriterConflictError("会话正在删除，请刷新后重试")
+            current = self.reader.identity(session_id)
+            if (
+                current.created_at != original.created_at
+                or current.source_version[:2] != original.source_version[:2]
+            ):
+                raise SessionWriterConflictError("会话已被替换，请刷新后重试")
+
+        return check
+
+    def reserve_delete_selection(self, operation_id: str) -> dict[str, SessionMetadata]:
+        metadata = self._metadata_store
+        with metadata.mutation_lock() if metadata else nullcontext():
+            self.deletions.journal.reserve_selection(operation_id)
+            return metadata.load_all() if metadata else {}
+
+    @property
+    def deletions(self) -> SessionDeletions:
+        base_dir = getattr(self._store, "base_dir", None)
+        if base_dir is None:
+            raise SessionPersistError("会话存储不支持持久删除记录")
+        return SessionDeletions(self, DeletionJournal(base_dir))
+
     def delete(self, session_id: str) -> None:
-        """删除指定会话（hard delete）。"""
-        self.cancel_preparation(session_id)
-        state = self._runtime_states.get(session_id)
-        lease = (
-            state.writer_lease
-            if state is not None
-            else acquire_session_writer_lease(self._store, session_id)
-        )
+        """Permanently delete this session, retaining a durable cleanup receipt."""
+        self.deletions.run("single", session_id)
+
+    @contextmanager
+    def deletion_writer(self, session_id: str) -> Iterator[SessionWriterLease]:
+        with self._mutation_owner(session_id) as owner:
+            lease = owner.state.writer_lease if owner.state is not None else owner.temporary
+            assert lease is not None
+            yield lease
+
+    @serialized_mutation
+    def _delete_body(
+        self,
+        session_id: str,
+        operation: DeleteOperation,
+        target: DeleteTarget,
+        lease: SessionWriterLease,
+    ) -> None:
+        service = self.deletions
+        journal = service.journal
+        operation_id = operation.operation_id
+        workspaces = self._workspace_manager
+        started = False
         try:
-            workspaces = self._workspace_manager
-            if workspaces is not None and not self._store.exists(session_id):
-                # Preserve the previous cleanup evidence on a repeated DELETE.
-                raise SessionNotFoundError(f"会话不存在: {session_id}")
             with (
                 workspaces.deleting_session(
                     session_id,
@@ -919,24 +1135,55 @@ class SessionManager:
                 if workspaces is not None
                 else nullcontext()
             ):
-                if self._memory is not None:
-                    self._memory.discard_pending_session(session_id)
+                validate = getattr(lease, "validate", None)
+                if callable(validate):
+                    validate()
+                service.verify_identity(target)
+                journal.set_phase(operation_id, session_id, "started")
+                started = True
+                if "memory" in operation.steps:
+                    if self._memory_sources is None:
+                        raise DeletionPendingError("记忆库暂不可用")
+                    self._memory_sources.prepare_session_delete(
+                        session_id, operation_id, target.created_at
+                    )
                 self._store.delete(session_id)
+        except Exception:
+            # A store subscriber or workspace finalizer can fail *after* unlink.
+            # Only a verified original allows us to release its memory fence.
+            if not started:
+                raise
+            if self._store.exists(session_id):
+                service.verify_identity(target)
+                self.abort_delete_memory(operation, session_id)
+                journal.set_phase(operation_id, session_id, "selected")
+            else:
                 self._runtime_states.pop(session_id, None)
-        finally:
-            if state is None or self._runtime_states.get(session_id) is not state:
                 lease.release()
-        delete_session_writer_lease(self._store, session_id)
-        if self._metadata_store is not None:
-            self._metadata_store.delete(session_id)
-        if self._tool_execution_evidence_store is not None:
-            try:
-                self._tool_execution_evidence_store.delete_session(session_id)
-            except ToolExecutionEvidenceError:
-                logger.exception(
-                    "failed to remove deleted session tool execution evidence",
-                    extra={"session_id": session_id},
-                )
+            raise
+        self._runtime_states.pop(session_id, None)
+        lease.release()
+        journal.set_phase(operation_id, session_id, "deleted")
+
+    def abort_delete_memory(self, operation: DeleteOperation, session_id: str) -> None:
+        if "memory" in operation.steps:
+            if self._memory_sources is None:
+                raise DeletionPendingError("记忆库暂不可用")
+            self._memory_sources.abort_session_delete(session_id, operation.operation_id)
+
+    def deletion_cleanup_steps(self) -> CleanupSteps:
+        steps: CleanupSteps = {}
+        if self._memory_sources is not None:
+            steps["memory"] = self._memory_sources.finish_session_delete
+        cleanup = getattr(self._store, "retry_deleted_projections", None)
+        if cleanup is not None:
+            steps["session_projections"] = lambda sid, _: cleanup(sid)
+        steps["writer_lease"] = lambda sid, _: delete_session_writer_lease(self._store, sid)
+        if metadata := self._metadata_store:
+            steps["session_metadata"] = lambda sid, _: metadata.delete(sid)
+        if evidence := self._tool_execution_evidence_store:
+            steps["tool_evidence"] = lambda sid, _: evidence.delete_session(sid)
+        return steps
 
     def resolve_workspace_cleanup(
         self, session_id: str, case_id: str, *, action: Literal["retain", "retry_cleanup"]
@@ -998,37 +1245,10 @@ class SessionManager:
         reserve: Callable[[str], None] | None = None,
     ) -> builtins.list[str]:
         """固定归档删除范围。调用方持有各会话的操作锁，直到删除和关联清理结束。"""
-        targets = self.list(archived=True, query=query)
-        if reserve is not None:
-            for target in sorted(targets, key=lambda item: item.session_id):
-                reserve(target.session_id)
-
-        # Validate the whole selection under reservation before the first hard delete.
-        # A later archive, even for the same ID, belongs to a different operation.
-        if not targets or self._metadata_store is None:
-            return []
-        metadata = self._metadata_store.load_all()
-        query_text = query.strip().casefold() if query else ""
-        for target in targets:
-            current = self.reader.summary(target.session_id)
-            item = metadata.get(target.session_id)
-            if (
-                item is None
-                or item.archived_at is None
-                or item.archived_at != target.archived_at
-                or current.created_at != target.created_at
-                or (
-                    query_text
-                    and query_text not in (item.display_title or current.title).casefold()
-                )
-            ):
-                raise ArchiveSelectionChangedError("归档列表已变化，请刷新后重试。")
-
-        deleted: builtins.list[str] = []
-        for summary in targets:
-            self.delete(summary.session_id)
-            deleted.append(summary.session_id)
-        return deleted
+        operation = self.deletions.run(
+            "archived", (query or "").strip().casefold(), reserve=reserve
+        )
+        return [target.session_id for target in operation.targets]
 
     def latest(self) -> Session | None:
         """最近活跃会话的执行投影；无会话则 ``None``。
@@ -1060,6 +1280,7 @@ class SessionManager:
 
     # ----- 装配 Conversation -----
 
+    @serialized_binding
     def start_conversation(
         self,
         session: Session,
@@ -1101,7 +1322,10 @@ class SessionManager:
             raise AgentError("内心活动会话只读，不能通过普通会话入口执行。")
         state = self._runtime_states.get(session.session_id)
         if state is not None:
-            session = self.open_for_execution(session.session_id, cancel_check=cancel_check)
+            current = self.open_for_execution(session.session_id, cancel_check=cancel_check)
+            if current.created_at != session.created_at:
+                raise SessionWriterConflictError("会话已被替换，不能使用旧会话")
+            session = current
         if (
             self._llm_client_factory is None
             or self._prompt_builder_factory is None
@@ -1176,11 +1400,17 @@ class SessionManager:
                     return bound
                 return builder
 
+            def receive_owned_input(sid: str, event: Event) -> Event:
+                with serialized_session(sid):
+                    if self._runtime_states.get(sid) is not runtime_state:
+                        raise SessionWriterConflictError("会话执行者已变化")
+                    return self.append_received_input(sid, event)
+
             prompt_builder = _session_aware_factory(persona_id)
             check_cancel(cancel_check)
             conversation = Conversation(
                 session=session,
-                store=self._store,
+                store=runtime_state.rollout_recorder.store,
                 llm_client=llm_client,
                 context_manager=runtime_state.context_manager,
                 prompt_builder=prompt_builder,
@@ -1188,6 +1418,7 @@ class SessionManager:
                 prompt_builder_factory=_session_aware_factory,
                 catalog=catalog,
                 memory=self._memory,
+                source_operations=self._source_operations,
                 tool_registry=self._tool_registry,
                 tool_hook_invoker=tool_hook_invoker,
                 tool_pre_hook=tool_pre_hook,
@@ -1200,6 +1431,7 @@ class SessionManager:
                 message_projector=self._message_projector,
                 session_file_service=self._session_file_service,
                 skill_service=self._skill_service,
+                append_received_input=receive_owned_input,
                 session_model_history=runtime_state.model_history,
                 session_model_context=runtime_state.model_context,
                 prompt_cache_trace_tracker=runtime_state.prompt_cache_trace_tracker,
@@ -1227,6 +1459,7 @@ class SessionManager:
     ) -> tuple[Session, _SessionRuntimeState]:
         context_manager_factory = self._context_manager_factory
         check_cancel(cancel_check)
+        self._reconcile_edit_memory(session.session_id)
         if context_manager_factory is None:  # guarded by start_conversation
             raise AgentError("context_manager_factory 未配置")
         can_reuse = getattr(self._store, "can_reuse_loaded", None)
@@ -1237,7 +1470,10 @@ class SessionManager:
         if not source_unchanged:
             # Opening may precede the writer lease. Revalidate every cold source,
             # including conversations with no tool transactions to reconcile.
-            session = self.open_for_execution(session.session_id, cancel_check=cancel_check)
+            current = self.open_for_execution(session.session_id, cancel_check=cancel_check)
+            if current.created_at != session.created_at:
+                raise SessionWriterConflictError("会话已被替换，不能使用旧会话")
+            session = current
         if session.restored_rollout is None:
             session.restored_rollout = restore_rollout(session, cancel_check=cancel_check)
         if session.restored_rollout.disposition in {
@@ -1266,8 +1502,9 @@ class SessionManager:
             session.load_diagnostics = dataclasses.replace(
                 session.load_diagnostics, unhandled_tail_corruption=False
             )
-        if self._transaction_reconciler is not None and any(
-            event.type == "tool_call_request" for event in session.events
+        if (
+            self._transaction_reconciler is not None
+            and self._transaction_reconciler.needs_reconciliation(session, cancel_check)
         ):
             session = self._transaction_reconciler.reconcile_session(
                 session.session_id, cancel_check=cancel_check, loaded_session=session
@@ -1326,6 +1563,7 @@ class SessionManager:
             recovery_reason=restored.reason,
         )
         recorder.session = session
+        recorder.store = ExecutionWriter(self._store, session.session_id, writer_lease)
         recovery_disposition = restored.disposition
         if restored.migration_required:
             recorder.commit_legacy_migration(

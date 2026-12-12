@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Any, cast
 
 import agent_bridge.runtime_config as bridge_runtime_config_module
@@ -86,6 +89,36 @@ def test_persistent_runtime_registers_recall_past_chats(
         assert unavailable.is_error
         assert json.loads(unavailable.text)["error"] == "memory_unavailable"
         assert (settings.personas_dir / "default" / "persona.md").is_file()
+    finally:
+        runtime.close()
+
+
+def test_disabled_recall_keeps_session_changes_in_the_explicit_existing_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memory.store.sqlite_store import SqliteMemoryStore
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-fake-key")
+    database = tmp_path / "memory.db"
+    SqliteMemoryStore(database).close()
+    settings = BridgeSettings(
+        sessions_dir=tmp_path / "sessions",
+        personas_dir=tmp_path / "personas",
+        memory_db=database,
+        memory_enabled=False,
+        im_enabled=False,
+    )
+    runtime = build_runtime(settings)
+    try:
+        assert runtime.memory is None
+        manager = runtime.persistent_session_manager
+        session = manager.create("default", "deepseek/deepseek-chat")
+        manager.delete(session.session_id)
+        with closing(sqlite3.connect(database)) as connection:
+            assert connection.execute(
+                "SELECT kind, state, creation_identity FROM memory_source_operation WHERE session_id=?",
+                (session.session_id,),
+            ).fetchall() == [("delete", "finished", session.created_at.isoformat())]
     finally:
         runtime.close()
 

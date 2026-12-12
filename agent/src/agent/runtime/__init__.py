@@ -38,6 +38,7 @@ from ..latency import RunLatencyContext, log_run_latency, monotonic_ms, observe_
 from ..memory_feed import project_post_turn_observation
 from ..sessions.changes import reset_session_mutation_context, set_session_mutation_context
 from ..sessions.continuation import continuation_target
+from ..sessions.input_receipts import InputAlreadyReceivedError
 from ..system_prompt.sections import PromptChannel
 from ..system_prompt.surfaces import InteractionSurfaceId
 from ..tools import ToolResult
@@ -350,6 +351,7 @@ class AgentRuntime:
         conversation_preparer: ConversationPreparer | None = None,
         conversation_runner: ConversationRunner | None = None,
         error_callback: RunErrorCallback | None = None,
+        unbound_terminal_callback: Callable[[RunTerminal], None] | None = None,
         metadata: dict[str, Any] | None = None,
         consumer_abandon_policy: ConsumerAbandonPolicy = ConsumerAbandonPolicy.CANCEL,
         interactive_busy_policy: InteractiveBusyPolicy = InteractiveBusyPolicy.QUEUE,
@@ -381,6 +383,7 @@ class AgentRuntime:
             "conversation_preparer": conversation_preparer,
             "conversation_runner": conversation_runner,
             "error_callback": error_callback or self._default_error_callback,
+            "unbound_terminal_callback": unbound_terminal_callback,
             "metadata": metadata or {},
             "consumer_abandon_policy": consumer_abandon_policy,
             "interactive_busy_policy": interactive_busy_policy,
@@ -626,6 +629,15 @@ class AgentRuntime:
             )
             try:
                 prepared_conv = request.conversation_preparer(handle.token)
+            except InputAlreadyReceivedError as exc:
+                handle.finish_once(RunOutcome.SKIPPED, reason_code=exc.reason_code)
+                self._listeners.finish_run(
+                    request.event,
+                    run_id=request.run_id,
+                    outcome=RunOutcome.SKIPPED,
+                    reason_code=exc.reason_code,
+                )
+                return None
             finally:
                 reset_session_mutation_context(prepare_mutation_token)
                 log_run_latency(
@@ -709,12 +721,17 @@ class AgentRuntime:
             surface=request.surface or "none",
         )
         session = conv.session
-        if request.metadata.get("operation") == "continue_tool_result":
-            try:
+        try:
+            expected_creation = request.metadata.get("expected_session_created_at")
+            if expected_creation is not None and session.created_at != datetime.fromisoformat(
+                expected_creation
+            ):
+                raise ValueError("session_identity_changed")
+            if request.metadata.get("operation") == "continue_tool_result":
                 continuation_target(session.active_events, request.metadata.get("source_run_id"))
-            except BaseException:
-                reset_session_mutation_context(mutation_token)
-                raise
+        except BaseException:
+            reset_session_mutation_context(mutation_token)
+            raise
         if request.input_accepted is False:
             conv.set_input_accepted_callback(handle.mark_input_accepted)
         started_at = handle.snapshot().started_at
@@ -740,6 +757,11 @@ class AgentRuntime:
                     )
             except BaseException as persist_error:
                 logger.exception("run terminal persistence failed: %s", request.run_id)
+                if terminal.outcome is RunOutcome.FAILED and terminal.error is not None:
+                    terminal.error.add_note(
+                        f"Run terminal persistence also failed ({type(persist_error).__name__})."
+                    )
+                    return  # Preserve the failure that stopped the execution.
                 final_outcome = RunOutcome.FAILED
                 final_reason = run_failure_reason_code(
                     persist_error, default="run_terminal_persist_failed"

@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Event as ThreadEvent
 from typing import Any, ClassVar
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from agent.scheduled_tasks import ScheduledTaskService, ScheduledTaskStatus, ScheduledTaskStore
@@ -402,6 +403,118 @@ class TestGetSessionEndpoint:
 
 
 class TestDeleteSessionEndpoint:
+    def test_restart_finishes_original_cleanup_before_allowing_same_id_creation(
+        self, runtime: BridgeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from agent.message_exposure.store import MessageExposureStore
+        from agent.sessions import Session, SessionPersistError
+
+        exposure = MessageExposureStore(tmp_path / "exposure.sqlite")
+        runtime = replace(runtime, message_exposure=Mock(store=exposure))
+        client = TestClient(create_app_with_runtime(runtime))
+        sid = client.post("/v1/sessions", json={}).json()["session_id"]
+        exposure.record(sid, "m", "v", "full", observed_at=datetime.now(UTC))
+        operation_id = str(uuid4())
+        path = f"/v1/sessions/{sid}"
+        params = {"operation_id": operation_id}
+        query = f"/v1/session-deletions/{operation_id}"
+        with monkeypatch.context() as failed:
+            failed.setattr(
+                exposure, "delete_session", Mock(side_effect=OSError("temporarily locked"))
+            )
+            assert client.delete(path, params=params).status_code == 503
+            assert not runtime.persistent_store.exists(sid)
+            assert client.get(query).status_code == 202
+            pending = client.get(
+                "/v1/session-deletions", params={"kind": "single", "selection": sid}
+            )
+            assert [item["operation_id"] for item in pending.json()["operations"]] == [operation_id]
+            assert exposure.get(sid, "m", "v")["extent"] == "full"
+            other = JsonlSessionStore(runtime.settings.sessions_dir)
+            replacement = Session.new(
+                session_id=sid, title="next", persona="default", model="fixture"
+            )
+            with pytest.raises(SessionPersistError):
+                other.create(replacement)
+
+        restarted = replace(
+            runtime,
+            persistent_store=other,
+            persistent_session_manager=SessionManager(
+                other,
+                metadata_store=SessionMetadataStore(
+                    runtime.settings.sessions_dir / "metadata.json"
+                ),
+            ),
+        )
+        with TestClient(create_app_with_runtime(restarted)) as fresh:
+            assert fresh.get(query).status_code == 200
+            assert exposure.get(sid, "m", "v")["extent"] == "unknown"
+            other.create(replacement)
+            assert fresh.delete(path, params=params).json() == fresh.get(query).json()
+            assert other.load(sid).initial_title == "next"
+            assert fresh.delete("/v1/sessions/archived", params=params).status_code == 409
+
+    def test_partly_deleted_batch_retries_exact_selection_after_second_unlink_fails(
+        self, runtime: BridgeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from agent.message_exposure.store import MessageExposureStore
+
+        exposure = MessageExposureStore(tmp_path / "display.sqlite")
+        runtime = replace(runtime, message_exposure=Mock(store=exposure))
+        client = TestClient(create_app_with_runtime(runtime))
+        manager = runtime.persistent_session_manager
+        selected = [client.post("/v1/sessions", json={}).json()["session_id"] for _ in range(2)]
+        for sid in selected:
+            manager.archive(sid)
+            exposure.record(sid, "m", "v", "full", observed_at=datetime.now(UTC))
+        first, second = (item.session_id for item in manager.list(archived=True))
+        original = runtime.persistent_store.delete
+
+        def fail_second(sid: str) -> None:
+            if sid == second:
+                raise OSError("injected unlink failure")
+            original(sid)
+
+        params = {"operation_id": str(uuid4())}
+        with monkeypatch.context() as failed:
+            failed.setattr(runtime.persistent_store, "delete", fail_second)
+            assert client.delete("/v1/sessions/archived", params=params).is_error
+        assert not manager.exists(first) and manager.exists(second)
+        assert exposure.get(first, "m", "v")["extent"] == "unknown"
+        assert exposure.get(second, "m", "v")["extent"] == "full"
+        late = client.post("/v1/sessions", json={}).json()["session_id"]
+        manager.archive(late)
+        status = client.get(f"/v1/session-deletions/{params['operation_id']}")
+        assert status.status_code == 202
+        assert [(row["session_id"], row["phase"]) for row in status.json()["targets"]] == [
+            (first, "done"),
+            (second, "selected"),
+        ]
+        response = client.delete("/v1/sessions/archived", params=params)
+        assert response.json()["session_ids"] == [first, second]
+        assert manager.exists(late)
+        assert exposure.get(second, "m", "v")["extent"] == "unknown"
+
+    def test_selection_change_terminates_original_request_without_accepting_a_later_archive(
+        self, runtime: BridgeRuntime, client: TestClient
+    ) -> None:
+        manager = runtime.persistent_session_manager
+        sid = client.post("/v1/sessions", json={}).json()["session_id"]
+        manager.archive(sid)
+        params = {"operation_id": str(uuid4())}
+        with runtime.turn_coordinator.try_hold(sid):
+            assert client.delete("/v1/sessions/archived", params=params).status_code == 409
+        manager.unarchive(sid)
+        manager.archive(sid)
+        result = client.delete("/v1/sessions/archived", params=params)
+        assert result.status_code == 409 and result.json()["detail"]["error"] == "deletion_rejected"
+        assert client.get(f"/v1/session-deletions/{params['operation_id']}").status_code == 409
+        assert client.get("/v1/session-deletions", params={"kind": "archived"}).json() == {
+            "operations": []
+        }
+        assert manager.exists(sid)
+
     def test_delete_session_removes_file(self, client: TestClient, runtime: BridgeRuntime) -> None:
         sid = client.post("/v1/sessions", json={}).json()["session_id"]
         resp = client.delete(f"/v1/sessions/{sid}")
@@ -614,7 +727,7 @@ class TestSessionLifecycleEndpoint:
             renamed = client.patch(f"/v1/sessions/{sid}", json={"title": "Selected"})
             assert renamed.status_code == 200
         manager.archive(sid)
-        original = manager.delete
+        original = runtime.persistent_store.delete
         responses: list[int] = []
 
         def rename_then_delete(session_id: str) -> None:
@@ -622,7 +735,7 @@ class TestSessionLifecycleEndpoint:
             responses.append(response.status_code)
             original(session_id)
 
-        monkeypatch.setattr(manager, "delete", rename_then_delete)
+        monkeypatch.setattr(runtime.persistent_store, "delete", rename_then_delete)
         response = client.delete("/v1/sessions/archived", params={"q": "selected"})
         assert response.status_code == 200
         assert responses == [409]
@@ -646,6 +759,80 @@ class TestSessionLifecycleEndpoint:
 
 
 class TestEditResendLatestEndpoint:
+    @pytest.mark.parametrize("has_legacy_turn", [False, True])
+    def test_edit_after_ordinary_desktop_receipt(
+        self, runtime: BridgeRuntime, has_legacy_turn: bool
+    ) -> None:
+        from agent_bridge.agent_runtime_factory import build_agent_runtime
+        from agent_bridge.session_requests import SessionRequestService
+
+        engine = build_agent_runtime(
+            settings=runtime.settings,
+            session_manager=runtime.persistent_session_manager,
+            memory=None,
+            session_turn_guard=runtime.turn_coordinator.hold,
+        )
+        runtime = replace(runtime, agent_runtime=engine)
+        requests = SessionRequestService(runtime)
+        finished = ThreadEvent()
+        requests.add_terminal_listener(lambda *_: finished.set())
+        runtime = replace(runtime, session_request_service=requests)
+        with TestClient(create_app_with_runtime(runtime)) as client:
+            sid = client.post("/v1/sessions", json={}).json()["session_id"]
+            if has_legacy_turn:
+                runtime.persistent_store.append_event(
+                    sid,
+                    Event(
+                        type="user_message",
+                        uuid="legacy",
+                        ts=datetime.now(UTC),
+                        payload={"content": "older"},
+                    ),
+                )
+            receipt = client.post(
+                "/ag-ui/input",
+                json={
+                    "thread_id": sid,
+                    "run_id": "ordinary-run",
+                    "messages": [{"id": "ordinary-input", "role": "user", "content": "original"}],
+                    "tools": [],
+                    "context": [],
+                    "state": {},
+                    "forwarded_props": {},
+                },
+            )
+            assert receipt.status_code == 200, receipt.text
+            assert receipt.json()["messageId"] == "ordinary-input"
+            assert finished.wait(5)
+            edit = {
+                "runId": "edit-run",
+                "text": "replacement",
+                "expectedUserMessageId": "ordinary-input",
+                "expectedUserContent": "original",
+                "expectedReferenceFingerprint": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            }
+            route = f"/v1/sessions/{sid}/edit-resend-latest"
+            assert (
+                client.post(route, json={**edit, "expectedUserMessageId": "legacy"}).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    route, json={**edit, "expectedReferenceFingerprint": "0" * 64}
+                ).status_code
+                == 409
+            )
+            response = client.post(route, json=edit)
+            assert response.status_code == 200, response.text
+            assert "RUN_FINISHED" in response.text
+            events = runtime.persistent_store.load(sid).active_events
+            assert all(event.uuid != "ordinary-input" for event in events)
+            assert any(
+                event.type == "user_message" and event.payload["content"] == "replacement"
+                for event in events
+            )
+            assert any(event.uuid == "legacy" for event in events) == has_legacy_turn
+
     def test_runtime_edit_failure_is_durable_without_route_callback(
         self, runtime: BridgeRuntime, monkeypatch: pytest.MonkeyPatch
     ) -> None:

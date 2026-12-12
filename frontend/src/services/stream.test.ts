@@ -177,6 +177,7 @@ describe("editResendLatestStream", () => {
         text: "changed",
         expectedUserMessageId: "user-1",
         expectedUserContent: "old",
+        expectedReferenceFingerprint: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
         attachments: [
           { source: "existing", assetId: "asset-1" },
           { source: "draft", draftId: "draft-1", kind: "document" },
@@ -196,6 +197,7 @@ describe("editResendLatestStream", () => {
         text: "changed",
         expectedUserMessageId: "user-1",
         expectedUserContent: "old",
+        originalReferences: [],
         attachments: [
           { source: "existing", assetId: "asset-1" },
           { source: "draft", draftId: "draft-1", kind: "document" },
@@ -210,10 +212,11 @@ describe("editResendLatestStream", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("includes the final edited reference set", async () => {
+  it("checks the Python fingerprint of the original references and sends the edited set", async () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       expect(JSON.parse(String(init?.body))).toMatchObject({
         references: [{ reference_id: "ref-edit", quoted_text: "旧回答" }],
+        expectedReferenceFingerprint: "880e260268f5fb4f412ea2c1f7cea85f213646a1440e2d0e9a0b9a130b509cba",
       });
       return new Response('data: {"type":"RUN_FINISHED"}\n\n', {
         status: 200,
@@ -227,6 +230,14 @@ describe("editResendLatestStream", () => {
       runId: "run-edit",
       text: "改写",
       attachments: [],
+      originalReferences: [{
+        referenceId: "ref-original",
+        quotedText: "原文🪻",
+        sourceRole: "assistant",
+        availability: "available",
+        source: { kind: "session_message", messageEventUuid: "a", textBlockId: "b", externalSourceKey: null },
+        locator: { kind: "text_range", coordinateSpace: "rendered_text_utf16_v1", start: 1, end: 5 },
+      }],
       references: [
         {
           referenceId: "ref-edit",

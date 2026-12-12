@@ -47,6 +47,9 @@ def _decode(payload: str) -> ConversationFragment:
             raise ValueError("invalid fragment identity")
     if not isinstance(raw.get("defer_extraction", False), bool):
         raise ValueError("invalid deferral flag")
+    birth = raw.get("session_creation_identity")
+    if birth is not None and (not isinstance(birth, str) or not birth):
+        raise ValueError("invalid session creation identity")
     if raw.get("extraction_scope", "full") not in ("full", "core"):
         raise ValueError("invalid extraction scope")
 

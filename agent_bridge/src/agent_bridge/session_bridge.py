@@ -120,6 +120,7 @@ class SessionBridge:
         *,
         run_id: str | None,
         source: str | None,
+        anchor_message_id: str | None = None,
         part_index: int,
         outcome: str,
         error_kind: str | None,
@@ -128,7 +129,7 @@ class SessionBridge:
         from uuid import uuid4
 
         with self.session_turn(session_id):
-            self._runtime.persistent_store.append_event(
+            self._runtime.persistent_session_manager.append_external_event(
                 session_id,
                 Event(
                     type="image_delivery",
@@ -143,6 +144,7 @@ class SessionBridge:
                     },
                     meta={"run_id": run_id} if run_id else {},
                 ),
+                source_message_id=source or anchor_message_id,
             )
 
     def persistent_model(self, session_id: str, *, default: str) -> str:

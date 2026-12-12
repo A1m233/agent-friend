@@ -3,11 +3,25 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../http", () => ({
   http: {
     get: vi.fn(),
+    delete: vi.fn(),
   },
 }));
 
 import { http } from "../http";
 import { sessionsApi } from "./sessions";
+
+it("binds deletes to an optional operation ID and queries original receipts using GET", () => {
+  sessionsApi.delete("im:g/a");
+  sessionsApi.delete("im:g/a", "op");
+  sessionsApi.deleteArchived({ q: " a ", operationId: "batch" });
+  sessionsApi.pendingDeletions("single", "im:g/a");
+  sessionsApi.deletionResult("batch");
+  expect(http.delete).toHaveBeenNthCalledWith(1, "/v1/sessions/im%3Ag%2Fa");
+  expect(http.delete).toHaveBeenNthCalledWith(2, "/v1/sessions/im%3Ag%2Fa?operation_id=op");
+  expect(http.delete).toHaveBeenNthCalledWith(3, "/v1/sessions/archived?q=a&operation_id=batch");
+  expect(http.get).toHaveBeenCalledWith("/v1/session-deletions?kind=single&selection=im%3Ag%2Fa");
+  expect(http.get).toHaveBeenCalledWith("/v1/session-deletions/batch");
+});
 
 describe("sessionsApi.get", () => {
   beforeEach(() => {
