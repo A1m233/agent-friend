@@ -187,4 +187,4 @@ def test_run_lookup_cost_is_bounded_including_rewritten_history(
     after = measure()
     assert after <= before + 20, (before, after)
     with closing(sqlite3.connect(store._business_index.path("one"))) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (6,)
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)

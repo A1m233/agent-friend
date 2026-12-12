@@ -30,20 +30,36 @@ export function continuationRecoveryMode(message: ChatMessage): ContextRecoveryM
 }
 
 /** Display grouping only. Stores keep each run separate for event routing/fencing. */
-export function groupRecoveryMessages(input: ChatMessage[]): ChatMessage[] {
+export interface RecoveryDisplayGroup {
+  firstRunId: string;
+  priorSeconds: number | null;
+}
+
+export function groupRecoveryMessages(
+  input: ChatMessage[], combined = new Map<string, RecoveryDisplayGroup>(),
+): ChatMessage[] {
   const output: ChatMessage[] = [];
+  const sources = new Map<string, string>();
+  for (const row of input) {
+    if (row.role === "assistant" && row.runId && row.sourceRunId) sources.set(row.runId, row.sourceRunId);
+  }
   for (const message of input) {
     const previous = output.at(-1);
+    const sourceRunId = message.runId ? sources.get(message.runId) : undefined;
     if (message.role !== "assistant" || previous?.role !== "assistant"
-      || !message.sourceRunId || previous.runId !== message.sourceRunId) {
+      || !sourceRunId || previous.runId !== sourceRunId || message.runId === sourceRunId) {
       output.push(message);
       continue;
     }
     const start = Date.parse(previous.runStartedAt ?? "");
     const end = Date.parse(previous.runFinishedAt ?? "");
-    const prior = previous.priorExecutionSeconds;
+    const previousGroup = combined.get(sourceRunId);
+    const prior = previousGroup ? previousGroup.priorSeconds : previous.priorExecutionSeconds;
     const duration = prior === null || !Number.isFinite(start) || !Number.isFinite(end) || end < start
       ? null : (prior ?? 0) + (end - start) / 1000;
+    if (message.runId) combined.set(message.runId, {
+      firstRunId: previousGroup?.firstRunId ?? sourceRunId, priorSeconds: duration,
+    });
     output[output.length - 1] = {
       ...message,
       rootRunId: previous.rootRunId ?? previous.runId,

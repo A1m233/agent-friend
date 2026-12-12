@@ -1,4 +1,4 @@
-import { continuationRecoveryMode, groupRecoveryMessages } from "@/stores/taskRecovery";
+import { continuationRecoveryMode } from "@/stores/taskRecovery";
 import { registerMessageExposure } from "@/lib/desktop-presence/messageExposure";
 import {
   type KeyboardEvent,
@@ -6,6 +6,7 @@ import {
   type UIEvent,
   type WheelEvent,
   memo,
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -27,8 +28,6 @@ import {
 } from "@/stores";
 import { runtimeCredentialGroupForModel } from "@/stores/conversation";
 import { useSocialAuthRequestsStore } from "@/stores/socialAuthRequests";
-import { socialAuthRequestRefs } from "./activity/primaryActivity";
-import { hideCompletedCompactions } from "./activity/compactionPresentation";
 import {
   sessionRunPresentation,
   shouldShowMessageActionBar,
@@ -88,8 +87,7 @@ import {
 import { ReminderCard } from "./ReminderCard";
 import { ToolActivity } from "./ToolActivity";
 import { ToolCard } from "./ToolCard";
-import { buildMessagePresentationSegments } from "./toolActivityPresentation";
-import { executionDisclosurePolicy, executionSections, socialAuthNeedsUserAction } from "./executionDisclosurePolicy";
+import { createTurnDisclosureProjection, prepareTurnRows, type TurnRow } from "./turnDisclosure";
 import { ExecutionDisclosureStateProvider } from "./ExecutionDisclosure";
 import { CHAT_MARKDOWN_CONTENT_PROPS } from "./chatMarkdownConfig";
 import { ReferenceSummaryPopover } from "./ReferenceSummaryPopover";
@@ -353,6 +351,8 @@ function lastRenderableBlockIndex(message: ChatMessage): number {
 
 function MessageContent({
   message,
+  presentation,
+  turnRevealTarget,
   actionBar,
   primaryActivity,
   editing,
@@ -363,6 +363,8 @@ function MessageContent({
   onToolDisclosureChange,
 }: {
   message: ChatMessage;
+  presentation?: TurnRow;
+  turnRevealTarget?: string;
   actionBar: ReactNode;
   primaryActivity?: MessagePrimaryActivity | null;
   editing?: boolean;
@@ -372,11 +374,6 @@ function MessageContent({
   onReferenceSelect?: (reference: ChatTextReference) => void;
   onToolDisclosureChange?: () => void;
 }) {
-  const actionableToolCallIds = useSocialAuthRequestsStore(useShallow((state) =>
-    socialAuthRequestRefs([message])
-      .filter((ref) => socialAuthNeedsUserAction(state.entries[ref.requestId]?.snapshot?.status))
-      .map((ref) => ref.toolCallId),
-  ));
   if (message.role === "user") {
     const text = message.blocks
       .filter((b) => b.kind === "text")
@@ -442,7 +439,8 @@ function MessageContent({
   const hasErrorBubble = message.status === "error" && !!message.error;
   const actionBarBlockIndex = hasErrorBubble ? -1 : lastRenderableBlockIndex(message);
   let shouldRenderExternalActionBar = false;
-  const segments = buildMessagePresentationSegments(message.blocks);
+  if (!presentation) return null;
+  const { segments, sections, turn, policy } = presentation;
   const segmentNodes = segments
     .map((segment) => {
       if (segment.kind === "toolActivity") {
@@ -523,13 +521,6 @@ function MessageContent({
       }
       return null;
     });
-  const disclosurePolicy = executionDisclosurePolicy(message);
-  const sections = executionSections(message, segments, disclosurePolicy, actionableToolCallIds);
-  const hasProcess = sections.some((section) => section.execution
-    && section.indexes.some((index) => Boolean(segmentNodes[index])));
-  const revealTarget = searchAnchorEventUuid && sections.some((section) => section.execution
-    && (section.textIds.includes(searchAnchorEventUuid) || searchAnchorEventUuid === message.id))
-    ? searchAnchorEventUuid : undefined;
   const rendered = (open: boolean) => sections.map((section) => {
     const children = section.indexes.map((index) => segmentNodes[index]).filter(Boolean);
     if (!children.length) return null;
@@ -542,13 +533,13 @@ function MessageContent({
   const hasContent = segmentNodes.some(Boolean) || Boolean(message.attachments?.length);
 
   return (
-    <div className="flex flex-col gap-2" data-execution-disclosure-source={disclosurePolicy.source}>
+    <div className="flex flex-col gap-2" data-execution-disclosure-source={policy.source}>
       {!!message.attachments?.length && (
         <TextBubble role="assistant" text="" attachments={message.attachments} />
       )}
-      <RunExecutionDisclosure key={message.id} message={message} enabled={hasProcess}
-        collapse={disclosurePolicy.collapse} disclosureId={message.assistantSegmentId ?? message.runId ?? message.id}
-        revealTarget={revealTarget} onDisclosureChange={onToolDisclosureChange}>
+      <RunExecutionDisclosure message={turn.timing} header={message.id === turn.headerId} enabled={turn.enabled}
+        collapse={turn.collapse} disclosureId={turn.id} revealTarget={turnRevealTarget}
+        onDisclosureChange={onToolDisclosureChange}>
         {rendered}
       </RunExecutionDisclosure>
       {message.status === "error" && message.error && (
@@ -593,6 +584,8 @@ function MessageContent({
 
 const MessageItem = memo(function MessageItem({
   message,
+  presentation,
+  turnRevealTarget,
   activeRunId,
   primaryActivity,
   canEdit,
@@ -603,19 +596,7 @@ const MessageItem = memo(function MessageItem({
   searchAnchorEventUuid,
   onReferenceSelect,
   onToolDisclosureChange,
-}: {
-  message: ChatMessage;
-  activeRunId?: string;
-  primaryActivity?: MessagePrimaryActivity | null;
-  canEdit: boolean;
-  editing: boolean;
-  onEdit: () => void;
-  onFocusComposer: () => void;
-  onContinueToolResult?: () => void;
-  searchAnchorEventUuid?: string;
-  onReferenceSelect?: (reference: ChatTextReference) => void;
-  onToolDisclosureChange: (messageId: string) => void;
-}) {
+}: MessageItemProps) {
   const actionBar =
     !shouldShowMessageActionBar(message, activeRunId, editing) ? null : (
       <MessageActionBar
@@ -642,6 +623,8 @@ const MessageItem = memo(function MessageItem({
       )}
       <MessageContent
         message={message}
+        presentation={presentation}
+        turnRevealTarget={turnRevealTarget}
         actionBar={actionBar}
         primaryActivity={primaryActivity}
         editing={editing}
@@ -658,6 +641,8 @@ const MessageItem = memo(function MessageItem({
 function areMessageItemsEqual(prev: MessageItemProps, next: MessageItemProps): boolean {
   return (
     prev.message === next.message &&
+    prev.presentation === next.presentation &&
+    prev.turnRevealTarget === next.turnRevealTarget &&
     prev.activeRunId === next.activeRunId &&
     prev.primaryActivity === next.primaryActivity &&
     prev.canEdit === next.canEdit &&
@@ -671,6 +656,8 @@ function areMessageItemsEqual(prev: MessageItemProps, next: MessageItemProps): b
 
 interface MessageItemProps {
   message: ChatMessage;
+  presentation?: TurnRow;
+  turnRevealTarget?: string;
   activeRunId?: string;
   primaryActivity?: MessagePrimaryActivity | null;
   canEdit: boolean;
@@ -745,7 +732,11 @@ interface MessageTimelineProps {
  * Store 无关的受控消息时间线。正式聊天、人格编辑等 Agent 场景共享同一套
  * TDesign 消息投影、滚动与流式展示；会话持久化和业务操作由外层 adapter 决定。
  */
-export function MessageTimeline({
+export function MessageTimeline(props: MessageTimelineProps) {
+  return <ExecutionDisclosureStateProvider><MessageTimelineBody {...props} /></ExecutionDisclosureStateProvider>;
+}
+
+function MessageTimelineBody({
   messages: runMessages,
   activeRunId,
   primaryActivity,
@@ -768,10 +759,14 @@ export function MessageTimeline({
   referenceTarget = null,
   onReferenceTargetHandled,
 }: MessageTimelineProps) {
-  const messages = useMemo(
-    () => hideCompletedCompactions(groupRecoveryMessages(runMessages), activeRunId),
-    [runMessages, activeRunId],
-  );
+  const prepared = useMemo(() => prepareTurnRows(runMessages, activeRunId), [runMessages, activeRunId]);
+  const { messages } = prepared;
+  const snapshots = useConversationStore((state) => state.runSnapshots);
+  const ready = useConversationStore((state) => state.runCalibrationPhase === "ready");
+  const auth = useSocialAuthRequestsStore((state) => state.entries);
+  const [projectTurns] = useState(createTurnDisclosureProjection);
+  const presentation = useMemo(() => projectTurns(prepared, snapshots, ready, auth),
+    [projectTurns, prepared, snapshots, ready, auth]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const prependingRef = useRef(false);
   const [historyControlVisible, setHistoryControlVisible] = useState(hasOlderHistory);
@@ -807,6 +802,18 @@ export function MessageTimeline({
   const userLayoutMutationRef = useRef<{ messageId: string; scrollTop: number } | null>(null);
   const [isScrollButtonVisible, setIsScrollButtonVisible] = useState(false);
   const [activeSearchAnchor, setActiveSearchAnchor] = useState<string | null>(null);
+  // Closing in-conversation find clears the highlight but leaves its text in
+  // view. The next navigation replaces this reveal, independent of manual folds.
+  const [findReadingAnchor, setFindReadingAnchor] = useState<string | null>(null);
+  const revealAnchor = activeSearchAnchor ?? findReadingAnchor;
+  const revealedTurnId = useMemo(() => {
+    if (!revealAnchor) return undefined;
+    const row = messages[findSearchMessageIndex(messages, revealAnchor)];
+    const target = row && presentation.get(row.id);
+    if (target?.sections.some((section) => section.execution
+      && (row.id === revealAnchor || section.textIds.includes(revealAnchor)))) return target.turn.id;
+    return undefined;
+  }, [revealAnchor, messages, presentation]);
   const [userLayoutMutationMessageId, setUserLayoutMutationMessageId] = useState<string | null>(
     null,
   );
@@ -919,6 +926,7 @@ export function MessageTimeline({
     cancelUserLayoutMutation();
     applyFollowEvent({ type: "detach-requested" });
     const anchorMessage = messages[index];
+    setFindReadingAnchor(null);
     setActiveSearchAnchor(reference.source.textBlockId ?? anchorMessage.id);
     virtualizer.scrollToIndex(index, { align: "center" });
     let attempts = 0;
@@ -1286,6 +1294,7 @@ export function MessageTimeline({
 
     clearSearchFeedback();
     applyFollowEvent({ type: "viewport-scrolled", atBottom: false, source: "user" });
+    setFindReadingAnchor(searchTarget.occurrence !== undefined ? searchTarget.anchorEventUuid : null);
     setActiveSearchAnchor(searchTarget.anchorEventUuid);
     virtualizer.scrollToIndex(messageIndex, { align: "center" });
 
@@ -1306,6 +1315,7 @@ export function MessageTimeline({
           return;
         }
         clearSearchFeedback();
+        setFindReadingAnchor(null);
         processingSearchTargetTokenRef.current = 0;
         handledSearchTargetTokenRef.current = searchTarget.token;
         onSearchTargetHandled?.(searchTarget.token, false);
@@ -1465,6 +1475,9 @@ export function MessageTimeline({
                 <div className={CHAT_CONTENT_CONTAINER_CLASS}>
                   <MessageItem
                     message={m}
+                    presentation={presentation.get(m.id)}
+                    turnRevealTarget={revealAnchor && revealedTurnId && presentation.get(m.id)?.turn.id === revealedTurnId
+                      ? revealAnchor : undefined}
                     activeRunId={activeRunId}
                     primaryActivity={primaryActivity === undefined
                       ? undefined
@@ -1605,7 +1618,7 @@ export function MessageList({
   ]);
 
   return (
-    <ExecutionDisclosureStateProvider key={currentSessionId}>
+    <Fragment key={currentSessionId}>
       <MessageTimeline
         messages={messages}
         emptyLabel={readOnly ? "还没有自主活动记录" : undefined}
@@ -1636,6 +1649,6 @@ export function MessageList({
         onFocusComposer={onFocusComposer}
         disabled={readOnly || historyLoading}
       />
-    </ExecutionDisclosureStateProvider>
+    </Fragment>
   );
 }

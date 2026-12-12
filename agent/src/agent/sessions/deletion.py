@@ -9,7 +9,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from .deletion_journal import DeleteOperation, DeleteTarget, DeletionJournal
+from .deletion_journal import (
+    DeleteOperation,
+    DeleteTarget,
+    DeletionJournal,
+    creation_identity,
+    file_identity,
+)
 from .errors import ArchiveSelectionChangedError, SessionNotFoundError
 
 if TYPE_CHECKING:
@@ -39,9 +45,16 @@ class SessionDeletions:
         selection: str,
         *,
         operation_id: str | None = None,
+        expected_creation: UUID | None = None,
         reserve: Callable[[str], None] | None = None,
         cleanup: CleanupSteps | None = None,
     ) -> DeleteOperation:
+        if (kind == "empty_voice") != (expected_creation is not None) or (
+            kind == "empty_voice" and operation_id is None
+        ):
+            raise ValueError(
+                "empty voice cleanup requires the call and original creation identities"
+            )
         legacy = operation_id is None
         if operation_id is None:
             operation_id = self.journal.pending_legacy(kind, selection) or str(uuid4())
@@ -64,16 +77,19 @@ class SessionDeletions:
                         DeleteTarget(
                             summary.session_id,
                             state.created_at.isoformat(),
-                            self._file_id(state.source_version),
+                            file_identity(state.source_version),
                             summary.archived_at.isoformat() if summary.archived_at else None,
                         )
                     )
                 operation = DeleteOperation(
                     operation_id, kind, selection, tuple(steps), tuple(targets)
                 )
+                self._check_expected_creation(operation, expected_creation)
                 self.journal.save(operation, legacy=legacy)
             elif (operation.kind, operation.selection) != (kind, selection):
                 raise ArchiveSelectionChangedError("删除操作标识已绑定到另一组条件")
+            else:
+                self._check_expected_creation(operation, expected_creation)
 
             awaiting = [
                 target for target in operation.targets if target.phase not in {"done", "rejected"}
@@ -121,12 +137,15 @@ class SessionDeletions:
             return receipt
 
     @staticmethod
-    def _file_id(version: tuple[int, ...]) -> str:
-        return f"{version[0]}:{version[1]}"
+    def _check_expected_creation(operation: DeleteOperation, expected: UUID | None) -> None:
+        if expected is not None:
+            (target,) = operation.targets
+            if creation_identity(target.session_id, target.created_at, target.file_id) != expected:
+                raise ArchiveSelectionChangedError("语音会话的创建身份已变化，保留现有数据")
 
     def verify_identity(self, target: DeleteTarget) -> None:
         state = self.manager.reader.identity(target.session_id)
-        if (state.created_at.isoformat(), self._file_id(state.source_version)) != (
+        if (state.created_at.isoformat(), file_identity(state.source_version)) != (
             target.created_at,
             target.file_id,
         ):
@@ -136,6 +155,10 @@ class SessionDeletions:
         self, operation: DeleteOperation, target: DeleteTarget, metadata: dict[str, SessionMetadata]
     ) -> None:
         self.verify_identity(target)
+        if operation.kind == "empty_voice":
+            with self.manager.reader.snapshot(target.session_id) as read:
+                if read.diagnostics.parse_error_count or read.has_dialog_history():
+                    raise ArchiveSelectionChangedError("无法确认为空语音会话，保留现有数据")
         if operation.kind == "archived":
             item = metadata.get(target.session_id)
             if (

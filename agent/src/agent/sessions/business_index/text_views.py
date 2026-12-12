@@ -5,8 +5,15 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import replace
 
-from ..events import Event
+from ..events import USER_INPUT_EVENT_TYPES, Event
 from ..recall.snapshot import conversation_event
+
+# Mirrors the request_source flag below: a declared, non-null kind identifies a
+# system input. Keep the partial index and its reader on the same predicate.
+ACTIVE_HUMAN_INPUT = (
+    "active=1 AND kind IN (" + ",".join(repr(kind) for kind in USER_INPUT_EVENT_TYPES) + ") "
+    "AND json_extract(body,'$.payload.request_source.kind') IS NULL"
+)
 
 DDL = (
     "CREATE TABLE text_views (uuid TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL, partial INTEGER NOT NULL, request_source INTEGER NOT NULL, run_id TEXT, hidden_trigger INTEGER NOT NULL, proactive INTEGER NOT NULL, recall INTEGER NOT NULL)",

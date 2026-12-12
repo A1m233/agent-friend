@@ -22,6 +22,7 @@ class CreateSessionResult:
 
     session_id: str
     channel: str
+    creation_identity: str | None = None
 
 
 class AgentBridgeClient:
@@ -67,9 +68,11 @@ class AgentBridgeClient:
             body["model"] = model
 
         data = await self._post_json("/v1/sessions", body)
+        identity = data.get("creation_identity")
         return CreateSessionResult(
             session_id=str(data["session_id"]),
             channel=str(data.get("channel", channel)),
+            creation_identity=identity if isinstance(identity, str) and identity else None,
         )
 
     async def switch_channel(self, session_id: str, channel: str) -> None:
@@ -88,9 +91,16 @@ class AgentBridgeClient:
             raise SessionBindFailedError(detail="invalid dialog-status response")
         return value
 
-    async def delete_session(self, session_id: str) -> None:
-        """删除 agent_bridge session；仅用于清理 voice_bridge 自建的空会话。"""
-        await self._request_json("DELETE", f"/v1/sessions/{session_id}")
+    async def cleanup_empty_voice(
+        self, session_id: str, *, creation_identity: str, operation_id: str
+    ) -> None:
+        """The Bridge rechecks the original session and its history under the deletion lease."""
+        data = await self._post_json(
+            f"/v1/sessions/{session_id}/cleanup-empty-voice",
+            {"creation_identity": creation_identity, "operation_id": operation_id},
+        )
+        if data.get("deleted") is not True or data.get("operation_id") != operation_id:
+            raise SessionBindFailedError(detail="voice cleanup was not confirmed")
 
     async def _post_json(self, path: str, body: dict[str, str]) -> dict[str, object]:
         return await self._request_json("POST", path, body)

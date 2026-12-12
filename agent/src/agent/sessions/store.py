@@ -41,7 +41,7 @@ from .business_index.builds import BusinessBuilds
 from .business_index.cancellation import sticky_cancellation
 from .business_index.reads import is_index_busy, is_index_corrupt, retry_index_read
 from .changes import SessionChangeBroker
-from .deletion_journal import DeletionJournal
+from .deletion_journal import DeletionJournal, creation_identity, file_identity
 from .errors import (
     SessionCorruptError,
     SessionHistoryChanged,
@@ -414,6 +414,13 @@ class JsonlSessionStore:
                 binary.flush()
                 os.fsync(binary.fileno())
                 created_version = self._handle_version(binary, path)
+                session.creation_identity = str(
+                    creation_identity(
+                        session.session_id,
+                        session.created_at.isoformat(),
+                        file_identity(created_version),
+                    )
+                )
                 try:
                     self._configuration.publish(session, created_version)
                     state = SessionReadState(

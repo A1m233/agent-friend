@@ -32,13 +32,22 @@ def dump(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-_SCHEMA = 6
+_SCHEMA = 7
+_UPGRADABLE_SCHEMAS = (5, 6)
+# Existing display and maintenance queries need only the unchanged row layout.
+_READABLE_SCHEMAS = (*_UPGRADABLE_SCHEMAS, _SCHEMA)
 # Readers may wait briefly for an existing builder. A long export or maintenance
 # writer must not hold input admission until the maintenance lock timeout.
 _BOOTSTRAP_LOCK_TIMEOUT = 0.25
 _RUN_LOOKUP = (
     "CREATE INDEX IF NOT EXISTS run_all_order ON events(json_extract(body,'$.meta.run_id'),position) "
     "WHERE json_extract(body,'$.meta.run_id') IS NOT NULL"
+)
+_INPUT_LOOKUPS = (
+    "CREATE INDEX IF NOT EXISTS human_input_order ON events(active,position,json_extract(body,'$.ts')) "
+    f"WHERE {text_views.ACTIVE_HUMAN_INPUT}",
+    "CREATE INDEX IF NOT EXISTS run_kind_order ON events(active,json_extract(body,'$.meta.run_id'),kind,position) "
+    "WHERE active=1 AND json_extract(body,'$.meta.run_id') IS NOT NULL",
 )
 _REQUIRED_TABLES = {
     "state",
@@ -67,6 +76,7 @@ _DDL = (
     "CREATE INDEX kind_order ON events(kind,position)",
     "CREATE INDEX run_order ON events(active,json_extract(body,'$.meta.run_id'),position)",
     _RUN_LOOKUP,
+    *_INPUT_LOOKUPS,
     "CREATE INDEX evidence_lookup ON events(json_extract(body,'$.payload.evidence_ref'),active)",
     "CREATE INDEX tool_lookup ON events(json_extract(body,'$.payload.event_tool_call_id'),active)",
     "CREATE INDEX provider_tool_lookup ON events(json_extract(body,'$.payload.tool_call_id'),active)",
@@ -82,6 +92,22 @@ _DDL = (
     "CREATE TABLE journal_positions (uuid TEXT PRIMARY KEY, position INTEGER UNIQUE NOT NULL, kind TEXT NOT NULL)",
     *text_views.DDL,
 )
+
+
+def _upgrade_indexes(db: sqlite3.Connection) -> bool:
+    # Compatible schemas already contain the source facts in their event rows.
+    try:
+        for statement in (_RUN_LOOKUP, *_INPUT_LOOKUPS):
+            db.execute(statement)
+    except sqlite3.OperationalError as exc:
+        # JSON expression indexes cannot be built over a damaged event body.
+        # Confirm damage before falling back to the journal reconstruction.
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+        if db.execute("SELECT 1 FROM events WHERE NOT json_valid(body) LIMIT 1").fetchone() is None:
+            raise
+        return False
+    return True
 
 
 class BusinessIndex:
@@ -164,10 +190,11 @@ class BusinessIndex:
                                 "SELECT name FROM sqlite_master WHERE type='table'"
                             )
                         }
-                        if version == 5 and tables >= _REQUIRED_TABLES:
-                            # Existing projected rows contain every run ID, including
-                            # rewritten history. Upgrade without scanning the journal.
-                            db.execute(_RUN_LOOKUP)
+                        if (
+                            version in _UPGRADABLE_SCHEMAS
+                            and tables >= _REQUIRED_TABLES
+                            and _upgrade_indexes(db)
+                        ):
                             db.execute(f"PRAGMA user_version={_SCHEMA}")
                         elif version != _SCHEMA or not tables >= _REQUIRED_TABLES:
                             for table in (
@@ -225,7 +252,7 @@ class BusinessIndex:
         def probe() -> tuple[int, bool]:
             with read_database(path, cancel_check) as db:
                 schema = int(db.execute("PRAGMA user_version").fetchone()[0])
-                if schema != _SCHEMA and not (schema == 5 and upgrade):
+                if schema != _SCHEMA and not (schema in _UPGRADABLE_SCHEMAS and upgrade):
                     return schema, False
                 tables = {
                     row[0]
@@ -237,7 +264,7 @@ class BusinessIndex:
                 return schema, row is not None and row["version"] == dump(version)
 
         schema, current = retry_index_read(probe, cancel_check)
-        if current and schema == 5:
+        if current and schema in _UPGRADABLE_SCHEMAS:
             with self.database(session_id, cancel_check, timeout=_BOOTSTRAP_LOCK_TIMEOUT) as db:
                 return (
                     db.execute("SELECT 1 FROM state WHERE version=?", (dump(version),)).fetchone()
@@ -324,7 +351,7 @@ class BusinessIndex:
             return None
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             db.execute("BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA:
+            if db.execute("PRAGMA user_version").fetchone()[0] not in _READABLE_SCHEMAS:
                 return None
             state = db.execute(
                 "SELECT diagnostics FROM state WHERE version=?", (dump(version),)
@@ -349,7 +376,7 @@ class BusinessIndex:
             return None
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             db.execute("BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA:
+            if db.execute("PRAGMA user_version").fetchone()[0] not in _READABLE_SCHEMAS:
                 return None
             if not db.execute("SELECT 1 FROM state WHERE version=?", (dump(version),)).fetchone():
                 return None
@@ -554,13 +581,17 @@ class BusinessIndex:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA:
+            schema = db.execute("PRAGMA user_version").fetchone()[0]
+            if schema not in _READABLE_SCHEMAS:
                 return None
             state = db.execute("SELECT version FROM state WHERE id=1").fetchone()
             if state is None or state["version"] != dump(version):
                 return None
             missing: dict[str, str] = {}
-            result = page(db, version, display=True, missing=missing, **kwargs)
+            # A display page must not trigger an index upgrade to cache its rows.
+            result = page(
+                db, version, display=True, missing=missing if schema == _SCHEMA else None, **kwargs
+            )
         if missing:
             # Older compatible business index: fill only the rows just requested.
             try:

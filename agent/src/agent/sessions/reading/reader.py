@@ -19,6 +19,7 @@ from ..recall.snapshot import SessionRecallSnapshot
 from ..store_types import SourceVersion
 from .observation import ReadCost, observe_read
 from .snapshot import SessionRead
+from .turns import reply_run_id
 from .types import EventFilter, SessionState
 
 if TYPE_CHECKING:
@@ -82,9 +83,7 @@ class SessionReader:
                 return ()
             position, user = rows[0]
             if user.type == "user_input_received":
-                return tuple(
-                    read.assistant_replies(user_event_id, str(user.meta.get("run_id", "")))
-                )
+                return tuple(read.assistant_replies(user_event_id, reply_run_id(read, user)))
             boundary = read.events(
                 EventFilter(
                     kinds=("user_message", "user_input_received", "system_trigger"), after=position

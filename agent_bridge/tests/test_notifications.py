@@ -17,6 +17,8 @@ from agent.session_workspaces.manager import WorkspaceManager
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
 from agent.session_workspaces.types import AccessFailure
 from agent.sessions.metadata import SessionMetadataStore
+from agent.sessions.reading import session_reader
+from agent.sessions.steering import applied_input_event, received_input_event
 from agent.todos import (
     AgentResponseStatus,
     OccurrenceState,
@@ -25,7 +27,7 @@ from agent.todos import (
     TodoStatus,
 )
 from agent_bridge.assembly import BridgeRuntime
-from agent_bridge.notifications.generation import NotificationGenerator, memory_block
+from agent_bridge.notifications.generation import NotificationGenerator, memory_block, recall_query
 from agent_bridge.notifications.service import NotificationService
 from agent_bridge.presence import DesktopPresenceSnapshot, PresenceRegistry
 from agent_bridge.routes.notifications import register_routes
@@ -351,20 +353,13 @@ def test_routes_receipt_is_idempotent_and_memory_is_not_generation(tmp_path: Pat
     assert generator.calls == 1
 
 
-def test_terminal_and_recovery_share_id_and_todo_agent_is_excluded(tmp_path: Path) -> None:
-    svc, _ = service(tmp_path)
-    reply = "目录说明。\n" * 450 + "你希望整理哪个目录？"
-    svc.sessions.append_event(
-        "s",
-        Event(
-            type="assistant_message",
-            uuid="a",
-            ts=NOW,
-            payload={"content": reply},
-            meta={"run_id": "r"},
-        ),
-    )
-    snapshot = RunSnapshot(
+def _turn_receipt(uid: str, text: str, *, first: bool = False) -> Event:
+    receipt = received_input_event(uid, "r", {"content": text}, request_fingerprint=uid, source={})
+    return replace(receipt, meta={**receipt.meta, "input_starts_run": first})
+
+
+def _completed_run() -> RunSnapshot:
+    return RunSnapshot(
         run_id="r",
         session_id="s",
         status=RunStatus.TERMINAL,
@@ -378,6 +373,144 @@ def test_terminal_and_recovery_share_id_and_todo_agent_is_excluded(tmp_path: Pat
         finished_at=NOW,
         version=3,
     )
+
+
+def test_one_notice_uses_the_applied_inputs_in_order_even_after_another_run(tmp_path: Path) -> None:
+    svc, generator = service(tmp_path)
+    meta = {"run_id": "r", "reply_to_user_message_id": "change", "assistant_segment_id": "seg"}
+    for event in (
+        Event("user_message", "old", NOW, {"content": "电影票"}, {"run_id": "old"}),
+        _turn_receipt("first", "整理照片", first=True),
+        applied_input_event("r", 1, ["first"]),
+        Event("assistant_message", "draft", NOW, {"content": "正在整理"}, {"run_id": "r"}),
+        _turn_receipt("filter", "仅今年"),
+        _turn_receipt("change", "先预览"),
+        applied_input_event("r", 2, ["filter", "change"]),
+        Event(
+            "assistant_message", "answer", NOW, {"content": "清单", "phase": "final_answer"}, meta
+        ),
+        Event(
+            "assistant_message",
+            "question",
+            NOW,
+            {"content": "继续吗？", "phase": "final_answer"},
+            meta,
+        ),
+        Event("user_message", "other", NOW, {"content": "查天气"}, {"run_id": "other"}),
+    ):
+        svc.sessions.append_event("s", event)
+    for _ in range(2):
+        svc.on_terminal(_completed_run())
+    svc.on_recovered(svc.sessions.load("s"), Event("run_terminal", "again", NOW, {"run_id": "r"}))
+    (item,) = svc.store.list()
+    assert item.fact.task == "整理照片\n仅今年\n先预览"
+    assert recall_query(item.fact) == "整理照片 整理照片 仅今年 先预览"
+    assert item.fact.reply == "清单\n继续吗？"
+    assert svc.run_once()
+    assert not svc.run_once()
+    assert generator.calls == 1
+
+
+def test_approval_recovery_and_resume_keep_pending_input_separate(tmp_path: Path) -> None:
+    svc, _ = service(tmp_path)
+    for event in (
+        _turn_receipt("first", "整理照片", first=True),
+        applied_input_event("r", 1, ["first"]),
+        _turn_receipt("new", "不要动原图"),
+        Event(
+            "assistant_message",
+            "draft",
+            NOW,
+            {"content": "正在移", "partial": True},
+            {"run_id": "r"},
+        ),
+    ):
+        svc.sessions.append_event("s", event)
+    svc.on_terminal(_completed_run())
+    assert svc.store.list() == []
+    svc.on_approval({"request_id": "a", "session_id": "s", "run_id": "r", "status": "pending"})
+    svc.on_recovered(svc.sessions.load("s"), Event("run_terminal", "crash", NOW, {"run_id": "r"}))
+    assert {record.fact.kind for record in svc.store.list()} == {"run_interrupted", "needs_action"}
+    assert {(i.fact.task, i.fact.reply) for i in svc.store.list()} == {("整理照片", "")}
+    for event in (
+        Event(
+            "run_started",
+            "start",
+            NOW,
+            {"run_id": "next", "source_run_id": "r", "root_run_id": "r"},
+            {"run_id": "next"},
+        ),
+        applied_input_event("next", 1, ["new"]),
+        Event(
+            "assistant_message",
+            "answer",
+            NOW,
+            {"content": "已生成预览"},
+            {"run_id": "next", "reply_to_user_message_id": "new"},
+        ),
+    ):
+        svc.sessions.append_event("s", event)
+    svc.on_terminal(replace(_completed_run(), run_id="next"))
+    (ready,) = (i.fact for i in svc.store.list() if i.fact.kind == "reply_ready")
+    assert (ready.task, ready.reply) == ("整理照片\n不要动原图", "已生成预览")
+
+
+def test_notification_task_and_recall_keep_the_latest_correction(tmp_path: Path) -> None:
+    svc, _ = service(tmp_path)
+    initial = "按月整理" + "甲" * 500
+    change = "只列出清单，先不要移动。"
+    for event in (
+        _turn_receipt("first", initial, first=True),
+        _turn_receipt("change", change),
+        applied_input_event("r", 1, ["first", "change"]),
+        _turn_receipt("pending", "删掉重复项"),
+    ):
+        svc.sessions.append_event("s", event)
+    state = session_reader(svc.sessions).state("s")
+    for projection in (state, svc.sessions.load("s")):
+        item = svc._session_fact(
+            projection, event_key="run:s:r", kind="run_interrupted", run_id="r"
+        )
+        assert item.task == initial[:100] + "…\n" + (initial + "\n" + change)[-198:]
+        query = recall_query(replace(item, title="相册" * 60))
+        assert query.endswith(change) and len(query) <= 400
+
+
+def test_scheduled_task_does_not_borrow_an_unrelated_user_message(tmp_path: Path) -> None:
+    svc, _ = service(tmp_path)
+    svc.sessions.append_event(
+        "s",
+        Event(
+            "user_message",
+            "scheduled",
+            NOW,
+            {"content": "汇总天气", "request_source": {"kind": "scheduled_task"}},
+            {"run_id": "r"},
+        ),
+    )
+    svc.sessions.append_event(
+        "s", Event("user_message", "later", NOW, {"content": "晚餐食谱"}, {"run_id": "other"})
+    )
+    state = session_reader(svc.sessions).state("s")
+    for run, expected in (("r", "汇总天气"), ("unknown", "")):
+        notice = svc._session_fact(state, event_key="event", kind="run_failed", run_id=run)
+        assert notice.task == expected
+
+
+def test_terminal_and_recovery_share_id_and_todo_agent_is_excluded(tmp_path: Path) -> None:
+    svc, _ = service(tmp_path)
+    reply = "目录说明。\n" * 450 + "你希望整理哪个目录？"
+    svc.sessions.append_event(
+        "s",
+        Event(
+            type="assistant_message",
+            uuid="a",
+            ts=NOW,
+            payload={"content": reply},
+            meta={"run_id": "r"},
+        ),
+    )
+    snapshot = _completed_run()
     svc.on_terminal(replace(snapshot, source_kind="todo_reminder"))
     assert svc.snapshot() == []
     svc.on_terminal(snapshot)

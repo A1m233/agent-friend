@@ -11,6 +11,16 @@ function ev(
 }
 
 describe("projectSessionEvents", () => {
+  it.each(["user_message", "user_input_received"])("restores a started run with only a %s and no assistant output", (inputType) => {
+    const meta = { run_id: "started" };
+    const startedAt = "2026-06-10T00:00:00Z";
+    const receipt = ev(inputType, { content: "first message" }, meta);
+    const rows = projectSessionEvents([receipt, ev("run_started", { started_at: startedAt }, meta)]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].id).toBe(receipt.uuid);
+    expect(rows[1]).toMatchObject({ role: "assistant", runId: "started", runStartedAt: startedAt, blocks: [] });
+  });
+
   it("shows prepared proactive content without manufacturing a user input", () => {
     const source = { kind: "agent_initiated", delivery_id: "delivery-1" };
     const out = projectSessionEvents([

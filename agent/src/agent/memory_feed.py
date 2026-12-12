@@ -28,7 +28,7 @@ from .message_references import parse_quoted_text_references, render_memory_user
 from .request_context.source import render_request_source
 from .sessions import Event, Session
 from .sessions.events import USER_INPUT_EVENT_TYPES
-from .sessions.steering import starts_execution
+from .sessions.steering import applied_receipt_ids, has_system_task_trigger, starts_execution
 
 __all__ = ["project_post_turn_observation", "project_turn"]
 
@@ -47,26 +47,18 @@ def project_core_action_input(
     session_creation_identity: str | None = None,
 ) -> ConversationFragment:
     """Only new owner utterances, never an autonomous query or external tool text."""
-    if any(event.type == "system_trigger" for event in events):
+    if has_system_task_trigger(events):
         events = []
     # The action's evidence is the input the tool's model request could use.
     # A later receipt can be visible while this tool is waiting for approval.
-    applied = {
-        (event.meta.get("run_id"), uid)
-        for event in events
-        if event.type == "input_applied"
-        for uid in event.payload["message_ids"]
-    }
+    applied = applied_receipt_ids(events)
     return project_turn(
         [
             event
             for event in events
             if (
                 event.type == "user_message"
-                or (
-                    event.type == "user_input_received"
-                    and (event.meta.get("run_id"), event.uuid) in applied
-                )
+                or (event.type == "user_input_received" and event.uuid in applied)
             )
             and not event.payload.get("request_source")
         ],

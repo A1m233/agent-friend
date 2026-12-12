@@ -134,6 +134,81 @@ def applied_input_event(
     )
 
 
+def continuation_source(start: Event | None, run_id: str) -> str | None:
+    if (
+        start is None
+        or start.type != "run_started"
+        or start.meta.get("run_id") != run_id
+        or start.payload.get("run_id") != run_id
+    ):
+        return None
+    source = start.payload.get("source_run_id")
+    return source if isinstance(source, str) and source else None
+
+
+def applied_receipt_ids(events: Sequence[Event]) -> set[str]:
+    """Identify receipts adopted by their owner or its explicitly linked continuation."""
+    receipt_owners: dict[str, str] = {}
+    continuation_sources: dict[str, str | None] = {}
+    applied: set[str] = set()
+    for event in events:
+        owner = event.meta.get("run_id")
+        if not isinstance(owner, str) or not owner:
+            continue
+        if event.type == "user_input_received":
+            receipt_owners[event.uuid] = owner
+        elif event.type == "run_started":
+            continuation_sources[owner] = continuation_source(event, owner)
+        elif event.type == "input_applied":
+            # Both the receipt and any continuation relationship must predate the checkpoint.
+            allowed_owners = (owner, continuation_sources.get(owner))
+            applied.update(
+                uid
+                for uid in event.payload["message_ids"]
+                if uid in receipt_owners and receipt_owners[uid] in allowed_owners
+            )
+    return applied
+
+
+def has_system_task_trigger(events: Sequence[Event]) -> bool:
+    """Distinguish an autonomous task from independent messages delivered during a turn."""
+    triggers = [e for e in events if e.type == "system_trigger"]
+    if not triggers:
+        return False
+    # A prepared share is written as a marker and an assistant message. Only a
+    # complete pair from the delivery writer is independent of the human task.
+    shares = {
+        e.uuid: e
+        for e in events
+        if e.type == "assistant_message" and e.meta.get("deferred_delivery") is True
+    }
+    for marker in triggers:
+        source = marker.meta.get("message_source")
+        if (
+            marker.meta.get("deferred_delivery") is not True
+            or marker.payload.get("source_kind") != "cross_session_message"
+            or not isinstance(source, dict)
+            or source.get("kind") != "agent_initiated"
+            or not all(
+                isinstance(source.get(key), str) and source[key]
+                for key in ("delivery_id", "source_session_id", "source_run_id")
+            )
+        ):
+            return True
+        delivery_id = source["delivery_id"]
+        owner = f"delivery-{delivery_id}"
+        share = shares.get(owner)
+        if (
+            marker.uuid != f"delivery-source-{delivery_id}"
+            or marker.meta.get("run_id") != owner
+            or share is None
+            or share.meta.get("run_id") != owner
+            or share.meta.get("message_source") != source
+        ):
+            return True
+    return False
+
+
 def starts_execution(event: Event) -> bool:
     """Display history has one boundary per message, recovery one per execution."""
     if event.type == "user_input_received" or (
