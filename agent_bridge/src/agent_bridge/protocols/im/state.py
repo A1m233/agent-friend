@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -17,13 +16,16 @@ __all__ = [
     "IMBindingKey",
     "IMControlCapabilityState",
     "IMSessionBinding",
+    "IMStateReadError",
     "IMStateStore",
 ]
 
-logger = logging.getLogger(__name__)
-
 ControlCapability = Literal["unknown", "supported", "unsupported"]
 _SCHEMA_VERSION = 1
+
+
+class IMStateReadError(RuntimeError):
+    """The persisted routing state is inaccessible or invalid."""
 
 
 @dataclass(frozen=True)
@@ -204,25 +206,17 @@ class IMStateStore:
 
     def replace(self, payload: dict[str, Any]) -> None:
         normalized = _normalize_payload(payload)
-        # Decode every entry before replacing the current state.
-        for raw in normalized["bindings"]:
-            _binding_from_dict(raw)
-        for raw in normalized["capabilities"]:
-            _capability_from_dict(raw)
         with self._lock:
             self._save(normalized)
 
     def _load(self) -> dict[str, Any]:
-        if not self._path.exists():
-            return _empty_payload()
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
             return _normalize_payload(raw)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            logger.warning(
-                "IM state unreadable at %s; treating as empty", self._path, exc_info=True
-            )
+        except FileNotFoundError:
             return _empty_payload()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise IMStateReadError("Cannot read IM state") from exc
 
     def _save(self, payload: dict[str, Any]) -> None:
         old = {
@@ -253,12 +247,17 @@ def _empty_payload() -> dict[str, Any]:
 def _normalize_payload(raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("IM state root must be an object")
-    if int(raw.get("schema_version", 0)) != _SCHEMA_VERSION:
+    version = raw.get("schema_version")
+    if str(version) != str(_SCHEMA_VERSION):
         raise ValueError("unsupported IM state schema")
-    bindings = raw.get("bindings", [])
+    bindings = raw.get("bindings")
     capabilities = raw.get("capabilities", [])
     if not isinstance(bindings, list) or not isinstance(capabilities, list):
         raise ValueError("IM state collections must be lists")
+    for binding in bindings:
+        _binding_from_dict(binding)
+    for capability in capabilities:
+        _capability_from_dict(capability)
     return {
         "schema_version": _SCHEMA_VERSION,
         "bindings": bindings,

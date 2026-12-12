@@ -38,6 +38,7 @@ from agent_bridge.protocols.im.content import (
 from agent_bridge.protocols.im.control import menu_controls
 from agent_bridge.protocols.im.credentials import ImCredential
 from agent_bridge.protocols.im.event import InboundEvent
+from agent_bridge.protocols.im.state import IMStateStore
 from agent_bridge.protocols.im.streaming import OutboundStreamContext
 from qqbot_agent_sdk.dto import MessageAttachment, QQMessageType
 
@@ -164,6 +165,69 @@ def resume_dir(tmp_path: Path) -> Path:
 @pytest.fixture
 def adapter(cred: ImCredential, resume_dir: Path) -> QQAdapter:
     return QQAdapter(cred=cred, resume_base_dir=resume_dir)
+
+
+@pytest.mark.asyncio
+async def test_capability_cache_failure_preserves_receipt_and_button_callback(
+    cred: ImCredential, tmp_path: Path
+) -> None:
+    path = tmp_path / "im_state.json"
+    path.write_bytes(b"{")
+    adapter = QQAdapter(cred=cred, resume_base_dir=tmp_path, state_store=IMStateStore(path))
+    assert adapter.controls_capability() == "unknown"
+    api = MagicMock()
+    api.post_c2c_message = AsyncMock(return_value={"id": "sent-id"})
+    api.acknowledge_interaction = AsyncMock()
+    adapter._api = api
+    forwarded = AsyncMock()
+    adapter._on_interaction = forwarded
+
+    receipt = await adapter.send(
+        OutboundContent(
+            chat_id=adapter.bind_id, chat_scope="c2c", text="menu", controls=menu_controls()
+        )
+    )
+    assert (receipt.outcome, receipt.provider_message_id, receipt.controls) == (
+        "delivered",
+        "sent-id",
+        "accepted",
+    )
+    api.post_c2c_message.assert_awaited_once()
+    await adapter._on_interaction_event(
+        "INTERACTION_CREATE",
+        {
+            "id": "clicked",
+            "type": 11,
+            "chat_type": 2,
+            "user_openid": adapter.bind_id,
+            "data": {"resolved": {"button_data": "menu", "button_id": "button"}},
+        },
+    )
+    api.acknowledge_interaction.assert_awaited_once_with("clicked", code=0)
+    forwarded.assert_awaited_once()
+    assert adapter.controls_capability() == "supported"
+    assert path.read_bytes() == b"{"
+
+
+@pytest.mark.asyncio
+async def test_capability_write_failure_preserves_provider_receipt(
+    cred: ImCredential, tmp_path: Path
+) -> None:
+    store = IMStateStore(tmp_path / "im_state.json")
+    adapter = QQAdapter(cred=cred, resume_base_dir=tmp_path, state_store=store)
+    api = MagicMock()
+    api.post_c2c_message = AsyncMock(return_value={"id": "sent-id"})
+    adapter._api = api
+    with patch.object(Path, "replace", side_effect=PermissionError):
+        receipt = await adapter.send(
+            OutboundContent(
+                chat_id=adapter.bind_id, chat_scope="c2c", text="menu", controls=menu_controls()
+            )
+        )
+    assert receipt.provider_message_id == "sent-id"
+    api.post_c2c_message.assert_awaited_once()
+    assert adapter.controls_capability() == "supported"
+    assert store.capability("qq", adapter.bind_id).status == "unknown"
 
 
 def _make_c2c_event(

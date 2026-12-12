@@ -27,6 +27,7 @@ from agent.sessions.manager import delivered_message_events
 from agent.sessions.reading import EventFilter
 
 from ..protocols.im.delivery.once import DeliveryAttempt, deliver_once
+from ..protocols.im.state import IMStateReadError
 
 if TYPE_CHECKING:
     from agent.sessions.events import Event
@@ -63,6 +64,11 @@ class SessionDeliveryService:
         im = self.runtime.im_runtime
         if im is None:
             return []
+        try:
+            presence = im.presence_snapshots()
+        except IMStateReadError:
+            logger.warning("Session delivery IM destinations are unavailable")
+            return []
         return [
             {
                 "destination_id": p.destination_id,
@@ -77,7 +83,7 @@ class SessionDeliveryService:
                 if p.last_interaction_at
                 else None,
             }
-            for p in im.presence_snapshots()
+            for p in presence
         ]
 
     def submit(self, args: dict[str, Any]) -> dict[str, Any]:

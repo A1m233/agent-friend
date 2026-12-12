@@ -8,7 +8,9 @@ from datetime import time as datetime_time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import Mock
 
+import pytest
 from agent.conversation_events import TextDelta
 from agent.runtime import AgentRuntime, RunOutcome
 from agent.todos import (
@@ -24,6 +26,7 @@ from agent.todos import (
 from agent_bridge.presence import DesktopPresenceSnapshot, IMPresenceSnapshot, PresenceRegistry
 from agent_bridge.protocols.im.content import OutboundTextFormat
 from agent_bridge.protocols.im.provider import OutboundSendResult
+from agent_bridge.protocols.im.state import IMStateReadError
 from agent_bridge.reminders import ReminderDeliveryOrchestrator
 
 from agent import Event, JsonlSessionStore, Session
@@ -225,17 +228,25 @@ def _wait_status(store: TodoStore, occurrence_ids: tuple[str, ...], expected: st
     assert statuses == [expected] * len(occurrence_ids)
 
 
-def test_no_im_binding_uses_reminder_origin_and_persists_conversation_fact(
-    tmp_path: Path,
+@pytest.mark.parametrize("im_unreadable", [False, True])
+def test_no_usable_im_binding_uses_reminder_origin_and_persists_conversation_fact(
+    tmp_path: Path, im_unreadable: bool
 ) -> None:
     todo_store, occurrence = _claimed(tmp_path)
     session_store = _sessions(tmp_path, "origin-session", "other-desktop")
     runtime = FakeAgentRuntime()
+    presence = _desktop_presence()
+    im = None
+    if im_unreadable:
+        presence.replace_im((_im("other-desktop", bind="old"),))
+        im = Mock()
+        im.presence_snapshots.side_effect = IMStateReadError()
     orchestrator = ReminderDeliveryOrchestrator(
         todo_store=todo_store,
         session_store=session_store,
         agent_runtime=cast(AgentRuntime, runtime),
-        presence_registry=_desktop_presence(),
+        presence_registry=presence,
+        im_runtime=im,
         clock=lambda: NOW,
     )
 
@@ -249,6 +260,8 @@ def test_no_im_binding_uses_reminder_origin_and_persists_conversation_fact(
     assert runtime.submitted[0].session_id == "origin-session"
     assert runtime.submitted[0].presentation == "conversation"
     assert todo_store.get_occurrence(occurrence.id).persistence_reason == "origin_session"
+    if im is not None:
+        im.send_proactive.assert_not_called()
     assert not any(
         event.type == "todo_reminder" for event in session_store.load("other-desktop").events
     )

@@ -95,7 +95,14 @@ class ReminderDeliveryOrchestrator:
             return
         now = self._now()
         if self._im_runtime is not None:
-            self._presence.replace_im(self._im_runtime.presence_snapshots())
+            from .protocols.im.state import IMStateReadError
+
+            try:
+                im_presence = self._im_runtime.presence_snapshots()
+            except IMStateReadError:
+                logger.warning("Reminder IM destinations are unavailable")
+                im_presence = ()
+            self._presence.replace_im(im_presence)
         state = self._presence.snapshot(
             now=now,
             pet_available=self._agent_runtime.listeners.subscriber_count() > 0,
