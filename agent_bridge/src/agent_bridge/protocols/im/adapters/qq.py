@@ -59,7 +59,7 @@ from ..content import OutboundAction, OutboundContent, OutboundControls
 from ..credentials import ImCredential
 from ..event import InboundInteraction
 from ..provider import OutboundSendResult, ProviderStatus
-from ..state import ControlCapability, IMStateStore
+from ..state import ControlCapability, IMStateReadError, IMStateStore
 from ..streaming import IMStreamSession, OutboundStreamContext
 from .qq_delivery_errors import classify_qq_failure
 from .qq_gateway import DISPATCH_EVENT_ID, QQWebSocket
@@ -134,7 +134,12 @@ class QQAdapter:
         self.bind_id: str = cred.user_openid or cred.bind_id
         self._resume_path = self._make_resume_path(resume_base_dir, self.bind_id)
         self._state_store = state_store
-        persisted = state_store.capability("qq", self.bind_id) if state_store is not None else None
+        persisted = None
+        if state_store is not None:
+            try:
+                persisted = state_store.capability("qq", self.bind_id)
+            except IMStateReadError:
+                logger.warning("QQ controls capability cache could not be read")
         self._controls_capability: ControlCapability = (
             persisted.status if persisted is not None else "unknown"
         )
@@ -750,8 +755,12 @@ class QQAdapter:
         self._controls_capability = status
         self._controls_checked_at = datetime.now(UTC)
         if self._state_store is not None:
-            saved = self._state_store.set_capability("qq", self.bind_id, status)
-            self._controls_checked_at = saved.checked_at
+            try:
+                saved = self._state_store.set_capability("qq", self.bind_id, status)
+            except (IMStateReadError, OSError):
+                logger.warning("QQ controls capability cache could not be updated")
+            else:
+                self._controls_checked_at = saved.checked_at
 
     # ------------------------------------------------------------------
     # Resume token (SDK get_session/set_session callbacks)

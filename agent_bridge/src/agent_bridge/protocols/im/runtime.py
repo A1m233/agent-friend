@@ -388,6 +388,14 @@ class IMRuntime:
             ``True`` 表示找到并解绑;``False`` 表示原本就未绑定(幂等)。
         """
         key = (im_type, bind_id)
+        previous = self._state.snapshot()
+        self._state.delete_provider(im_type, bind_id)
+        try:
+            self._credentials.delete(im_type, bind_id)
+        except OSError:
+            if self._state.snapshot() != previous:
+                self._state.replace(previous)
+            raise
         provider = self._providers.pop(key, None)
         lock = self._provider_locks.pop(key, None)
         if provider is not None:
@@ -396,8 +404,6 @@ class IMRuntime:
                 await self._stop_one_silent(provider)
             finally:
                 self._release_provider_lock(lock, provider.type, provider.bind_id)
-        self._credentials.delete(im_type, bind_id)
-        self._state.delete_provider(im_type, bind_id)
         with self._desired_bindings_lock:
             self._desired_bindings.discard(key)
         return provider is not None
@@ -467,10 +473,21 @@ class IMRuntime:
         state: dict[str, Any] | None = None,
     ) -> None:
         """停止 provider、整体替换凭据，再按新机密文重新启动 provider。"""
+        was_running = self._event_loop is not None
         await self.stop()
-        self._credentials.replace_all(credentials)
-        if state is not None:
-            self._state.replace(state)
+        rollback_state = None
+        try:
+            if state is not None:
+                previous = self._state.snapshot()
+                self._state.replace(state)
+                rollback_state = previous
+            self._credentials.replace_all(credentials)
+        except Exception:
+            if rollback_state is not None:
+                self._state.replace(rollback_state)
+            if was_running:
+                self.start()
+            raise
         self.start()
 
     # ------------------------------------------------------------------

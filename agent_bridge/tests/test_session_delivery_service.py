@@ -19,6 +19,7 @@ from agent.sessions.manager import SessionManager
 from agent.tools.builtin.conversation_access.delivery import SendConversationMessageTool
 from agent.tools.registry import ToolRegistry
 from agent_bridge.protocols.im.provider import OutboundSendResult
+from agent_bridge.protocols.im.state import IMStateReadError
 from agent_bridge.session_delivery.service import SessionDeliveryService
 
 from agent import Event, JsonlSessionStore, Session, SessionMetadataStore
@@ -142,7 +143,10 @@ def test_default_notification_depends_on_origin(
     assert service.submit(args)["delivery_id"] == row["delivery_id"]
 
 
-def test_default_binding_lost_still_keeps_desktop_message(service: SessionDeliveryService) -> None:
+@pytest.mark.parametrize("im_unreadable", [False, True])
+def test_default_binding_lost_still_keeps_desktop_message(
+    service: SessionDeliveryService, im_unreadable: bool
+) -> None:
     service.runtime.persistent_session_manager.create(
         "default", "test/model", session_id="inner", origin_kind="inner_world"
     )
@@ -155,7 +159,8 @@ def test_default_binding_lost_still_keeps_desktop_message(service: SessionDelive
             "content": "new",
         }
     )
-    service.runtime.im_runtime.presence_snapshots = lambda: ()  # type: ignore[union-attr,method-assign]
+    presence = Mock(return_value=(), side_effect=IMStateReadError() if im_unreadable else None)
+    service.runtime.im_runtime.presence_snapshots = presence  # type: ignore[union-attr,method-assign]
     service.deliver_pending()
     receipt = service.store.get(row["delivery_id"])
     assert (receipt["conversation_state"], receipt["im_state"]) == ("committed", "failed")

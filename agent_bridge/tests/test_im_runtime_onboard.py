@@ -35,7 +35,7 @@ from agent_bridge.protocols.im.onboard import (
 )
 from agent_bridge.protocols.im.provider import OutboundSendResult
 from agent_bridge.protocols.im.runtime import IMProviderAlreadyRegisteredError, IMRuntime
-from agent_bridge.protocols.im.state import IMBindingKey, IMStateStore
+from agent_bridge.protocols.im.state import IMBindingKey, IMStateReadError, IMStateStore
 
 # ---------- 测试 stub IMProvider(替代 QQAdapter,避免真启 SDK) ----------
 
@@ -134,6 +134,22 @@ async def test_start_loads_credentials_and_spawns(
     assert len(spawned) == 2
     assert all(p.started for p in spawned)
     assert set(p.bind_id for p in spawned) == {"OPENID-A", "OPENID-B"}
+
+
+@pytest.mark.asyncio
+async def test_start_with_unreadable_routing_state_skips_im_without_rewriting_bindings(
+    runtime: IMRuntime, credentials: CredentialStore, tmp_path: Path
+) -> None:
+    cred = _make_cred()
+    credentials.save(cred)
+    path = tmp_path / "im_state.json"
+    path.write_bytes(b"{")
+    with patch.object(runtime, "_build_provider") as build:
+        runtime.start()
+    build.assert_not_called()
+    assert path.read_bytes() == b"{"
+    assert credentials.list_all() == [cred]
+    await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -299,6 +315,85 @@ async def test_unbind_stops_and_deletes(runtime: IMRuntime, credentials: Credent
     assert ("qq", "OPENID-A") not in runtime._providers
     assert credentials.list_all() == []
     assert runtime.desired_online_snapshot().active is False
+
+
+@pytest.mark.asyncio
+async def test_unbind_with_unreadable_state_preserves_provider_and_credentials(
+    runtime: IMRuntime, credentials: CredentialStore, tmp_path: Path
+) -> None:
+    cred = _make_cred()
+    credentials.save(cred)
+    provider = _StubProvider(bind_id=cred.bind_id)
+    key = (cred.im_type, cred.bind_id)
+    runtime._providers[key] = provider
+    path = tmp_path / "im_state.json"
+    path.write_bytes(b"{")
+
+    with pytest.raises(IMStateReadError):
+        await runtime.unbind(*key)
+
+    assert credentials.list_all() == [cred]
+    assert runtime._providers[key] is provider
+    assert not provider.stopped
+    assert path.read_bytes() == b"{"
+
+
+@pytest.mark.asyncio
+async def test_unbind_with_undeletable_credentials_preserves_provider_and_route(
+    runtime: IMRuntime, credentials: CredentialStore, tmp_path: Path
+) -> None:
+    cred = _make_cred()
+    credentials.save(cred)
+    provider = _StubProvider(bind_id=cred.bind_id)
+    key = (cred.im_type, cred.bind_id)
+    runtime._providers[key] = provider
+    state = IMStateStore(tmp_path / "im_state.json")
+    route = state.set_binding(IMBindingKey(*key, "c2c", cred.bind_id), "room")
+
+    with (
+        patch.object(credentials, "delete", side_effect=PermissionError),
+        pytest.raises(PermissionError),
+    ):
+        await runtime.unbind(*key)
+
+    assert state.get_binding(route.key) == route
+    assert runtime._providers[key] is provider
+    assert not provider.stopped
+    assert credentials.list_all() == [cred]
+
+
+@pytest.mark.asyncio
+async def test_migration_with_unreadable_state_preserves_credentials(
+    runtime: IMRuntime, credentials: CredentialStore, tmp_path: Path
+) -> None:
+    cred = _make_cred()
+    credentials.save(cred)
+    fresh_state = runtime.migration_snapshot_state()
+    path = tmp_path / "im_state.json"
+    path.write_bytes(b"{")
+
+    with pytest.raises(IMStateReadError):
+        await runtime.migration_replace_credentials([_make_cred("replacement")], fresh_state)
+
+    assert credentials.list_all() == [cred]
+    assert path.read_bytes() == b"{"
+
+
+@pytest.mark.asyncio
+async def test_failed_credential_migration_restores_routing_state(
+    runtime: IMRuntime, credentials: CredentialStore, tmp_path: Path
+) -> None:
+    state = IMStateStore(tmp_path / "im_state.json")
+    key = IMBindingKey("qq", "owner", "c2c", "owner")
+    original = state.set_binding(key, "original")
+    with (
+        patch.object(credentials, "replace_all", side_effect=PermissionError),
+        pytest.raises(PermissionError),
+    ):
+        await runtime.migration_replace_credentials(
+            [], {"schema_version": 1, "bindings": [], "capabilities": []}
+        )
+    assert state.get_binding(key) == original
 
 
 @pytest.mark.asyncio
