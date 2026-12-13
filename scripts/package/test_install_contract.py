@@ -20,6 +20,7 @@ from install_contract import (  # noqa: E402
     WINDOWS_INSTALLER_MANUFACTURER,
     ActiveInstallReceipt,
     InstalledVersionState,
+    InstallerVerificationInputs,
     InstallRootTransition,
     PackageVerificationLevel,
     PayloadFile,
@@ -354,7 +355,12 @@ def test_changed_paths_include_committed_staged_deleted_and_untracked(tmp_path: 
     (tmp_path / "staged").touch()
     git("add", "staged")
     (tmp_path / "untracked").touch()
-    assert changed_repository_paths(tmp_path) == {"旧 file", "renamed", "staged", "untracked"}
+    assert changed_repository_paths(tmp_path, "main") == {
+        "旧 file",
+        "renamed",
+        "staged",
+        "untracked",
+    }
 
 
 def test_development_launch_policy_and_installed_supervision_have_distinct_gates() -> None:
@@ -433,6 +439,49 @@ def test_installer_verification_fingerprint_ignores_dev_runtime_operations(
     impact = classify_installer_impact({"scripts/dev/runtime_guard.py"})
     assert impact["packageRequired"] is False
     assert impact["verificationExcludedPaths"] == ["scripts/dev/runtime_guard.py"]
+
+
+def test_script_only_changes_do_not_rebuild_the_installer(tmp_path: Path) -> None:
+    paths = _verification_repository(tmp_path)
+    probe = "scripts/command-runtime/workspace_probe/workflow.py"
+    shell = "scripts/package/run.sh"
+    powershell = "scripts/command-runtime/run.ps1"
+    paths.update({probe, shell, powershell})
+    (tmp_path / probe).parent.mkdir(parents=True)
+    (tmp_path / probe).write_text("probe", encoding="utf-8")
+    (tmp_path / shell).write_bytes(b"#!/usr/bin/env bash\nset -euo pipefail\n\nexec run\n")
+    (tmp_path / powershell).write_bytes(b'$ErrorActionPreference = "Stop"\n& runner\n')
+
+    def inputs() -> InstallerVerificationInputs:
+        return build_installer_verification_inputs(
+            tmp_path, repository_paths=paths, build_environment={"python": "3.12"}
+        )
+
+    baseline = inputs()
+    profile = "scripts/startup-profile/first_chat.py"
+    paths.add(profile)
+    (tmp_path / profile).parent.mkdir(parents=True)
+    (tmp_path / profile).write_text("new external measurement", encoding="utf-8")
+    (tmp_path / probe).write_text("revised external probe", encoding="utf-8")
+    (tmp_path / shell).write_bytes(b"#!/usr/bin/env bash\nset -euo pipefail\n\n# usage\nexec run\n")
+    (tmp_path / powershell).write_bytes(b'$ErrorActionPreference = "Stop"\n# usage\n& runner\n')
+    assert inputs() == baseline
+    driver = tmp_path / "scripts/package/installer_smoke.py"
+    driver.write_text("timeout = 600", encoding="utf-8")
+    updated = inputs()
+    assert updated.verification_protocol_sha256 != baseline.verification_protocol_sha256
+    assert updated.same_package_as(baseline)
+    assert InstallerVerificationInputs.from_json_dict(updated.to_json_dict()) == updated
+    for bad in (None, "", "a" * 63):
+        invalid = updated.to_json_dict()
+        invalid["verificationProtocolSha256"] = bad
+        with pytest.raises(RuntimeError, match="protocol SHA-256"):
+            InstallerVerificationInputs.from_json_dict(invalid)
+    (tmp_path / shell).write_bytes(b"#!/usr/bin/env bash\nset -euo pipefail\nexec changed\n")
+    assert not inputs().same_package_as(updated)
+    driver.unlink()
+    with pytest.raises(RuntimeError, match="required installer verification input is missing"):
+        inputs()
 
 
 def test_installer_verification_fingerprint_normalizes_utf8_checkout_line_endings(

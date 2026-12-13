@@ -1,5 +1,5 @@
 ---
-description: agent-friend Windows 安装器完整性、版本化 payload、运行时身份、进程生命周期、本地化和真实覆盖升级的 Coding Agent 门禁
+description: agent-friend 冻结或安装候选的构建必要性、验证等级与证据复用，以及 Windows 安装器完整性和真实覆盖升级的门禁
 globs: ["scripts/package/**", "frontend/src-tauri/src/install_contract.rs", "frontend/src-tauri/src/bin/agent-friend-installer-helper.rs", "frontend/src-tauri/src/runtime_services/**", "frontend/src-tauri/src/diagnostics/**", "agent_bridge/src/agent_bridge/lifecycle.py", "voice_bridge/src/voice_bridge/lifecycle.py", "runtime_config/src/runtime_config/build_identity.py"]
 alwaysApply: false
 codexLoad: preflight
@@ -7,22 +7,37 @@ codexLoad: preflight
 
 # Windows Installer Integrity
 
-本 Rule 负责区分“是否必须产生验证包”和“已经决定打包后最低走哪一级”，并约束 Coding Agent 的机器门禁。具体路径分类、profile、manifest、scenario、report 和 hash 算法只以 `scripts/package/run.* installer-contract` 的输出为准，不在 Rule 中复制。
+本 Rule 负责判断是否需要新构建、最低验证等级和证据复用范围。时机遵守 [dev-workflow](dev-workflow.mdc#打包验证时机需求与修复)，冻结风险见 [frozen-runtime-packaging](frozen-runtime-packaging.mdc)，执行入口见 [package-release](../skills/package-release/SKILL.md)。
 
-## 两个独立判定
+## 先判断当前是否需要新构建
 
-1. **是否产包**：一级普通产品改动默认不强制；用户要求测试包、AC 要求真实安装、准备交付用户或 release 时才产包。二级/三级代码改动即使用户没有索要分发包，也必须在合入前产生对应验证 candidate。
-2. **最低验证等级**：代码和发布事件给出 floor；用户可以用标准参数升档，不能降档。用户可以暂停产包或发布，但不能把未达到 floor 的制品标为可信或正式。
+每次启动冻结或安装包构建前，包括中间候选和重试，Agent 自行核对并简短说明三点。说明不新增逐次审批，也不替代已有的安装、发布等授权。
 
-脚本输出三个最低等级：
+1. 本次要验证哪项具体行为，或交付哪个明确要求的制品？
+2. 源码测试、Tauri dev、独立原生测试或已有候选为什么不能满足？
+3. 为什么现在必须构建，无法等到最终候选一起验证？
 
-- `standard`（一级）：普通业务、UI、日志和诊断采集等不改变冻结内容或安装协议的代码。默认不强制打包；一旦用户或验收决定产包，必须走标准完整构建，不能用裸 executable 代替可信包。
-- `package-sensitive`（二级）：冻结 runtime 依赖、PyInstaller spec/hook、资源收集类型 / 路径 / 加载契约或 runtime entry 等会改变包内组成和启动能力的变化。合入前至少构建一次真实 frozen candidate，并通过 doctor/capability smoke；不跑无关的升级、降级或迁移矩阵。现有收集机制覆盖下的内置 Skill 纯文本、metadata、摘要和 manifest pin 更新属于一级，源码侧只执行 `frozen-runtime-packaging` 的内容专项。
+缺少依据就继续源码验证，记录待验项。比如测安装版启动需要同环境的优化前后对照，先查能否复用已有基线。调整按钮无需跟着重建。验收发现问题时先尝试在开发环境复现和修复，再判断哪些证据已失效。用户暂停时保留已有证据并标明缺口，未达到必需等级不得宣称通过或合入。
+
+## 最低验证等级
+
+开发期用 `scripts/check/run.* --plan` 核对已刷新 `origin/main` 以来的分级路径、`windowsPackageRequired` 和 `minimumVerificationLevel`。涉及安装契约变更或进入实际构建、安装验收时，再用同源的 `scripts/package/run.* installer-contract` 核对 `impact.packageRequired`、`impact.minimumVerificationLevel` 和验证指纹。等级约束交付所需证据，独立于是否索要分发包。
+
+- `standard`（一级）：普通业务、UI、日志和诊断采集等默认不打包。用户需要新包或验收确需真实安装且无可用候选时，走标准构建，不能用裸 executable 代替可信包。
+- `package-sensitive`（二级）：合入前需真实 frozen candidate 的 staging 后 doctor 和 capability smoke。只需冻结验证时止于 runtime。若同一候选还要验证安装，直接用包含这些检查的完整候选，不再先做一次独立冻结。
 - `full-matrix`（三级）：改变已安装版本判定、安装根选择或迁移、安装时写入、active payload/receipt/identity、产品旧进程关闭与文件占用、安装失败恢复、安装器语言或矩阵契约的变化。合入前必须通过完整隔离矩阵。stable release 作为发布事件无条件升到三级；只发布既有正式包时核对其原构建已满足此等级及证据绑定，不因此重新构建或重跑矩阵。重要 RC 或用户要求也可显式升档。
 
-开始验证前读取 `impact.packageRequired`、`impact.minimumVerificationLevel` 和分级路径。语义上新增动态导入、package data 收集 / 加载契约或原生库但路径分类仍为一级时，Coding Agent 必须通过 `--verification-level package-sensitive` 升档；涉及安装状态转换时升到 `full-matrix`。不得主观降级脚本给出的 floor。机器分类器把既有内置 Skill 纯内容同步误升档时，应修正分类器和测试后再继续，不把错误 floor 当作长期事实，也不做调用时临时降级。
+脚本漏判冻结风险时通过 `--verification-level package-sensitive` 升档，涉及安装状态转换时升到 `full-matrix`。不得主观降级。确认误判时修正分类器和测试，不能临时绕过。
 
-完整 `sourceTreeSha256` 只负责制品来源追溯；验证证据复用只认脚本输出的 `verificationInputs.packageInputSha256` 以及报告绑定的 candidate build/hash。指纹中的源码内容身份必须经过 Git clean filter 规范化，因此同一 Git 内容不能因 worktree 绝对路径、`core.autocrlf` 或 LF/CRLF checkout 差异而变化；二进制与真实内容变化仍必须失效。具体排除项、构建环境字段和 hash 算法只由 `scripts/package/install_contract.py` 维护。
+## 复用候选与矩阵报告
+
+只用当前工作流明确记录的候选和报告，经标准脚本校验。不得猜测最近报告、手改清单或以 commit、`sourceTreeSha256` 代替验证指纹。后者仅用于追溯。v2 的 `verificationInputs` 分开绑定两类输入。
+
+- `packageInputSha256` 绑定制品构建输入。变化后旧候选不能代表新代码，按上述必要性判断何时重新构建。
+- `verificationProtocolSha256` 绑定矩阵验证协议。若仅协议有变，旧报告失效。原候选、构建报告和所需 fixture 完整且通过脚本核验时，在原候选上重跑矩阵，无需重建。
+- 两者均匹配时，复用仍须核验环境、候选 build ID、安装器摘要、release manifest 和完整场景。独立探针变化未影响两者时，只补相应专项。历史正式包按其原构建凭据核对，旧格式不作为新构建的验证依据。
+
+具体范围和算法由 `scripts/package/install_contract.py` 维护。源码身份经 Git clean filter 规范化，同一 Git 内容不因工作树路径或文本换行差异失效，二进制和实际内容变化仍须识别。
 
 ## 不得削弱的边界
 
@@ -40,12 +55,8 @@ codexLoad: preflight
 ## 最低门禁
 
 - contract/纯模型改动：`installer-contract`、对应单测和受影响项目检查。语言门禁必须检查渲染后模板包含始终显示交互式 selector 的契约；仅检查 `displayLanguageSelector=true`、语言资源存在或全新隔离身份首次启动不构成充分证据。
-- 二级实现：运行受影响源码检查，并用标准 package runner 构建真实 frozen candidate；以 staging 后 doctor 和 capability smoke 为证据。只有用户明确需要完整安装包时才继续构建 installer。
-- 三级实现或 stable release：必须取得由标准脚本确认 `packageInputSha256` 匹配的完整矩阵报告。没有匹配报告时，构建一次 `installer-smoke` candidate，运行 `installer-smoke`，再用候选 build ID 与 installer 文件执行 `installer-smoke-verify`；显式提供已验证 baseline build ID 时允许复用，否则同一 candidate 提供受校验 fixture，不得为形式默认重复构建当前源码。已有匹配报告时可由 production `installer|all --smoke-report <PATH>` 显式复用，不重跑矩阵。smoke 必须在任何安装 mutation 前执行磁盘空间预检。
+- 完整矩阵须在任何安装写入前执行磁盘空间预检。缺少匹配报告、任一必需校验失败或未执行时，记为 `verification gap`，不得声称安装问题已解决、升级已验证或可以发布。
 - 诊断结构变化：同时更新 producer contract、Rust producer、inspect Skill、格式 reference 与 consumer fixture；旧 bundle 必须保持可读。
-- frozen runtime 变化继续服从 `frozen-runtime-packaging` Rule 的 runtime build 与 capability smoke。
-
-三级 report 缺失或旧 schema、`packageInputSha256`、candidate build/hash、candidate release manifest、必需 scenario 任一不匹配，或验证未执行时，只能记录 verification gap；不得声称安装问题已解决、升级已验证或可以发布。Coding Agent 不得自行比较 commit/full-tree hash、猜测最近报告或手工声明输入等价；复用决定必须来自构建脚本的成功结果。
 
 ## 真实 production 覆盖升级
 

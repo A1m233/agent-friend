@@ -21,6 +21,9 @@ from install_contract import (
     SHA256_PATTERN,
     WINDOWS_INSTALLER_MANUFACTURER,
     InstallerVerificationInputs,
+    read_build_identity,
+    read_payload_manifest,
+    validate_payload_manifest,
     validate_profile_isolation,
 )
 from paths import PackageRoots, create_build_paths
@@ -130,6 +133,7 @@ def write_build_report(
             "buildId": baseline_build_id,
             "workRelative": baseline.build_dir.relative_to(roots.work_root).as_posix(),
             "shellSha256": sha256(baseline_shell),
+            "payloadManifestSha256": sha256(baseline.payload_stage / "payload-manifest.json"),
         },
         "candidate": {
             "buildId": candidate_build_id,
@@ -141,6 +145,31 @@ def write_build_report(
     }
     report_path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
     return report_path
+
+
+def _candidate_inputs(
+    installer: Path, candidate: dict[str, Any], version: str
+) -> InstallerVerificationInputs:
+    # validate_release_directory also checks the named installer's actual size and SHA-256.
+    release = validate_release_directory(installer.parent, formal=False)
+    if (
+        release.get("profile_id") != INSTALLER_SMOKE_PROFILE.profile_id
+        or release["installer"]["name"] != installer.name
+    ):
+        raise RuntimeError("smoke report does not reference an installer-smoke candidate")
+    if release["build_id"] != candidate.get("buildId"):
+        raise RuntimeError("smoke report candidate build id mismatch")
+    if release["version"] != version:
+        raise RuntimeError("smoke report candidate version mismatch")
+    if release["installer"]["sha256"] != candidate.get("installerSha256"):
+        raise RuntimeError("smoke report candidate installer hash mismatch")
+    raw = release.get("installer_verification")
+    if not isinstance(raw, dict):
+        raise RuntimeError("candidate installer manifest lacks verification inputs")
+    inputs = InstallerVerificationInputs.from_json_dict(raw)
+    if inputs.verification_protocol_sha256 is None:
+        raise RuntimeError("candidate lacks a separate verification protocol fingerprint")
+    return inputs
 
 
 def _resolve_build_report(
@@ -164,7 +193,8 @@ def _resolve_build_report(
     if not isinstance(raw_verification_inputs, dict):
         raise RuntimeError("installer smoke build report lacks verification inputs")
     verification_inputs = InstallerVerificationInputs.from_json_dict(raw_verification_inputs)
-    if verification_inputs != expected_verification_inputs:
+    # A changed measurement protocol requires new results, not a new installer.
+    if not verification_inputs.same_package_as(expected_verification_inputs):
         raise RuntimeError(
             "installer smoke build report package input fingerprint does not match current build"
         )
@@ -175,15 +205,34 @@ def _resolve_build_report(
     installer = (roots.releases_root / str(candidate.get("installerRelative", ""))).resolve()
     installer.relative_to(roots.releases_root.resolve())
     baseline_shell = baseline_paths.build_dir / "smoke-baseline-shell.exe"
+    if not (
+        baseline_shell.is_file()
+        and (baseline_paths.payload_stage / "runtime").is_dir()
+        and candidate_paths.payload_stage.is_dir()
+    ):
+        raise RuntimeError("installer smoke build fixtures are no longer available")
     if sha256(baseline_shell) != baseline.get("shellSha256"):
         raise RuntimeError("baseline shell hash no longer matches build report")
-    if sha256(installer) != candidate.get("installerSha256"):
-        raise RuntimeError("candidate installer hash no longer matches build report")
     if candidate_paths.build_id != candidate_build_id:
         raise RuntimeError("candidate build path mismatch")
-    release = validate_release_directory(installer.parent, formal=False)
-    if release.get("installer_verification") != verification_inputs.to_json_dict():
+    recorded = _candidate_inputs(installer, candidate, report.get("projectVersion", ""))
+    if recorded != verification_inputs:
         raise RuntimeError("candidate installer verification inputs no longer match build report")
+    if verification_inputs != expected_verification_inputs:
+        # Remeasurement relies on a retained fixture. Check it before starting any scenario.
+        payload = baseline_paths.payload_stage
+        manifest_path = payload / "payload-manifest.json"
+        if sha256(manifest_path) != baseline.get("payloadManifestSha256"):
+            raise RuntimeError("retained baseline payload manifest no longer matches build report")
+        identity = read_build_identity(payload / "build-identity.json")
+        manifest = read_payload_manifest(manifest_path)
+        if (
+            identity.build_id != baseline_build_id
+            or identity.profile_id != INSTALLER_SMOKE_PROFILE.profile_id
+            or manifest.profile_id != identity.profile_id
+        ):
+            raise RuntimeError("retained baseline identity mismatch")
+        validate_payload_manifest(payload, manifest)
     return report, baseline_shell, baseline_paths.payload_stage, installer
 
 
@@ -1127,13 +1176,12 @@ def _run_smoke(
 
     scenarios.append(_scenario("identity_mismatch_rejected", identity_mismatch))
 
-    release = validate_release_directory(installer.parent, formal=False)
     report = {
         "schemaVersion": SMOKE_REPORT_SCHEMA,
         "kind": "installer-smoke",
         "createdAt": datetime.now(UTC).isoformat(),
         "profileId": INSTALLER_SMOKE_PROFILE.profile_id,
-        "verificationInputs": build_report["verificationInputs"],
+        "verificationInputs": expected_verification_inputs.to_json_dict(),
         "environment": {
             "platform": "windows-x64",
             "accountCategory": "current-user",
@@ -1147,8 +1195,11 @@ def _run_smoke(
             "buildId": candidate["buildId"],
             "installerName": installer.name,
             "installerRelative": candidate["installerRelative"],
-            "installerSha256": release["installer"]["sha256"],
-            "version": release["version"],
+            "installerSha256": candidate["installerSha256"],
+            "version": candidate_version,
+            "buildVerificationProtocolSha256": build_report["verificationInputs"][
+                "verificationProtocolSha256"
+            ],
         },
         "scenarios": scenarios,
         "manualScenarios": [
@@ -1162,8 +1213,13 @@ def _run_smoke(
     }
     output_dir = roots.work_root / "installer-smoke-reports"
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Remeasuring a retained candidate must not overwrite its earlier observations.
     output = output_dir / f"smoke-{candidate['buildId']}.json"
-    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if output.exists():
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        output = output.with_name(f"{output.stem}-{stamp}.json")
+    with output.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(report, indent=2) + "\n")
     verify_smoke_report(
         output,
         candidate_build_id=str(candidate["buildId"]),
@@ -1178,21 +1234,35 @@ def verify_smoke_report(
     *,
     candidate_build_id: str,
     candidate_installer: Path,
-    expected_verification_inputs: InstallerVerificationInputs | None = None,
+    expected_verification_inputs: InstallerVerificationInputs,
 ) -> dict[str, Any]:
     report = _read_json(report_path)
     candidate = report.get("candidate")
     if not isinstance(candidate, dict) or candidate.get("buildId") != candidate_build_id:
         raise RuntimeError("smoke report candidate build id mismatch")
-    if sha256(candidate_installer) != candidate.get("installerSha256"):
-        raise RuntimeError("smoke report candidate installer hash mismatch")
+    return _verify_candidate_report(report, candidate_installer, expected_verification_inputs)
+
+
+def _verify_candidate_report(
+    report: dict[str, Any],
+    installer: Path,
+    expected_verification_inputs: InstallerVerificationInputs,
+) -> dict[str, Any]:
+    candidate = report["candidate"]
+    inputs = _candidate_inputs(installer, candidate, candidate.get("version", ""))
+    if not inputs.same_package_as(expected_verification_inputs):
+        raise RuntimeError(
+            "candidate installer package input fingerprint does not match current build"
+        )
+    if inputs.verification_protocol_sha256 != candidate.get("buildVerificationProtocolSha256"):
+        raise RuntimeError("smoke report candidate build protocol fingerprint mismatch")
     smoke_evidence(report, expected_verification_inputs)
     return report
 
 
 def smoke_evidence(
     report: dict[str, Any],
-    expected_verification_inputs: InstallerVerificationInputs | None,
+    expected_verification_inputs: InstallerVerificationInputs,
 ) -> dict[str, Any]:
     """Validate and retain only the machine outcome, not paths or scenario details."""
     if (
@@ -1214,10 +1284,11 @@ def smoke_evidence(
     if not isinstance(raw_verification_inputs, dict):
         raise RuntimeError("installer smoke report lacks verification inputs")
     verification_inputs = InstallerVerificationInputs.from_json_dict(raw_verification_inputs)
-    if (
-        expected_verification_inputs is not None
-        and verification_inputs != expected_verification_inputs
-    ):
+    if verification_inputs != expected_verification_inputs:
+        if verification_inputs.same_package_as(expected_verification_inputs):
+            raise RuntimeError(
+                "installer smoke report verification protocol fingerprint does not match"
+            )
         raise RuntimeError(
             "installer smoke report package input fingerprint does not match current build"
         )
@@ -1268,20 +1339,4 @@ def verify_smoke_report_for_reuse(
         installer.relative_to(roots.releases_root.resolve())
     except ValueError as error:
         raise RuntimeError("installer smoke report candidate path escaped releases root") from error
-    release = validate_release_directory(installer.parent, formal=False)
-    if (
-        release.get("profile_id") != INSTALLER_SMOKE_PROFILE.profile_id
-        or not isinstance(release.get("build_id"), str)
-        or release["installer"]["name"] != installer.name
-    ):
-        raise RuntimeError("smoke report does not reference an installer-smoke candidate")
-    if release.get("installer_verification") != expected_verification_inputs.to_json_dict():
-        raise RuntimeError(
-            "candidate installer package input fingerprint does not match current build"
-        )
-    return verify_smoke_report(
-        report_path,
-        candidate_build_id=release["build_id"],
-        candidate_installer=installer,
-        expected_verification_inputs=expected_verification_inputs,
-    )
+    return _verify_candidate_report(report, installer, expected_verification_inputs)
