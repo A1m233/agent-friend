@@ -21,6 +21,17 @@ from .models import NotificationFact, NotificationRecord, fallback_text
 
 logger = logging.getLogger(__name__)
 
+# These are also the predicates of the corresponding partial SQLite indexes.
+_PENDING_MEMORY = (
+    "channel='pet' AND json_extract(state_json,'$.presentedAt') IS NOT NULL "
+    "AND json_extract(state_json,'$.memoryStatus')='pending'"
+)
+_MAY_DISCARD = "json_extract(state_json,'$.memoryNeedsStore') IS NULL"
+_MEMORY_DUE = "COALESCE(json_extract(state_json,'$.memoryRetryAt'), 0)"
+_OPEN_DELIVERY = "channel='pet' AND json_extract(state_json,'$.status') IN ('pending','prepared')"
+_RECORDS = "SELECT n.*, d.state_json FROM notifications n JOIN notification_deliveries d USING(notification_id)"
+_NEXT = "SELECT notification_id FROM notifications WHERE generation_status='pending' ORDER BY created_at, notification_id LIMIT 1"
+
 
 class NotificationConflict(ValueError):
     pass
@@ -38,7 +49,7 @@ class NotificationStore:
         with closing(sqlite3.connect(self.path, timeout=5.0)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
         with self._transaction() as conn:
-            conn.executescript("""
+            conn.executescript(f"""
                 CREATE TABLE IF NOT EXISTS notifications (
                     notification_id TEXT PRIMARY KEY, event_key TEXT UNIQUE NOT NULL,
                     facts_json TEXT NOT NULL, generation_status TEXT NOT NULL,
@@ -50,6 +61,41 @@ class NotificationStore:
                     channel TEXT NOT NULL, state_json TEXT NOT NULL,
                     PRIMARY KEY(notification_id, channel)
                 );
+                CREATE INDEX IF NOT EXISTS notification_generation_pending
+                    ON notifications(created_at, notification_id) WHERE generation_status='pending';
+                CREATE INDEX IF NOT EXISTS notification_generation_interrupted
+                    ON notifications(notification_id) WHERE generation_status='generating';
+                CREATE INDEX IF NOT EXISTS notification_memory_pending
+                    ON notification_deliveries({_MEMORY_DUE}, notification_id) WHERE {_PENDING_MEMORY};
+                CREATE INDEX IF NOT EXISTS notification_memory_without_store
+                    ON notification_deliveries({_MEMORY_DUE}, notification_id)
+                    WHERE {_PENDING_MEMORY} AND {_MAY_DISCARD};
+                CREATE INDEX IF NOT EXISTS notification_open_delivery
+                    ON notification_deliveries(notification_id) WHERE {_OPEN_DELIVERY};
+                CREATE INDEX IF NOT EXISTS notification_approval
+                    ON notifications(json_extract(facts_json,'$.approval_id'))
+                    WHERE json_extract(facts_json,'$.approval_id') IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS notification_event_key
+                    ON notifications(json_extract(facts_json,'$.event_key'));
+                CREATE INDEX IF NOT EXISTS notification_session
+                    ON notifications(json_extract(facts_json,'$.session_id'));
+
+                CREATE TABLE IF NOT EXISTS notification_ledger_identity (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO notification_ledger_identity VALUES (1,lower(hex(randomblob(16))));
+                -- One revision per changed record, also maintained by writes from older Bridges.
+                CREATE TABLE IF NOT EXISTS notification_changes (
+                    revision INTEGER PRIMARY KEY AUTOINCREMENT, notification_id TEXT UNIQUE NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS notification_created AFTER INSERT ON notifications BEGIN
+                    INSERT INTO notification_changes(notification_id) VALUES (new.notification_id);
+                END;
+                CREATE TRIGGER IF NOT EXISTS notification_changed AFTER UPDATE OF version ON notifications
+                WHEN new.version != old.version BEGIN
+                    DELETE FROM notification_changes WHERE notification_id=new.notification_id;
+                    INSERT INTO notification_changes(notification_id) VALUES (new.notification_id);
+                END;
             """)
 
     @contextmanager
@@ -108,13 +154,17 @@ class NotificationStore:
             "SELECT state_json FROM notification_deliveries WHERE notification_id=? AND channel='pet'",
             (notification_id,),
         ).fetchone()
+        return NotificationStore._decode(row, delivery[0])
+
+    @staticmethod
+    def _decode(row: sqlite3.Row, state: str) -> NotificationRecord:
         return NotificationRecord(
             NotificationFact.from_dict(json.loads(row["facts_json"])),
             row["generation_status"],
             row["text"],
             row["text_source"],
             row["version"],
-            json.loads(delivery[0]),
+            json.loads(state),
         )
 
     def get(self, notification_id: str) -> NotificationRecord:
@@ -136,13 +186,101 @@ class NotificationStore:
 
     def list(self, *, limit: int | None = None) -> list[NotificationRecord]:
         with self._transaction(write=False, operation="list") as conn:
-            query = "SELECT notification_id FROM notifications ORDER BY created_at DESC"
-            ids = (
-                conn.execute(query + " LIMIT ?", (limit,)).fetchall()
-                if limit is not None
-                else conn.execute(query).fetchall()
+            query = _RECORDS + " WHERE channel='pet' ORDER BY n.created_at DESC, n.rowid"
+            rows = (
+                conn.execute(query) if limit is None else conn.execute(query + " LIMIT ?", (limit,))
             )
-            return [self._record(conn, row[0]) for row in ids]
+            return [self._decode(row, row["state_json"]) for row in rows]
+
+    def snapshot_since(self, token: str | None) -> tuple[str, builtins.list[NotificationRecord]]:
+        """Capture the cursor and the rows at the same read snapshot, including tombstones."""
+        with self._transaction(write=False, operation="snapshot_since") as conn:
+            epoch, latest = conn.execute(
+                "SELECT epoch, (SELECT COALESCE(MAX(revision),0) FROM notification_changes) "
+                "FROM notification_ledger_identity WHERE singleton=1"
+            ).fetchone()
+            client_epoch, _, raw = (token or "").partition(".")
+            revision = (
+                int(raw)
+                if client_epoch == epoch and len(raw) <= 19 and raw.isascii() and raw.isdecimal()
+                else None
+            )
+            if revision is None or revision > latest:
+                rows = conn.execute(
+                    _RECORDS + " WHERE channel='pet' ORDER BY n.created_at DESC, n.rowid"
+                )
+            else:
+                rows = conn.execute(
+                    "SELECT n.*, d.state_json FROM notification_changes c "
+                    "CROSS JOIN notifications n ON n.notification_id=c.notification_id "
+                    "JOIN notification_deliveries d ON d.notification_id=n.notification_id "
+                    "WHERE c.revision>? AND d.channel='pet' ORDER BY c.revision",
+                    (revision,),
+                )
+            return f"{epoch}.{latest}", [self._decode(row, row["state_json"]) for row in rows]
+
+    def open_deliveries(self) -> builtins.list[NotificationRecord]:
+        with self._transaction(write=False, operation="open_deliveries") as conn:
+            rows = conn.execute(
+                "SELECT n.*, d.state_json FROM notification_deliveries d "
+                "CROSS JOIN notifications n ON n.notification_id=d.notification_id WHERE "
+                + _OPEN_DELIVERY
+            )
+            return [self._decode(row, row["state_json"]) for row in rows]
+
+    def for_approval(self, approval_id: str) -> builtins.list[NotificationRecord]:
+        with self._transaction(write=False, operation="for_approval") as conn:
+            rows = conn.execute(
+                _RECORDS + " WHERE channel='pet' AND json_extract(facts_json,'$.approval_id')=?",
+                (approval_id,),
+            )
+            return [self._decode(row, row["state_json"]) for row in rows]
+
+    def for_event_prefix(self, prefix: str) -> builtins.list[NotificationRecord]:
+        # Both the comparison and SQLite's range index use binary text ordering.
+        if not prefix or not prefix.isascii():
+            raise ValueError("expected an ASCII event prefix")
+        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        with self._transaction(write=False, operation="for_event_prefix") as conn:
+            rows = conn.execute(
+                _RECORDS + " WHERE channel='pet' AND json_extract(facts_json,'$.event_key') >= ? "
+                "AND json_extract(facts_json,'$.event_key') < ?",
+                (prefix, end),
+            )
+            return [self._decode(row, row["state_json"]) for row in rows]
+
+    def memory_candidates(
+        self, *, limit: int, without_memory: bool = False
+    ) -> builtins.list[NotificationRecord]:
+        # The first future item also tells the worker when to check again.
+        query = (
+            "SELECT n.*, d.state_json FROM notification_deliveries d "
+            "CROSS JOIN notifications n ON n.notification_id=d.notification_id WHERE "
+            + _PENDING_MEMORY
+        )
+        if without_memory:
+            query += " AND " + _MAY_DISCARD
+        with self._transaction(write=False, operation="memory_candidates") as conn:
+            rows = conn.execute(
+                query + f" ORDER BY {_MEMORY_DUE},d.notification_id LIMIT ?", (limit,)
+            )
+            return [self._decode(row, row["state_json"]) for row in rows]
+
+    def require_memory_store(self, ids: builtins.list[str]) -> None:
+        """Classify old display receipts in bounded batches without changing public revisions."""
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE notification_deliveries SET state_json=json_set(state_json,'$.memoryNeedsStore',1) "
+                "WHERE notification_id IN (SELECT value FROM json_each(?)) AND "
+                + _PENDING_MEMORY
+                + " AND "
+                + _MAY_DISCARD,
+                (json.dumps(ids),),
+            )
+
+    def has_pending_generation(self) -> bool:
+        with self._transaction(write=False, operation="has_pending_generation") as conn:
+            return conn.execute(_NEXT).fetchone() is not None
 
     def accept(
         self, fact: NotificationFact, *, provided_text: str | None = None
@@ -182,6 +320,14 @@ class NotificationStore:
             return self._record(conn, fact.notification_id)
 
     def recover_generation(self) -> builtins.list[NotificationRecord]:
+        with self._transaction(write=False, operation="interrupted_generation") as conn:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM notifications WHERE generation_status='generating' LIMIT 1"
+                ).fetchone()
+                is None
+            ):
+                return []
         with self._transaction() as conn:
             ids = conn.execute(
                 "SELECT notification_id FROM notifications WHERE generation_status='generating'"
@@ -196,15 +342,14 @@ class NotificationStore:
             return [self._record(conn, row[0]) for row in ids]
 
     def claim_next(self) -> NotificationRecord | None:
+        if not self.has_pending_generation():
+            return None
         with self._transaction() as conn:
-            row = conn.execute(
-                "SELECT notification_id FROM notifications WHERE generation_status='pending' "
-                "ORDER BY created_at LIMIT 1"
-            ).fetchone()
+            row = conn.execute(_NEXT).fetchone()
             if row is None:
                 return None
             conn.execute(
-                "UPDATE notifications SET generation_status='generating', version=version+1 WHERE notification_id=?",
+                "UPDATE notifications SET generation_status='generating', version=version+1 WHERE notification_id=? AND generation_status='pending'",
                 (row[0],),
             )
             return self._record(conn, row[0])
@@ -292,6 +437,7 @@ class NotificationStore:
         text: str,
         truncated: bool,
         now: datetime,
+        needs_memory_store: bool = False,
     ) -> NotificationRecord:
         with self._transaction() as conn:
             item = self._record(conn, notification_id)
@@ -322,6 +468,8 @@ class NotificationStore:
                 + ("内容在显示时被截断。" if truncated else "")
             )
             already_dismissed = state["status"] == "dismissed"
+            if needs_memory_store:
+                state["memoryNeedsStore"] = 1
             state.update(
                 status="dismissed" if already_dismissed else "presented",
                 presentedAt=timestamp,
@@ -354,10 +502,20 @@ class NotificationStore:
 
     def mark_memory(self, notification_id: str, status: str) -> None:
         with self._transaction() as conn:
-            item = self._record(conn, notification_id)
-            state = dict(item.delivery, memoryStatus=status)
-            # Projection status does not change the public presentation revision.
             conn.execute(
-                "UPDATE notification_deliveries SET state_json=? WHERE notification_id=? AND channel='pet'",
-                (json.dumps(state, ensure_ascii=False), notification_id),
+                "UPDATE notification_deliveries SET state_json=json_remove("
+                "json_set(state_json,'$.memoryStatus',?), '$.memoryRetryAt','$.memoryFailures') "
+                "WHERE notification_id=? AND " + _PENDING_MEMORY,
+                (status, notification_id),
+            )
+
+    def defer_memory(self, notification_id: str, *, failures: int, retry_at: float) -> None:
+        # Never replace a terminal decision committed by another worker.
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE notification_deliveries SET state_json=json_set(state_json,"
+                "'$.memoryRetryAt',?, '$.memoryFailures',?) WHERE notification_id=? AND "
+                + _PENDING_MEMORY
+                + " AND COALESCE(json_extract(state_json,'$.memoryFailures'),0) < ?",
+                (retry_at, failures, notification_id, failures),
             )

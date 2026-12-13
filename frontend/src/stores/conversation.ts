@@ -11,6 +11,8 @@ import { openComposerSession, resetComposerSession, useComposerSessionStore } fr
 import { logRunStop } from "@/services/runStop/diagnostics";
 import { EventType, type BaseEvent } from "@ag-ui/core";
 import { setLastChatSessionId } from "@/lib/persistence/chatUi";
+import { recordStartupMilestone } from "@/lib/startup-evidence";
+import { selectStartupChatTarget, useStartupChatTargetStore } from "./startupChatTarget";
 import { isTauri } from "@/utils/tauri";
 import {
   credentialGroupForModel,
@@ -42,17 +44,20 @@ import type {
   TextBlock,
 } from "@/types/chat";
 import type { SessionDetail } from "@/types/meta";
+import type { TargetedChatInput } from "@/services/api/chatInputs";
 import type {
   SessionApprovalMode,
   SessionApprovalModeState,
+  SessionComposerState,
 } from "@/services/api/sessions";
 import type { PushEvent } from "@/types/push";
 import type { RunOutcome, RunSnapshot } from "@/types/run";
 import type { SearchNavigationTarget, SessionSearchResult } from "@/types/search";
 import { applyTimelineEvent, placeReceivedMessage, retainLiveSegments } from "./chatTimeline";
-import { createWebRunObserver, inputRefused, submitWithReceipt } from "./chatInputTransport";
+import { appendTimelineRow } from "./messageReplacements";
+import { updateRunRows } from "./timelineLookup";
+import { createWebRunObserver, inputRefused, lookupInputReceipt, submitWithReceipt } from "./chatInputTransport";
 import { applyAguiEvent } from "./conversationReducer";
-import { projectSessionEvents } from "./sessionProjection";
 import { continuationRecoveryMode } from "./taskRecovery";
 import { useSessionsStore } from "./sessions";
 import {
@@ -146,7 +151,9 @@ interface PendingInput {
   applyConfig: boolean;
   epoch: number;
   confirmation: Promise<InputReceipt>;
+  receipt?: InputReceipt;
   confirm: (receipt: InputReceipt) => void;
+  onDelivery?: (state: "received" | "unknown" | "rejected", reason?: string, receipt?: InputReceipt) => void;
   credential?: { group: NonNullable<ReturnType<typeof runtimeCredentialGroupForModel>>; revision: string };
 }
 const pendingInputs = new Map<string, PendingInput>();
@@ -168,6 +175,10 @@ let runCalibrationSeq = 0;
 type OpenSessionFailureMode = "message" | "home" | "previous";
 
 interface OpenSessionOptions {
+  verifiedComposer?: SessionComposerState;
+  expectedCreatedAt?: string;
+  /** First durable input of a newly created desktop conversation. */
+  firstInput?: { receipt: InputReceipt; message: ChatMessage };
   /** 自动恢复失败时用 home，手动打开失败时沿用 message。 */
   failureMode?: OpenSessionFailureMode;
   /** 自动恢复读取的是已有持久化指针，不需要重复写入。 */
@@ -221,7 +232,7 @@ export interface ConversationState {
   resolveNewConversationDraftRuntimeConfig: () => void;
   /** 切换到历史会话并加载其上下文。 */
   openSession: (sessionId: string, options?: OpenSessionOptions) => Promise<boolean>;
-  refreshComposer: () => void;
+  refreshComposer: (verified?: SessionComposerState) => void;
   /** Shared message navigation for search, scheduled runs and other deep links. */
   openMessage: (sessionId: string, anchorEventUuid: string,
     options?: { query?: string; occurrence?: number; detached?: boolean; remember?: boolean }) => Promise<boolean>;
@@ -231,7 +242,7 @@ export interface ConversationState {
   loadReferenceHistory: () => Promise<boolean>;
   openSearchResult: (result: SessionSearchResult, query: string) => Promise<boolean>;
   clearSearchTarget: (token: number) => void;
-  refreshCurrentSession: (sessionId: string, recoverActive?: boolean) => Promise<"applied" | "stale" | "failed">;
+  refreshCurrentSession: (sessionId: string, recoverActive?: boolean, verified?: SessionComposerState) => Promise<"applied" | "stale" | "failed">;
   invalidateBackgroundRefreshes: () => void;
   invalidateSessionDetail: (sessionId: string) => void;
   observeRuntimeIdentity: (runtimeId: string) => void;
@@ -371,7 +382,7 @@ function optimisticRunSnapshot(
   };
 }
 
-function userMessage(
+export function userMessage(
   text: string,
   createdAt = new Date().toISOString(),
   attachments: ChatAttachment[] = [],
@@ -410,18 +421,13 @@ function messageText(message: ChatMessage): string {
 
 function projectSessionDetail(detail: SessionDetail) {
   detail = historyPages.accept(detail);
-  const events = detail.active_events ?? detail.events;
-  if (!events) throw new Error("session detail is missing events");
-  const visibleEvents = detail.read_only ? events.map((event) => event.type === "system_trigger"
-    ? { ...event, payload: { ...event.payload, presentation: "conversation" } } : event) : events;
-  const messages: ChatMessage[] = projectSessionEvents(visibleEvents).map((message) => ({
-    ...message,
-    canContinue: message.role === "assistant" && !message.segmentClosed && !detail.read_only
-      && Boolean(detail.recovery && message.runId === detail.recovery.sourceRunId),
-  }));
+  let messages = historyPages.rows(detail);
   for (const pending of pendingInputs.values()) {
+    // The visible startup row is projected only into its original workspace.
+    // A timeline from a recreated ID cannot settle a guarded submission.
+    if (pending.input.inputTarget) continue;
     if (pending.input.threadId === detail.session_id && !messages.some((m) => m.id === pending.input.messageId)) {
-      messages.push(pending.userMessage);
+      messages = [...messages, pending.userMessage];
     } else if (pending.input.threadId === detail.session_id) {
       const received = messages.find((m) => m.role === "user" && m.id === pending.input.messageId);
       if (received?.runId) {
@@ -491,13 +497,7 @@ function terminalizeRunMessages(
   snapshot: RunSnapshot,
 ): ChatMessage[] {
   messages = addMissingTerminalSegment(messages, snapshot.run_id, snapshot.outcome);
-  let changed = false;
-  const next = messages.map((message) => {
-    const terminal = terminalizeRunMessage(message, snapshot);
-    if (terminal !== message) changed = true;
-    return terminal;
-  });
-  return changed ? next : messages;
+  return updateRunRows(messages, snapshot.run_id, message => terminalizeRunMessage(message, snapshot));
 }
 
 function hasVisibleRunMessage(messages: ChatMessage[], runId: string): boolean {
@@ -556,7 +556,8 @@ function dropOptimisticRun(runId: string): void {
 
 function updateSessionMessages(sessionId: string, update: (messages: ChatMessage[]) => ChatMessage[]) {
   useConversationStore.setState((state) => {
-    const view = state.sessionViews[sessionId];
+    // An HTTP receipt can beat both push and the first history page during restore.
+    const view = state.sessionViews[sessionId] ?? (state.currentSessionId === sessionId ? currentViewSnapshot(state) : undefined);
     if (!view) return state;
     const messages = update(view.messages);
     return { sessionViews: { ...state.sessionViews, [sessionId]: { ...view, messages } },
@@ -581,20 +582,25 @@ export function stopWebChatObservation(): void {
   webRunObserver.clear();
 }
 
+function withReceivedInput(messages: ChatMessage[], user: ChatMessage, receipt: InputReceipt) {
+  const row = messages.find((m) => m.id === receipt.messageId) ?? user;
+  return placeReceivedMessage(messages, { ...row, inputDelivery: undefined, submissionRunId: undefined,
+    inputStatus: row.inputStatus ?? "received", previousEventId: receipt.previousEventId, runId: receipt.ownerRunId });
+}
+
 function acceptInput(receipt: InputReceipt) {
   const pending = pendingInputs.get(receipt.messageId);
   if (!pending || pending.input.threadId !== receipt.sessionId) return;
+  pending.receipt = receipt;
   pending.confirm(receipt);
   pendingInputs.delete(receipt.messageId);
   useDraftStore.getState().finishSubmission(receipt.messageId, false);
   if (pending.credential && !runCredentials.has(receipt.ownerRunId)) runCredentials.set(receipt.ownerRunId, pending.credential);
   if (pending.input.runId !== receipt.ownerRunId) dropOptimisticRun(pending.input.runId);
-  updateSessionMessages(receipt.sessionId, (messages) => {
-    const row = messages.find((m) => m.id === receipt.messageId) ?? pending.userMessage;
-    return placeReceivedMessage(messages, { ...row, inputDelivery: undefined,
-      inputStatus: row.inputStatus ?? "received", previousEventId: receipt.previousEventId, runId: receipt.ownerRunId });
-  });
+  updateSessionMessages(receipt.sessionId, (messages) => withReceivedInput(messages, pending.userMessage, receipt));
   detailReads.invalidate(receipt.sessionId);
+  pending.onDelivery?.("received", undefined, receipt);
+  void rememberAcceptedChatTarget(receipt);
   const run = useConversationStore.getState().runSnapshots[receipt.ownerRunId];
   if (run?.status === "terminal") {
     settleRunCredential(run);
@@ -636,10 +642,11 @@ function sendInput(pending: PendingInput, lookupFirst = false): Promise<SendOutc
       for (const prior of pendingInputs.values()) {
         if (prior === pending) break;
         if (prior.input.threadId !== sessionId || prior.userMessage.inputDelivery !== "unknown") continue;
-        try { acceptInput(await submitWithReceipt(prior.input, true)); }
+        try { acceptInput(await submitWithReceipt(prior.input, true, () => prior.receipt)); }
         catch (error) {
           if (!inputRefused(error)) throw new Error("earlier_receipt_unknown", { cause: error });
           prior.userMessage = { ...prior.userMessage, inputDelivery: "rejected" };
+          prior.onDelivery?.("rejected");
           updateSessionMessages(sessionId, (rows) => rows.map((m) => m.id === prior.input.messageId ? prior.userMessage : m));
         }
       }
@@ -648,18 +655,20 @@ function sendInput(pending: PendingInput, lookupFirst = false): Promise<SendOutc
         catch { throw { status: 400 }; }
         pending.applyConfig = false;
       }
-      if (pending.epoch !== runtimeGeneration || cancellations.has(pending.input.runId)
+      const guardedLookup = lookupFirst && Boolean(pending.input.inputTarget);
+      if ((!guardedLookup && pending.epoch !== runtimeGeneration) || cancellations.has(pending.input.runId)
         || useConversationStore.getState().runSnapshots[pending.input.runId]?.outcome === "cancelled") {
         throw { status: 409 };
       }
       // Native push can confirm the message while its HTTP response is still in flight.
-      const receipt = await Promise.race([submitWithReceipt(pending.input, lookupFirst), pending.confirmation]);
+      const receipt = await Promise.race([submitWithReceipt(pending.input, lookupFirst, () => pending.receipt), pending.confirmation]);
       if (pendingInputs.get(messageId) === pending) acceptInput(receipt);
       return "completed";
     } catch (error) {
       if (pendingInputs.get(messageId) !== pending) return "completed";
       const refused = inputRefused(error);
       pending.userMessage = { ...pending.userMessage, inputDelivery: refused ? "rejected" : "unknown" };
+      pending.onDelivery?.(refused ? "rejected" : "unknown", (error as FriendlyError)?.friendly);
       updateSessionMessages(sessionId, (messages) => messages.map((m) => m.id === messageId ? pending.userMessage : m));
       dropOptimisticRun(pending.input.runId);
       return refused ? "rejected" : "failed";
@@ -670,6 +679,35 @@ function sendInput(pending: PendingInput, lookupFirst = false): Promise<SendOutc
   sendTails.set(sessionId, next);
   void next.finally(() => { if (sendTails.get(sessionId) === next) sendTails.delete(sessionId); });
   return next;
+}
+
+function submitPreparedInput(
+  input: ChatInput, user: ChatMessage, applyConfig: boolean, onDelivery?: PendingInput["onDelivery"],
+) {
+  const group = runtimeCredentialGroupForModel(input.modelConfig.model);
+  const revision = group && useRuntimeCredentialStore.getState().groups.find((item) => item.group === group)?.credentialRevision;
+  let confirm!: (receipt: InputReceipt) => void;
+  const confirmation = new Promise<InputReceipt>((resolve) => { confirm = resolve; });
+  const pending: PendingInput = {
+    input, userMessage: user, epoch: runtimeGeneration, confirmation, confirm, applyConfig, onDelivery,
+    ...(group && revision ? { credential: { group, revision } } : {}),
+  };
+  pendingInputs.set(input.messageId, pending);
+  // The startup preview lives outside history. A receipt or push invalidates
+  // the in-flight page when there is actually a change to read back.
+  if (!input.inputTarget) detailReads.invalidate(input.threadId);
+  return sendInput(pending);
+}
+
+export function submitStartupText(input: TargetedChatInput,
+  onDelivery: NonNullable<PendingInput["onDelivery"]>) {
+  const user = userMessage(input.text, new Date().toISOString(), [], input.messageId);
+  return submitPreparedInput(input, { ...user, inputDelivery: "submitting", submissionRunId: input.runId }, false, onDelivery);
+}
+
+export function releaseRejectedStartupInput(messageId: string) {
+  const pending = pendingInputs.get(messageId);
+  if (pending?.input.inputTarget && pending.userMessage.inputDelivery === "rejected") pendingInputs.delete(messageId);
 }
 
 const cancellations = createRunCancellation({
@@ -686,6 +724,7 @@ const cancellations = createRunCancellation({
 
 /** Reset module-owned async coordinators as well as Zustand state between isolated tests. */
 export function resetConversationCoordinatorsForTests(): void {
+  selectStartupChatTarget({ kind: "unresolved" });
   resetComposerSession();
   detailReads.reset(); historyPages.clear(); olderReads.clear(); appliedDetails = new WeakSet(); cancellations.reset(); pendingInputs.clear();
   sendTails.clear(); runCredentials.clear(); webRunObserver.clear(); activeTransports.clear(); runtimeGeneration += 1;
@@ -696,9 +735,44 @@ function hasErrorMessage(messages: ChatMessage[], error: string): boolean {
 }
 
 function rememberLastChatSession(sessionId: string | null): void {
-  void setLastChatSessionId(sessionId).catch(() => {
+  const target = useStartupChatTargetStore.getState().target;
+  const write = target.kind === "existing" && target.sessionId === sessionId
+    ? setLastChatSessionId(sessionId, target.createdAt) : setLastChatSessionId(sessionId);
+  void write.catch(() => {
     // UI 恢复状态写入失败不影响当前对话；后续有统一 telemetry 再上报。
   });
+}
+
+function acceptComposerIdentity(config: SessionComposerState): boolean {
+  const target = useStartupChatTargetStore.getState().target;
+  if (target.kind === "existing" && target.sessionId === config.session_id
+    && target.createdAt !== config.created_at) return false;
+  if (config.created_at && config.supports_input_target && config.navigation_visible && !config.read_only
+    && (target.kind !== "existing" || target.sessionId !== config.session_id)) {
+    selectStartupChatTarget({ kind: "existing", sessionId: config.session_id, createdAt: config.created_at });
+    rememberLastChatSession(config.session_id);
+  }
+  return true;
+}
+
+/** A newly allocated id becomes a restorable identity only after durable receipt. */
+export async function rememberAcceptedChatTarget(receipt: InputReceipt): Promise<void> {
+  const sessionId = receipt.sessionId;
+  const target = useStartupChatTargetStore.getState().target;
+  if (target.kind !== "new" || useConversationStore.getState().currentSessionId !== sessionId) return;
+  try {
+    const config = await sessionsApi.composer(sessionId);
+    if (config.session_id !== sessionId || !config.created_at || !config.supports_input_target) return;
+    if (receipt.sessionCreatedAt !== undefined) {
+      if (receipt.sessionCreatedAt !== config.created_at) return;
+    } else {
+      // If this id was recreated between receipt and composer lookup, the original input is gone.
+      const same = await chatInputsApi.get(sessionId, receipt.messageId);
+      if (same.ownerRunId !== receipt.ownerRunId) return;
+    }
+    if (useStartupChatTargetStore.getState().target === target
+        && useConversationStore.getState().currentSessionId === sessionId) acceptComposerIdentity(config);
+  } catch { /* The saved id can be resolved on a later open. */ }
 }
 
 function applyStreamEvents(message: ChatMessage, events: Parameters<typeof applyAguiEvent>[1][]) {
@@ -825,6 +899,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   searchTarget: null,
 
   newSession() {
+    selectStartupChatTarget({ kind: "new" });
     resetComposerSession();
     get().cancelEditing();
     openSessionToken += 1;
@@ -858,6 +933,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     });
     get().resolveNewConversationDraftRuntimeConfig();
     get().pruneCaches();
+    recordStartupMilestone("restore-ready");
   },
 
   resolveNewConversationDraftRuntimeConfig() {
@@ -890,14 +966,32 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const detached = options?.detached ?? false;
     const previousSessionId = get().currentSessionId;
     const previousDetachedSessionId = get().detachedSessionId;
+    const previousSelection = useStartupChatTargetStore.getState();
     const token = openSessionToken + 1;
     openSessionToken = token;
+    let verified = options?.verifiedComposer;
+    if (options?.expectedCreatedAt) {
+      try {
+        verified ??= await sessionsApi.composer(sessionId);
+      } catch { return false; }
+      if (openSessionToken !== token || verified.session_id !== sessionId || verified.read_only || !verified.navigation_visible
+          || verified.created_at !== options.expectedCreatedAt || !verified.supports_input_target) return false;
+    }
+    const first = options?.firstInput;
+    if (first && (!options?.expectedCreatedAt || first.receipt.sessionCreatedAt !== options.expectedCreatedAt
+      || first.receipt.sessionId !== sessionId || first.receipt.messageId !== first.message.id
+      || first.message.role !== "user" || first.receipt.accepted !== true)) return false;
+    selectStartupChatTarget({ kind: "unresolved" });
     detailReads.invalidateLifecycle();
     detailRefreshSeq += 1;
     modelMutationSeq += 1;
     approvalModeMutationSeq += 1;
     if (remember) rememberLastChatSession(sessionId);
-    const cached = get().sessionViews[sessionId];
+    const previousView = get().sessionViews[sessionId];
+    const cached = first ? {
+      ...(previousView ?? emptyView()), historyLoading: false,
+      messages: withReceivedInput(previousView?.messages ?? [], first.message, first.receipt),
+    } : previousView;
     const cachedAnchor = cached && !cached.historyLoading && options?.searchTarget
       && findMessageAnchorIndex(cached.messages, options.searchTarget.anchorEventUuid) >= 0;
     const epoch = runtimeGeneration;
@@ -910,7 +1004,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           : { ...emptyView(), historyLoading: true },
       ),
       currentSessionId: sessionId,
-      historyLoading: Boolean(!(cached && (activeRun || hasLocalInput)) && !cachedAnchor),
+      historyLoading: Boolean(!first && !(cached && (activeRun || hasLocalInput)) && !cachedAnchor),
       modelSwitching: false,
       modelSwitchTarget: null,
       approvalModeChanging: false,
@@ -920,16 +1014,22 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       sessionViews: {
         ...state.sessionViews,
         [sessionViewKey(state.currentSessionId)]: currentViewSnapshot(state),
+        ...(first && cached ? { [sessionId]: cached } : {}),
       },
       viewAccessedAt: { ...state.viewAccessedAt, [sessionId]: Date.now() },
     }));
     // Only explicitly opening an existing session triggers this read. Sending a
     // first message selects an optimistic ID before the backend creates it.
     void get().refreshApprovalMode(sessionId);
-    get().refreshComposer();
-    if ((cached && (activeRun || hasLocalInput)) || cachedAnchor) {
+    // Once the receipt and composer agree on the creation identity we already
+    // have a usable view. Read back missed events without blocking interjections
+    // or replacing live rows with a history error on transient read failure.
+    if (first) void get().refreshCurrentSession(sessionId, true, verified);
+    else get().refreshComposer(verified);
+    if (first || (cached && (activeRun || hasLocalInput)) || cachedAnchor) {
       get().markSessionViewed(sessionId);
       get().pruneCaches();
+      recordStartupMilestone("restore-ready");
       return true;
     }
     try {
@@ -953,6 +1053,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           || epoch !== runtimeGeneration) return false;
         get().markSessionViewed(sessionId);
         get().pruneCaches();
+        recordStartupMilestone("restore-ready");
         return true;
       }
       appliedDetails.add(detail);
@@ -976,10 +1077,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       });
       get().markSessionViewed(sessionId);
       get().pruneCaches();
+      recordStartupMilestone("restore-ready");
       return true;
     } catch {
       if (token !== openSessionToken || get().currentSessionId !== sessionId || epoch !== runtimeGeneration) return false;
       if (failureMode === "home") {
+        selectStartupChatTarget({ kind: "unresolved" });
         set((s) => {
           const home = s.sessionViews[HOME_VIEW_KEY] ?? newConversationDraftView();
           return {
@@ -998,6 +1101,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         return false;
       }
       if (failureMode === "previous") {
+        useStartupChatTargetStore.setState(previousSelection);
         if (remember) rememberLastChatSession(previousSessionId);
         set((s) => {
           const previous = s.sessionViews[sessionViewKey(previousSessionId)] ?? emptyView();
@@ -1013,6 +1117,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             historyLoadSeq: s.historyLoadSeq + 1,
           };
         });
+        if (previousSessionId && !previousSelection.restoringSessionId) get().refreshComposer();
         return false;
       }
       set((s) => ({
@@ -1124,13 +1229,16 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     set({ searchTarget: null });
   },
 
-  refreshComposer() {
+  refreshComposer(verified) {
     const sessionId = get().currentSessionId;
-    if (!sessionId) return;
+    if (!sessionId || useStartupChatTargetStore.getState().restoringSessionId === sessionId) return;
     const epoch = runtimeGeneration;
     const configMutation = modelMutationSeq;
     openComposerSession(sessionId, (config) => {
       if (get().currentSessionId !== sessionId || epoch !== runtimeGeneration) return;
+      if (!acceptComposerIdentity(config)) {
+        throw { status: 409, code: "target_changed", friendly: "原会话已变更，请重新选择会话。" };
+      }
       set((state) => {
         const configFields = configMutation === modelMutationSeq
           ? { currentModel: config.model, currentReasoningPreset: config.reasoningPreset }
@@ -1142,10 +1250,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             [sessionId]: { ...(state.sessionViews[sessionId] ?? emptyView()), ...fields } },
         };
       });
-    });
+    }, verified);
   },
 
-  async refreshCurrentSession(sessionId, recoverActive = false) {
+  async refreshCurrentSession(sessionId, recoverActive = false, verified) {
+    if (useStartupChatTargetStore.getState().restoringSessionId === sessionId) return "stale";
     const seq = detailRefreshSeq + 1;
     detailRefreshSeq = seq;
     const openToken = openSessionToken;
@@ -1153,7 +1262,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (get().currentSessionId !== sessionId || (!recoverActive && isSessionBusy(get(), sessionId))) return "stale";
     // External configuration changes/reconnects refresh their own lightweight
     // owner immediately, even if the display request below stalls or fails.
-    get().refreshComposer();
+    get().refreshComposer(verified);
     try {
       const detail = await detailReads.read(sessionId);
       if (
@@ -1313,11 +1422,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const nextView = view
         ? {
             ...view,
-            messages: terminal ? terminalizeRunMessages(view.messages, snapshot) : view.messages.map((m) =>
-              m.runId === snapshot.run_id ? { ...m,
-                sourceRunId: snapshot.source_run_id ?? m.sourceRunId,
-                rootRunId: snapshot.root_run_id ?? m.rootRunId,
-              } : m),
+            messages: terminal ? terminalizeRunMessages(view.messages, snapshot)
+              : snapshot.source_run_id == null && snapshot.root_run_id == null ? view.messages
+              : updateRunRows(view.messages, snapshot.run_id, m => {
+                  const sourceRunId = snapshot.source_run_id ?? m.sourceRunId;
+                  const rootRunId = snapshot.root_run_id ?? m.rootRunId;
+                  return sourceRunId === m.sourceRunId && rootRunId === m.rootRunId ? m : { ...m, sourceRunId, rootRunId };
+                }),
           }
         : view;
       const isCurrent = state.currentSessionId === snapshot.session_id;
@@ -1391,7 +1502,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }
       for (const pending of pendingInputs.values()) {
         if (pending.userMessage.inputDelivery === "unknown") {
-          void chatInputsApi.get(pending.input.threadId, pending.input.messageId).then(acceptInput).catch(() => {});
+          void lookupInputReceipt(pending.input).then(acceptInput).catch(() => {});
         }
       }
       const returnedRunIds = new Set(response.runs.map((snapshot) => snapshot.run_id));
@@ -1504,9 +1615,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           return false;
         }
         if (historyPages.get(id)?.history_epoch !== historyEpoch) return false;
-        const known = new Set((previous.active_events ?? previous.events ?? []).map((event) => event.uuid));
         const incoming = detail.active_events ?? detail.events ?? [];
-        if (detail.history_cursor && !incoming.some((event) => !known.has(event.uuid))) return false;
+        if (detail.history_cursor && !historyPages.hasNew(previous, incoming)) return false;
         const merged = historyPages.accept(detail, true);
         const messages = projectSessionDetail(merged);
         set((state) => ({ messages, sessionViews: { ...state.sessionViews,
@@ -1765,12 +1875,6 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       reasoningPreset: runtimeState.currentReasoningPreset,
     };
     const initialModel = initialConfig.model;
-    const credentialGroup = runtimeCredentialGroupForModel(initialModel);
-    const credentialRevision = credentialGroup
-      ? useRuntimeCredentialStore
-          .getState()
-          .groups.find((group) => group.group === credentialGroup)?.credentialRevision
-      : null;
     const sentAt = new Date().toISOString();
     const userMessageId = newId();
     const chatAttachments: ChatAttachment[] = attachments.map((draft) => ({
@@ -1780,9 +1884,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       mediaType: draft.attachment.mediaType,
       sizeBytes: draft.attachment.sizeBytes,
     }));
-    const user = { ...userMessage(trimmed, sentAt, chatAttachments, userMessageId, references), inputDelivery: "submitting" as const };
+    const user = { ...userMessage(trimmed, sentAt, chatAttachments, userMessageId, references),
+      inputDelivery: "submitting" as const, submissionRunId: runId };
     set((s) => {
-      const messages = [...s.messages, user];
+      const messages = appendTimelineRow(s.messages, user);
       const view: SessionConversationView = {
         messages,
         currentModel: initialModel,
@@ -1823,21 +1928,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       };
     });
     rememberLastChatSession(sessionId);
-    let confirm!: (receipt: InputReceipt) => void;
-    const confirmation = new Promise<InputReceipt>((resolve) => { confirm = resolve; });
-    const pending: PendingInput = {
-      input: { threadId: sessionId, runId, messageId: userMessageId, text: trimmed,
+    const completion = submitPreparedInput(
+      { threadId: sessionId, runId, messageId: userMessageId, text: trimmed,
         attachments, references, modelConfig: initialConfig,
         initialApprovalMode: shouldBootstrapApprovalMode ? initialApprovalMode : undefined },
-      userMessage: user,
-      epoch: runtimeGeneration,
-      confirmation, confirm,
-      applyConfig: Boolean(existingSessionId && draftConfig && !active),
-      ...(credentialGroup && credentialRevision ? { credential: { group: credentialGroup, revision: credentialRevision } } : {}),
-    };
-    pendingInputs.set(userMessageId, pending);
-    detailReads.invalidate(sessionId);
-    const completion = sendInput(pending);
+      user, Boolean(existingSessionId && draftConfig && !active),
+    );
     return { accepted: true, sessionId, runId, messageId: userMessageId, completion };
   },
 
@@ -2142,7 +2238,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       blocks: [],
       status: "streaming",
     };
-    const messages = [...state.messages, placeholder];
+    const messages = appendTimelineRow(state.messages, placeholder);
     set((current) => ({
       messages,
       sessionViews: {

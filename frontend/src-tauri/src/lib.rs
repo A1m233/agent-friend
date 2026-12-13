@@ -1368,12 +1368,15 @@ pub fn run() {
         runtime_observer.process_session_id().to_string(),
         pet_evidence_identity,
     );
-    let runtime_service_supervisor = Arc::new(
-        runtime_services::RuntimeServiceSupervisor::from_environment(
+    let runtime_service_supervisor =
+        Arc::new(runtime_services::RuntimeServiceSupervisor::for_desktop(
+            &desktop_identity,
             resource_dir,
             runtime_observer.clone(),
-        ),
-    );
+        ));
+    if owner_to_publish.is_some() {
+        runtime_service_supervisor.begin_verification();
+    }
     let runtime_credential_coordinator =
         Arc::new(runtime_credentials::RuntimeCredentialCoordinator::default());
     let migration_coordinator = Arc::new(data_migration::MigrationCoordinator::default());
@@ -1935,18 +1938,6 @@ pub fn run() {
             );
             app.manage(power_policy_manager.clone());
             power_policy_manager.start(app.handle().clone());
-            avatar_models::ensure_builtin_avatar_models_installed(app.handle()).map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Other, format!("avatar models: {e}"))
-            })?;
-            setup_avatar_model_manager
-                .start(app.handle().clone())
-                .map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("avatar model watcher: {e}"),
-                    )
-                })?;
-
             setup_tray(app.handle())?;
             spawn_cursor_feed(app.handle());
             // 015 · 启动 push channel 长 SSE 订阅；事件经 emit_to("pet", "agent://push", ...) 透传到 pet webview
@@ -1957,20 +1948,48 @@ pub fn run() {
             let supervisor = setup_runtime_service_supervisor.clone();
             let recovery_settings = setup_settings_state.clone();
             tauri::async_runtime::spawn(async move {
-                match data_migration::coordinator::recover_incomplete_transaction(
+                if let Err(error) = supervisor.verify_before_recovery(&handle).await {
+                    log::info!("runtime startup preparation ended: {error}");
+                    return;
+                }
+                let recovered = match data_migration::coordinator::recover_incomplete_transaction(
                     &handle,
                     &supervisor,
                     &recovery_settings,
                 )
                 .await
                 {
-                    Ok(true) => log::warn!("migration: recovered an incomplete import"),
-                    Ok(false) => {}
+                    Ok(recovered) => recovered,
                     Err(error) => {
                         log::error!("migration recovery failed; runtime startup blocked: {error}");
+                        supervisor
+                            .publish_startup_error(
+                                &handle,
+                                runtime_services::RuntimeServicePhase::Blocked,
+                                "migration_recovery_required",
+                                &error,
+                            )
+                            .await;
                         return;
                     }
+                };
+                if recovered {
+                    log::warn!("migration: recovered an incomplete import");
                 }
+                let avatar_supervisor = supervisor.clone();
+                let avatar_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    match setup_avatar_model_manager
+                        .prepare(avatar_handle.clone(), &avatar_supervisor)
+                        .await
+                    {
+                        Ok(()) if recovered => {
+                            let _ = avatar_handle.emit("avatar-models://catalog-changed", ());
+                        }
+                        Ok(()) => {}
+                        Err(error) => log::error!("avatar model preparation failed: {error}"),
+                    }
+                });
                 let bridge = supervisor
                     .start(Some(&handle), runtime_services::RuntimeServiceKind::Bridge)
                     .await;
@@ -2077,6 +2096,7 @@ pub fn run() {
                 }
             }
             if matches!(event, tauri::RunEvent::Exit) {
+                exit_runtime_service_supervisor.cancel_startup();
                 if let Some(watch) = app_handle.try_state::<tray_artwork::Watch>() {
                     watch.stop();
                 }

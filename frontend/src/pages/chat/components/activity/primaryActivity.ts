@@ -1,7 +1,9 @@
 import type { SocialAuthRequestSnapshot } from "@/services";
 import type { ChatMessage, ModelResponseProgress, ToolBlock } from "@/types/chat";
 import type { SessionRunPresentation } from "@/stores/runPresentation";
-import { activeRunActivityMessageId } from "@/stores/runPresentation";
+import { activeRunActivityMessage, isActiveRunMessage } from "@/stores/runPresentation";
+import { timelineChanges } from "@/stores/messageReplacements";
+import { timelineLookup } from "@/stores/timelineLookup";
 import type { PendingApproval, RunningCommand } from "./approvalCandidates";
 
 const ACTIVE_SOCIAL_AUTH_STATUSES = new Set<SocialAuthRequestSnapshot["status"]>([
@@ -74,6 +76,7 @@ export interface PrimaryActivityInput {
   pendingApprovals: readonly PendingApproval[];
   runningCommands: readonly RunningCommand[];
   socialAuthSnapshots: Readonly<Record<string, SocialAuthRequestSnapshot | null>>;
+  socialAuthRefs?: readonly SocialAuthRequestRef[];
 }
 
 function parseObject(value: string): Record<string, unknown> {
@@ -102,10 +105,43 @@ export function socialAuthRequestRefs(
   return refs;
 }
 
+/** Keep published references in message order, even when a late tool result is delivered. */
+export function createSocialAuthProjection() {
+  let previous: ChatMessage[] | undefined;
+  let indexed = new Map<number, SocialAuthRequestRef[]>();
+  let refs: SocialAuthRequestRef[] = [];
+  return (rows: ChatMessage[]) => {
+    const changed = previous && timelineChanges(previous, rows);
+    if (changed && previous) for (let i = previous.length; i < rows.length; i++) changed.add(i);
+    previous = rows;
+    if (changed) {
+      let dirty = false;
+      for (const i of changed) {
+        const next = socialAuthRequestRefs([rows[i]]);
+        const known = indexed.get(i);
+        if (next.length === (known?.length ?? 0) && next.every((ref, j) =>
+          ref.requestId === known![j].requestId && ref.toolCallId === known![j].toolCallId && ref.messageId === known![j].messageId)) continue;
+        dirty = true;
+        if (next.length) indexed.set(i, next);
+        else indexed.delete(i);
+      }
+      if (!dirty) return refs;
+    } else {
+      indexed = new Map();
+      rows.forEach((row, i) => {
+        const entries = socialAuthRequestRefs([row]);
+        if (entries.length) indexed.set(i, entries);
+      });
+    }
+    refs = [...indexed.keys()].sort((a, b) => a - b).flatMap(i => indexed.get(i)!);
+    return refs;
+  };
+}
+
 function activeSocialAuth(
   input: PrimaryActivityInput,
 ): SocialAuthRequestRef | null {
-  for (const ref of socialAuthRequestRefs(input.messages)) {
+  for (const ref of input.socialAuthRefs ?? socialAuthRequestRefs(input.messages)) {
     const snapshot = input.socialAuthSnapshots[ref.requestId];
     if (!snapshot) continue;
     if (
@@ -159,6 +195,32 @@ function dockRunLabel(presentation: SessionRunPresentation): string {
   return messageRunLabel(presentation) ?? "任务仍在继续…";
 }
 
+/** Before the first reply segment, keep the wait next to its own human input.
+ * A candidate run may differ from the eventual owner. Never attach it by position. */
+function activityAnchor({ runPresentation, currentSessionId, messages }: PrimaryActivityInput) {
+  const run = runPresentation.run;
+  if (!run || run.origin !== "human_input" || run.control_scope !== "desktop_text"
+      || run.channel !== "text" || run.session_id !== currentSessionId) {
+    return activeRunActivityMessage(messages, run?.run_id);
+  }
+  const tail = messages.at(-1);
+  if (tail && isActiveRunMessage(tail, run.run_id)) return tail;
+  const submitting = (row: ChatMessage) => row.role === "user" && !row.requestSource && !row.runId
+    && row.inputDelivery === "submitting" && row.submissionRunId === run.run_id;
+  // A freshly allocated local execution has no earlier assistant segment. Show
+  // the user's append without forcing a cold index build before first paint.
+  if (run.version === 0 && run.input_accepted === false && tail && submitting(tail)) return tail;
+  const lookup = timelineLookup(messages);
+  const open = lookup.last(`open:${run.run_id}`);
+  if (open >= 0) return messages[open];
+  const received = messages[lookup.last(`run:${run.run_id}`)];
+  if (received) {
+    return received.role === "user" && !received.requestSource && !received.inputDelivery
+      ? received : undefined;
+  }
+  return messages[lookup.last("pending", i => submitting(messages[i]))];
+}
+
 export function resolvePrimaryActivity(
   input: PrimaryActivityInput,
 ): PrimaryActivityPresentation {
@@ -180,12 +242,9 @@ export function resolvePrimaryActivity(
     return { surface: "dock", kind: "command", command: runningCommand };
   }
 
-  const activeRunId = input.runPresentation.run?.run_id;
-  const messageId = activeRunActivityMessageId(input.messages, activeRunId);
-  const message = messageId
-    ? input.messages.find((candidate) => candidate.id === messageId) ?? null
-    : null;
-  if (message) {
+  const message = activityAnchor(input);
+  const messageId = message?.id;
+  if (message?.role === "assistant") {
     const compactionId = lastRunningCompaction(message);
     if (compactionId) {
       return {
@@ -218,7 +277,8 @@ export function resolvePrimaryActivity(
     return { surface: "none", kind: "none" };
   }
   if (messageId) {
-    const label = messageRunLabel(input.runPresentation);
+    const label = message?.role === "user" && input.runPresentation.phase !== "stopping"
+      ? "正在准备回复…" : messageRunLabel(input.runPresentation);
     return {
       surface: "message",
       kind: "run",

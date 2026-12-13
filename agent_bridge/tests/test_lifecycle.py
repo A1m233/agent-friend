@@ -1,15 +1,57 @@
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+import threading
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
 
 from agent.runtime import RuntimeInstanceIdentity, RuntimeStartReason
 from agent.runtime.scheduler import RuntimeActivitySnapshot, RuntimeDrainReport
+from agent_bridge.app import _start_recovering_service
 from agent_bridge.assembly import BridgeRuntime
 from agent_bridge.lifecycle import BridgeLifecycleController, register_lifecycle_routes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+
+async def test_shutdown_during_recovery_never_starts_the_dispatcher() -> None:
+    stopping = asyncio.Event()
+    entered, release = threading.Event(), threading.Event()
+    dispatching = threading.Event()
+
+    def recover() -> None:
+        entered.set()
+        assert release.wait(5)
+
+    task = asyncio.create_task(
+        _start_recovering_service("test", recover, stopping, on_ready=dispatching.set)
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        stopping.set()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 5)
+    assert not dispatching.is_set()
+
+
+async def test_transient_startup_failure_completes_recovery_before_dispatch() -> None:
+    calls: list[str] = []
+
+    def recover() -> None:
+        calls.append("recover")
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("busy")
+
+    await asyncio.wait_for(
+        _start_recovering_service(
+            "test", recover, asyncio.Event(), on_ready=lambda: calls.append("dispatch")
+        ),
+        timeout=5,
+    )
+    assert calls == ["recover", "recover", "dispatch"]
 
 
 @dataclass

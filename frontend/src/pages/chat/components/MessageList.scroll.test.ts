@@ -9,6 +9,8 @@ import type { SocialAuthRequestSnapshot, SocialAuthRequestStatus } from "@/servi
 import type { ChatAttachment, ChatMessage, ChatTextReference } from "@/types/chat";
 import type { SessionEvent } from "@/types/meta";
 import { applyTimelineEvent } from "@/stores/chatTimeline";
+import * as runPresentation from "@/stores/runPresentation";
+import { replaceTimelineRow } from "@/stores/messageReplacements";
 import { projectSessionEvents } from "@/stores/sessionProjection";
 import { MessageList, MessageTimeline } from "./MessageList";
 
@@ -315,6 +317,21 @@ describe("MessageTimeline disclosure scrolling", () => {
     expect(element.scrollHeight).toBeGreaterThan(element.clientHeight);
     expect(element.scrollTop).toBe(element.scrollHeight - element.clientHeight);
   }
+
+  it("renders only the changed mounted message during a stream replacement", async () => {
+    const rows = messages();
+    await mountTimeline(rows);
+    const mounted = container.querySelectorAll("[data-message-id]").length;
+    expect(mounted).toBeGreaterThan(2);
+    const rendered = vi.spyOn(runPresentation, "shouldShowMessageActionBar");
+    const last = rows.length - 1;
+    const updated = replaceTimelineRow(rows, last, { ...rows[last], blocks: [
+      { kind: "text", mid: "update", text: "updated" },
+    ] });
+    await renderTimeline(updated);
+    await flushFrames();
+    expect(rendered.mock.calls.map(([message]) => message.id)).toEqual([rows[last].id]);
+  });
 
   function durationHeaders() {
     return [...container.querySelectorAll("[data-run-duration]")].map(label => [
@@ -946,6 +963,41 @@ describe("MessageTimeline disclosure scrolling", () => {
     await resize(id, 700);
     await flushFrames();
     expectAtBottom();
+  });
+
+  it.each([null, "session-a"])("renders one local echo while opening %s and replaces it on confirmation", async (currentSessionId) => {
+    const preview: ChatMessage = {
+      id: "queued-user", role: "user", createdAt: turnStart, status: "complete", inputDelivery: "submitting",
+      blocks: [{ kind: "text", mid: "queued-user", text: "第一句话" }],
+    };
+    const echo = { message: preview, feedback: createElement("span", { "data-startup-delivery": "waiting" }, "正在准备回复…") };
+    await act(async () => {
+      useConversationStore.setState({ currentSessionId, messages: [], historyLoading: !!currentSessionId });
+      root.render(createElement(MessageList, { localEcho: echo, primaryActivity: { surface: "none", kind: "none" } }));
+    });
+    await measureMountedRows();
+    await flushFrames();
+    expect(container.querySelectorAll('[data-message-id="queued-user"]')).toHaveLength(1);
+    expect(container.querySelector('[data-message-id="queued-user"] [data-startup-delivery]')).not.toBeNull();
+    expect(container.querySelector('[data-quote-message-id="queued-user"]')).toBeNull();
+    expect(useConversationStore.getState().messages).toEqual([]);
+    await act(async () => {
+      useConversationStore.setState({ currentSessionId: "session-a", historyLoading: false,
+        messages: [{ ...preview, inputDelivery: undefined, runId: "real" }] });
+    });
+    await measureMountedRows();
+    await flushFrames();
+    expect(container.querySelectorAll('[data-message-id="queued-user"]')).toHaveLength(1);
+    await act(async () => {
+      root.render(createElement(MessageList, { primaryActivity: {
+        surface: "message", kind: "run", phase: "preparing", messageId: preview.id, label: "正在准备回复…",
+      } }));
+    });
+    await flushFrames();
+    expect(container.querySelector("[data-startup-delivery]")).toBeNull();
+    expect(container.querySelector('[data-quote-message-id="queued-user"]')).not.toBeNull();
+    expect(container.querySelectorAll('[data-message-id="queued-user"] [data-message-activity-tail]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-message-id="queued-user"]')).toHaveLength(1);
   });
 
   it.each(["disclosure hold", "queued follow"])("discards the old session's %s on session change", async (pending) => {

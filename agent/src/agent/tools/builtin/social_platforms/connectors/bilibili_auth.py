@@ -14,9 +14,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any, ClassVar, Protocol
-
-from bilibili_api import Credential
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from runtime_config import KeyringSource
 
@@ -32,6 +30,9 @@ from ..models import (
     SocialPlatform,
     SocialProviderError,
 )
+
+if TYPE_CHECKING:
+    from bilibili_api import Credential
 
 BILIBILI_CREDENTIAL_KEY = "social.bilibili.credential.v1"
 _CREDENTIAL_FIELDS = (
@@ -94,6 +95,8 @@ class BilibiliCredentialStore:
             fields[name] = raw
         if not fields.get("sessdata"):
             raise ValueError("stored Bilibili credential has no SESSDATA")
+        from bilibili_api import Credential
+
         return Credential(**fields)
 
     def save(self, credential: Credential) -> None:
@@ -325,6 +328,8 @@ class BilibiliAuthHandler:
             self._generation += 1
 
     def logout(self) -> None:
+        from bilibili_api import Credential
+
         with self._state_lock:
             self._generation += 1
             self._target.set_credential(Credential())

@@ -35,20 +35,26 @@ export interface RecoveryDisplayGroup {
   priorSeconds: number | null;
 }
 
+export interface RecoveryRowLayout {
+  positions: number[];
+  continuations: Map<number, (row: ChatMessage) => ChatMessage>;
+}
+
 export function groupRecoveryMessages(
-  input: ChatMessage[], combined = new Map<string, RecoveryDisplayGroup>(),
+  input: ChatMessage[], combined = new Map<string, RecoveryDisplayGroup>(), layout?: RecoveryRowLayout,
 ): ChatMessage[] {
   const output: ChatMessage[] = [];
   const sources = new Map<string, string>();
   for (const row of input) {
     if (row.role === "assistant" && row.runId && row.sourceRunId) sources.set(row.runId, row.sourceRunId);
   }
-  for (const message of input) {
+  for (const [index, message] of input.entries()) {
     const previous = output.at(-1);
     const sourceRunId = message.runId ? sources.get(message.runId) : undefined;
     if (message.role !== "assistant" || previous?.role !== "assistant"
       || !sourceRunId || previous.runId !== sourceRunId || message.runId === sourceRunId) {
       output.push(message);
+      layout?.positions.push(index);
       continue;
     }
     const start = Date.parse(previous.runStartedAt ?? "");
@@ -60,15 +66,19 @@ export function groupRecoveryMessages(
     if (message.runId) combined.set(message.runId, {
       firstRunId: previousGroup?.firstRunId ?? sourceRunId, priorSeconds: duration,
     });
-    output[output.length - 1] = {
-      ...message,
-      rootRunId: previous.rootRunId ?? previous.runId,
-      blocks: [
-        ...previous.blocks.filter((block) => block.kind !== "text" || !block.partial),
-        ...message.blocks,
-      ],
-      priorExecutionSeconds: duration,
-    };
+    const rootRunId = previous.rootRunId ?? previous.runId;
+    const prefix = previous.blocks.filter(block => block.kind !== "text" || !block.partial);
+    const extend = (row: ChatMessage): ChatMessage => ({
+      ...row, rootRunId, blocks: [...prefix, ...row.blocks], priorExecutionSeconds: duration,
+    });
+    output[output.length - 1] = extend(message);
+    if (layout) {
+      // The predecessor ceases to be a display row. A late change to it rebuilds
+      // this seam. Further streaming in the retained row reuses its prefix.
+      layout.continuations.delete(layout.positions[output.length - 1]);
+      layout.positions[output.length - 1] = index;
+      layout.continuations.set(index, extend);
+    }
   }
   return output;
 }

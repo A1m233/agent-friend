@@ -277,6 +277,7 @@ def test_gc_marks_tool_image_events(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         attachment_store=assets,
         persistent_store=store,
         persistent_session_manager=SimpleNamespace(list=lambda **_kwargs: [session]),
+        session_delivery=None,
         scheduled_task_store=None,
         session_request_service=None,
     )

@@ -9,6 +9,7 @@ vi.mock("@/services", () => ({
   modelsApi: { validate: vi.fn() },
   runsApi: { get: vi.fn(), list: vi.fn(async () => ({ runs: [] })), cancel: vi.fn() },
   sessionsApi: {
+    composer: vi.fn(async (id: string) => ({ session_id: id, read_only: false })),
     get: vi.fn(), getApprovalMode: vi.fn(), list: vi.fn(async () => []),
   },
 }));

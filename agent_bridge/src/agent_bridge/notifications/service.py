@@ -21,6 +21,7 @@ from agent.notifications import (
 from agent.personas import BUILTIN_DEFAULT_PERSONA_ID
 from agent.runtime.models import RunOutcome, RunSnapshot
 from agent.sessions import Session, SessionPersistError
+from agent.sessions.errors import SessionHistoryChanged, SessionNotFoundError
 from agent.sessions.metadata import SessionMetadataStore
 from agent.sessions.reading import SessionRead, SessionState, session_reader
 from agent.sessions.reading.turns import RecoveredEvents, completed_reply, turn_inputs
@@ -37,6 +38,9 @@ from .generation import NotificationGenerator
 from .workspace import WORKSPACE_EVENT_PREFIX, WORKSPACE_NOTICE
 
 logger = logging.getLogger(__name__)
+
+_PROJECTION_BATCH = 32
+_EXTERNAL_CHECK_SECONDS = 30.0
 
 
 def _run_context(
@@ -84,7 +88,10 @@ class NotificationService:
         self.memory, self.todos, self.approvals, self.clock = memory, todos, approvals, clock
         self.session_metadata_store = session_metadata_store
         self._stopping = threading.Event()
-        self._wake = threading.Event()
+        self._wake = threading.Condition()
+        self._change_number = 0
+        self._memory_retry_at: float | None = None
+        self._locked_pending = False
         self._threads: list[threading.Thread] = []
         self._projection_lock = threading.Lock()
         self._workspace_episodes = workspace_episodes
@@ -94,11 +101,16 @@ class NotificationService:
         self._workspace_active: dict[str, str] | None = None
         self._workspace_next_check = 0.0
 
+    def _changed(self) -> None:
+        with self._wake:
+            self._change_number += 1
+            self._wake.notify_all()
+
     def on_workspace_failure(self, session_id: str, episode_id: str) -> None:
         # The command thread only signals. The protected journal, read off-thread,
         # is authoritative even when the process stopped before this callback.
         self._workspace_dirty.set()
-        self._wake.set()
+        self._changed()
 
     def _sync_workspace(self, *, force: bool = False) -> bool:
         if self._workspace_episodes is None:
@@ -122,8 +134,7 @@ class NotificationService:
                 return True
             items = {
                 item.fact.event_key.removeprefix(WORKSPACE_EVENT_PREFIX): item
-                for item in self.store.list()
-                if item.fact.event_key.startswith(WORKSPACE_EVENT_PREFIX)
+                for item in self.store.for_event_prefix(WORKSPACE_EVENT_PREFIX)
             }
             for episode, item in items.items():
                 if active.get(episode) == item.fact.session_id:
@@ -172,7 +183,7 @@ class NotificationService:
 
     def quiesce(self) -> None:
         self._stopping.set()
-        self._wake.set()
+        self._changed()
 
     def stop(self, timeout: float = 5.0) -> bool:
         self.quiesce()
@@ -212,7 +223,7 @@ class NotificationService:
         item = self.store.accept(fact, provided_text=provided_text)
         item = self._revalidate(item)
         item = self._publish(item, arrival=True)
-        self._wake.set()
+        self._changed()
         return item
 
     def _settings(self) -> dict[str, Any]:
@@ -283,11 +294,24 @@ class NotificationService:
         self._sync_workspace()
         return [self._revalidate(item).to_wire() for item in self.store.list()]
 
+    def snapshot_since(self, token: str | None) -> dict[str, Any]:
+        self._sync_workspace()
+        # Validity also depends on the clock, approval status, settings and foreground session.
+        # Only pending or prepared delivery can change here. State transitions enter the same
+        # durable revision stream as concurrent writes and as events missed during reconnect.
+        for item in self.store.open_deliveries():
+            self._revalidate(item)
+        cursor, changed = self.store.snapshot_since(token)
+        return {
+            "cursor": cursor,
+            "notifications": [item.to_wire() for item in changed],
+        }
+
     def invalidate_session(self, session_id: str) -> None:
         for notification_id in self.store.pending_for_session(session_id):
             self._publish(self.store.suppress(notification_id))
 
-    def _check_presentation(self, notification_id: str) -> None:
+    def _check_presentation(self, notification_id: str) -> NotificationRecord:
         item = self.store.get(notification_id)
         if item.fact.event_key.startswith(WORKSPACE_EVENT_PREFIX):
             if not self._sync_workspace(force=True):
@@ -296,7 +320,7 @@ class NotificationService:
             episode = item.fact.event_key.removeprefix(WORKSPACE_EVENT_PREFIX)
             if (self._workspace_active or {}).get(episode) != item.fact.session_id:
                 raise NotificationConflict("workspace maintenance is no longer required")
-        self._revalidate(item)
+        return self._revalidate(item)
 
     def prepare(self, notification_id: str, *, version: int, window_id: str) -> NotificationRecord:
         self._check_presentation(notification_id)
@@ -309,7 +333,7 @@ class NotificationService:
     def presented(
         self, notification_id: str, *, attempt: int, text: str, truncated: bool
     ) -> NotificationRecord:
-        self._check_presentation(notification_id)
+        item = self._check_presentation(notification_id)
         if self._locked():
             raise NotificationConflict("desktop is locked or sleeping")
         result = self.store.presented(
@@ -318,9 +342,12 @@ class NotificationService:
             text=text,
             truncated=truncated,
             now=self.clock(),
+            needs_memory_store=not item.fact.event_key.startswith(
+                (DEBUG_EVENT_PREFIX, WORKSPACE_EVENT_PREFIX)
+            ),
         )
         self._publish(result)
-        self._wake.set()
+        self._changed()
         return result
 
     def dismiss(
@@ -341,12 +368,14 @@ class NotificationService:
         if self._stopping.is_set():
             return False
         self._sync_workspace()
-        self._project_memory()
+        more = self._project_memory()
         if self._locked():
-            return False
+            self._locked_pending = self.store.has_pending_generation()
+            return more
+        self._locked_pending = False
         item = self.store.claim_next()
         if item is None:
-            return False
+            return more
         item = self._revalidate(item)
         if item.generation_status != "generating":
             return True
@@ -386,26 +415,59 @@ class NotificationService:
 
     def _worker(self) -> None:
         while not self._stopping.is_set():
+            with self._wake:
+                observed = self._change_number
             try:
                 if self.run_once():
                     continue
             except Exception:
                 logger.exception("notification worker iteration failed")
-            self._wake.wait(1.0)
-            self._wake.clear()
+            self._wait_for_change(observed)
 
-    def _project_memory(self) -> None:
+    def _wait_for_change(self, observed: int) -> None:
+        with self._wake:
+            self._wake.wait_for(
+                lambda: self._change_number != observed or self._stopping.is_set(),
+                timeout=self._wait_seconds(),
+            )
+
+    def _wait_seconds(self) -> float:
+        now = time.monotonic()
+        timeout = _EXTERNAL_CHECK_SECONDS
+        if self._workspace_episodes is not None and self._workspace_next_check:
+            timeout = min(timeout, max(0, self._workspace_next_check - now))
+        if self._memory_retry_at is not None:
+            timeout = min(timeout, max(0, self._memory_retry_at - now))
+        if self._locked_pending:
+            timeout = min(timeout, 1.0)
+        return timeout
+
+    def _project_memory(self) -> bool:
         if not self._projection_lock.acquire(blocking=False):
-            return
+            return False
         try:
-            for item in self.store.list():
+            self._memory_retry_at = None
+            now = self.clock().timestamp()
+            batch = self.store.memory_candidates(
+                limit=_PROJECTION_BATCH + 1, without_memory=self.memory is None
+            )
+            legacy_requires_store: list[str] = []
+            more = False
+            retry_after = float("inf")
+            for index, item in enumerate(batch):
                 delivery = item.delivery
-                if not delivery["presentedAt"] or delivery["memoryStatus"] != "pending":
-                    continue
+                due = float(delivery.get("memoryRetryAt", 0))
+                if due > now:
+                    retry_after = min(due - now, retry_after)
+                    break
+                if index == _PROJECTION_BATCH:
+                    more = True
+                    break
                 if item.fact.event_key.startswith((DEBUG_EVENT_PREFIX, WORKSPACE_EVENT_PREFIX)):
                     self.store.mark_memory(item.notification_id, "discarded")
                     continue
                 if self.memory is None:
+                    legacy_requires_store.append(item.notification_id)
                     continue
                 try:
                     outcome = self.memory.record_host_episode(
@@ -424,11 +486,22 @@ class NotificationService:
                     self.store.mark_memory(item.notification_id, "conflict")
                     logger.exception("notification episode conflict id=%s", item.notification_id)
                 except Exception:
+                    failures = int(delivery.get("memoryFailures", 0)) + 1
+                    delay = 2.0 ** min(failures - 1, 6)
+                    self.store.defer_memory(
+                        item.notification_id, failures=failures, retry_at=now + delay
+                    )
+                    retry_after = min(delay, retry_after)
                     logger.warning(
                         "notification episode projection failed id=%s",
                         item.notification_id,
                         exc_info=True,
                     )
+            if legacy_requires_store:
+                self.store.require_memory_store(legacy_requires_store)
+            if retry_after < float("inf"):
+                self._memory_retry_at = time.monotonic() + retry_after
+            return more
         finally:
             self._projection_lock.release()
 
@@ -457,12 +530,14 @@ class NotificationService:
         if include_history and run_id:
             if isinstance(session, Session):
                 task, reply = _run_context(
-                    recovered or RecoveredEvents(session.active_events, run_id),
+                    recovered or RecoveredEvents.for_run(session.active_events, run_id),
                     run_id,
                     include_reply=kind == "reply_ready",
                 )
             else:
                 with session_reader(self.sessions).snapshot(session.session_id) as read:
+                    if read.source_version != session.source_version:
+                        raise SessionHistoryChanged()
                     task, reply = _run_context(read, run_id, include_reply=kind == "reply_ready")
         return NotificationFact(
             event_key=event_key,
@@ -477,6 +552,38 @@ class NotificationService:
             created_at=self.clock(),
         )
 
+    def _live_run_fact(
+        self,
+        session_id: str,
+        *,
+        event_key: str,
+        kind: str,
+        run_id: str,
+        approval_id: str | None = None,
+    ) -> NotificationFact | None:
+        """Retry only the pure read, never publication, generation or sound."""
+        created_at: datetime | None = None
+        for attempt in range(3):
+            try:
+                state = session_reader(self.sessions).state(session_id)
+                if created_at is not None and state.created_at != created_at:
+                    return None
+                created_at = state.created_at
+                return self._session_fact(
+                    state,
+                    event_key=event_key,
+                    kind=kind,
+                    run_id=run_id,
+                    approval_id=approval_id,
+                )
+            except SessionHistoryChanged:
+                if attempt == 2:
+                    raise
+            except (SessionNotFoundError, NotImplementedError):
+                # Stateless/private editor runs have no persistent destination.
+                return None
+        return None
+
     def on_terminal(self, snapshot: RunSnapshot) -> None:
         if (
             self._stopping.is_set()
@@ -486,10 +593,6 @@ class NotificationService:
             return
         if snapshot.presentation == "none":
             return
-        try:
-            session = session_reader(self.sessions).state(snapshot.session_id)
-        except Exception:
-            return  # Stateless/private editor runs have no persistent destination.
         if snapshot.outcome is RunOutcome.COMPLETED:
             kind = "reply_ready"
         elif snapshot.outcome is RunOutcome.FAILED:
@@ -502,13 +605,13 @@ class NotificationService:
             kind = "run_interrupted"
         else:
             return
-        fact = self._session_fact(
-            session,
+        fact = self._live_run_fact(
+            snapshot.session_id,
             event_key=f"run:{snapshot.session_id}:{snapshot.run_id}",
             kind=kind,
             run_id=snapshot.run_id,
         )
-        if kind == "reply_ready" and not fact.reply:
+        if fact is None or (kind == "reply_ready" and not fact.reply):
             return
         if snapshot.presentation == "ambient":
             # Existing ambient messages already have wording; do not call another model.
@@ -530,11 +633,14 @@ class NotificationService:
             provided_text=content[:160],
         )
 
-    def on_recovered(self, session: Session, terminal: Event) -> None:
+    def on_recovered(
+        self, session: Session, terminal: Event, history: RecoveredEvents | None = None
+    ) -> None:
         if self._stopping.is_set():
             return
         run_id = str(terminal.payload["run_id"])
-        history = RecoveredEvents(session.active_events, run_id)
+        if history is None:
+            history = RecoveredEvents.for_run(session.active_events, run_id)
         start = next(history.run_events(run_id, "run_started"), None)
         if start is not None and (
             start.payload.get("source_kind") == "todo_reminder"
@@ -555,25 +661,20 @@ class NotificationService:
     def on_approval(self, payload: dict[str, object]) -> None:
         request_id = str(payload.get("request_id") or "")
         if payload.get("status") != "pending":
-            for item in self.store.list():
-                if item.fact.approval_id == request_id:
-                    self._revalidate(item)
+            for item in self.store.for_approval(request_id):
+                self._revalidate(item)
             return
         if self._stopping.is_set():
             return
-        try:
-            session = session_reader(self.sessions).state(str(payload.get("session_id") or ""))
-        except Exception:
-            return
-        self.accept(
-            self._session_fact(
-                session,
-                event_key=f"approval:{request_id}",
-                kind="needs_action",
-                run_id=str(payload.get("run_id") or ""),
-                approval_id=request_id,
-            )
+        fact = self._live_run_fact(
+            str(payload.get("session_id") or ""),
+            event_key=f"approval:{request_id}",
+            kind="needs_action",
+            run_id=str(payload.get("run_id") or ""),
+            approval_id=request_id,
         )
+        if fact is not None:
+            self.accept(fact)
 
     def on_todo(self, occurrence: ReminderOccurrence) -> str:
         if occurrence.persistence_session_id is None:

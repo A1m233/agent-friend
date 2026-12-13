@@ -39,12 +39,7 @@ import {
   Spinner,
   TextEllipsis,
 } from "@/components/ui";
-import type { IMType } from "@/services";
-import {
-  getChatUiPersistence,
-  resolveRestorableChatSessionId,
-  setLastChatSessionId,
-} from "@/lib/persistence/chatUi";
+import { sessionsApi, type IMType } from "@/services";
 import {
   useConnectionStore,
   useConversationStore,
@@ -66,7 +61,8 @@ import {
   SessionDropdownMenuItems,
 } from "./SessionActionMenuItems";
 import { HistorySidebarStatus } from "./HistorySidebarStatus";
-import { recordStartupMilestone } from "@/lib/startup-evidence";
+import { useStartupChatTargetStore } from "@/stores/startupChatTarget";
+import { refreshVisibleSessions } from "@/stores/sessions";
 
 const WINDOW_SHOWN_EVENT = "window://shown";
 const MINUTE_MS = 60 * 1000;
@@ -195,13 +191,9 @@ function formatSessionAge(input: string, now = Date.now()): string {
 export function HistorySidebar({
   memoryInspectorEnabled,
   onNewConversation,
-  blockAutoRestore,
-  isAutoRestoreBlocked,
 }: {
   memoryInspectorEnabled: boolean;
   onNewConversation: () => void;
-  blockAutoRestore: () => void;
-  isAutoRestoreBlocked: () => boolean;
 }) {
   const list = useSessionsStore((s) => s.list);
   const imTypesBySession = useSessionsStore((s) => s.imTypesBySession);
@@ -248,11 +240,8 @@ export function HistorySidebar({
   const [openActionMenu, setOpenActionMenu] = useState<OpenSessionActionMenu | null>(null);
   const suppressNextActionFocusRef = useRef(false);
   const pointerContextMenuSessionRef = useRef<string | null>(null);
-  const [persistedSessionId, setPersistedSessionId] = useState<
-    string | null | undefined
-  >();
   const [now, setNow] = useState(() => Date.now());
-  const restoreAttemptedRef = useRef(false);
+  const restoringId = useStartupChatTargetStore((state) => state.restoringSessionId);
   const { query: searchPalette } = useKBar();
   const workspaceTarget = useWorkspaceNavigationStore((state) => state.target);
   const navigateWorkspace = useWorkspaceNavigationStore((state) => state.navigate);
@@ -262,21 +251,20 @@ export function HistorySidebar({
 
   const handleOpenSession = useCallback(
     (sessionId: string) => {
-      blockAutoRestore();
       navigateWorkspace("chat");
       if (!shouldRequestSessionOpen({
         currentSessionId,
         targetSessionId: sessionId,
-        currentSessionReady: currentSessionViewAvailable || historyLoading || streaming,
+        currentSessionReady: restoringId !== sessionId && (currentSessionViewAvailable || historyLoading || streaming),
       })) {
         return;
       }
       void openSession(sessionId);
     },
     [
-      blockAutoRestore,
       currentSessionId,
       currentSessionViewAvailable,
+      restoringId,
       historyLoading,
       navigateWorkspace,
       openSession,
@@ -322,42 +310,25 @@ export function HistorySidebar({
       setArchivePending(false);
       if (ok) {
         if (target.sessionId === currentSessionId) {
-          blockAutoRestore();
           newSession();
         }
         setArchivingSession(null);
       }
     });
-  }, [archiveSession, archivingSession, blockAutoRestore, currentSessionId, newSession]);
-
-  useEffect(() => {
-    let alive = true;
-
-    getChatUiPersistence()
-      .then((state) => {
-        if (alive) setPersistedSessionId(state.lastChatSessionId);
-      })
-      .catch(() => {
-        if (alive) setPersistedSessionId(null);
-      });
-
-    return () => {
-      alive = false;
-    };
-  }, []);
+  }, [archiveSession, archivingSession, currentSessionId, newSession]);
 
   useEffect(() => {
     if (status === "online") {
-      void refresh();
+      void refreshVisibleSessions();
     }
-  }, [status, refresh]);
+  }, [status]);
 
   useEffect(() => {
     if (status !== "online") return;
 
     const refreshList = () => {
       setNow(Date.now());
-      void refresh();
+      void refreshVisibleSessions();
     };
     const refreshListWhenVisible = () => {
       if (document.visibilityState === "visible") refreshList();
@@ -372,7 +343,7 @@ export function HistorySidebar({
       document.removeEventListener("visibilitychange", refreshListWhenVisible);
       void unlistenShown?.then((unlisten) => unlisten());
     };
-  }, [refresh, status]);
+  }, [status]);
 
   useEffect(() => {
     const shouldReset = shouldResetMissingCurrentSession({
@@ -384,11 +355,21 @@ export function HistorySidebar({
       messageCount,
       detachedSessionId,
     });
-    if (!shouldReset) return;
-    blockAutoRestore();
-    newSession();
+    if (!shouldReset || !currentSessionId || restoringId === currentSessionId) return;
+    // A sidebar refresh may predate a newly selected or created session.
+    const controller = new AbortController();
+    const reset = () => {
+      if (!controller.signal.aborted && useConversationStore.getState().currentSessionId === currentSessionId
+          && !useStartupChatTargetStore.getState().restoringSessionId) newSession();
+    };
+    void sessionsApi.composer(currentSessionId, controller.signal).then((config) => {
+      if (config.navigation_visible === false) reset();
+    }).catch((error: { status?: number } | null) => {
+      if (error?.status === 404) reset();
+    });
+    return () => controller.abort();
   }, [
-    blockAutoRestore,
+    restoringId,
     currentSessionId,
     detachedSessionId,
     historyLoading,
@@ -415,47 +396,6 @@ export function HistorySidebar({
       if (interval !== undefined) window.clearInterval(interval);
     };
   }, [list.length]);
-
-  useEffect(() => {
-    if (sessionsLoaded && persistedSessionId !== undefined && !historyLoading &&
-      (isAutoRestoreBlocked() || currentSessionId)) {
-      recordStartupMilestone("restore-ready");
-    }
-    if (
-      restoreAttemptedRef.current ||
-      isAutoRestoreBlocked() ||
-      persistedSessionId === undefined ||
-      !sessionsLoaded ||
-      currentSessionId
-    ) {
-      return;
-    }
-
-    restoreAttemptedRef.current = true;
-    const restorableSessionId = resolveRestorableChatSessionId(persistedSessionId, list);
-    if (!restorableSessionId) {
-      if (persistedSessionId) void setLastChatSessionId(null);
-      recordStartupMilestone("restore-ready");
-      return;
-    }
-
-    void openSession(restorableSessionId, { failureMode: "home", remember: false }).then(
-      (opened) => {
-        if (!opened && !isAutoRestoreBlocked()) {
-          void setLastChatSessionId(null);
-        }
-        if (opened) recordStartupMilestone("restore-ready");
-      },
-    );
-  }, [
-    currentSessionId,
-    historyLoading,
-    isAutoRestoreBlocked,
-    list,
-    openSession,
-    persistedSessionId,
-    sessionsLoaded,
-  ]);
 
   const openActionSessionId = openActionMenu?.sessionId ?? null;
 

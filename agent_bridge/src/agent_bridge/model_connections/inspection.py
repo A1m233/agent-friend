@@ -24,7 +24,7 @@ from llm_providers.errors import (
     LLMRateLimitError,
 )
 
-from llm_providers import LLMClient, LLMTurnDone, ModelCallControl, ModelRequest
+from llm_providers import LLMTurnDone, ModelCallControl, ModelRequest
 from runtime_config import require_secret
 
 from .runtime import ConnectionRuntime
@@ -108,6 +108,8 @@ def inspect_draft(body: dict[str, Any], runtime: ConnectionRuntime) -> dict[str,
 
 
 def probe(connection: ConnectionDefinition, key: str) -> dict[str, Any]:
+    from llm_providers import LLMClient
+
     directory = ModelDirectory([connection])
     selection = directory.default_config(model_reference(connection.id, connection.models[0].id))
     spec = directory.build_spec(selection, api_key=key)

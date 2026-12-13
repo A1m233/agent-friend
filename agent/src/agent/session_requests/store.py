@@ -11,8 +11,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agent.attachments.reference_index import ReferenceSource
+
 from ..paths import session_requests_db_path
 from ..runtime.models import RunSnapshot
+
+_REQUEST_REFS = ReferenceSource(
+    "session_requests", "run_id", "input_json", "$.options", "{p}status!='terminal'", ("status",)
+)
+_PENDING_SCHEDULED = (
+    "status='queued' AND input_accepted=0 "
+    "AND json_extract(input_json,'$.source.kind')='scheduled_task'"
+)
 
 
 class SessionRequestStore:
@@ -20,6 +30,7 @@ class SessionRequestStore:
         self.path = path or session_requests_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._pending_scheduled_index_ready = False
         with self._connect() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS session_requests (
                 run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, user_event_id TEXT NOT NULL,
@@ -33,6 +44,46 @@ class SessionRequestStore:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(session_requests)")}
             if "effective_options_json" not in columns:
                 conn.execute("ALTER TABLE session_requests ADD COLUMN effective_options_json TEXT")
+            conn.execute("""CREATE TABLE IF NOT EXISTS desktop_input_creations (
+                session_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+
+    def claim_input_creation(
+        self, session_id: str, message_id: str, fingerprint: str
+    ) -> datetime | None:
+        """Never create the same desktop draft twice, including after hard deletion."""
+        with self._connect() as conn:
+            created = datetime.now(UTC)
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO desktop_input_creations VALUES (?,?,?,?)",
+                (session_id, message_id, fingerprint, created.isoformat()),
+            )
+            if inserted.rowcount:
+                return created
+            row = conn.execute(
+                "SELECT message_id,fingerprint FROM desktop_input_creations WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if tuple(row) != (message_id, fingerprint):
+                from .errors import InputTargetChanged
+
+                raise InputTargetChanged()
+            return None
+
+    def input_creation(self, session_id: str, message_id: str, fingerprint: str) -> datetime | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT message_id,fingerprint,created_at FROM desktop_input_creations WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        if (row["message_id"], row["fingerprint"]) != (message_id, fingerprint):
+            from .errors import InputTargetChanged
+
+            raise InputTargetChanged()
+        return datetime.fromisoformat(row["created_at"])
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -119,6 +170,24 @@ class SessionRequestStore:
                 (json.dumps(options, ensure_ascii=False), run_id),
             )
 
+    def pending_scheduled(self, session_id: str) -> list[dict[str, Any]]:
+        """All cancellable scheduled inputs in the display order of the receipts view."""
+        with self._connect() as conn:
+            if not self._pending_scheduled_index_ready:
+                # Build the derived index on first use, outside ordinary Bridge startup.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS request_pending_scheduled ON session_requests("
+                    "session_id, created_at, run_id DESC) WHERE " + _PENDING_SCHEDULED
+                )
+                self._pending_scheduled_index_ready = True
+            rows = conn.execute(
+                "SELECT * FROM session_requests WHERE session_id=? AND "
+                + _PENDING_SCHEDULED
+                + " ORDER BY created_at, run_id DESC",
+                (session_id,),
+            ).fetchall()
+        return [self._decode(row) for row in rows]
+
     def list(self, session_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -137,16 +206,11 @@ class SessionRequestStore:
             outcome, reason = known or ("interrupted", "runtime_restarted")
             self.settle(row["run_id"], outcome, reason)
 
-    def referenced_assets(self) -> set[str]:
+    def referenced_assets(
+        self, candidates: set[str] | None = None, *, check: Callable[[], None] = lambda: None
+    ) -> set[str]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT input_json FROM session_requests WHERE status!='terminal'"
-            ).fetchall()
-        return {
-            ref["asset_id"]
-            for row in rows
-            for ref in json.loads(row["input_json"]).get("options", {}).get("attachments", [])
-        }
+            return _REQUEST_REFS.references(conn, candidates, check)
 
     @staticmethod
     def _decode(row: sqlite3.Row) -> dict[str, Any]:

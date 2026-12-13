@@ -2,12 +2,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
     path::{Component, Path, PathBuf},
     time::Instant,
 };
 
+mod file_scan;
 mod measurement;
+use file_scan::Scan;
+use measurement::timed;
 pub mod version_history;
 pub use measurement::VerificationMetrics;
 
@@ -143,44 +145,12 @@ fn sha256_bytes(value: &[u8]) -> String {
     format!("{:x}", Sha256::digest(value))
 }
 
-fn sha256_file(
-    path: &Path,
-    metrics: &mut VerificationMetrics,
-    check: &dyn Fn() -> Result<(), String>,
-) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|error| {
-        format!(
-            "install_integrity_file_unreadable: {}: {error}",
-            path.display()
-        )
-    })?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        check()?;
-        let start = Instant::now();
-        let count = file.read(&mut buffer).map_err(|error| {
-            format!(
-                "install_integrity_file_unreadable: {}: {error}",
-                path.display()
-            )
-        })?;
-        metrics.read_ms += start.elapsed().as_secs_f64() * 1000.0;
-        if count == 0 {
-            break;
-        }
-        metrics.bytes_read += count as u64;
-        let start = Instant::now();
-        digest.update(&buffer[..count]);
-        metrics.hash_ms += start.elapsed().as_secs_f64() * 1000.0;
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
-
 fn safe_relative_path(value: &str) -> Result<PathBuf, String> {
     let normalized = value.replace('\\', "/");
     let path = Path::new(&normalized);
-    if value.is_empty()
+    if normalized
+        .split('/')
+        .any(|part| matches!(part, "" | "." | ".."))
         || value.contains(':')
         || path.is_absolute()
         || path
@@ -216,59 +186,59 @@ pub fn verify_candidate_payload_with_metrics(
     expected_build_id: &str,
     metrics: &mut VerificationMetrics,
 ) -> Result<VerifiedPayload, String> {
-    verify_candidate_payload_controlled(
-        install_root,
-        payload_relative_path,
-        expected_profile_id,
-        expected_build_id,
-        metrics,
-        &|| Ok(()),
-    )
-}
-
-fn verify_candidate_payload_controlled(
-    install_root: &Path,
-    payload_relative_path: &str,
-    expected_profile_id: &str,
-    expected_build_id: &str,
-    metrics: &mut VerificationMetrics,
-    check: &dyn Fn() -> Result<(), String>,
-) -> Result<VerifiedPayload, String> {
     *metrics = VerificationMetrics::default();
     let start = Instant::now();
-    let result = verify_candidate_payload_inner(
-        install_root,
-        payload_relative_path,
-        expected_profile_id,
-        expected_build_id,
-        metrics,
-        check,
-    );
-    metrics.total_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let result = (|| {
+        let (_, payload_root) = resolve_payload_root(install_root, payload_relative_path)?;
+        verify_payload_root(
+            payload_root,
+            expected_profile_id,
+            expected_build_id,
+            None,
+            metrics,
+            Scan::Serial(&|| Ok(())),
+        )
+    })();
+    metrics.finish(start);
     result
 }
 
-fn verify_candidate_payload_inner(
+fn resolve_payload_root(
     install_root: &Path,
     payload_relative_path: &str,
-    expected_profile_id: &str,
-    expected_build_id: &str,
-    metrics: &mut VerificationMetrics,
-    check: &dyn Fn() -> Result<(), String>,
-) -> Result<VerifiedPayload, String> {
-    check()?;
+) -> Result<(PathBuf, PathBuf), String> {
     let install_root = install_root
         .canonicalize()
         .map_err(|error| format!("install_integrity_root_unreadable: {error}"))?;
-    let payload_root = install_root
-        .join(safe_relative_path(payload_relative_path)?)
+    let relative = safe_relative_path(payload_relative_path)?;
+    let mut payload_root = install_root.clone();
+    for part in relative.iter() {
+        payload_root.push(part);
+        let metadata = fs::symlink_metadata(&payload_root)
+            .map_err(|error| format!("install_integrity_payload_unreadable: {error}"))?;
+        if file_scan::is_redirect(&metadata) || !metadata.is_dir() {
+            return Err("install_integrity_payload_escaped_root".to_string());
+        }
+    }
+    let payload_root = payload_root
         .canonicalize()
         .map_err(|error| format!("install_integrity_payload_unreadable: {error}"))?;
     if !payload_root.starts_with(&install_root) {
         return Err("install_integrity_payload_escaped_root".to_string());
     }
+    Ok((install_root, payload_root))
+}
 
-    let identity_bytes = fs::read(payload_root.join("build-identity.json"))
+fn verify_payload_root(
+    payload_root: PathBuf,
+    expected_profile_id: &str,
+    expected_build_id: &str,
+    active_receipt: Option<&ActiveInstallReceipt>,
+    metrics: &mut VerificationMetrics,
+    scan: Scan<'_>,
+) -> Result<VerifiedPayload, String> {
+    scan.check()?;
+    let identity_bytes = file_scan::read_control_file(&payload_root.join("build-identity.json"))
         .map_err(|error| format!("install_integrity_payload_identity_unreadable: {error}"))?;
     let identity_sha256 = sha256_bytes(&identity_bytes);
     let identity: BuildIdentity = serde_json::from_slice(&identity_bytes)
@@ -281,11 +251,25 @@ fn verify_candidate_payload_inner(
     }
 
     let manifest_path = payload_root.join("payload-manifest.json");
-    let manifest_bytes = fs::read(&manifest_path)
-        .map_err(|error| format!("install_integrity_manifest_unreadable: {error}"))?;
-    let manifest_sha256 = sha256_bytes(&manifest_bytes);
-    let manifest: PayloadManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|error| format!("install_integrity_manifest_invalid: {error}"))?;
+    let manifest_bytes = timed(&mut metrics.manifest_read_ms, || {
+        file_scan::read_control_file(&manifest_path)
+    })
+    .map_err(|error| format!("install_integrity_manifest_unreadable: {error}"))?;
+    let manifest_sha256 = timed(&mut metrics.manifest_hash_ms, || {
+        sha256_bytes(&manifest_bytes)
+    });
+    if let Some(receipt) = active_receipt {
+        if receipt.payload_manifest_sha256 != manifest_sha256 {
+            return Err("install_integrity_manifest_hash_mismatch".to_string());
+        }
+        if receipt.build_identity_sha256 != identity_sha256 {
+            return Err("install_integrity_payload_identity_mismatch".to_string());
+        }
+    }
+    let manifest: PayloadManifest = timed(&mut metrics.manifest_parse_ms, || {
+        serde_json::from_slice(&manifest_bytes)
+    })
+    .map_err(|error| format!("install_integrity_manifest_invalid: {error}"))?;
     if manifest.schema_version != 1
         || manifest.profile_id != expected_profile_id
         || manifest.build_identity_sha256 != identity_sha256
@@ -293,49 +277,21 @@ fn verify_candidate_payload_inner(
         return Err("install_integrity_manifest_identity_mismatch".to_string());
     }
 
-    let mut runtime_executable_sha256 = None;
-    let mut has_models = false;
-    let mut seen = std::collections::HashSet::new();
-    metrics.manifest_files = manifest.files.len();
-    for item in &manifest.files {
-        check()?;
-        let relative = safe_relative_path(&item.path)?;
-        let folded = item.path.replace('\\', "/").to_lowercase();
-        if !seen.insert(folded) {
-            return Err(format!("install_integrity_duplicate_path: {}", item.path));
-        }
-        let path = payload_root.join(relative);
-        let start = Instant::now();
-        let metadata = path.metadata();
-        metrics.metadata_ms += start.elapsed().as_secs_f64() * 1000.0;
-        let metadata = metadata.map_err(|error| {
-            format!(
-                "install_integrity_payload_file_missing: {}: {error}",
-                item.path
-            )
-        })?;
-        metrics.metadata_checked += 1;
-        if !metadata.is_file()
-            || metadata.len() != item.size
-            || sha256_file(&path, metrics, check)? != item.sha256
-        {
-            return Err(format!(
-                "install_integrity_payload_hash_mismatch: {}",
-                item.path
-            ));
-        }
-        metrics.files_verified += 1;
-        if item.path == "runtime/python/agent-friend-runtime.exe"
-            && item.capability == "runtime-python"
-        {
-            runtime_executable_sha256 = Some(item.sha256.clone());
-        }
-        has_models |=
-            item.path.starts_with("runtime/models/") && item.capability == "runtime-models";
-    }
-    let runtime_executable_sha256 = runtime_executable_sha256
+    file_scan::verify_files(&payload_root, &manifest.files, metrics, scan)?;
+    let runtime_executable_sha256 = manifest
+        .files
+        .iter()
+        .find(|file| {
+            file.path == "runtime/python/agent-friend-runtime.exe"
+                && file.capability == "runtime-python"
+        })
+        .map(|file| file.sha256.clone())
         .ok_or_else(|| "install_integrity_required_capability_missing".to_string())?;
-    if !has_models {
+    if !manifest
+        .files
+        .iter()
+        .any(|file| file.path.starts_with("runtime/models/") && file.capability == "runtime-models")
+    {
         return Err("install_integrity_required_capability_missing".to_string());
     }
 
@@ -358,38 +314,58 @@ pub fn discover_active_payload_with_metrics(
     resource_dir: Option<&Path>,
     metrics: &mut VerificationMetrics,
 ) -> Result<Option<ActivePayload>, String> {
-    discover_active_payload_controlled(resource_dir, metrics, &|| Ok(()))
+    discover_active_payload_with_metrics_cancellable(resource_dir, metrics, &|| Ok(()))
+}
+
+/// A startup verifier can be shared by the shell and cancelled from its owning lifecycle.
+pub fn discover_active_payload_with_metrics_cancellable(
+    resource_dir: Option<&Path>,
+    metrics: &mut VerificationMetrics,
+    check: &(dyn Fn() -> Result<(), String> + Sync),
+) -> Result<Option<ActivePayload>, String> {
+    discover_active_payload_controlled(resource_dir, metrics, Scan::Startup(check))
 }
 
 pub fn discover_active_payload_cancellable(
     resource_dir: Option<&Path>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<Option<ActivePayload>, String> {
-    discover_active_payload_controlled(resource_dir, &mut VerificationMetrics::default(), check)
+    discover_active_payload_controlled(
+        resource_dir,
+        &mut VerificationMetrics::default(),
+        Scan::Serial(check),
+    )
 }
 
 fn discover_active_payload_controlled(
     resource_dir: Option<&Path>,
     metrics: &mut VerificationMetrics,
-    check: &dyn Fn() -> Result<(), String>,
+    scan: Scan<'_>,
 ) -> Result<Option<ActivePayload>, String> {
-    check()?;
+    *metrics = VerificationMetrics::default();
+    scan.check()?;
     let Some((identity, identity_sha256)) = embedded_identity()? else {
         return Ok(None);
     };
-    let profile = embedded_profile()?;
-    let install_root = resource_dir.ok_or_else(|| {
-        "install_integrity_resource_dir_unavailable: packaged resource root is missing".to_string()
-    })?;
-    validate_active_payload_controlled(
-        install_root,
-        identity,
-        identity_sha256,
-        &profile,
-        metrics,
-        check,
-    )
-    .map(Some)
+    let start = Instant::now();
+    let result = (|| {
+        let profile = embedded_profile()?;
+        let install_root = resource_dir.ok_or_else(|| {
+            "install_integrity_resource_dir_unavailable: packaged resource root is missing"
+                .to_string()
+        })?;
+        validate_active_payload_controlled(
+            install_root,
+            identity,
+            identity_sha256,
+            &profile,
+            metrics,
+            scan,
+        )
+        .map(Some)
+    })();
+    metrics.finish(start);
+    result
 }
 
 #[cfg(test)]
@@ -416,14 +392,45 @@ fn validate_active_payload_measured(
     profile: &InstallProfile,
     metrics: &mut VerificationMetrics,
 ) -> Result<ActivePayload, String> {
-    validate_active_payload_controlled(
+    *metrics = VerificationMetrics::default();
+    let start = Instant::now();
+    let result = validate_active_payload_controlled(
         install_root,
         shell_identity,
         shell_identity_sha256,
         profile,
         metrics,
-        &|| Ok(()),
-    )
+        Scan::Startup(&|| Ok(())),
+    );
+    metrics.finish(start);
+    result
+}
+
+fn read_active_receipt(install_root: &Path) -> Result<ActiveInstallReceipt, String> {
+    let bytes = file_scan::read_control_file(&install_root.join(ACTIVE_INSTALL_FILE))
+        .map_err(|error| format!("install_integrity_receipt_unreadable: {error}"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("install_integrity_receipt_invalid: {error}"))
+}
+
+/// Version-history annotations can be amended independently of payload activation.
+pub(crate) fn check_active_receipt(
+    install_root: &Path,
+    receipt: &ActiveInstallReceipt,
+) -> Result<(), String> {
+    let current = read_active_receipt(install_root)?;
+    if current.schema_version != receipt.schema_version
+        || current.profile_id != receipt.profile_id
+        || current.build_id != receipt.build_id
+        || current.build_identity_sha256 != receipt.build_identity_sha256
+        || current.payload_relative_path != receipt.payload_relative_path
+        || current.payload_manifest_sha256 != receipt.payload_manifest_sha256
+        || current.transaction_id != receipt.transaction_id
+        || current.activated_at != receipt.activated_at
+    {
+        return Err("install_integrity_active_changed".into());
+    }
+    Ok(())
 }
 
 fn validate_active_payload_controlled(
@@ -432,15 +439,10 @@ fn validate_active_payload_controlled(
     shell_identity_sha256: String,
     profile: &InstallProfile,
     metrics: &mut VerificationMetrics,
-    check: &dyn Fn() -> Result<(), String>,
+    scan: Scan<'_>,
 ) -> Result<ActivePayload, String> {
-    check()?;
-    let receipt_path = install_root.join(ACTIVE_INSTALL_FILE);
-    let receipt: ActiveInstallReceipt = serde_json::from_slice(
-        &fs::read(&receipt_path)
-            .map_err(|error| format!("install_integrity_receipt_unreadable: {error}"))?,
-    )
-    .map_err(|error| format!("install_integrity_receipt_invalid: {error}"))?;
+    scan.check()?;
+    let receipt = read_active_receipt(install_root)?;
     if receipt.schema_version != 1
         || receipt.profile_id != profile.profile_id
         || receipt.profile_id != shell_identity.profile_id
@@ -450,43 +452,33 @@ fn validate_active_payload_controlled(
         return Err("install_integrity_shell_receipt_mismatch".to_string());
     }
 
-    let relative = safe_relative_path(&receipt.payload_relative_path)?;
-    let install_root = install_root
-        .canonicalize()
-        .map_err(|error| format!("install_integrity_root_unreadable: {error}"))?;
-    let payload_root = install_root
-        .join(relative)
-        .canonicalize()
-        .map_err(|error| format!("install_integrity_payload_unreadable: {error}"))?;
-    if !payload_root.starts_with(&install_root) {
-        return Err("install_integrity_payload_escaped_root".to_string());
-    }
-
-    let verified = verify_candidate_payload_controlled(
-        &install_root,
-        &receipt.payload_relative_path,
+    let (install_root, payload_root) =
+        resolve_payload_root(install_root, &receipt.payload_relative_path)?;
+    let verified = verify_payload_root(
+        payload_root,
         &profile.profile_id,
         &receipt.build_id,
+        Some(&receipt),
         metrics,
-        check,
+        scan,
     )?;
-    if verified.manifest_sha256 != receipt.payload_manifest_sha256 {
-        return Err("install_integrity_manifest_hash_mismatch".to_string());
-    }
     if verified.identity_sha256 != shell_identity_sha256 || verified.identity != shell_identity {
         return Err("install_integrity_payload_identity_mismatch".to_string());
     }
 
-    Ok(ActivePayload {
+    let active = ActivePayload {
         install_root,
-        runtime_root: payload_root.join("runtime"),
-        payload_root,
+        runtime_root: verified.payload_root.join("runtime"),
+        payload_root: verified.payload_root,
         receipt,
         identity: shell_identity,
         identity_sha256: shell_identity_sha256,
         runtime_executable_sha256: verified.runtime_executable_sha256,
         profile: profile.clone(),
-    })
+    };
+    check_active_receipt(&active.install_root, &active.receipt)?;
+    scan.check()?;
+    Ok(active)
 }
 
 #[cfg(test)]
@@ -676,6 +668,199 @@ mod tests {
             assert!(error.starts_with(prefix));
             assert!(metrics.files_verified < metrics.manifest_files);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn add_files_and_receipt(root: &Path, count: usize) -> ActiveInstallReceipt {
+        let payload = root.join("packages/build-123");
+        let manifest_path = payload.join("payload-manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        for i in 0..count {
+            let path = format!("runtime/models/extra-{i:04}");
+            fs::write(payload.join(&path), b"fixed").unwrap();
+            manifest["files"].as_array_mut().unwrap().push(json!({
+                "path": path, "capability": "unlisted-capability", "size": 5,
+                "sha256": sha256_bytes(b"fixed")
+            }));
+        }
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        fs::write(manifest_path, &bytes).unwrap();
+        let receipt = ActiveInstallReceipt {
+            schema_version: 1,
+            profile_id: "production".into(),
+            build_id: "build-123".into(),
+            build_identity_sha256: manifest["buildIdentitySha256"].as_str().unwrap().into(),
+            payload_relative_path: "packages/build-123".into(),
+            payload_manifest_sha256: sha256_bytes(&bytes),
+            transaction_id: "tx".into(),
+            activated_at: "now".into(),
+            version_history: None,
+        };
+        fs::write(
+            root.join(ACTIVE_INSTALL_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        receipt
+    }
+
+    #[test]
+    fn startup_checks_every_file_and_groups_only_known_capabilities() {
+        let root = measured_fixture("startup-metrics");
+        let receipt = add_files_and_receipt(&root, 72);
+        let mut metrics = VerificationMetrics::default();
+        let verify = |m: &mut VerificationMetrics| {
+            validate_active_payload_measured(
+                &root,
+                identity(),
+                receipt.build_identity_sha256.clone(),
+                &production_profile(),
+                m,
+            )
+        };
+        let active = verify(&mut metrics).unwrap();
+        assert_eq!(active.runtime_executable_sha256, sha256_bytes(b"runtime"));
+        assert_eq!(metrics.open_attempts, 74);
+        assert_eq!(metrics.metadata_checked, 74);
+        assert_eq!(metrics.files_verified, 74);
+        assert_eq!(metrics.bytes_read, 372);
+        assert!((1..=4).contains(&metrics.worker_count));
+        let other = &metrics.by_capability["other"];
+        assert_eq!(
+            (
+                other.manifest_files,
+                other.open_attempts,
+                other.files_verified,
+                other.bytes_read
+            ),
+            (72, 72, 72, 360)
+        );
+        assert!(!metrics.by_capability.contains_key("unlisted-capability"));
+        let wall_ms = metrics.manifest_read_ms
+            + metrics.manifest_parse_ms
+            + metrics.manifest_hash_ms
+            + metrics.path_ms
+            + metrics.file_scan_wall_ms
+            + metrics.other_wall_ms;
+        assert!((metrics.total_ms - wall_ms).abs() < 0.01);
+        let target = active.payload_root.join("runtime/models/extra-0050");
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let mut file = fs::File::create(target).unwrap();
+        std::io::Write::write_all(&mut file, b"other").unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let error = verify(&mut metrics).unwrap_err();
+        assert!(error.starts_with("install_integrity_payload_hash_mismatch"));
+        assert!(metrics.files_verified < metrics.manifest_files);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn activation_changes_abort_before_publishing_verified_paths() {
+        let root = measured_fixture("activation");
+        let mut receipt = add_files_and_receipt(&root, 0);
+        let original = receipt.clone();
+        receipt.version_history = Some(json!({"status": "retained"}));
+        fs::write(
+            root.join(ACTIVE_INSTALL_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        check_active_receipt(&root, &original).unwrap();
+        receipt.transaction_id = "replacement".into();
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 5 {
+                fs::write(
+                    root.join(ACTIVE_INSTALL_FILE),
+                    serde_json::to_vec(&receipt).unwrap(),
+                )
+                .unwrap();
+            }
+            Ok(())
+        };
+        let error = validate_active_payload_controlled(
+            &root,
+            identity(),
+            original.build_identity_sha256,
+            &production_profile(),
+            &mut VerificationMetrics::default(),
+            Scan::Serial(&check),
+        )
+        .unwrap_err();
+        assert_eq!(error, "install_integrity_active_changed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_cancel_releases_files_and_receipt_mismatch_short_circuits_io() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = measured_fixture("startup-cancel");
+        let mut receipt = add_files_and_receipt(&root, 45);
+        let calls = AtomicUsize::new(0);
+        let check = || {
+            if calls.fetch_add(1, Ordering::Relaxed) >= 60 {
+                return Err("stopped test".into());
+            }
+            Ok(())
+        };
+        let mut metrics = VerificationMetrics::default();
+        let error = validate_active_payload_controlled(
+            &root,
+            identity(),
+            receipt.build_identity_sha256.clone(),
+            &production_profile(),
+            &mut metrics,
+            Scan::Startup(&check),
+        )
+        .unwrap_err();
+        assert_eq!(error, "stopped test");
+        assert!(metrics.open_attempts > 0 && metrics.files_verified < metrics.manifest_files);
+        let exe = root.join("packages/build-123/runtime/python/agent-friend-runtime.exe");
+        fs::remove_file(exe).unwrap();
+        receipt.payload_manifest_sha256 = "0".repeat(64);
+        fs::write(
+            root.join(ACTIVE_INSTALL_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        let error = validate_active_payload_measured(
+            &root,
+            identity(),
+            receipt.build_identity_sha256,
+            &production_profile(),
+            &mut metrics,
+        )
+        .unwrap_err();
+        assert_eq!(error, "install_integrity_manifest_hash_mismatch");
+        assert_eq!(metrics.open_attempts, 0);
+        assert_eq!(metrics.bytes_read, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn redirected_manifest_directory_is_rejected() {
+        let root = measured_fixture("redirected-parent");
+        let model_dir = root.join("packages/build-123/runtime/models");
+        let target = root.join("moved-models");
+        fs::rename(&model_dir, &target).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(&target, &model_dir) {
+            if error.raw_os_error() == Some(1314) {
+                fs::remove_dir_all(root).unwrap();
+                return;
+            }
+            panic!("{error}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &model_dir).unwrap();
+        let error =
+            verify_candidate_payload(&root, "packages/build-123", "production", "build-123")
+                .unwrap_err();
+        assert!(error.starts_with("install_integrity_unsafe_path"));
         fs::remove_dir_all(root).unwrap();
     }
 }

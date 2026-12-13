@@ -136,6 +136,7 @@ def test_generated_image_ownership_integrity_gc_and_receipt(tmp_path: Path) -> N
     runtime.persistent_session_manager = SessionManager(store=store)
     runtime.persistent_store = store
     runtime.attachment_store = assets
+    runtime.session_delivery = None
     runtime.scheduled_task_store = None
     runtime.session_request_service = None
     bridge = SessionBridge(runtime)

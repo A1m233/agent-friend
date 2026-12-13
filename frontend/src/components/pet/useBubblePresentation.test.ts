@@ -511,3 +511,13 @@ describe("single-window bubble presentation", () => {
     expect(mocks.invoke).not.toHaveBeenCalled(); expect(mocks.listen).not.toHaveBeenCalled(); expect(mocks.visible).not.toHaveBeenCalled();
   });
 });
+
+it("stops checking a hidden empty window and resumes when a row appears", async () => {
+  await mount(); await flushFrame();
+  expect(mocks.visible).toHaveBeenCalledWith(false);
+  const checks = mocks.visible.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(5000); await flushFrame();
+  expect(mocks.visible).toHaveBeenCalledTimes(checks);
+  item(); await changed();
+  expect(mocks.visible).toHaveBeenLastCalledWith(true);
+});

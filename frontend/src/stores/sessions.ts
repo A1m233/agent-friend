@@ -35,6 +35,17 @@ interface SessionsState {
 }
 
 let refreshSeq = 0;
+let navigationRefresh: Promise<void> | null = null;
+
+/** Reconnect, focus and window-shown events can request the same active list. */
+export function refreshVisibleSessions(): Promise<void> {
+  if (navigationRefresh) return navigationRefresh;
+  const read = useSessionsStore.getState().refresh().finally(() => {
+    if (navigationRefresh === read) navigationRefresh = null;
+  });
+  navigationRefresh = read;
+  return read;
+}
 
 type ArchivedIdentity = Pick<SessionSummary, "created_at" | "archived_at">;
 
@@ -75,21 +86,15 @@ export const useSessionsStore = create<SessionsState>((set) => ({
     refreshSeq = seq;
     set({ loading: true, error: false });
     try {
-      const [list, providers] = await Promise.all([
-        sessionsApi.list({ navigation: true }),
-        imApi.listProviders().catch(() => null),
-      ]);
+      const labels = imApi.listProviders().catch(() => null);
+      const list = await sessionsApi.list({ navigation: true });
       if (seq === refreshSeq) {
-        set((state) => ({
-          list,
-          imTypesBySession:
-            providers === null
-              ? state.imTypesBySession
-              : collectBoundIMTypesBySession(providers),
-          loading: false,
-          loaded: true,
-          error: false,
-        }));
+        set({ list, loading: false, loaded: true, error: false });
+        void labels.then((providers) => {
+          if (providers !== null && seq === refreshSeq) {
+            set({ imTypesBySession: collectBoundIMTypesBySession(providers) });
+          }
+        });
       }
     } catch {
       // 保留旧列表，首次加载失败由列表视图提供重试入口。

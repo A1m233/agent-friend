@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from startup_evidence import digest
+from startup_verify import verification_metrics
 
 PHASES = frozenset(
     {
@@ -117,7 +118,8 @@ def analyze(paths: list[Path], session_id: str) -> dict[str, Any]:
                     runtime_identities.append(
                         {
                             "runtimeKind": details.get("runtimeKind")
-                            if details.get("runtimeKind") in {"dev", "production"}
+                            if details.get("runtimeKind")
+                            in {"dev", "production", "installer-smoke"}
                             else None,
                             "buildIdentity": safe_identity,
                         }
@@ -170,24 +172,14 @@ def analyze(paths: list[Path], session_id: str) -> dict[str, Any]:
                 if not isinstance(context, dict):
                     context = {}
                 if phase == "payload-verification" and kind == "phase-finished":
-                    values = context.get("verification", {})
-                    keys = (
-                        "totalMs",
-                        "metadataMs",
-                        "readMs",
-                        "hashMs",
-                        "manifestFiles",
-                        "metadataChecked",
-                        "filesVerified",
-                        "bytesRead",
-                    )
-                    if isinstance(values, dict) and all(number(values.get(key)) for key in keys):
+                    values = verification_metrics(context.get("verification"))
+                    if values is not None:
                         verification.append(
                             {
                                 "phaseId": phase_id,
                                 "status": status,
                                 "applicable": context.get("applicable") is True,
-                                **{key: values[key] for key in keys},
+                                **values,
                             }
                         )
                     else:

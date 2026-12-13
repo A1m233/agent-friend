@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 import httpx
-from bilibili_api import Credential, comment, session, user, video
 
 from ..models import SocialProviderError
 from .bilibili import BilibiliSdkApi, _run_async
+
+if TYPE_CHECKING:
+    from bilibili_api import Credential
 
 
 class BilibiliInteractionError(ValueError):
@@ -98,6 +100,8 @@ class BilibiliSocialApi:
             ) from exc
 
     def identity(self) -> dict[str, Any]:
+        from bilibili_api import user
+
         credential, generation = self.credentials.credential_snapshot()
         if not credential.has_sessdata():
             return {"state": "anonymous", "generation": generation}
@@ -113,6 +117,8 @@ class BilibiliSocialApi:
         }
 
     def video_info(self, identifier: str) -> dict[str, Any]:
+        from bilibili_api import video
+
         credential, _ = self.credentials.credential_snapshot()
         raw = self._call(
             video.Video(**video_identifier(identifier), credential=credential).get_info()
@@ -126,6 +132,8 @@ class BilibiliSocialApi:
     def comments(
         self, identifier: str, *, root_id: str | None = None, page: int = 1, cursor: str = ""
     ) -> dict[str, Any]:
+        from bilibili_api import comment
+
         info = self.video_info(identifier)
         credential, _ = self.credentials.credential_snapshot()
         oid = int(info["aid"])
@@ -212,6 +220,8 @@ class BilibiliSocialApi:
         }
 
     def interactions(self, kind: str, cursor: str | None = None) -> dict[str, Any]:
+        from bilibili_api import session
+
         account = self.identity()
         if account["state"] != "authenticated":
             raise BilibiliInteractionError(

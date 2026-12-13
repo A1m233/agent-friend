@@ -197,7 +197,8 @@ class SessionDeliveryService:
         ):
             request["auto_qq"] = True
             request["destination_id"] = self._preferred_qq(target)
-        row = self.store.submit(f"{source}:{run_id}:{call_id}", request)
+        with self._publishing_attachments(request):
+            row = self.store.submit(f"{source}:{run_id}:{call_id}", request)
         self._wake_receipts.set()
         return self.receipt(row)
 
@@ -452,6 +453,18 @@ class SessionDeliveryService:
                 raise
             logger.debug("delivery_snapshot_changed delivery_id=%s", did)
 
+    @contextmanager
+    def _publishing_attachments(self, request: dict[str, Any]) -> Iterator[None]:
+        refs = request.get("attachments", [])
+        if not refs:
+            yield
+            return
+        assets = self.runtime.attachment_store
+        if assets is None:
+            raise AttachmentError("attachment_unavailable", "附件原件不可用。")
+        with assets.publishing(ref["asset_id"] for ref in refs):
+            yield
+
     def _commit_conversation(self, row: dict[str, Any]) -> None:
         runtime = self.runtime
         if runtime.agent_runtime is None:
@@ -495,21 +508,18 @@ class SessionDeliveryService:
 
         def receive(*, active: bool) -> None:
             started = monotonic()
-            for ref in request.get("attachments", []):
-                if runtime.attachment_store is None:
-                    raise AttachmentError("attachment_unavailable", "附件原件不可用。")
-                runtime.attachment_store.verify(ref["asset_id"])
             try:
-                runtime.persistent_session_manager.append_delivered_message(
-                    target,
-                    delivery_id=did,
-                    content=request["content"],
-                    source_session_id=request["source_session_id"],
-                    source_run_id=request["source_run_id"],
-                    attachments=request.get("attachments", []),
-                    during_execution=active,
-                    receipt_guard=guard,
-                )
+                with self._publishing_attachments(request):
+                    runtime.persistent_session_manager.append_delivered_message(
+                        target,
+                        delivery_id=did,
+                        content=request["content"],
+                        source_session_id=request["source_session_id"],
+                        source_run_id=request["source_run_id"],
+                        attachments=request.get("attachments", []),
+                        during_execution=active,
+                        receipt_guard=guard,
+                    )
             except _ReceiptClosed:
                 return
             self._wake_receipts.set()
@@ -608,15 +618,6 @@ class SessionDeliveryService:
         if not online:
             self.store.update(did, error="provider_unavailable")
             return
-        refs = request.get("attachments", [])
-        image = None
-        if refs:
-            if self.runtime.attachment_store is None:
-                raise AttachmentError("attachment_unavailable", "附件原件不可用。")
-            image = OutboundImage(
-                self.runtime.attachment_store.verify(refs[0]["asset_id"]),
-                refs[0]["display_name"],
-            )
 
         def settle(result: OutboundSendResult) -> None:
             # These runtime preflight failures occur before the first provider send.
@@ -645,25 +646,38 @@ class SessionDeliveryService:
                 )
 
         started = monotonic()
-        deliver_once(
-            [DeliveryAttempt(claim, settle)],
-            lambda: im.send_proactive(
-                request["destination_id"],
-                fact.payload["content"],
-                text_format="markdown",
-                can_send=lambda: (
-                    self.contact_allowed(request["source_session_id"])
-                    and self.store.get(did)["error"] != "contact_paused"
-                    and datetime.now(UTC) < datetime.fromisoformat(row["expires_at"])
-                    and self.runtime.persistent_session_manager.exists(request["target_session_id"])
-                    and not self.runtime.persistent_session_manager.is_archived(
-                        request["target_session_id"]
-                    )
+        with self._publishing_attachments(request):
+            refs = request.get("attachments", [])
+            image = None
+            if refs:
+                if self.runtime.attachment_store is None:
+                    raise AttachmentError("attachment_unavailable", "附件原件不可用。")
+                image = OutboundImage(
+                    self.runtime.attachment_store.verify(refs[0]["asset_id"]),
+                    refs[0]["display_name"],
+                )
+
+            deliver_once(
+                [DeliveryAttempt(claim, settle)],
+                lambda: im.send_proactive(
+                    request["destination_id"],
+                    fact.payload["content"],
+                    text_format="markdown",
+                    can_send=lambda: (
+                        self.contact_allowed(request["source_session_id"])
+                        and self.store.get(did)["error"] != "contact_paused"
+                        and datetime.now(UTC) < datetime.fromisoformat(row["expires_at"])
+                        and self.runtime.persistent_session_manager.exists(
+                            request["target_session_id"]
+                        )
+                        and not self.runtime.persistent_session_manager.is_archived(
+                            request["target_session_id"]
+                        )
+                    ),
+                    image=image,
+                    prepared_event_uuid=row["message_id"],
                 ),
-                image=image,
-                prepared_event_uuid=row["message_id"],
-            ),
-        )
+            )
         logger.info(
             "delivery_im_attempt delivery_id=%s duration_ms=%.1f",
             did,

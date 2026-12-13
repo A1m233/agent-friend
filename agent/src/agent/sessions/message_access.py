@@ -24,16 +24,12 @@ class MessagePage:
     anchor_position: int | None
 
 
-# Business messages only: never mistake a synthetic user input or a hidden
-# system turn for fresh human activity. Filtering happens before LIMIT/counts.
-_VISIBLE = """e.active=1 AND e.kind IN ('user_message','user_input_received','assistant_message')
-AND v.partial=0
-AND NOT (e.kind='user_message' AND v.request_source=1)
-AND NOT EXISTS (
-    SELECT 1 FROM text_views h JOIN events t ON t.uuid=h.uuid
-    WHERE t.active=1 AND h.hidden_trigger=1 AND h.run_id=v.run_id
-)"""
-_FROM = "events e JOIN text_views v ON e.uuid=v.uuid"
+# While an older compatible index is owned by another writer, read directly
+# from its normalized event/text facts using the same visibility policy.
+_LEGACY_VISIBLE = """e.active=1 AND m.kind IN ('user_message','user_input_received','assistant_message')
+AND m.partial=0 AND NOT (m.kind='user_message' AND m.request_source=1)
+AND NOT EXISTS (SELECT 1 FROM text_views h JOIN events t ON t.uuid=h.uuid
+    WHERE t.active=1 AND h.hidden_trigger=1 AND h.run_id=m.run_id)"""
 
 
 def read_message_page(
@@ -48,6 +44,7 @@ def read_message_page(
     forward: bool = False,
     cancel_check: CancelCheck = None,
     include_counts: bool = True,
+    legacy: bool = False,
 ) -> MessagePage:
     """Read at most limit messages in a fixed raw-event interval (lower, upper)."""
     if not 1 <= limit <= 100 or lower < -1:
@@ -60,10 +57,17 @@ def read_message_page(
     current_epoch = str(metadata["history_epoch"])
     if epoch is not None and epoch != current_epoch:
         raise ValueError("history_changed")
+    if legacy:
+        bodies = rows_source = "text_views m JOIN events e ON e.uuid=m.uuid"
+        visible, position = _LEGACY_VISIBLE, "e.position"
+    else:
+        rows_source = "text_views m"
+        bodies = rows_source + " JOIN events e ON e.position=m.active_position"
+        visible, position = "m.visible=1", "m.active_position"
     anchor_position = None
     if anchor_message_id is not None:
         anchor = db.execute(
-            f"SELECT e.position FROM {_FROM} WHERE e.uuid=? AND {_VISIBLE}",
+            f"SELECT {position} AS position FROM {rows_source} WHERE m.uuid=? AND {visible}",
             (anchor_message_id,),
         ).fetchone()
         if anchor is not None:
@@ -71,22 +75,20 @@ def read_message_page(
     end = state["count"] if upper is None else upper
     if end < 0 or end > state["count"] or lower >= end:
         raise ValueError("invalid message range")
-    where = f"{_VISIBLE} AND e.position>? AND e.position<?"
+    where = f"{visible} AND {position}>? AND {position}<?"
     counts = {"user": 0, "assistant": 0, "proactive": 0}
     if include_counts:
         for row in db.execute(
-            f"SELECT e.kind, COUNT(*) AS n FROM {_FROM} WHERE {where} GROUP BY e.kind",
+            f"SELECT m.kind,COUNT(*) AS n,SUM(m.proactive) AS proactive FROM {rows_source} WHERE {where} GROUP BY m.kind",
             (lower, end),
         ):
             counts["assistant" if row["kind"] == "assistant_message" else "user"] += row["n"]
-        counts["proactive"] = db.execute(
-            f"SELECT COUNT(*) FROM {_FROM} WHERE {where} AND e.kind='assistant_message' "
-            "AND v.proactive=1",
-            (lower, end),
-        ).fetchone()[0]
+            if row["kind"] == "assistant_message":
+                counts["proactive"] = row["proactive"]
     order = "ASC" if forward else "DESC"
     rows = db.execute(
-        f"SELECT e.position,e.body FROM {_FROM} WHERE {where} ORDER BY e.position {order} LIMIT ?",
+        f"SELECT {position} AS position,e.body FROM {bodies} "
+        f"WHERE {where} ORDER BY {position} {order} LIMIT ?",
         (lower, end, limit + 1),
     ).fetchall()
     selected = rows[:limit]

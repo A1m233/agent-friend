@@ -489,6 +489,7 @@ class Conversation:
         message_budget_renderer: MessageRenderer | None = None,
         source_operations: MemorySourceOperations | None = None,
     ):
+        session.use_committed_history()
         self._session = session
         self._store = store
         self._append_received_input = append_received_input
@@ -3257,7 +3258,16 @@ class Conversation:
         raw_history = (
             self._session_model_history.snapshot() if history_override is None else history_override
         )
-        raw_history = restore_request_sources(raw_history, self._session.active_events)
+        source_ids = {message.uuid for message in raw_history if message.role == "user"}
+        source_ids.update(
+            uid
+            for message in raw_history
+            if message.role == "user"
+            and isinstance((uid := message.meta.get("source_user_event_uuid")), str)
+        )
+        raw_history = restore_request_sources(
+            raw_history, self._session.active_inputs_for(source_ids)
+        )
         runtime = self._build_runtime_context(
             prior_summary_override=prior_summary_override,
             tool_specs=typed_tool_specs,
@@ -4181,7 +4191,7 @@ class Conversation:
         else:
             append_to_session(self._store, self._session, context_events)
         # Publish in-process state only after the durable boundary succeeds.
-        self._session_model_history.commit(prepared)
+        self._session_model_history.publish_committed(history)
         self._session_model_history.note_active_events(self._session)
         self._session_model_context.snapshot = context.snapshot
         if prepared_epoch is not None:
@@ -5725,6 +5735,7 @@ class Conversation:
         current_turn_start_idx: int | None,
         tool_run_context: ToolRunContext | None = None,
         tool_call_id: str = "",
+        read_action_input: Callable[[], ConversationFragment] | None = None,
     ) -> dict[str, Any]:
         """给内置工具补运行时隐藏上下文；不改变 LLM 原始 tool args。"""
         invocation_args = dict(args)
@@ -5764,13 +5775,17 @@ class Conversation:
 
             invocation_args[CORE_MEMORY_BARRIER_ARG] = None
             if self._memory is not None:
-                action_fragment = project_core_action_input(
-                    list(self._session.events[current_turn_start_idx:])
-                    if current_turn_start_idx is not None
-                    else [],
-                    session_id=self._session.session_id,
-                    session_creation_identity=self._session.created_at.isoformat(),
-                    persona_id=self._session.current_persona_id or "",
+                action_fragment = (
+                    read_action_input()
+                    if read_action_input is not None
+                    else project_core_action_input(
+                        self._session.events[current_turn_start_idx:]
+                        if current_turn_start_idx is not None
+                        else [],
+                        session_id=self._session.session_id,
+                        session_creation_identity=self._session.created_at.isoformat(),
+                        persona_id=self._session.current_persona_id or "",
+                    )
                 )
                 action_memory = self._memory
                 invocation_args[CORE_MEMORY_BARRIER_ARG] = lambda cancel_check: (
@@ -6138,6 +6153,13 @@ class Conversation:
     ) -> Iterator[ConversationEvent]:
         """Run the common model/tool continuation loop for send and edit-resend."""
 
+        from .memory_feed import CoreActionInputs
+
+        action_inputs = (
+            CoreActionInputs(self._session, current_turn_start_idx)
+            if self._memory is not None
+            else None
+        )
         turn_idx = 0
         while True:
             self._check_cancel(cancel_check)
@@ -6397,6 +6419,7 @@ class Conversation:
                 return
             yield from self._execute_tool_calls(
                 tool_calls,
+                read_action_input=action_inputs.for_request() if action_inputs else None,
                 runtime=runtime,
                 context=context,
                 progress=progress,
@@ -6423,6 +6446,7 @@ class Conversation:
         context: ToolRunContext,
         progress: ToolProgressTracker,
         current_turn_start_idx: int,
+        read_action_input: Callable[[], ConversationFragment] | None,
         cancel_check: Callable[[], None] | None,
     ) -> Iterator[ConversationEvent]:
         """Execute a model- or deterministic-router-emitted call list in stable order."""
@@ -6498,6 +6522,7 @@ class Conversation:
                             current_turn_start_idx=current_turn_start_idx,
                             tool_run_context=context,
                             tool_call_id=tool_call_id,
+                            read_action_input=read_action_input,
                         )
                     ),
                     cancel_check=(lambda: self._check_cancel(cancel_check)),
@@ -7268,17 +7293,24 @@ class Conversation:
 
     def _repair_incomplete_model_tool_transactions(self) -> None:
         missing_calls = list(self._session_model_history.unmatched_tool_calls())
-        results_by_key = {
-            key: event
-            for event in self._session.active_events
-            if event.type == "tool_call_result"
-            and (key := self._tool_transaction_key(event)) is not None
-        }
-        candidate_requests = [
-            event
-            for event in self._session.active_events
-            if event.type == "tool_call_request" and self._tool_transaction_key(event) is not None
-        ]
+        results_by_key = (
+            {
+                key: event
+                for event in self._session.active_events_of_type("tool_call_result")
+                if (key := self._tool_transaction_key(event)) is not None
+            }
+            if missing_calls
+            else {}
+        )
+        candidate_requests = (
+            [
+                event
+                for event in self._session.active_events_of_type("tool_call_request")
+                if self._tool_transaction_key(event) is not None
+            ]
+            if missing_calls
+            else []
+        )
         repaired_runs: set[str] = set()
         for tool_call_id, tool_name, history_run_id in missing_calls:
             request = next(
@@ -7350,9 +7382,8 @@ class Conversation:
         interrupted_run_reasons.update(
             {
                 run_id: str(event.payload.get("reason_code") or "interrupted")
-                for event in self._session.active_events
-                if event.type == "run_terminal"
-                and event.payload.get("status") == "interrupted"
+                for event in self._session.active_events_of_type("run_terminal")
+                if event.payload.get("status") == "interrupted"
                 and isinstance((run_id := event.payload.get("run_id")), str)
                 and run_id
             }

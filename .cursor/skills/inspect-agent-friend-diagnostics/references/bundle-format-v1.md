@@ -19,16 +19,34 @@ evidence separately when determining who closed an application.
 
 ## Startup timing evidence
 
-`startup-timeline-v1` (schema revision 20) describes startup records in the retained
-`logs/tauri.log.runtime*` journals, not a new export-time measurement. The inspector's
+`startup-timeline-v2` (bundle schema revision 27) expands the installation verification
+metrics in startup records. It also reads the original `startup-timeline-v1` records
+(introduced in revision 20). Both use the retained `logs/tauri.log.runtime*` journals. The inspector's
 `startupTimeline` groups whitelisted phases and frontend milestones by their historical
 `processSessionId`. It reads at most 4 MiB / 10,000 records / 64 processes and reports limits.
 The producer retains at most three 1 MiB journals for 30 days; rotation, crash or write failure
 can leave missing starts or finishes. A start without a finish is unfinished, never zero or success.
 An error/incomplete finish retains partial counts. Old bundles without these events remain readable.
 
-`payload-verification` contains aggregate metadata/read/hash times and file/byte counts from
-ordinary startup validation. Diagnostic export's own integrity check is not a startup sample.
+`payload-verification` covers ordinary startup validation. Its `verificationApplicable` flag
+comes from the phase finish record when available. A false flag indicates a launch that skipped
+packaged validation. Exporting the diagnostic bundle can itself run a separate integrity check.
+
+Use the fields present in each process's journal record. A new export may include older
+launches with only `totalMs`, `metadataMs`, `readMs`, `hashMs` and aggregate counts.
+Missing detail in those records is unknown. For detailed records, read `verificationTimeBasis`
+with the individual `verification` objects.
+
+| Measure | Interpretation |
+| --- | --- |
+| `totalMs` | Wall-clock time for verification. |
+| `manifestReadMs`, `manifestParseMs`, `manifestHashMs`, `pathMs`, `fileScanWallMs`, `otherWallMs` | Wall-clock components. Path preparation precedes the file scan. The residual includes work outside the named phases. |
+| `openMs`, `metadataMs`, `readMs`, `hashMs`, `closeMs`, `otherFileWorkMs` | Time accumulated across the files scanned. Workers can run concurrently, so their cumulative work can exceed the scan's elapsed time. |
+| `workerCount`, `openAttempts` | Workers assigned to the scan and attempts to open manifest files. An early failure can record zero workers. An unsuccessful open counts as an attempt. |
+| `byCapability` | Aggregate `manifestFiles`, `openAttempts`, `filesVerified` and `bytesRead` per allowlisted capability. An empty object can occur before files are scanned. Failures can retain partial counters. |
+
+Compare attempts and elapsed time across launches for the same build and configuration.
+The journal identifies neither the particular file nor the underlying cause of a slow open.
 The tauri-initialize span ends at setup entry and contains build plus any event-loop preparation. Nested initialize/build and service phases overlap and must not be summed. Rust elapsed times share
 only one process-local monotonic clock. Frontend `elapsedMs` is native IPC receipt time;
 `pageElapsedMs` is the separate page clock and is never subtracted from the Rust clock.

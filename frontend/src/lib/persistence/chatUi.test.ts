@@ -14,7 +14,6 @@ import {
   DEFAULT_CHAT_UI_PERSISTENCE,
   getChatUiPersistence,
   normalizeChatUiPersistence,
-  resolveRestorableChatSessionId,
   setLastChatSessionId,
 } from "./chatUi";
 
@@ -62,11 +61,29 @@ describe("chat UI persistence facade", () => {
     });
   });
 
-  it("only restores a session id that still exists in the refreshed list", () => {
-    const sessions = [{ session_id: "sid-a" }, { session_id: "sid-b" }];
+  it("preserves the creation identity including microseconds", async () => {
+    const createdAt = "2026-12-12T07:42:12.214359+00:00";
+    mockInvoke.mockResolvedValue({ lastChatSessionId: "s", lastChatSessionCreatedAt: createdAt });
+    await expect(getChatUiPersistence()).resolves.toEqual({
+      lastChatSessionId: "s", lastChatSessionCreatedAt: createdAt,
+    });
+    await setLastChatSessionId("s", createdAt);
+    expect(mockInvoke).toHaveBeenCalledWith("set_last_chat_session_id", {
+      payload: { sessionId: "s", createdAt },
+    });
+  });
 
-    expect(resolveRestorableChatSessionId("sid-b", sessions)).toBe("sid-b");
-    expect(resolveRestorableChatSessionId("sid-missing", sessions)).toBeNull();
-    expect(resolveRestorableChatSessionId(null, sessions)).toBeNull();
+  it("orders an identity upgrade before a later explicit new selection", async () => {
+    let release!: () => void;
+    mockInvoke.mockImplementationOnce(() => new Promise<void>((done) => { release = done; }));
+    const first = setLastChatSessionId("s", "original");
+    const next = setLastChatSessionId(null);
+    await Promise.resolve();
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([first, next]);
+    expect(mockInvoke).toHaveBeenLastCalledWith("set_last_chat_session_id", {
+      payload: { sessionId: null },
+    });
   });
 });

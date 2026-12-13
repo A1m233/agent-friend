@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
+from time import perf_counter
 
 
 class CodexIdentityError(RuntimeError):
@@ -15,6 +17,7 @@ class CodexIdentityError(RuntimeError):
 
 
 def verify_codex_executable(path: Path) -> Path:
+    started = perf_counter()
     executable = path.resolve()
     root = executable.parent.parent
     identity_path = root / "identity.json"
@@ -55,8 +58,6 @@ def verify_codex_executable(path: Path) -> Path:
         or "sandboxType" not in protocol.get("required_start_result", [])
     ):
         raise CodexIdentityError("Codex identity does not satisfy the protocol floor")
-    if identity.get("executable_sha256") != _sha256(executable):
-        raise CodexIdentityError("Codex executable hash does not match its identity")
     hashes = identity.get("bin_sha256")
     required = {executable.name}
     if platform_key == "windows-x86_64":
@@ -69,11 +70,21 @@ def verify_codex_executable(path: Path) -> Path:
         if not isinstance(name, str) or Path(name).name != name or name in {".", ".."}:
             raise CodexIdentityError("Codex companion identity path is invalid")
         companion = executable.parent / name
-        if companion.is_symlink() or not companion.is_file() or _sha256(companion) != digest:
+        if companion.is_symlink() or not companion.is_file():
+            raise CodexIdentityError("Codex companion is missing or its hash does not match")
+        actual_digest = _sha256(companion)
+        if name == executable.name and actual_digest != identity.get("executable_sha256"):
+            raise CodexIdentityError("Codex executable hash does not match its identity")
+        if actual_digest != digest:
             raise CodexIdentityError("Codex companion is missing or its hash does not match")
     license_spec = lock.get("license")
     if not isinstance(license_spec, dict) or license_spec.get("sha256") != _sha256(license_path):
         raise CodexIdentityError("Codex license hash does not match its lock")
+    logging.getLogger(__name__).info(
+        "codex_verification hashed_files=%d elapsed_ms=%.1f",
+        len(hashes) + 1,
+        (perf_counter() - started) * 1000,
+    )
     return executable
 
 
@@ -112,8 +123,21 @@ def probe_setup_helper(executable: Path) -> dict[str, object]:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    try:
+        with path.open("rb") as source:
+            before = os.fstat(source.fileno())
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+            # Compare timestamps from the same handle. On Windows stat(path)
+            # and fstat can give st_ctime different meanings for the same file.
+            after = os.fstat(source.fileno())
+            current = path.stat()
+    except OSError as exc:
+        raise CodexIdentityError("Codex payload is unreadable") from exc
+    if (
+        not os.path.samestat(after, current)
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+        or before.st_ctime_ns != after.st_ctime_ns
+    ):
+        raise CodexIdentityError("Codex payload changed during verification")
+    return digest

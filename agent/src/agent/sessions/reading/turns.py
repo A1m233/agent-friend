@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ..events import USER_INPUT_EVENT_TYPES, Event, EventType
+from ..query import CancelCheck, check_cancel
 from ..steering import continuation_source, starts_execution
 from .snapshot import SessionRead
 
@@ -13,26 +14,47 @@ from .snapshot import SessionRead
 class RecoveredEvents:
     """Adapt the validated active projection already owned by recovery."""
 
-    def __init__(self, active: list[Event], run_id: str) -> None:
+    def __init__(self) -> None:
         self._inputs: dict[str, Event] = {}
         self._events: dict[tuple[str, EventType], list[Event]] = {}
-        # A predecessor has already stopped before its continuation starts.
-        # Walk backwards, retaining only events in this chain of attempts.
-        owners = {run_id}
+
+    @classmethod
+    def for_runs(
+        cls,
+        active: list[Event],
+        run_ids: set[str],
+        *,
+        include_replies: bool = True,
+        cancel_check: CancelCheck = None,
+    ) -> dict[str, RecoveredEvents]:
+        """One reverse pass. Each attempt can see its source only before its own start."""
+        views = {rid: cls() for rid in run_ids}
+        interested = {rid: {view} for rid, view in views.items()}
         for event in reversed(active):
+            check_cancel(cancel_check)
+            if (
+                event.type not in USER_INPUT_EVENT_TYPES
+                and event.type not in ("run_started", "input_applied")
+                and not (include_replies and event.type == "assistant_message")
+            ):
+                continue
             owner = event.meta.get("run_id")
             if event.type == "run_started":
                 owner = event.payload.get("run_id")
-            if not isinstance(owner, str) or owner not in owners:
+            if not isinstance(owner, str) or owner not in interested:
                 continue
-            if event.type in USER_INPUT_EVENT_TYPES:
-                self._inputs[event.uuid] = event
-            elif event.type == "run_started":
-                if source := continuation_source(event, owner):
-                    owners.add(source)
-            elif event.type not in {"input_applied", "assistant_message"}:
-                continue
-            self._events.setdefault((owner, event.type), []).append(event)
+            targets = interested[owner]
+            if event.type == "run_started" and (source := continuation_source(event, owner)):
+                interested.setdefault(source, set()).update(targets)
+            for view in targets:
+                if event.type in USER_INPUT_EVENT_TYPES:
+                    view._inputs[event.uuid] = event
+                view._events.setdefault((owner, event.type), []).append(event)
+        return views
+
+    @classmethod
+    def for_run(cls, active: list[Event], run_id: str) -> RecoveredEvents:
+        return cls.for_runs(active, {run_id})[run_id]
 
     def run_events(self, run_id: str, kind: EventType, *, reverse: bool = False) -> Iterator[Event]:
         rows = self._events.get((run_id, kind), [])

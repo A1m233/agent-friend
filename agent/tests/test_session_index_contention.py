@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from agent.sessions import query
 from agent.sessions.business_index import reads
 from agent.sessions.errors import SessionIndexBusyError
 
@@ -25,6 +26,22 @@ def indexed(root: Path) -> JsonlSessionStore:
 
 def unexpected_scan(*args: object, **kwargs: object) -> None:
     pytest.fail("a healthy index must survive temporary contention")
+
+
+def test_receipt_builder_timeout_does_not_cancel_the_validator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = JsonlSessionStore(tmp_path)
+    store.create(Session.new("Indexed", "default", "test/model", session_id="one"))
+    store.discard_business_index("one")
+    monkeypatch.setattr(query, "_RECEIPT_BUILD_WAIT", 0)
+    with store._query_cache.building("one", None, inputs_only=True):
+        for _ in range(2):
+            with pytest.raises(SessionIndexBusyError):
+                store.reader.input_run_exists("one", "new")
+        with store._query_cache.building("one", None):
+            pass
+    assert not store.reader.input_run_exists("one", "new")
 
 
 @pytest.mark.parametrize("stage", ["version", "snapshot", "page", "messages"])

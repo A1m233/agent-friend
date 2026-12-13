@@ -20,6 +20,7 @@ import { Composer, type ComposerHandle } from "./Composer";
 import { MessageList } from "./MessageList";
 import { ConversationFind } from "./ConversationFind";
 import { SessionApprovalModeController } from "./SessionApprovalModeController";
+import { StartupTextFeedback, useStartupPresentation, useStartupTextMode } from "./StartupTextStatus";
 
 /**
  * 093 · 原对话窗右侧内容的完整 surface。
@@ -48,6 +49,12 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
   const clearReferenceNavigation = useCallback(() => setReferenceNavigation(null), []);
   useEffect(clearReferenceNavigation, [currentSessionId, clearReferenceNavigation]);
   const primaryActivity = usePrimaryActivity();
+  const startupMode = useStartupTextMode();
+  const { visible: startup, detached } = useStartupPresentation();
+  const activityRun = useConversationStore((state) => state.runSnapshots[startup?.runId ?? ""]);
+  const showStartupWait = Boolean(startup && !startup.reason && startup.phase !== "failed" && startup.phase !== "unknown"
+    && (primaryActivity.surface === "none" || (primaryActivity.surface === "dock" && primaryActivity.kind === "run"
+      && (primaryActivity.phase === "recovering" || (activityRun && primaryActivity.phase !== "stopping")))));
   const voiceBlocksText =
     Boolean(currentSessionId && voiceSessionId === currentSessionId) &&
     isVoiceCallBlockingText(voicePhase);
@@ -58,7 +65,7 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
   const sendUnavailable = runtimeUnavailable || voiceBlocksText || preparing;
   const composerDisabledReason = "语音通话中，文字输入已暂时停用";
   const preparationFailed = preparation.sessionId === currentSessionId && preparation.phase === "failed";
-  const isHome = !currentSessionId && messageCount === 0 && !historyLoading;
+  const isHome = !startup && !currentSessionId && messageCount === 0 && !historyLoading;
   const focusComposer = useCallback(() => composerRef.current?.focus(), []);
 
   return (
@@ -81,7 +88,8 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
         >
           <FeedbackIcon className="size-4" />
         </Button>
-        {runtimeUnavailable && (
+        {detached && <StartupTextFeedback entry={detached} detached />}
+        {runtimeUnavailable && !showStartupWait && (
           <span role="status" className="flex items-center gap-1.5 text-xs text-muted">
             <StatusDot tone={status === "offline" ? "danger" : "warning"} size="sm" />
             {status === "offline" ? "未连接" : "连接中"}
@@ -98,10 +106,13 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
       ) : null}
       {isHome ? (
         <HomeStart disabled={composerDisabled} disabledReason={composerDisabledReason}
-          sendUnavailable={sendUnavailable} />
+          startupMode={startupMode} sendUnavailable={sendUnavailable} />
       ) : (
         <>
           <MessageList
+            localEcho={startup ? {
+              message: startup.preview, feedback: <StartupTextFeedback entry={startup} showWait={showStartupWait} />,
+            } : undefined}
             composerHeight={composerHeight}
             onFocusComposer={focusComposer}
             primaryActivity={primaryActivity}
@@ -113,6 +124,7 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
             ref={composerRef}
             disabled={composerDisabled}
             disabledReason={composerDisabledReason}
+            startupMode={startupMode}
             sendUnavailable={sendUnavailable}
             preparationFeedback={preparing && currentSessionId && !runtimeUnavailable && !voiceBlocksText ? {
               reason: preparationFailed ? preparation.error ?? "会话准备失败" : "会话正在准备，暂时无法发送",
@@ -120,7 +132,7 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
               retry: preparationFailed && preparation.canRetry ? () => retryComposerPreparation(currentSessionId) : undefined,
             } : undefined}
             onHeightChange={setComposerHeight}
-            topSlot={<><PendingRequests key={currentSessionId} sessionId={currentSessionId} /><ApprovalDock activity={primaryActivity} /></>}
+            topSlot={<><PendingRequests key={currentSessionId} sessionId={currentSessionId} />{!showStartupWait && <ApprovalDock activity={primaryActivity} />}</>}
             onReferenceSelect={selectReference}
           />}
         </>
@@ -135,17 +147,19 @@ function HomeStart({
   disabled,
   disabledReason,
   sendUnavailable,
+  startupMode,
 }: {
   disabled: boolean;
   disabledReason: string;
   sendUnavailable: boolean;
+  startupMode?: "queue" | "unresolved" | "locked";
 }) {
   return (
     <div className="grid min-h-0 flex-1 place-items-center">
       <div className={`${CHAT_CONTENT_CONTAINER_CLASS} -translate-y-10`}>
         <h1 className="mb-8 text-center text-xl font-medium text-fg">今天想和 AF 聊点什么？</h1>
         <Composer placement="inline" disabled={disabled} disabledReason={disabledReason}
-          sendUnavailable={sendUnavailable} />
+          startupMode={startupMode} sendUnavailable={sendUnavailable} />
       </div>
     </div>
   );

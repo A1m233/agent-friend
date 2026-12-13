@@ -1,4 +1,4 @@
-"""Desktop sends and overdue tasks can complete while managed Python is preparing."""
+"""Desktop sends can reach the model while independent startup work is outstanding."""
 
 from __future__ import annotations
 
@@ -40,7 +40,9 @@ def _send(client: TestClient, session_id: str, message: str) -> str:
     return str(response.json()["ownerRunId"])
 
 
-@pytest.mark.parametrize("blocked_phase", ["validation", "maintenance"])
+@pytest.mark.parametrize(
+    "blocked_phase", ["validation", "maintenance", "scheduled_recovery", "notification_recovery"]
+)
 def test_old_new_and_scheduled_chats_finish_while_python_is_busy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_phase: str
 ) -> None:
@@ -75,7 +77,7 @@ def test_old_new_and_scheduled_chats_finish_while_python_is_busy(
     def block_phase() -> None:
         entered.set()
         try:
-            assert release.wait(30), "test did not release the Python worker"
+            assert release.wait(30), "test did not release the startup worker"
         finally:
             finished.set()
 
@@ -111,6 +113,8 @@ def test_old_new_and_scheduled_chats_finish_while_python_is_busy(
             text = next(m["content"] for m in reversed(request.messages) if m["role"] == "user")
             marker = next(marker for marker in markers if marker in str(text))
             if marker in first_sends:
+                assert "skill_id=builtin/agent-friend-guide" in str(request.messages)
+                assert "skill_read" in [tool["function"]["name"] for tool in request.tools or []]
                 first_samples.wait()
             yield LLMTextDelta(f"reply to {marker}")
             yield LLMTurnDone(stop_reason="end_turn")
@@ -131,6 +135,20 @@ def test_old_new_and_scheduled_chats_finish_while_python_is_busy(
     )
     assert runtime.first_party_skill_updater is not None
     monkeypatch.setattr(runtime.first_party_skill_updater, "start", lambda: None)
+    if blocked_phase in {"scheduled_recovery", "notification_recovery"}:
+        worker = (
+            runtime.scheduled_run_tracker
+            if blocked_phase == "scheduled_recovery"
+            else runtime.notification_service
+        )
+        assert worker is not None
+        start_worker = worker.start
+
+        def slow_start() -> None:
+            block_phase()
+            start_worker()
+
+        monkeypatch.setattr(worker, "start", slow_start)
     terminals: dict[str, RunSnapshot] = {}
     changed = threading.Condition()
 
@@ -152,6 +170,10 @@ def test_old_new_and_scheduled_chats_finish_while_python_is_busy(
             _send(client, new_id, "new-check")
             # Neither foreground sample can return until both sessions reach the model.
             first_samples.wait()
+            assert not finished.is_set()
+            if blocked_phase == "scheduled_recovery":
+                assert overdue.session_id not in terminals
+                release.set()
 
             expected = {old.session_id, new_id, overdue.session_id}
             with changed:
@@ -181,7 +203,8 @@ def test_old_new_and_scheduled_chats_finish_while_python_is_busy(
                     for e in response.json()["active_events"]
                     if e["type"] == "assistant_message"
                 ] == expected_replies
-            assert not finished.is_set()
+            if blocked_phase != "scheduled_recovery":
+                assert not finished.is_set()
         finally:
             first_samples.abort()
             release.set()

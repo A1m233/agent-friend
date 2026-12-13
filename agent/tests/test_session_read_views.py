@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Event as Signal
 
 import pytest
+from agent.file_fingerprint import file_fingerprint
 from agent.message_exposure import content_version
 from agent.sessions import store as store_module
 from agent.sessions.events import EventType
@@ -39,6 +40,11 @@ def history(root: Path, turns: int = 65) -> JsonlSessionStore:
 
 def forbidden(*args: object, **kwargs: object) -> None:
     raise AssertionError("interactive reads must not hydrate or rebuild full history")
+
+
+def has_change_token(path: Path) -> bool:
+    with path.open("rb") as source:
+        return file_fingerprint(source) is not None
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -299,7 +305,9 @@ def test_display_rows_survive_restart_and_follow_append(
     assert first.active_events[-2].meta == {"run_id": "run"}
     assert first.active_events[-1].payload == {"redacted": True, "dataCharCount": 15}
     assert marker in store._path("one").read_text(encoding="utf-8")
-    monkeypatch.setattr(store_module, "read_window", forbidden)
+    reuse = not legacy or has_change_token(store._path("one"))
+    if reuse:
+        monkeypatch.setattr(store_module, "read_window", forbidden)
     decode = Event.from_jsonl
 
     def display_only(line: str) -> Event:
@@ -308,7 +316,8 @@ def test_display_rows_survive_restart_and_follow_append(
 
     fresh = JsonlSessionStore(tmp_path)
     with monkeypatch.context() as checks:
-        checks.setattr(Event, "from_jsonl", display_only)
+        if reuse:
+            checks.setattr(Event, "from_jsonl", display_only)
         assert fresh.history_window("one", turn_limit=10).active_events == first.active_events
         assert (
             fresh.history_window(
@@ -357,7 +366,8 @@ def test_partial_legacy_cache_rewrite_and_failed_publish(
     first = store.history_window("one", turn_limit=10)
     assert first.active_events[-1].uuid == "replaced"
     assert not {"u64", "a64"} & {e.uuid for e in first.active_events}
-    monkeypatch.setattr(store_module, "read_window", forbidden)
+    if has_change_token(store._path("one")):
+        monkeypatch.setattr(store_module, "read_window", forbidden)
     assert store.history_window("one", turn_limit=10).active_events == first.active_events
 
 
@@ -378,7 +388,8 @@ def test_replaced_journal_cannot_reuse_old_display_rows(
     item = event("user_message", "replacement", content="only new turn")
     path.write_bytes(head + b"\n" + item.to_jsonl().encode() + b"\n")
     first = store.history_window("one", turn_limit=10)
-    monkeypatch.setattr(store_module, "read_window", forbidden)
+    if has_change_token(path):
+        monkeypatch.setattr(store_module, "read_window", forbidden)
     cached = store.history_window("one", turn_limit=10)
     assert cached.active_events == first.active_events
     assert [e.uuid for e in cached.active_events] == ["one", "replacement"]
@@ -405,6 +416,30 @@ def test_preparation_cancel_releases_lease_without_waiting_for_reader(tmp_path: 
         finish.set()
         preparation.close()
     assert preparation.status("one") == "idle"
+
+
+def test_foreground_failure_allows_later_preload(tmp_path: Path) -> None:
+    store = history(tmp_path)
+    started = Signal()
+
+    def load(sid: str, check: object) -> Session:
+        started.set()
+        return store.load(sid)
+
+    preparation = ExecutionPreparation(load, store.acquire_writer_lease, store.can_reuse_loaded)
+    try:
+        with pytest.raises(RuntimeError, match="bind failed"), preparation.foreground("one"):
+            with preparation.foreground("one"):
+                preparation.cancel("one")
+            assert preparation.request("one") == "preparing"
+            assert preparation.status("one") == "preparing"
+            assert not started.is_set()
+            raise RuntimeError("bind failed")
+        assert preparation.status("one") == "idle"
+        assert preparation.request("one") == "preparing"
+        assert started.wait(3)
+    finally:
+        preparation.close()
 
 
 def test_preparation_coalesces_pending_switches(tmp_path: Path) -> None:

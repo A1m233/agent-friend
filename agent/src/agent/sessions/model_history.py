@@ -21,44 +21,17 @@ from llm_providers import ProviderAssistantTurn
 
 from ..attachments import AttachmentRef
 from ..messages import Message
+from .active_history import _MODEL_RELEVANT_EVENT_TYPES
 from .session import Session
 from .steering import events_at_application
 
 HistoryRelation = Literal["baseline", "append", "rewrite", "unchanged"]
 
-_MODEL_RELEVANT_EVENT_TYPES = frozenset(
-    {
-        "session_meta",
-        "user_message",
-        "assistant_message",
-        "persona_change",
-        "model_change",
-        "model_config_change",
-        "channel_change",
-        "tool_call_request",
-        "tool_call_result",
-        "model_output_rejection",
-        "compaction",
-        "tool_context_edit",
-        "system_trigger",
-        "turn_rewrite",
-        "run_error",
-        "todo_reminder",
-        "provider_reasoning_state",
-        "skill_catalog_state",
-        "skill_context",
-    }
-)
-
 
 def model_relevant_event_uuids(session: Session) -> tuple[str, ...]:
     """Return business/model facts while excluding rollout bookkeeping itself."""
 
-    return tuple(
-        event.uuid
-        for event in events_at_application(session.active_events)
-        if event.type in _MODEL_RELEVANT_EVENT_TYPES
-    )
+    return session.model_event_uuids()
 
 
 @dataclass(frozen=True)
@@ -165,6 +138,10 @@ class SessionModelHistory:
         new cache generation instead of guessing item placement around model-only data.
         """
 
+        if session.committed_event_generation is not None and (
+            model_relevant_event_uuids(session) == self.active_event_uuids
+        ):
+            return HistoryUpdate("unchanged", len(self.items), len(self.items))
         current_events = [
             event
             for event in events_at_application(session.active_events)
@@ -267,6 +244,13 @@ class SessionModelHistory:
             self.generation += 1
         self.last_relation = prepared.update.relation
         self.last_reason = prepared.update.reason
+
+    def publish_committed(self, staged: SessionModelHistory) -> None:
+        """Take ownership of the staged model items after their durable commit succeeds."""
+        self.items = staged.items
+        self.generation = staged.generation
+        self.last_relation = staged.last_relation
+        self.last_reason = staged.last_reason
 
     def append(self, messages: Sequence[Message]) -> None:
         self.items.extend(copy.deepcopy(list(messages)))

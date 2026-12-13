@@ -10,6 +10,7 @@ from agent.runtime import (
     InteractiveBusyPolicy,
     UserEvent,
 )
+from agent.session_requests import SessionRequestStore
 from agent_bridge.app import create_app_with_runtime
 from agent_bridge.assembly import BridgeRuntime
 from agent_bridge.routes.runs import DESKTOP_TEXT_CONTROL_SCOPE
@@ -80,6 +81,34 @@ def test_run_query_returns_recent_terminal(tmp_path: Path) -> None:
     assert fetched.status_code == 200
     assert fetched.json()["status"] == "terminal"
     assert fetched.json()["outcome"] == "rejected"
+
+
+def test_receipt_filter_is_opt_in_and_preserves_the_default_page(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from agent_bridge.routes.runs import register_routes
+    from fastapi import FastAPI
+
+    store = SessionRequestStore(tmp_path / "requests.db")
+    runtime = cast(
+        BridgeRuntime, SimpleNamespace(session_request_service=SimpleNamespace(store=store))
+    )
+    app = FastAPI()
+    register_routes(app, runtime)
+    assert store.admit("scheduled", "s", "u", {"source": {"kind": "scheduled_task"}})
+    assert store.admit("manual", "s", "m", {"text": "manual"})
+    client = TestClient(app)
+    endpoint = "/v1/sessions/s/requests"
+    assert client.get(endpoint).json() == {"requests": store.list("s")}
+    assert client.get(endpoint, params={"pendingScheduled": "true"}).json() == {
+        "pendingScheduled": True,
+        "requests": [store.get("scheduled")],
+    }
+    store.settle("scheduled", "cancelled")
+    assert client.get(endpoint, params={"pendingScheduled": "true"}).json() == {
+        "pendingScheduled": True,
+        "requests": [],
+    }
 
 
 def test_cancel_rejects_a_different_runtime_instance(tmp_path: Path) -> None:

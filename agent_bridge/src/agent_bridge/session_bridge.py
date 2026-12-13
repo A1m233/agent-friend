@@ -18,8 +18,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from agent.approvals import SessionApprovalMode
@@ -239,6 +240,7 @@ class SessionBridge:
         post_turn_external: bool = False,
         cancel_check: Callable[[], None] | None = None,
         existing_session: Session | None = None,
+        expected_created_at: datetime | None = None,
     ) -> Conversation:
         """AG-UI 持久化分支：``thread_id`` ↔ ``session_id`` 一对一。
 
@@ -274,9 +276,18 @@ class SessionBridge:
                 else mgr.open_for_execution(boot.thread_id)
             )
         except SessionNotFoundError:
+            if expected_created_at is not None:
+                from agent.session_requests.errors import InputTargetChanged
+
+                raise InputTargetChanged() from None
             if cancel_check is not None:
                 cancel_check()
             session = self.create_persistent(boot)
+
+        if expected_created_at is not None and session.created_at != expected_created_at:
+            from agent.session_requests.errors import InputTargetChanged
+
+            raise InputTargetChanged()
 
         if cancel_check is not None:
             return mgr.start_conversation(
@@ -284,7 +295,9 @@ class SessionBridge:
             )
         return mgr.start_conversation(session, post_turn_external=post_turn_external)
 
-    def create_persistent(self, boot: PersistentBootstrap) -> Session:
+    def create_persistent(
+        self, boot: PersistentBootstrap, *, created_at: datetime | None = None
+    ) -> Session:
         """Initialize an absent conversation journal independently of model preparation."""
         persona = self._runtime.catalog.find_by_name(boot.default_persona)
         session = self._runtime.persistent_session_manager.create(
@@ -293,14 +306,22 @@ class SessionBridge:
             model=boot.default_model,
             reasoning_preset=boot.default_reasoning_preset,
             session_id=boot.thread_id,
+            created_at=created_at,
         )
         if boot.initial_approval_mode in ("session_auto", "auto_review"):
             broker = self._runtime.approval_broker
             if broker is None:
                 raise RuntimeError("initial session approval mode is unavailable")
-            broker.set_session_mode(
-                boot.thread_id, mode=boot.initial_approval_mode, expected_version=0
-            )
+            with (
+                self._runtime.persistent_session_manager.mutation(
+                    boot.thread_id, expected_created_at=session.created_at, delivery=True
+                )
+                if created_at is not None
+                else nullcontext()
+            ):
+                broker.set_session_mode(
+                    boot.thread_id, mode=boot.initial_approval_mode, expected_version=0
+                )
         return session
 
     @staticmethod

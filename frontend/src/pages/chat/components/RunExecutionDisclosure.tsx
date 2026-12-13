@@ -1,13 +1,12 @@
 import type { ComponentProps } from "react";
 import { useConversationStore } from "@/stores";
-import type { ChatMessage } from "@/types/chat";
 import { ExecutionDisclosure } from "./ExecutionDisclosure";
 import { RunDurationLabel } from "./RunDurationLabel";
-import { isRunAwaitingStart } from "./runTiming";
+import { isRunAwaitingStart, type RunTimingMessage } from "./runTiming";
 
 /** Run facts control header visibility; ticking stays inside the small duration label. */
 export function RunExecutionDisclosure({ message, header = true, ...props }: {
-  message: ChatMessage;
+  message: RunTimingMessage;
   header?: boolean;
 } & Omit<ComponentProps<typeof ExecutionDisclosure>, "label" | "showHeader">) {
   const snapshot = useConversationStore((state) => message.runId ? state.runSnapshots[message.runId] : undefined);

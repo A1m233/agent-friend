@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event as Signal
+from typing import Any
 
 import pytest
 from agent.sessions import store as store_module
+from agent.sessions.errors import SessionHistoryChanged
 from agent.sessions.events import EventType
 from agent.sessions.reading.snapshot import SessionRead
 from agent.sessions.steering import applied_input_event, received_input_event
 
-from agent import Event, JsonlSessionStore, Session
+from agent import Event, JsonlSessionStore, Session, SessionCorruptError, SessionPersistError
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -30,6 +34,157 @@ def receipt(uid: str, run: str, ts: datetime = NOW) -> Event:
     return received_input_event(
         uid, run, {"content": uid}, request_fingerprint=uid, source={}, ts=ts
     )
+
+
+@pytest.mark.parametrize("case", ["clean", "external", "missing-newline", "bad-rollout"])
+def test_cold_receipt_build_follows_concurrent_appends_once(
+    store: JsonlSessionStore, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    store.append_event("one", receipt("first", "start"))
+    store.discard_business_index("one")
+    if case == "missing-newline":
+        path = store.base_dir / "one.jsonl"
+        path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+    entered, release = Signal(), Signal()
+    scans: list[str] = []
+    original = store.iter_events
+
+    def pause(sid: str, *args: Any, **kwargs: Any) -> Iterator[Event]:
+        scans.append(sid)
+        for event in original(sid, *args, **kwargs):
+            if event.uuid == "one":
+                entered.set()
+                assert release.wait(10)
+            yield event
+
+    monkeypatch.setattr(store, "iter_events", pause)
+    second = receipt("第二条", "next")
+    checkpoint = applied_input_event("next", 1, [second.uuid], ts=NOW)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(store.reader.input_run_exists, "one", "next")
+        try:
+            assert entered.wait(5)
+            if case == "external":
+                JsonlSessionStore(store.base_dir).append_event("one", receipt("unseen", "other"))
+            elif case == "bad-rollout":
+                store.append_event("one", Event("rollout_value", "invalid", NOW, {}))
+            store.append_events(
+                "one",
+                [Event("rollout_segment", "segment", NOW, {"details": "长" * 500}), second],
+            )
+            store.append_event("one", checkpoint)
+        finally:
+            release.set()
+        if case != "clean":
+            with pytest.raises(
+                SessionCorruptError if case == "bad-rollout" else SessionHistoryChanged
+            ):
+                pending.result(timeout=10)
+            assert not store._business_index.matches(
+                "one", store.reader.version("one"), inputs_only=True
+            )
+            return
+        assert pending.result(timeout=10)
+    with store.reader.input_snapshot("one") as read:
+        assert read.source_version == store.reader.version("one")
+        assert read.event(second.uuid) == second
+        assert read.event(checkpoint.uuid) == checkpoint
+        assert read.applied_checkpoint_id(second.uuid) == checkpoint.uuid
+        assert read.last_journal_id() == checkpoint.uuid
+    assert scans == ["one"]
+
+
+def test_receipt_run_lookup_matches_full_index_for_non_string_ids(store: JsonlSessionStore) -> None:
+    store.append_event("one", Event("run_terminal", "number", NOW, {}, {"run_id": 123}))
+    store.discard_business_index("one")
+    assert not store.reader.input_run_exists("one", "123")
+    store.append_event("one", Event("run_terminal", "boolean", NOW, {}, {"run_id": True}))
+    assert not store.reader.input_run_exists("one", "1")
+    with store.reader.snapshot("one") as read:
+        for run_id in ("123", "1"):
+            assert read.latest("run_terminal", run_id=run_id, active=False) is None
+
+
+def test_cold_receipt_index_preserves_original_and_active_facts(
+    store: JsonlSessionStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = received_input_event(
+        "original",
+        "old",
+        {"content": "早上好"},
+        request_fingerprint="stamp",
+        source={"platform_message_keys": ["qq:1"]},
+        ts=NOW,
+    )
+    applied = applied_input_event("old", 1, ["original"])
+    rewrite = Event(
+        "turn_rewrite", "edit", NOW, {"inactive_event_uuids": ["original", applied.uuid]}
+    )
+    store.append_events("one", [original, applied, rewrite, receipt("next", "run")])
+    store.discard_business_index("one")
+    path = store.base_dir / "one.jsonl"
+    path.write_bytes(b"\r\n\r\n".join(path.read_bytes().splitlines()) + b"\r\n")
+    with store.reader.input_snapshot("one") as read:
+        assert read.event("original") is None
+        assert read.event("original", active=False) == original
+        assert read.received_input_by_source("qq:1") == original
+        assert read.applied_checkpoint_id("original") is None
+        assert read.latest("user_input_received", run_id="old") is None
+        assert read.last_journal_id() == "next"
+    assert store.reader.input_run_exists("one", "old")
+    assert not store.reader.input_run_exists("one", "missing")
+    assert not store._business_index.matches("one", store.reader.version("one"))
+    latest = applied_input_event("run", 1, ["next"])
+    internal = Event("rollout_segment", "internal", NOW, {})
+    store.append_events("one", [latest, internal])
+    fresh = JsonlSessionStore(store.base_dir)
+    with monkeypatch.context() as patch:
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("receipt-only reads rebuilt an unchanged prefix")
+
+        patch.setattr(fresh, "iter_events", forbidden)
+        with fresh.reader.input_snapshot("one") as read:
+            assert read.last_journal_id() == "internal"
+            assert read.event("internal", active=False) is None
+            assert read.applied_checkpoint_id("next") == latest.uuid
+            assert read.event("next") == receipt("next", "run")
+    # An ordinary read still builds its own complete, independently valid projection.
+    assert fresh.reader.event("one", "next") == receipt("next", "run")
+    assert store._business_index.matches("one", store.reader.version("one"))
+
+
+@pytest.mark.parametrize("duplicate", ["uuid", "source"])
+def test_cold_receipts_reject_ambiguous_journal(store: JsonlSessionStore, duplicate: str) -> None:
+    store.discard_business_index("one")
+    with (store.base_dir / "one.jsonl").open("ab") as out:
+        for i in range(2):
+            event = received_input_event(
+                "same" if duplicate == "uuid" else str(i),
+                "run",
+                {"content": str(i)},
+                request_fingerprint=str(i),
+                source={"platform_message_keys": ["same" if duplicate == "source" else str(i)]},
+            )
+            out.write(event.to_jsonl().encode() + b"\n")
+    with pytest.raises(SessionPersistError), store.reader.input_snapshot("one"):
+        pytest.fail("ambiguous input history was certified")
+
+
+def test_receipt_prefix_is_not_reused_after_damage_or_replacement(store: JsonlSessionStore) -> None:
+    store.discard_business_index("one")
+    path = store.base_dir / "one.jsonl"
+    store.append_event("one", receipt("before", "run"))
+    assert store.reader.input_run_exists("one", "run")
+    with path.open("ab") as out:
+        out.write(b"broken\n" + receipt("later", "run").to_jsonl().encode() + b"\nbroken")
+    with pytest.raises(SessionCorruptError):
+        store.reader.input_run_exists("one", "run")
+    path.write_bytes(
+        Session.new("new", "default", "test/model", session_id="one").events[0].to_jsonl().encode()
+        + b"\n"
+    )
+    assert not store.reader.input_run_exists("one", "run")
 
 
 def test_input_queries_track_edits_and_journal_order(store: JsonlSessionStore) -> None:
@@ -191,7 +346,7 @@ def test_dialog_existence_and_edit_target_skip_internal_history(
     assert all(last <= first + 20 for first, last in zip(small, large, strict=True)), (small, large)
 
 
-@pytest.mark.parametrize("version", [5, 6])
+@pytest.mark.parametrize("version", [5, 6, 7])
 def test_healthy_older_indexes_upgrade_using_projected_rows(
     store: JsonlSessionStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int
 ) -> None:
@@ -204,9 +359,14 @@ def test_healthy_older_indexes_upgrade_using_projected_rows(
     assert cursor.history_cursor is not None
     path = store._business_index.path("one")
     with closing(sqlite3.connect(path)) as db, db:
-        db.execute("DROP INDEX human_input_order")
-        db.execute("DROP INDEX run_kind_order")
+        if version < 7:
+            db.execute("DROP INDEX human_input_order")
+            db.execute("DROP INDEX run_kind_order")
         db.execute("DROP TABLE chat_bodies")
+        for name in ("visible_message_order", "hidden_message_runs", "message_visibility_by_run"):
+            db.execute(f"DROP INDEX {name}")
+        db.execute("ALTER TABLE text_views DROP COLUMN active_position")
+        db.execute("ALTER TABLE text_views DROP COLUMN visible")
         if version == 5:
             db.execute("DROP INDEX run_all_order")
         db.execute(f"PRAGMA user_version={version}")
@@ -236,6 +396,9 @@ def test_healthy_older_indexes_upgrade_using_projected_rows(
         assert read._db.execute("PRAGMA user_version").fetchone()[0] == 7
         names = {row[1] for row in read._db.execute("PRAGMA index_list(events)")}
         assert {"human_input_order", "run_kind_order", "run_all_order"} <= names
+    assert len(fresh.query_messages("one", limit=2, include_counts=False).messages) == 2
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 def test_malformed_projected_body_during_upgrade_rebuilds_from_journal(

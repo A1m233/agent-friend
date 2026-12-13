@@ -14,7 +14,7 @@ vi.mock("@/utils/tauri", () => ({ isTauri: () => true }));
 vi.mock("@/services/api/notifications", () => ({ notificationsApi: mocks }));
 vi.mock("./useBubblePresentation", () => ({ useBubblePresentation: mocks.presentation }));
 
-import { recordNotificationPresented, resetNotificationsForTests, useNotificationStore } from "@/stores/notifications";
+import { getNotificationRecord, recordNotificationPresented, resetNotificationsForTests, useNotificationStore } from "@/stores/notifications";
 import { usePetBubbleStore } from "@/stores/petBubble";
 import { PetBubble } from "./PetBubble";
 
@@ -59,9 +59,8 @@ describe("PetBubble controlled rows", () => {
       onExitComplete = options.onExitComplete;
     });
     mocks.invoke.mockResolvedValue(undefined);
-    mocks.snapshot.mockImplementation(async () => ({ notifications: Object.values(useNotificationStore.getState().records) }));
     mocks.dismiss.mockImplementation(async (id: string) => ({
-      notification: dismissed(useNotificationStore.getState().records[id]),
+      notification: dismissed(getNotificationRecord(id)!),
     }));
     container = document.createElement("div");
     document.body.append(container);
@@ -77,9 +76,11 @@ describe("PetBubble controlled rows", () => {
   });
 
   async function mount(...items: AgentNotification[]) {
-    useNotificationStore.setState({
-      records: Object.fromEntries(items.map((item) => [item.notificationId, item])), ready: true,
-    });
+    mocks.snapshot.mockImplementation(async () => ({
+      notifications: items.map((item) => getNotificationRecord(item.notificationId)!),
+    }));
+    useNotificationStore.getState().merge(items);
+    useNotificationStore.setState({ ready: true });
     await act(async () => root.render(createElement(PetBubble)));
   }
   function rows() {
@@ -99,6 +100,7 @@ describe("PetBubble controlled rows", () => {
   function text(id: string) {
     return row(id).querySelector<HTMLElement>("[data-truncated]")!;
   }
+
   function sourceTitle(id: string) {
     return row(id).querySelector<HTMLElement>("[data-notification-source]");
   }
@@ -115,6 +117,18 @@ describe("PetBubble controlled rows", () => {
     expect(mocks.presented).not.toHaveBeenCalled();
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "play_notification_sound")).toEqual([]);
   }
+
+  it("retains the live bubble when unrelated tombstones arrive", async () => {
+    await mount(notification("shown"));
+    const visible = row("shown");
+    const renders = mocks.presentation.mock.calls.length;
+    await act(async () => useNotificationStore.getState().merge(
+      Array.from({ length: 1000 }, (_, i) => dismissed(notification(`closed-${i}`))),
+    ));
+    expect(mocks.presentation).toHaveBeenCalledTimes(renders);
+    expect(row("shown")).toBe(visible);
+    expect(getNotificationRecord("closed-999")?.delivery.status).toBe("dismissed");
+  });
 
   it.each(["reply_ready", "needs_action", "run_failed", "run_interrupted", "ambient"] as const)(
     "shows the frozen session name separately from %s notification text", async (kind) => {
@@ -183,7 +197,7 @@ describe("PetBubble controlled rows", () => {
     expect(mocks.presented).toHaveBeenCalledExactlyOnceWith("named", 1, "有新回复了。", false);
     expect(row("named")).toBe(existing);
     expect(sourceTitle("named")?.textContent).toBe("整理书桌");
-    expect(useNotificationStore.getState().records.named.delivery.presentedText).toBe("有新回复了。");
+    expect(getNotificationRecord("named")!.delivery.presentedText).toBe("有新回复了。");
   });
 
   it("fills the fifth item in authoritative order while retaining the outgoing DOM", async () => {
@@ -235,13 +249,13 @@ describe("PetBubble controlled rows", () => {
     const queued = notification("E");
     queued.delivery = { ...queued.delivery, status: "pending", attempt: 0, presentedAt: null, presentedText: null };
     mocks.prepare.mockImplementation(async (id: string) => {
-      const item = useNotificationStore.getState().records[id];
+      const item = getNotificationRecord(id)!;
       const claimed = { ...item, version: item.version + 1,
         delivery: { ...item.delivery, status: "prepared", attempt: 1 } };
       return { notification: claimed, attempt: 1, text: item.text, channel: "pet", navigation: null };
     });
     mocks.presented.mockImplementation(async (id: string) => {
-      const item = useNotificationStore.getState().records[id];
+      const item = getNotificationRecord(id)!;
       return { notification: { ...item, version: item.version + 1,
         delivery: { ...item.delivery, status: "presented", presentedAt: "2026-09-06T07:21:01Z" } },
       playSound: true };
@@ -259,7 +273,7 @@ describe("PetBubble controlled rows", () => {
     await act(async () => recordNotificationPresented("E", text("E").textContent!, false));
 
     expect(mocks.presented).toHaveBeenCalledExactlyOnceWith("E", 1, "通知 E", false);
-    expect(useNotificationStore.getState().records.E.delivery.status).toBe("presented");
+    expect(getNotificationRecord("E")!.delivery.status).toBe("presented");
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "play_notification_sound")).toEqual([]);
     expect(activeIds()).toEqual(["B", "C", "D", "E"]);
   });
@@ -274,7 +288,7 @@ describe("PetBubble controlled rows", () => {
     await act(async () => pending.reject(new Error("offline")));
     expect(activeIds()).toEqual(["A", "B"]);
     expect(closeButton("A").disabled).toBe(false);
-    expect(useNotificationStore.getState().records.A.delivery.status).toBe("presented");
+    expect(getNotificationRecord("A")!.delivery.status).toBe("presented");
     await finishExits("A"); // A stale animation callback must not delete a restored row.
     expect(activeIds()).toEqual(["A", "B"]);
     expectNoNewPresentation();
@@ -305,7 +319,7 @@ describe("PetBubble controlled rows", () => {
     expect(row("A")).toBe(original);
     expect(text("A").textContent).toBe(fullText);
     expect(text("A").dataset.truncated).toBe("false");
-    expect(useNotificationStore.getState().records.A).toEqual(item);
+    expect(getNotificationRecord("A")).toEqual(item);
     expect(mocks.dismiss).not.toHaveBeenCalled();
     expectNoNewPresentation();
   });
@@ -325,7 +339,7 @@ describe("PetBubble controlled rows", () => {
     expect(activeIds()).toEqual(["B"]);
     await finishExits("A");
     expect(rows().map((entry) => entry.dataset.bubbleId)).toEqual(["B"]);
-    expect(useNotificationStore.getState().records.A.delivery.status).toBe("dismissed");
+    expect(getNotificationRecord("A")!.delivery.status).toBe("dismissed");
     expectNoNewPresentation();
   });
 
@@ -335,7 +349,7 @@ describe("PetBubble controlled rows", () => {
     await mount(item);
     await clickOperation("A", "查看");
     expect(activeIds()).toEqual(["A"]);
-    expect(useNotificationStore.getState().records.A).toEqual(item);
+    expect(getNotificationRecord("A")).toEqual(item);
     expect(mocks.dismiss).not.toHaveBeenCalled();
     await clickOperation("A", "查看");
     expect(mocks.dismiss).toHaveBeenCalledExactlyOnceWith("A", 3);

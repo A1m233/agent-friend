@@ -2,6 +2,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from agent.runtime.inbox import UserEvent
@@ -9,6 +10,84 @@ from agent.runtime.models import RunHandle, RunRequest
 from agent.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore
 from agent.scheduling import OnceSchedule
 from agent.session_requests import SessionRequestStore
+
+
+def test_pending_scheduled_receipts_survive_history_growth_without_scanning_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SessionRequestStore(tmp_path / "requests.db")
+    task = {"source": {"kind": "scheduled_task", "task_id": "task"}, "text": "scheduled"}
+    assert store.admit("old-pending", "s", "old-pending", task)
+    assert store.admit("other-session-pending", "other", "other", task)
+
+    def cost(session_id: str) -> tuple[list[str], int, int]:
+        connect = sqlite3.connect
+        statements: list[str] = []
+        steps = 0
+
+        def progress() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        def count(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            db: sqlite3.Connection = connect(*args, **kwargs)
+            db.set_progress_handler(progress, 1)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", count)
+            items = store.pending_scheduled(session_id)
+        return (
+            [item["run_id"] for item in items],
+            sum(s.lstrip().upper().startswith("SELECT") for s in statements),
+            steps,
+        )
+
+    counts: list[tuple[int, int]] = []
+    assert [r["run_id"] for r in store.pending_scheduled("s")] == ["old-pending"]
+    # Same-session receipts include newer scheduled requests which already started, manual
+    # queued requests, and queued scheduled requests whose input is already accepted.
+    for start, stop in [(0, 10), (10, 5000)]:
+        with store._connect() as db:
+            for i in range(start, stop):
+                status = ("terminal", "running", "queued", "queued")[i % 4]
+                payload = {} if i % 4 == 2 else task
+                db.execute(
+                    "INSERT INTO session_requests (run_id, session_id, user_event_id, input_json,"
+                    "status, input_accepted, created_at) VALUES (?, 's', ?, ?, ?, ?, ?)",
+                    (f"later-{i}", str(i), json.dumps(payload), status, int(i % 4 == 3), "9999"),
+                )
+        ids, selects, hit = cost("s")
+        none, missing_selects, miss = cost("absent")
+        assert ids == ["old-pending"] and none == []
+        assert selects == missing_selects == 1
+        counts.append((hit, miss))
+    assert all(large <= small + 15 for small, large in zip(counts[0], counts[1], strict=True))
+    assert "old-pending" not in {r["run_id"] for r in store.list("s")}
+    store.settle("old-pending", "cancelled")
+    assert not store.pending_scheduled("s")
+
+
+def test_pending_view_returns_every_waiting_request_in_order_after_upgrade(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    store = SessionRequestStore(path)
+    task = {"source": {"kind": "scheduled_task"}}
+    expected = [f"r-{i:03}" for i in range(105)]
+    with store._connect() as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='request_pending_scheduled'"
+        ).fetchone()
+        conn.executemany(
+            "INSERT INTO session_requests (run_id,session_id,user_event_id,input_json,status,created_at)"
+            " VALUES (?,'s',?,?,'queued',?)",
+            [(rid, rid, json.dumps(task), f"T{i:03}") for i, rid in enumerate(expected)],
+        )
+    reopened = SessionRequestStore(path)
+    assert [r["run_id"] for r in reopened.pending_scheduled("s")] == expected
+    assert [r["run_id"] for r in reopened.list("s")] == expected[-100:]
+    assert [r["run_id"] for r in SessionRequestStore(path).pending_scheduled("s")] == expected
 
 
 def test_receipt_is_idempotent_and_rejects_changed_input(tmp_path: Path) -> None:

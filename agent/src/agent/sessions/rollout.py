@@ -285,6 +285,31 @@ def serialize_prepared_epoch(
     )
 
 
+def _replay_manifest_snapshot(value: object) -> dict[str, Any] | None:
+    """Copy both mutable levels, including the fingerprint, for one replay comparison.
+
+    Only plain scalars whose equality implies identical canonical JSON can be reused.
+    In particular, True, 1 and 1.0 compare equal but have distinct v1 digests.
+    """
+    if type(value) is not dict:
+        return None
+    snapshot = value.copy()
+    for key, item in snapshot.items():
+        if type(key) is not str:
+            return None
+        if key == "envelope" and type(item) is dict:
+            envelope = item.copy()
+            if any(
+                type(k) is not str or (v is not None and type(v) is not str)
+                for k, v in envelope.items()
+            ):
+                return None
+            snapshot[key] = envelope
+        elif item is not None and type(item) is not str and type(item) is not int:
+            return None
+    return snapshot
+
+
 def deserialize_epoch(value: object) -> SessionCacheEpoch:
     if not isinstance(value, dict) or value.get("version") != 1:
         raise ValueError("unsupported epoch manifest")
@@ -503,6 +528,7 @@ def _restore_rollout(
     """Apply only complete, hash-valid rollout commits from the session stream."""
 
     committed: RolloutCommitState | None = None
+    verified_manifest: dict[str, Any] | None = None
     # Same v1 canonical JSON digest, retained before the list's closing bracket.
     # Appends extend that prefix; rewrites start a new one. Every commit is still checked.
     transcript_prefix = sha256(b"agent-friend:model-transcript:v1\0[")
@@ -579,7 +605,13 @@ def _restore_rollout(
         ):
             return _degraded_restore(session, committed, "corrupt_committed_history")
         try:
-            epoch = deserialize_epoch(payload.get("epoch_manifest"))
+            manifest = payload.get("epoch_manifest")
+            snapshot = _replay_manifest_snapshot(manifest)
+            if committed is not None and snapshot is not None and snapshot == verified_manifest:
+                epoch = replace(committed.cache_epoch)
+            else:
+                epoch = deserialize_epoch(snapshot if snapshot is not None else manifest)
+                verified_manifest = snapshot
             context = deserialize_model_context(payload.get("model_context"))
             witness = deserialize_witness(payload.get("final_wire_witness"))
         except (TypeError, ValueError):
@@ -914,11 +946,13 @@ class SessionRolloutRecorder:
         with serialized_session(self.session.session_id):
             context_events = list(context_events or [])
             session = candidate_session or self.session
-            serialized_now = [serialize_message(item)[0] for item in history.items]
-            candidate_hash = _digest("model-transcript", serialized_now)
             item_events: list[Event] = []
-            pending = self._pending
-            if business_events or pending is None or pending.candidate_hash != candidate_hash:
+            pending = None if business_events else self._pending
+            if pending is not None:
+                serialized_now = [serialize_message(item)[0] for item in history.items]
+                if pending.candidate_hash != _digest("model-transcript", serialized_now):
+                    pending = None
+            if pending is None:
                 pending, item_events = self._prepare_snapshot(
                     history.snapshot(),
                     reason="history_rewrite" if history.last_relation == "rewrite" else boundary,

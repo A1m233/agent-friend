@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
+from threading import Lock
 
 from memory import (
     ConversationFragment,
@@ -36,6 +38,115 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SEMANTIC_UPDATE_CONTEXT_TURNS = 10
 CORE_MEMORY_BARRIER_ARG = "__agent_friend_core_memory_barrier"
+
+
+class CoreActionInputs:
+    """Share verified action sources between tools from one model request."""
+
+    def __init__(self, session: Session, start: int) -> None:
+        self._session = session
+        self._start = start
+        self._generation: object | None = None
+        self._verified_through = start
+        self._lock = Lock()
+
+    def for_request(self) -> Callable[[], ConversationFragment]:
+        # Each tool keeps the evidence visible when its host arguments are bound.
+        # Ordinary late receipts are still excluded by the application checkpoint.
+        key: tuple[object, int] | None = None
+        frozen: ConversationFragment | None = None
+
+        def read() -> ConversationFragment:
+            nonlocal key, frozen
+            session = self._session
+            with self._lock:
+                end = len(session.events)
+                generation = session.committed_event_generation
+                if generation is None:
+                    return self._project(session.events[self._start : end])
+                if key == (generation, end) and frozen is not None:
+                    return frozen
+                if self._generation is not generation or self._verified_through > end:
+                    self._generation = generation
+                    self._verified_through = self._start
+                try:
+                    fragment = self._read(end)
+                except IndexError:
+                    if session.committed_event_generation is generation:
+                        raise
+                else:
+                    if session.committed_event_generation is generation:
+                        key, frozen = (generation, end), fragment
+                        return fragment
+                # A concurrent structural replacement invalidated the selected positions.
+                return self._project(session.events[self._start :])
+
+        return read
+
+    def _read(self, end: int) -> ConversationFragment:
+        session = self._session
+        if self._has_system_task(end):
+            return self._project([])
+
+        rows = session.events_in_range(
+            self._start, end, frozenset({"user_message", "input_applied", "run_started"})
+        )
+        wanted = {
+            uid
+            for _, event in rows
+            if event.type == "input_applied"
+            and isinstance(event.meta.get("run_id"), str)
+            and event.meta["run_id"]
+            for uid in event.payload["message_ids"]
+        }
+        for uid in wanted:
+            before = end
+            while row := session.last_receipt_or_share(
+                "user_input_received", uid, self._start, before
+            ):
+                rows.append(row)
+                before = row[0]
+        # Use the same chronological adoption and quote projection as direct reads.
+        rows.sort(key=lambda row: row[0])
+        return self._project([event for _, event in rows])
+
+    def _has_system_task(self, end: int) -> bool:
+        session = self._session
+        # Each new marker needs its own proof. Completed pairs stay valid on
+        # append, unless an imported history repeats the assistant's identity.
+        for pos in range(self._verified_through, end):
+            marker = session.events[pos]
+            if marker.type != "system_trigger":
+                if (
+                    self._verified_through > self._start
+                    and marker.type == "assistant_message"
+                    and marker.meta.get("deferred_delivery") is True
+                    and session.last_receipt_or_share(
+                        "assistant_message", marker.uuid, self._start, self._verified_through
+                    )
+                ):
+                    self._verified_through = self._start
+                    return self._has_system_task(end)
+                continue
+            owner = marker.meta.get("run_id")
+            share = (
+                session.last_receipt_or_share("assistant_message", owner, self._start, end)
+                if isinstance(owner, str)
+                else None
+            )
+            if has_system_task_trigger([marker, share[1]] if share else [marker]):
+                self._verified_through = pos
+                return True
+        self._verified_through = end
+        return False
+
+    def _project(self, events: list[Event]) -> ConversationFragment:
+        return project_core_action_input(
+            events,
+            session_id=self._session.session_id,
+            session_creation_identity=self._session.created_at.isoformat(),
+            persona_id=self._session.current_persona_id or "",
+        )
 
 
 def project_core_action_input(

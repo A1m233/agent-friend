@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import cached_property
-from typing import TYPE_CHECKING, Any, Literal
+from functools import cache, cached_property
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from llm_providers import (
@@ -27,16 +27,22 @@ from ..attachments.models import parse_image_refs
 from ..message_references import parse_quoted_text_references
 from ..messages import Message
 from ..request_context.source import request_source_meta
+from .active_history import ActiveHistory
 from .errors import SessionCorruptError
+from .event_positions import RawEventPositions, ReceiptKind
 from .events import (
     ROLLOUT_EVENT_TYPES,
     SCHEMA_VERSION,
+    USER_INPUT_EVENT_TYPES,
     Event,
+    EventType,
     _ensure_utc,
     _parse_ts,
     _serialize_ts,
 )
+from .history_sequence import HistorySequence
 from .store_types import SessionLoadDiagnostics, SourceVersion
+from .tool_pairing import stable_tool_key
 
 if TYPE_CHECKING:
     from .rollout import RolloutRestoreResult
@@ -48,6 +54,26 @@ Channel = Literal["voice", "text"]
 session 默认为 ``"text"``——所有 007 之前创建的老 session 在
 ``current_channel`` 上都会 fallback 到 ``"text"``，行为完全向后兼容。
 """
+
+
+@cache
+def _event_value_owners() -> tuple[
+    Callable[[dict[str, Any]], dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]]
+]:
+    from .query import _freeze, _ReadOnlyDict
+
+    empty = _ReadOnlyDict()
+
+    def protect(value: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(value, _ReadOnlyDict):
+            return value
+        if not value:
+            return empty
+        if len(value) == 1 and not isinstance(next(iter(value.values())), (list, dict)):
+            return _ReadOnlyDict(value)
+        return cast(dict[str, Any], _freeze(value))
+
+    return protect, _ReadOnlyDict
 
 
 def _new_session_id() -> str:
@@ -175,6 +201,60 @@ class Session:
     restored_rollout: RolloutRestoreResult | None = field(default=None, repr=False, compare=False)
     # Issued from the open file at creation. Never inferred later for an existing session.
     creation_identity: str | None = field(default=None, init=False, repr=False, compare=False)
+
+    _active_history: ActiveHistory | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    _raw_positions: RawEventPositions | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def use_committed_history(self) -> None:
+        """Bind resident projections to owned committed records. Ordinary loads stay mutable."""
+        if isinstance(self.events, HistorySequence) and self.events.owned:
+            return
+        from .mutations import serialized_session
+
+        # A resident session can also receive an external delivery or an input on
+        # another thread. Publish this projection under the durable append owner.
+        with serialized_session(self.session_id):
+            if isinstance(self.events, HistorySequence) and self.events.owned:
+                return
+            self.events = HistorySequence(self._committed_event(event) for event in self.events)
+            self._active_history = None
+            self._raw_positions = None
+
+    @staticmethod
+    def _committed_event(event: Event) -> Event:
+        protect, immutable_top = _event_value_owners()
+
+        # Preserve the structural inputs read by a cached projection even when
+        # the author of an event later reuses its metadata or application IDs.
+        # Rollout and opaque tool payloads do not affect these decisions.
+        if event.type in {
+            "session_meta",
+            "turn_rewrite",
+            "user_message",
+            "user_input_received",
+            "input_applied",
+            "delivery_applied",
+            "run_started",
+            "system_trigger",
+        } or event.meta.get("deferred_delivery"):
+            payload = protect(event.payload)
+        elif event.type in {"tool_call_request", "tool_call_result"}:
+            # Pairing uses top-level, immutable string IDs. Large structured tool
+            # arguments and results can retain their existing representation.
+            payload = immutable_top(event.payload)
+        else:
+            payload = event.payload
+        meta = protect(event.meta)
+        if meta is event.meta and payload is event.payload:
+            return event
+        if type(event) is Event:
+            return Event(event.type, event.uuid, event.ts, payload, meta)
+        return replace(event, meta=meta, payload=payload)
 
     @classmethod
     def new(
@@ -324,6 +404,11 @@ class Session:
         ``payload.inactive_event_uuids`` 指向的旧分支事件也从投影视图中剔除。
         原始 :attr:`events` 保持完整，供审计 / 回放 / 调试使用。
         """
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._view_for(events).active(events).copy()
         inactive: set[str] = set()
         for ev in self.events:
             if ev.type != "turn_rewrite":
@@ -349,6 +434,95 @@ class Session:
             and (filtered := active_application(ev, inactive)) is not None
         ]
 
+    def _view_for(self, events: HistorySequence[Event]) -> ActiveHistory:
+        if self._active_history is None or self._active_history.generation is not events.generation:
+            self._active_history = ActiveHistory.from_prefix(events.generation, events)
+        return self._active_history
+
+    @property
+    def committed_event_generation(self) -> object | None:
+        """Identity of the raw prefix that can only grow through a committed append."""
+        return (
+            self.events.generation
+            if isinstance(self.events, HistorySequence) and self.events.owned
+            else None
+        )
+
+    def _positions_for(self, events: HistorySequence[Event]) -> RawEventPositions:
+        if self._raw_positions is None or self._raw_positions.generation is not events.generation:
+            self._raw_positions = RawEventPositions(events.generation)
+        return self._raw_positions
+
+    def events_in_range(
+        self,
+        start: int,
+        end: int,
+        kinds: frozenset[EventType],
+    ) -> list[tuple[int, Event]]:
+        """Raw journal positions in the requested half-open interval."""
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._positions_for(events).selected(events, start, end, kinds)
+        return RawEventPositions(object()).selected(events, start, end, kinds)
+
+    def last_receipt_or_share(
+        self,
+        kind: ReceiptKind,
+        uid: str,
+        start: int,
+        end: int,
+    ) -> tuple[int, Event] | None:
+        """Latest matching receipt or deferred assistant share in this original scope."""
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._positions_for(events).last(events, kind, uid, start, end)
+        return RawEventPositions(object()).last(events, kind, uid, start, end)
+
+    def active_events_of_type(self, kind: EventType) -> list[Event]:
+        return self.active_events_of_types(frozenset({kind}))
+
+    def active_events_of_types(self, kinds: frozenset[EventType]) -> list[Event]:
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._view_for(events).matching(events, kinds)
+        return [event for event in self.active_events if event.type in kinds]
+
+    def active_inputs_for(self, ids: set[str]) -> list[Event]:
+        """Resolve the last active input of each requested UUID in journal order per UUID."""
+        if not ids:
+            return []
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._view_for(events).inputs(events, ids)
+        return [
+            row
+            for row in self.active_events
+            if row.type in USER_INPUT_EVENT_TYPES and row.uuid in ids
+        ]
+
+    def model_event_uuids(self) -> tuple[str, ...]:
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._view_for(events).identities(events)
+        from .active_history import _MODEL_RELEVANT_EVENT_TYPES
+        from .steering import events_at_application
+
+        return tuple(
+            event.uuid
+            for event in events_at_application(self.active_events)
+            if event.type in _MODEL_RELEVANT_EVENT_TYPES
+        )
+
     @property
     def current_persona(self) -> str:
         """当前激活 persona 的 **name**（向后兼容名；003 起等同 :attr:`current_persona_name`）。
@@ -364,7 +538,7 @@ class Session:
         反向扫 ``persona_change`` 事件：优先 ``payload.to``（新 schema 与旧 schema 都
         把 name 存在 ``to``），没有 persona_change 时用 ``initial_persona``。
         """
-        for ev in reversed(self.active_events):
+        for ev in reversed(self.active_events_of_type("persona_change")):
             if ev.type == "persona_change":
                 to = ev.payload.get("to")
                 if isinstance(to, str):
@@ -383,7 +557,7 @@ class Session:
         调用方拿到 ``None`` 时应自行用 :class:`PersonaCatalog.find_by_name(current_persona_name)`
         反查。
         """
-        for ev in reversed(self.active_events):
+        for ev in reversed(self.active_events_of_type("persona_change")):
             if ev.type == "persona_change":
                 to_id = ev.payload.get("to_id")
                 if isinstance(to_id, str):
@@ -418,7 +592,9 @@ class Session:
         except ValueError:
             current = default_initial
 
-        for event in self.active_events:
+        for event in self.active_events_of_types(
+            frozenset({"model_change", "model_config_change"})
+        ):
             if event.type == "model_change":
                 target = event.payload.get("to")
                 if isinstance(target, str):
@@ -451,7 +627,7 @@ class Session:
         时 fallback 到 ``session_meta.payload.initial_channel``；老文件无该字段时
         默认 ``"text"``。
         """
-        for ev in reversed(self.active_events):
+        for ev in reversed(self.active_events_of_type("channel_change")):
             if ev.type == "channel_change":
                 to = ev.payload.get("to")
                 if isinstance(to, str) and to in ("voice", "text"):
@@ -882,12 +1058,6 @@ class Session:
             value = event.meta.get("run_id")
             return value if isinstance(value, str) and value else None
 
-        def event_key(event: Event) -> tuple[str | None, str] | None:
-            transaction_id = event.payload.get("event_tool_call_id")
-            if not isinstance(transaction_id, str) or not transaction_id:
-                return None
-            return (run_id(event), transaction_id)
-
         def provider_key(event: Event) -> tuple[str | None, str] | None:
             tool_call_id = event.payload.get("tool_call_id")
             if not isinstance(tool_call_id, str) or not tool_call_id:
@@ -901,7 +1071,7 @@ class Session:
             if event.type != "tool_call_request":
                 continue
             request_indexes.append(index)
-            if (key := event_key(event)) is not None:
+            if (key := stable_tool_key(event)) is not None:
                 request_by_event_key.setdefault(key, index)
             if (key := provider_key(event)) is not None:
                 requests_by_provider_key.setdefault(key, []).append(index)
@@ -911,7 +1081,7 @@ class Session:
             if event.type != "tool_call_result":
                 continue
             request_index: int | None = None
-            exact_key = event_key(event)
+            exact_key = stable_tool_key(event)
             exact_request = request_by_event_key.get(exact_key) if exact_key is not None else None
             if exact_request is not None:
                 if exact_request < result_index and exact_request not in result_for_request:
@@ -1032,11 +1202,20 @@ class Session:
 
     def has_unresolved_tool_transactions(self) -> bool:
         """Use the same stable-ID/legacy pairing rules as model projection."""
-        events = self.active_events
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    view = self._view_for(events)
+                    return view.tool_pairs.check(view.active(events), self._has_unresolved_in)
+        return self._has_unresolved_in(self.active_events)
+
+    @staticmethod
+    def _has_unresolved_in(events: list[Event]) -> bool:
         requests = {event.uuid for event in events if event.type == "tool_call_request"}
         if not requests:
             return False
-        normalized, _ = self._normalize_tool_transactions(events)
+        normalized, _ = Session._normalize_tool_transactions(events)
         resolved = {event.uuid for event in normalized if event.type == "tool_call_request"}
         return bool(requests - resolved)
 
@@ -1095,7 +1274,12 @@ class Session:
         :class:`Conversation` 负责——调用方应保证两边都更新（典型模式：先调
         ``store.append_event`` 成功后再调本方法）。
         """
-        self.events.append(event)
+        if isinstance(self.events, HistorySequence) and self.events.owned:
+            self.events.extend_committed(
+                (self._committed_event(event),), rewrite=event.type == "turn_rewrite"
+            )
+        else:
+            self.events.append(event)
         if (
             event.meta.get("deferred_delivery")
             or event.type == "turn_rewrite"

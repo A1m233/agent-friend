@@ -12,7 +12,7 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { logRunStop } from "@/services/runStop/diagnostics";
 import { STOP_FEEDBACK } from "./stopFeedback";
-import { Ban, Plus, Square, Upload } from "lucide-react";
+import { Ban, Plus, Upload } from "lucide-react";
 import { Attachments, type TdAttachmentItem } from "@tdesign-react/chat";
 import { useDropzone } from "react-dropzone";
 import { Input, TooltipButton, TooltipProvider } from "@/components/ui";
@@ -22,8 +22,9 @@ import {
   releaseAttachmentDraft,
   uploadAttachment,
 } from "@/services";
-import { draftKey, HOME_DRAFT_KEY, useConversationStore, useDraftStore } from "@/stores";
+import { draftKey, HOME_DRAFT_KEY, useConnectionStore, useConversationStore, useDraftStore } from "@/stores";
 import { sessionRunPresentation } from "@/stores/runPresentation";
+import { queueStartupText } from "@/stores/startupText";
 import { useShallow } from "zustand/react/shallow";
 import type { DraftAttachmentState } from "@/stores/drafts";
 import type { ChatTextReference } from "@/types/chat";
@@ -85,6 +86,7 @@ interface ComposerProps {
   disabled?: boolean;
   disabledReason?: string;
   sendUnavailable?: boolean;
+  startupMode?: "queue" | "unresolved" | "locked";
   preparationFeedback?: { reason: string; failed: boolean; retry?: () => void };
   placement?: "bottom" | "inline";
   onHeightChange?: (height: number) => void;
@@ -108,6 +110,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   disabled = false,
   disabledReason,
   sendUnavailable = false,
+  startupMode,
   preparationFeedback,
   placement = "bottom",
   onHeightChange,
@@ -126,6 +129,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const editResendLatest = useConversationStore((s) => s.editResendLatest);
   const send = useConversationStore((s) => s.send);
   const stop = useConversationStore((s) => s.stop);
+  const bridgeOnline = useConnectionStore((s) => s.status === "online");
   const voiceInputPhase = useVoiceInputStore((s) => s.phase);
   const voiceInputVolume = useVoiceInputStore((s) => s.volumeLevel);
   const voiceInputError = useVoiceInputStore((s) => s.error);
@@ -139,6 +143,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const senderRef = useRef<HTMLElement>(null);
   const attachmentsRef = useRef<HTMLElement | undefined>(undefined);
   const lastHeightRef = useRef(0);
+  const prewarmTimer = useRef<number | undefined>(undefined);
   const prewarmRenewCountRef = useRef(0);
   const workspaceKey = editingMessage?.sessionId === currentSessionId
     ? editingMessage.draftKey
@@ -174,13 +179,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const voiceErrorToastReadyRef = useRef(false);
   const voiceInputLive = isVoiceInputLive(voiceInputPhase);
   const cancelling = runPresentation.phase === "stopping";
-  const showStop = runPresentation.canStop || cancelling;
+  const stoppingRun = useRef<string | null>(null);
   const editSubmitting = useConversationStore((s) => Boolean(currentSessionId && s.pendingEditRuns[currentSessionId]));
   useEffect(() => {
     if (disabled) return;
     return observeStartupComposer(() => senderRef.current ? findSenderTextarea(senderRef.current) : null);
   }, [disabled]);
   const voiceInputDisabled = disabled;
+  const voicePrewarmEnabled = bridgeOnline && !voiceInputDisabled && !voiceInputLive;
   const attachmentsDisabled = disabled
     || !capabilities?.attachments;
   const composerControlDisabledReason = disabled
@@ -382,13 +388,31 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     removeDraftAttachment(workspaceKey, localId);
   }, [removeDraftAttachment, workspaceKey]);
 
+  const stopVoicePrewarmRenewals = useCallback(() => {
+    window.clearInterval(prewarmTimer.current);
+    prewarmTimer.current = undefined;
+  }, []);
+
   const requestVoicePrewarm = useCallback(
     (reason: string) => {
-      if (voiceInputDisabled || voiceInputLive) return;
+      // A speculative request can launch the voice process. Leave explicit
+      // microphone starts independent of the chat bridge's health probe.
+      if (!voicePrewarmEnabled || document.visibilityState !== "visible") return;
       prewarmRenewCountRef.current = 0;
       void prewarmVoiceInput(reason);
+      if (prewarmTimer.current !== undefined) return;
+      prewarmTimer.current = window.setInterval(() => {
+        if (document.visibilityState !== "visible" || useConnectionStore.getState().status !== "online"
+            || isVoiceInputLive(useVoiceInputStore.getState().phase)) {
+          stopVoicePrewarmRenewals();
+          return;
+        }
+        void prewarmVoiceInput("composer_renew");
+        prewarmRenewCountRef.current += 1;
+        if (prewarmRenewCountRef.current >= VOICE_INPUT_PREWARM_MAX_RENEWS) stopVoicePrewarmRenewals();
+      }, VOICE_INPUT_PREWARM_RENEW_MS);
     },
-    [prewarmVoiceInput, voiceInputDisabled, voiceInputLive],
+    [prewarmVoiceInput, stopVoicePrewarmRenewals, voicePrewarmEnabled],
   );
 
   const isWorkspaceWritable = useCallback((key: string) => {
@@ -404,22 +428,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, [draftText]);
 
   useEffect(() => {
-    if (voiceInputDisabled || voiceInputLive) return;
-
-    prewarmRenewCountRef.current = 0;
-    void prewarmVoiceInput("composer_active");
-
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      const voiceState = useVoiceInputStore.getState();
-      if (isVoiceInputLive(voiceState.phase)) return;
-      if (prewarmRenewCountRef.current >= VOICE_INPUT_PREWARM_MAX_RENEWS) return;
-      prewarmRenewCountRef.current += 1;
-      void prewarmVoiceInput("composer_renew");
-    }, VOICE_INPUT_PREWARM_RENEW_MS);
-
-    return () => window.clearInterval(intervalId);
-  }, [prewarmVoiceInput, voiceInputDisabled, voiceInputLive]);
+    if (!voicePrewarmEnabled) return;
+    const syncVisibility = () => {
+      if (document.visibilityState === "visible") requestVoicePrewarm("composer_active");
+      else stopVoicePrewarmRenewals();
+    };
+    document.addEventListener("visibilitychange", syncVisibility);
+    syncVisibility();
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      stopVoicePrewarmRenewals();
+    };
+  }, [requestVoicePrewarm, stopVoicePrewarmRenewals, voicePrewarmEnabled]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -473,7 +493,33 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const sendBlockedByEditor = disabled || modelSwitching || editSubmitting
     || !attachmentCompatibility.compatible || draftAttachments.some((item) => item.status !== "ready");
   const hasSendableContent = (text: string) => Boolean(text.trim() || draftAttachments.length || draftReferences.length);
-  const blockedFeedback = !sendBlockedByEditor && hasSendableContent(draftText) ? preparationFeedback : undefined;
+  const showStop = (runPresentation.canStop || cancelling) && !hasSendableContent(draftText);
+  const stopReply = () => {
+    const run = runPresentation.run;
+    if (!showStop || disabled || cancelling || !run || stoppingRun.current === run.run_id) return;
+    // A native event can arrive between a store update and its React render.
+    const chat = useConversationStore.getState();
+    const live = sessionRunPresentation(chat, chat.currentSessionId);
+    const draft = useDraftStore.getState().workspaces[workspaceKey];
+    if (!live.canStop || chat.currentSessionId !== currentSessionId || live.run?.run_id !== run.run_id
+      || live.run.runtime_instance_id !== run.runtime_instance_id
+      || draft?.text.trim() || draft?.attachments.length || draft?.references.length) return;
+    stoppingRun.current = run.run_id;
+    logRunStop("button_click", {
+      sessionId: currentSessionId, runId: run.run_id,
+      runtimeId: run.runtime_instance_id, phase: live.phase,
+    });
+    void stop().then((outcome) => {
+      const message = STOP_FEEDBACK[outcome];
+      if (message) (outcome === "failed" ? toast.error : toast.info)(message);
+    }).catch(() => toast.error(STOP_FEEDBACK.failed)).finally(() => {
+      if (stoppingRun.current === run.run_id) stoppingRun.current = null;
+    });
+  };
+  const queuePlainText = startupMode === "queue" && !editingMessage && !voiceInputLive
+    && !draftAttachments.length && !draftReferences.length;
+  const deliveryBlocked = startupMode === "unresolved" || startupMode === "locked" || (sendUnavailable && !queuePlainText);
+  const blockedFeedback = !queuePlainText && !sendBlockedByEditor && hasSendableContent(draftText) ? preparationFeedback : undefined;
   const toastId = `composer-preparation-${currentSessionId}`;
   const feedbackReason = blockedFeedback?.reason;
   useEffect(() => {
@@ -495,8 +541,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   };
 
   const submit = (text: string) => {
-    if (disabled || sendUnavailable || editSubmitting) return;
-    if (!catalog) {
+    if (disabled || deliveryBlocked || editSubmitting) return;
+    if (!catalog && !queuePlainText) {
       toast.error("模型信息正在加载，请稍后再发送");
       return;
     }
@@ -552,8 +598,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         const attachment = toAttachmentDraft(item);
         return attachment ? [attachment] : [];
       });
-      const result = send(trimmed, readyAttachments, draftReferences);
-      if (!result.accepted) {
+      const queued = queuePlainText && queueStartupText(visibleText, workspaceKey);
+      if (queuePlainText && !queued) return;
+      const result = queued ? null : send(trimmed, readyAttachments, draftReferences);
+      if (result && !result.accepted) {
         if (result.reason === "model-unavailable") {
           toast.error("当前模型尚未就绪，请重新进入新对话后再试");
         }
@@ -570,8 +618,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
       }, 0);
 
-      if (workspaceKey === HOME_DRAFT_KEY) claimHomeDraft(result.sessionId);
-      beginDraftSubmission(result.sessionId, result.sessionId, result.messageId, Boolean(runPresentation.run));
+      if (result) {
+        if (workspaceKey === HOME_DRAFT_KEY) claimHomeDraft(result.sessionId);
+        beginDraftSubmission(result.sessionId, result.sessionId, result.messageId, Boolean(runPresentation.run));
+      }
 
       if (voiceState.traceId && voiceTargetsSubmission) {
         const pendingTranscript = useVoiceInputStore.getState().latestTranscript;
@@ -658,8 +708,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               value={draftText}
               autosize={COMPOSER_AUTOSIZE}
               disabled={disabled}
-              sendBlocked={sendUnavailable || editSubmitting}
-              blockedSendReason={feedbackReason}
+              loading={showStop}
+              sendBtnLoading={showStop && cancelling}
+              actionKey={showStop ? `stop:${workspaceKey}:${runPresentation.run?.run_id}` : `send:${workspaceKey}`}
+              onStop={stopReply}
+              sendBlocked={deliveryBlocked || editSubmitting}
+              blockedSendReason={startupMode === "unresolved" ? "正在确认会话，可先输入或明确新建对话" : feedbackReason}
               onBlockedSend={blockedFeedback ? explainBlockedSend : undefined}
               placeholder={
                 disabled
@@ -676,7 +730,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 handleTextChange(value);
               }}
               onSend={(e) => submit(e.detail.value)}
-              sendBtnDisabled={(value) => sendUnavailable || sendBlockedByEditor || !hasSendableContent(value)}
+              sendBtnDisabled={(value) => deliveryBlocked || sendBlockedByEditor || !hasSendableContent(value)}
             >
               <ComposerAttachmentStrip
                 attachmentContent={attachmentItems.length > 0 ? (
@@ -737,26 +791,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       disabledReason={composerControlDisabledReason}
                       onToggle={toggleVoiceInput}
                     />
-                    {showStop && (
-                      <TooltipButton
-                        type="button"
-                        aria-label={cancelling ? "正在停止" : "停止当前回复"}
-                        tooltip={cancelling ? "正在停止" : "停止当前回复"}
-                        loading={cancelling}
-                        disabled={disabled || cancelling}
-                        icon={<Square className="size-4" />}
-                        onClick={() => {
-                          logRunStop("button_click", {
-                            sessionId: currentSessionId, runId: runPresentation.run?.run_id,
-                            runtimeId: runPresentation.run?.runtime_instance_id, phase: runPresentation.phase,
-                          });
-                          void stop().then((outcome) => {
-                            const message = STOP_FEEDBACK[outcome];
-                            if (message) (outcome === "failed" ? toast.error : toast.info)(message);
-                          }).catch(() => toast.error(STOP_FEEDBACK.failed));
-                        }}
-                      />
-                    )}
                   </div>
                 </TooltipProvider>
               </div>

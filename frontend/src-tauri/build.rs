@@ -1,5 +1,51 @@
 use std::{env, ffi::OsStr, fs, path::PathBuf};
 
+// Only the small digest table goes into the shell. The package copies these same source
+// trees byte-for-byte, so the table follows the actual checkout's line endings and assets.
+fn write_avatar_seed_digests() {
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeMap, fmt::Write, path::Path};
+
+    fn visit(dir: &Path, prefix: &str, files: &mut BTreeMap<String, (usize, String)>) {
+        for entry in fs::read_dir(dir).expect("read builtin avatar seeds") {
+            let entry = entry.expect("read avatar seed entry");
+            let path = entry.path();
+            let name = entry
+                .file_name()
+                .into_string()
+                .expect("UTF-8 avatar seed name");
+            let relative = format!("{prefix}/{name}");
+            let kind = entry.file_type().expect("read avatar seed type");
+            if kind.is_dir() {
+                visit(&path, &relative, files);
+            } else {
+                assert!(kind.is_file(), "unexpected avatar seed type at {path:?}");
+                let bytes = fs::read(path).expect("read avatar seed bytes");
+                files.insert(
+                    relative,
+                    (bytes.len(), format!("{:x}", Sha256::digest(&bytes))),
+                );
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    for (dir, prefix) in [
+        ("../public/live2d-models/hiyori", "live2d/hiyori"),
+        ("../public/spine-models/ark-models", "spine/ark-models"),
+    ] {
+        println!("cargo:rerun-if-changed={dir}");
+        visit(Path::new(dir), prefix, &mut files);
+    }
+    assert!(!files.is_empty(), "builtin avatar seeds unavailable");
+    let mut table = String::from("&[\n");
+    for (path, (size, hash)) in files {
+        writeln!(table, "({path:?}, {size}, {hash:?}),").unwrap();
+    }
+    table.push_str("]\n");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("avatar-seed-digests.rs");
+    fs::write(output, table).expect("write avatar seed digests");
+}
+
 fn write_workspace_maintenance_image(helper_only: bool) {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
         .join("workspace-maintenance.bin");
@@ -30,6 +76,7 @@ fn write_workspace_maintenance_image(helper_only: bool) {
 }
 
 fn main() {
+    write_avatar_seed_digests();
     println!("cargo:rustc-check-cfg=cfg(workspace_maintenance_embedded)");
     println!("cargo:rerun-if-env-changed=AGENT_FRIEND_WORKSPACE_MAINTENANCE_ONLY");
     println!("cargo:rerun-if-env-changed=AGENT_FRIEND_WORKSPACE_MAINTENANCE_HELPER_PATH");

@@ -4,7 +4,6 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useRef,
   useState,
   type CSSProperties,
   type ReactNode,
@@ -26,6 +25,8 @@ import {
   subscribeActiveChatSessionRequests,
 } from "@/lib/active-chat-session";
 import { HistorySidebar } from "./components/HistorySidebar";
+import { useStartupChatRestore } from "./useStartupChatRestore";
+import { useStartupChatTargetStore } from "@/stores/startupChatTarget";
 import { GlobalConversationSearchProvider } from "./components/GlobalConversationSearch";
 import { defaultModelRuntimeConfig, useModelCatalogStore } from "@/lib/model-config";
 import { startDesktopPresenceReporter } from "@/lib/desktop-presence";
@@ -64,6 +65,8 @@ const MemoryInspectorApp = lazy(() =>
 export function ChatApp() {
   useEffect(() => recordStartupMilestone("root-committed"), []);
   const status = useConnectionStore((s) => s.status);
+  useStartupChatRestore(status);
+  const startupTarget = useStartupChatTargetStore((state) => state.target);
   const ping = useConnectionStore((s) => s.ping);
   const currentSessionId = useConversationStore((s) => s.currentSessionId);
   const newSession = useConversationStore((s) => s.newSession);
@@ -80,22 +83,10 @@ export function ChatApp() {
     (state) => state.settingsNavigation,
   );
   const [memoryInspectorEnabled, setMemoryInspectorEnabled] = useState(import.meta.env.DEV);
-  const autoRestoreBlockedRef = useRef(false);
-
-  const blockAutoRestore = useCallback(() => {
-    autoRestoreBlockedRef.current = true;
-  }, []);
-
-  const isAutoRestoreBlocked = useCallback(
-    () => autoRestoreBlockedRef.current,
-    [],
-  );
-
   const startNewConversation = useCallback(() => {
-    blockAutoRestore();
     navigateWorkspace("chat");
     newSession();
-  }, [blockAutoRestore, navigateWorkspace, newSession]);
+  }, [navigateWorkspace, newSession]);
 
   useEffect(() => {
     if (status === "online") {
@@ -106,14 +97,15 @@ export function ChatApp() {
   }, [loadModelCatalog, resolveNewConversationDraftRuntimeConfig, status]);
 
   useEffect(() => {
-    void ping();
-    // 18 顺手修：dev cold start 时 bridge Python 启动慢于 chat 窗 mount，原 mount-only ping
-    // 失败后永远不重试 → "未连接"卡死。改为每 3s 轮询：dev 启动 bridge 慢 / 偶发断连都
-    // 自愈；bridge healthz 成本极小，online 时也跑作为健康检查（bridge 中途挂自动转 offline）。
-    const id = setInterval(() => {
-      void ping();
-    }, 3000);
-    return () => clearInterval(id);
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    // A probe may be waiting for native startup. Schedule the next one after it finishes.
+    const check = async () => {
+      await ping();
+      if (active) timer = setTimeout(() => void check(), 3000);
+    };
+    void check();
+    return () => { active = false; clearTimeout(timer); };
   }, [ping]);
 
   useEffect(() => startSessionSyncSubscriber(), []);
@@ -134,14 +126,13 @@ export function ChatApp() {
         });
       }
     } else if (request?.sessionId) {
-      blockAutoRestore();
       void openSession(request.sessionId, { failureMode: "previous" }).then((opened) => {
         if (!opened && useWorkspaceNavigationStore.getState().chatNavigation === chatNavigation) {
           toast.error("暂时无法打开这条提醒对应的会话，请稍后再试。");
         }
       });
     }
-  }, [chatNavigation, startNewConversation, blockAutoRestore, openSession]);
+  }, [chatNavigation, startNewConversation, openSession]);
 
   useEffect(() => {
     void invoke<{ memoryInspector: boolean }>("get_local_capabilities")
@@ -196,11 +187,9 @@ export function ChatApp() {
         <HistorySidebar
           memoryInspectorEnabled={memoryInspectorEnabled}
           onNewConversation={startNewConversation}
-          blockAutoRestore={blockAutoRestore}
-          isAutoRestoreBlocked={isAutoRestoreBlocked}
         />
         <div className="relative min-w-0 flex-1 overflow-hidden bg-bg text-fg">
-          <WorkspaceSurface active={target === "chat"}>
+          <WorkspaceSurface active={target === "chat"} startupTarget={startupTarget}>
             <ChatContentSurface active={target === "chat"} />
           </WorkspaceSurface>
           {visitedTargets.includes("settings") ? (
@@ -237,13 +226,17 @@ export function ChatApp() {
 function WorkspaceSurface({
   active,
   children,
+  startupTarget,
 }: {
   active: boolean;
+  startupTarget?: ReturnType<typeof useStartupChatTargetStore.getState>["target"];
   children: ReactNode;
 }) {
   return (
     <Activity mode={active ? "visible" : "hidden"}>
-      <section className="absolute inset-0 min-h-0 min-w-0 overflow-hidden">
+      <section className="absolute inset-0 min-h-0 min-w-0 overflow-hidden"
+        data-startup-target={startupTarget?.kind}
+        data-startup-target-session-id={startupTarget?.kind === "existing" ? startupTarget.sessionId : undefined}>
         <Suspense fallback={<WorkspaceSurfaceLoading />}>{children}</Suspense>
       </section>
     </Activity>

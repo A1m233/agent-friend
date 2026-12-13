@@ -15,11 +15,10 @@ from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html.parser import HTMLParser
-from typing import Any, ClassVar, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 from urllib.parse import urlsplit
 
 import httpx
-from bilibili_api import Credential
 
 from ..models import (
     SocialAccessRestrictedError,
@@ -46,6 +45,9 @@ from ..models import (
     SocialSearchRequest,
     SocialSearchResponse,
 )
+
+if TYPE_CHECKING:
+    from bilibili_api import Credential
 
 _VIDEO_URL = "https://www.bilibili.com/video/{identifier}"
 _ARTICLE_URL = "https://www.bilibili.com/read/cv{cvid}"
@@ -148,14 +150,16 @@ class BilibiliSdkApi:
     def __init__(
         self, *, credential: Credential | None = None, timeout_seconds: float = 15.0
     ) -> None:
-        self._credential = credential or Credential()
+        # Anonymous startup needs neither an SDK import nor an account object.
+        self._credential = credential
         self._timeout_seconds = timeout_seconds
         self._credential_lock = threading.RLock()
         self.credential_generation = 0
 
     @property
     def authenticated(self) -> bool:
-        has_sessdata = getattr(self._credential_snapshot(), "has_sessdata", None)
+        with self._credential_lock:
+            has_sessdata = getattr(self._credential, "has_sessdata", None)
         return bool(callable(has_sessdata) and has_sessdata())
 
     def set_credential(self, credential: Credential) -> None:
@@ -165,14 +169,14 @@ class BilibiliSdkApi:
 
     def credential_snapshot(self) -> tuple[Credential, int]:
         with self._credential_lock:
-            return self._credential, self.credential_generation
+            return self._credential_snapshot(), self.credential_generation
 
     def with_credential(self, generation: int, action: Any) -> Any:
         """Pin the current account across the final dispatch; never reuse an old approval."""
         with self._credential_lock:
             if generation != self.credential_generation:
                 raise SocialProviderError("Bilibili account changed; prepare the action again")
-            return action(self._credential)
+            return action(self._credential_snapshot())
 
     def search(
         self,
@@ -313,6 +317,10 @@ class BilibiliSdkApi:
 
     def _credential_snapshot(self) -> Credential:
         with self._credential_lock:
+            if self._credential is None:
+                from bilibili_api import Credential
+
+                self._credential = Credential()
             return self._credential
 
 

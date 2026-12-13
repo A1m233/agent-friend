@@ -86,6 +86,7 @@ class ConversationInputs:
                 stored.meta["run_id"],
                 stored.uuid,
                 stored.meta["previous_event_id"],
+                stored.meta.get("input_session_created_at"),
             )
         with serialized_session(session.session_id):
             previous = session.events[-1].uuid if session.events else None

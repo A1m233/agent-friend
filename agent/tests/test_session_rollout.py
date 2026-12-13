@@ -435,6 +435,44 @@ def test_execution_load_keeps_business_events_and_verified_current_context(tmp_p
     ]
 
 
+def test_preempted_snapshot_read_stops_before_reencoding_or_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.sessions import execution_cache
+
+    store = JsonlSessionStore(tmp_path / "sessions")
+    manager = _manager(tmp_path, _RecordingLLM(), store=store)
+    sid = _create(manager)
+    _run(manager, sid, "first")
+    manager.close()
+    cold = JsonlSessionStore(store.base_dir)
+    path = cold._execution_cache.path(sid)
+    read_bytes = Path.read_bytes
+    cancelled = False
+
+    def read_then_cancel(source: Path) -> bytes:
+        nonlocal cancelled
+        data = read_bytes(source)
+        if source == path:
+            cancelled = True
+        return data
+
+    def check() -> None:
+        nonlocal cancelled
+        if cancelled:
+            cancelled = False
+            raise OSError("preempted")
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("cancelled preload continued snapshot work or replayed the journal")
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_cancel)
+    monkeypatch.setattr(execution_cache, "_encode", forbidden)
+    monkeypatch.setattr(cold, "iter_events", forbidden)
+    with pytest.raises(OSError, match="preempted"):
+        cold.load_execution(sid, cancel_check=check)
+
+
 def test_persistent_execution_hit_skips_jsonl_replay_and_keeps_exact_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -450,6 +488,7 @@ def test_persistent_execution_hit_skips_jsonl_replay_and_keeps_exact_state(
         raise AssertionError("verified persisted snapshot should skip JSONL decoding")
 
     monkeypatch.setattr(cold, "iter_events", no_replay)
+    monkeypatch.setattr(Event, "from_jsonl", no_replay)
     loaded = cold.load_execution(sid)
     actual = loaded.restored_rollout
     assert actual is not None and actual.disposition == "exact"

@@ -1,3 +1,4 @@
+mod discovery;
 pub(crate) mod endpoints;
 mod model;
 mod output_log;
@@ -27,6 +28,7 @@ pub async fn start_runtime_service(
     service: RuntimeServiceKind,
     state: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<RuntimeServiceSnapshot, String> {
+    state.retry_failed_verification();
     state.start(Some(&app), service).await
 }
 
@@ -46,6 +48,7 @@ pub async fn restart_runtime_service(
     reason: Option<String>,
     state: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<RuntimeServiceSnapshot, String> {
+    state.retry_failed_verification();
     match reason {
         Some(reason) => {
             state

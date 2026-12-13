@@ -1,6 +1,22 @@
 import { create } from "zustand";
 import { sessionsApi, type SessionComposerState } from "@/services/api/sessions";
 import type { FriendlyError } from "@/services/http";
+import type { StartupChatTarget } from "./startupChatTarget";
+import { useStartupTextStore } from "./startupTextState";
+
+export function canReceiveStartupText(
+  config: SessionComposerState | null, expected: Extract<StartupChatTarget, { kind: "existing" }>,
+): boolean {
+  return config?.supports_input_target === true && config.session_id === expected.sessionId
+    && config.created_at === expected.createdAt && config.navigation_visible === true && !config.read_only;
+}
+
+function startupSendPending(config: SessionComposerState | null): boolean {
+  const { entry } = useStartupTextStore.getState();
+  return !!entry && entry.target.kind === "existing"
+    && (entry.phase === "waiting" || entry.phase === "submitting")
+    && canReceiveStartupText(config, entry.target);
+}
 
 export interface ComposerSessionState {
   sessionId: string | null;
@@ -17,7 +33,20 @@ export const useComposerSessionStore = create<ComposerSessionState>(() => ({
 let controller: AbortController | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let retry: (() => void) | null = null;
-const RETRY_DELAYS_MS = [300, 1200, 4000];
+export const COMPOSER_RETRY_DELAYS_MS = [300, 1200, 4000];
+
+export function canRetryComposerRead(error: unknown): boolean {
+  const { code, status } = (error ?? {}) as Partial<FriendlyError>;
+  return error === null || code === "history_changed" || code === "network"
+    || status === 408 || status === 429 || (status !== undefined && status >= 500);
+}
+
+export function showStartupRestoreError(sessionId: string, error: string, retryRestore?: () => void): void {
+  retry = retryRestore ?? null;
+  useComposerSessionStore.setState({
+    sessionId, phase: "failed", configuration: null, error, canRetry: Boolean(retryRestore),
+  });
+}
 
 export function resetComposerSession(): Promise<void> {
   const previous = useComposerSessionStore.getState().sessionId;
@@ -37,7 +66,7 @@ export function retryComposerPreparation(sessionId: string): void {
 
 /** Metadata and preparation never wait for a history response. */
 export function openComposerSession(
-  sessionId: string, apply: (config: SessionComposerState) => void,
+  sessionId: string, apply: (config: SessionComposerState) => void, verified?: SessionComposerState,
 ): void {
   const previousCancelled = resetComposerSession();
   const current = new AbortController();
@@ -56,11 +85,9 @@ export function openComposerSession(
       settle("failed", status === 404 ? "会话已不存在" : "当前会话不允许发送消息");
       return;
     }
-    const transient = error === null || code === "history_changed" || code === "network"
-      || status === 408 || status === 429 || (status !== undefined && status >= 500);
-    if (transient && attempts < RETRY_DELAYS_MS.length) {
+    if (canRetryComposerRead(error) && attempts < COMPOSER_RETRY_DELAYS_MS.length) {
       useComposerSessionStore.setState({ phase: step === "configure" ? "loading" : "preparing" });
-      timer = setTimeout(() => void run(step), RETRY_DELAYS_MS[attempts++]);
+      timer = setTimeout(() => void run(step), COMPOSER_RETRY_DELAYS_MS[attempts++]);
       return;
     }
     settle("failed", code === "history_changed" ? "会话仍在更新，暂时无法发送" : friendly || "会话准备失败", true);
@@ -75,11 +102,11 @@ export function openComposerSession(
     if (!live()) return;
     try {
       if (step === "configure") {
-        const config = await sessionsApi.composer(sessionId, current.signal);
+        const config = verified ?? await sessionsApi.composer(sessionId, current.signal);
         if (!live()) return;
         if (config.session_id !== sessionId) throw new Error("Session composer identity mismatch");
-        useComposerSessionStore.setState({ configuration: config });
         apply(config);
+        useComposerSessionStore.setState({ configuration: config });
         if (config.read_only) { settle("ready"); return; }
         await previousCancelled;
         if (live()) await run("prepare");
@@ -87,6 +114,19 @@ export function openComposerSession(
       }
       if (step === "prepare") {
         useComposerSessionStore.setState({ phase: "preparing" });
+        // The queued send owns the next restore. Publish the configuration
+        // above, then observe its outcome before starting any speculative work.
+        const { configuration } = useComposerSessionStore.getState();
+        if (live() && startupSendPending(configuration)) {
+          const unsubscribe = useStartupTextStore.subscribe(() => {
+            if (!live() || startupSendPending(configuration)) return;
+            unsubscribe();
+            current.signal.removeEventListener("abort", unsubscribe);
+            void run("poll");
+          });
+          current.signal.addEventListener("abort", unsubscribe, { once: true });
+          return;
+        }
       }
       const result = step === "prepare"
         ? await sessionsApi.prepare(sessionId, current.signal)

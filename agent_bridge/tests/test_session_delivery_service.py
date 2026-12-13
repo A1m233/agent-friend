@@ -661,7 +661,7 @@ def test_legacy_queued_image_survives_service_restart_and_delivers_once(
     tmp_path: Path,
 ) -> None:
     assets = AttachmentStore(tmp_path / "assets")
-    _, ref = assets.import_image_bytes(
+    draft, ref = assets.import_image_bytes(
         base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
         ),
@@ -681,8 +681,24 @@ def test_legacy_queued_image_survives_service_restart_and_delivers_once(
     )
     cast(SimpleNamespace, service.runtime).attachment_store = AttachmentStore(tmp_path / "assets")
     restarted = SessionDeliveryService(service.runtime)
+    import os
+
+    from agent_bridge.attachment_reconciliation import reconcile_attachments
+
+    assets.release_draft(draft)
+    os.utime(assets.metadata_dir / f"{ref.asset_id}.json", (1, 1))
+    shell = cast(SimpleNamespace, service.runtime)
+    shell.persistent_store = JsonlSessionStore(service.runtime.settings.sessions_dir)
+    shell.session_request_service = None
+    shell.scheduled_task_store = None
+    shell.session_delivery = restarted
+    swept = reconcile_attachments(restarted.runtime, threading.Event())
+    assert swept is not None and swept["removed_assets"] == 0
     restarted.deliver_pending()
     restarted.deliver_pending()
+    assert restarted.store.referenced_assets({ref.asset_id}) == set()
+    settled = reconcile_attachments(restarted.runtime, threading.Event())
+    assert settled is not None and settled["removed_assets"] == 0
     receipt = restarted.store.get(row["delivery_id"])
     assert (receipt["conversation_state"], receipt["im_state"]) == ("committed", "delivered")
     im = service.runtime.im_runtime

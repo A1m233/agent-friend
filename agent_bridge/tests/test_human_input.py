@@ -578,6 +578,24 @@ def test_input_receipts_survive_lost_ack_and_expired_draft(
     )
     service = SessionRequestService(runtime)
 
+    from agent_bridge.attachment_reconciliation import reconcile_attachments
+
+    removed_before_receipt: list[int] = []
+    append = manager.append_received_input
+
+    def complete(sid: str, event: Event, **kwargs: Any) -> Event:
+        if event.uuid == "first":
+            # A user can release the upload once ingress has consumed its
+            # lease, before the execution writer flushes the first receipt.
+            assets.release_draft(draft)
+            os.utime(assets.metadata_dir / f"{ref.asset_id}.json", (1, 1))
+            swept = reconcile_attachments(runtime, threading.Event())
+            assert swept is not None
+            removed_before_receipt.append(swept["removed_assets"])
+        return append(sid, event, **kwargs)
+
+    monkeypatch.setattr(manager, "append_received_input", complete)
+
     def on_terminal(sid: str, run_id: str, outcome: RunOutcome, reason: str) -> None:
         finishes.append((run_id, outcome))
         terminal.set()
@@ -653,6 +671,8 @@ def test_input_receipts_survive_lost_ack_and_expired_draft(
         assert client.get("/v1/sessions/room/inputs/first").status_code == 404
         first = client.post("/ag-ui/input", json=body("first", "run-1", "hello", draft))
         assert first.status_code == 200, first.text
+        assert removed_before_receipt == [0]
+        assert assets.verify(ref.asset_id).is_file()
         assert first.json()["ownerRunId"] == "run-1"
         assert started.wait(5)
         assets.release_draft(draft)
@@ -834,5 +854,47 @@ def test_http_steer_reaches_next_model_request(
         assert engine.get_run_snapshot("candidate") is None
     finally:
         release.set()
+        engine.stop()
+        manager.close()
+
+
+def test_plain_text_enqueue_does_not_acquire_attachment_collection_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Local:
+        context_window = 128_000
+
+        def stream(self, _: ModelRequest) -> Iterator[LLMStreamEvent]:
+            yield LLMTextDelta(text="ok")
+            yield LLMTurnDone(stop_reason="end_turn")
+
+    def forbidden(*args: object) -> None:
+        pytest.fail("plain text should not wait for a collector holding the attachment lock")
+
+    assets = AttachmentStore(tmp_path / "assets")
+    monkeypatch.setattr(AttachmentStore, "reference_guard", property(forbidden))
+    runtime, manager, engine = make_runtime(
+        tmp_path, lambda _: cast(LanguageModel, Local()), assets
+    )
+    service = SessionRequestService(runtime)
+    app = FastAPI()
+    register_routes(app, replace(runtime, session_request_service=service))
+    engine.start()
+    try:
+        with TestClient(app) as http:
+            response = http.post(
+                "/ag-ui/run?enqueue=true",
+                json={
+                    "thread_id": "room",
+                    "run_id": "queued",
+                    "messages": [{"id": "u", "role": "user", "content": "hello"}],
+                    "tools": [],
+                    "context": [],
+                    "state": {},
+                    "forwarded_props": {},
+                },
+            )
+            assert response.status_code == 202, response.text
+    finally:
         engine.stop()
         manager.close()

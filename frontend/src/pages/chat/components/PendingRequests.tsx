@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Button } from "@/components/ui";
 import { http, friendlyErrorMessage } from "@/services/http";
 import { runsApi } from "@/services/api/runs";
-import { subscribePushInvalidation } from "@/services/pushInvalidation";
+import type { PushEnvelope } from "@/types/push";
+import { isTauri } from "@/utils/tauri";
 import { openScheduledTask } from "@/pages/scheduled-tasks/navigation";
 
 interface Receipt {
@@ -17,55 +19,105 @@ interface Receipt {
 }
 
 export function PendingRequests({ sessionId }: { sessionId: string | null }) {
-  const [snapshot, setSnapshot] = useState<{
-    sessionId: string;
-    items: Receipt[];
-  } | null>(null);
-  const items = snapshot?.sessionId === sessionId ? snapshot.items : [];
+  return sessionId ? <SessionPendingRequests key={sessionId} sessionId={sessionId} /> : null;
+}
+
+function SessionPendingRequests({ sessionId }: { sessionId: string }) {
+  const [items, setItems] = useState<Receipt[]>([]);
   const [error, setError] = useState("");
-  const [cancelling, setCancelling] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingCancels = useRef(new Set<string>());
+  const controller = useRef<{ refresh(): void; cancelled(id: string): void } | null>(null);
   useEffect(() => {
-    if (!sessionId) return;
     let active = true;
     let loading = false;
+    let recheck = false;
+    let revision = 0;
+    let timer: number | undefined;
+    let subscribed = false;
+    let emptyFilteredView = false;
+    const visible = () => document.visibilityState !== "hidden";
+
     async function load() {
-      if (loading) return;
+      window.clearTimeout(timer);
+      if (!active || !visible()) return;
+      if (loading) { recheck = true; return; }
       loading = true;
+      recheck = false;
+      const started = revision;
       try {
-        const result = await http.get<unknown, { requests: Receipt[] }>(
-          `/v1/sessions/${encodeURIComponent(sessionId!)}/requests`,
+        const result = await http.get<unknown, { requests: Receipt[]; pendingScheduled?: boolean }>(
+          `/v1/sessions/${encodeURIComponent(sessionId)}/requests?pendingScheduled=true`,
         );
-        if (active)
-          setSnapshot({
-            sessionId: sessionId!,
-            items: result.requests.filter(
-              (item) => item.input.source?.kind === "scheduled_task"
-                && item.status === "queued" && !item.input_accepted,
-            ),
-          });
+        if (active && started === revision) {
+          // Older Bridges return the ordinary recent-history page for this URL.
+          const rows = result.requests.filter((item) => item.input.source?.kind === "scheduled_task"
+            && item.status === "queued" && !item.input_accepted);
+          emptyFilteredView = result.pendingScheduled === true && rows.length === 0;
+          setItems(rows);
+        }
       } catch {
-        /* Connection status is displayed by the chat surface. */
+        emptyFilteredView = false;
       } finally {
         loading = false;
+        if (active && visible()) {
+          if (recheck) void load();
+          else timer = window.setTimeout(() => void load(), subscribed && emptyFilteredView ? 30_000 : 1_000);
+        }
       }
     }
-    void load();
-    const unsubscribe = subscribePushInvalidation(
-      [
-        "session://run-changed",
-        "session://changed",
-        "session://push-reconnected",
-      ],
-      () => void load(),
-    );
-    const timer = window.setInterval(() => void load(), 1000);
+    const refresh = () => { void load(); };
+    controller.current = {
+      refresh,
+      cancelled(id) {
+        revision++;
+        setItems((rows) => rows.filter((row) => row.run_id !== id));
+        refresh();
+      },
+    };
+
+    const unlisteners: UnlistenFn[] = [];
+    if (isTauri()) {
+      const events = ["session://run-changed", "session://push-reconnected"];
+      // Run admission and state changes publish after the receipt observer. Close the
+      // registration gap with a snapshot before adopting the longer idle interval.
+      void Promise.all(events.map(async (event) => {
+        const stop = await listen<PushEnvelope | null>(event, ({ payload }) => {
+          if (event === "session://push-reconnected" || !payload?.session_id || payload.session_id === sessionId) refresh();
+        });
+        if (active) unlisteners.push(stop);
+        else stop();
+      })).then(() => {
+        if (active) { subscribed = true; refresh(); }
+      }).catch(() => { /* A visible chat keeps its one-second fallback. */ });
+    }
+    document.addEventListener("visibilitychange", refresh);
+    refresh();
     return () => {
       active = false;
-      unsubscribe();
-      window.clearInterval(timer);
+      controller.current = null;
+      unlisteners.forEach((stop) => stop());
+      document.removeEventListener("visibilitychange", refresh);
+      window.clearTimeout(timer);
     };
   }, [sessionId]);
-  if (!sessionId || !items.length) return null;
+  async function cancel(id: string) {
+    const owner = controller.current;
+    if (!owner || pendingCancels.current.has(id)) return;
+    pendingCancels.current.add(id);
+    setCancelling(new Set(pendingCancels.current));
+    setError("");
+    try {
+      await runsApi.cancel(sessionId, id);
+      if (controller.current === owner) owner.cancelled(id);
+    } catch (cause) {
+      if (controller.current === owner) { setError(friendlyErrorMessage(cause)); owner.refresh(); }
+    } finally {
+      pendingCancels.current.delete(id);
+      if (controller.current === owner) setCancelling(new Set(pendingCancels.current));
+    }
+  }
+  if (!items.length) return null;
   return (
     <section
       aria-label="待发送请求"
@@ -100,27 +152,8 @@ export function PendingRequests({ sessionId }: { sessionId: string | null }) {
           <Button
             variant="ghost"
             size="sm"
-            disabled={cancelling === item.run_id}
-            onClick={() => {
-              setCancelling(item.run_id);
-              setError("");
-              void runsApi
-                .cancel(sessionId, item.run_id)
-                .then(() =>
-                  setSnapshot((current) =>
-                    current?.sessionId === sessionId
-                      ? {
-                          ...current,
-                          items: current.items.filter(
-                            (row) => row.run_id !== item.run_id,
-                          ),
-                        }
-                      : current,
-                  ),
-                )
-                .catch((e) => setError(friendlyErrorMessage(e)))
-                .finally(() => setCancelling(null));
-            }}
+            disabled={cancelling.has(item.run_id)}
+            onClick={() => void cancel(item.run_id)}
           >
             取消
           </Button>

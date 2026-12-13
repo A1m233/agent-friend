@@ -1788,6 +1788,19 @@ mod tests {
         assert!(render_manager.wait_for_shutdown(Duration::from_secs(2)));
         let render_export = crate::pet_render_evidence::journal::export(&render_disk);
         assert!(render_export.failures.is_empty());
+        let log_dir = root.join("startup-logs");
+        let observer = crate::runtime_observability::RuntimeObserver::start(log_dir.clone());
+        let verification = json!(install_contract::VerificationMetrics::default());
+        observer
+            .phase("payload-verification", json!({}))
+            .finish_with_context(
+                true,
+                json!({"verification": verification, "applicable": false}),
+            );
+        entries.push(ArchiveEntry {
+            name: "logs/tauri.log.runtime".into(),
+            source: ArchiveEntrySource::Bytes(fs::read(log_dir.join("tauri.log.runtime")).unwrap()),
+        });
         entries.push(
             json_entry(
                 "diagnostics/pet-render/coverage.json",
@@ -1874,6 +1887,12 @@ mod tests {
         );
         let summary: Value = serde_json::from_slice(&output.stdout).expect("consumer JSON");
         assert_eq!(summary["manifest"]["unhandledCapabilities"], json!([]));
+        let startup = &summary["startupTimeline"];
+        assert_eq!(startup["gaps"], json!([]));
+        let phase = &startup["processes"][0]["phases"][0];
+        assert_eq!(phase["verificationApplicable"], false);
+        assert_eq!(phase["verification"]["openAttempts"], 0);
+        assert_eq!(phase["verification"], verification);
         assert!(
             summary["petRenderEvidence"]["incidentCount"]
                 .as_u64()

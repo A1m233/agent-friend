@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -53,6 +54,18 @@ class AttachmentInputPlan:
     @property
     def validated_refs(self) -> list[AttachmentRef]:
         return [entry.validated_ref for entry in self._entries]
+
+    @contextmanager
+    def publishing(self) -> Iterator[list[AttachmentRef]]:
+        if not self._entries:
+            yield []
+            return
+        assert self._store is not None
+        with ExitStack() as lifetime:
+            with self._store.reference_guard:
+                refs = self.resolve()
+                lifetime.enter_context(self._store.publishing(ref.asset_id for ref in refs))
+            yield refs
 
     def resolve(self) -> list[AttachmentRef]:
         """Consume draft leases once and rebuild the caller-provided order."""

@@ -405,7 +405,7 @@ def test_old_index_schema_rebuilds_without_changing_original(tmp_path: Path) -> 
     fresh = JsonlSessionStore(tmp_path)
     assert fresh.query_page("one", turn_limit=1).active_events == expected
     with closing(sqlite3.connect(fresh._business_index.path("one"))) as db, db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='runs'").fetchone()
         columns = {r[1] for r in db.execute("PRAGMA table_info(events)")}
         assert columns == {"position", "uuid", "kind", "body", "active", "recovery"}

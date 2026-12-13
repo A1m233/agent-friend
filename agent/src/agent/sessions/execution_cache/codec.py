@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import json
 from typing import TYPE_CHECKING, Any, cast
 
 from ..events import ROLLOUT_EVENT_TYPES, Event
@@ -22,8 +21,10 @@ def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]
 
     compaction = session.latest_compaction()
     return {
+        # Detach mutable fields before publishing, without a JSON round trip
+        # for every event. The entire snapshot is canonically encoded once.
         "events": [
-            json.loads(event.to_jsonl())
+            copy.deepcopy(event.to_json_object())
             for event in session.events
             if event.type not in ROLLOUT_EVENT_TYPES
         ],
@@ -66,7 +67,7 @@ def decode_state(value: object, session_id: str) -> Session:
     raw_events, raw = value.get("events"), value.get("commit")
     if not isinstance(raw_events, list) or not isinstance(raw, dict):
         raise ValueError("invalid snapshot events/commit")
-    events = [Event.from_jsonl(json.dumps(item, ensure_ascii=False)) for item in raw_events]
+    events = [Event.from_json_object(item) for item in raw_events]
     if any(event.type in ROLLOUT_EVENT_TYPES for event in events):
         raise ValueError("snapshot is not a business projection")
     session = Session.from_events(events)

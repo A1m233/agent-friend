@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+from ..business_index.admission import ReceiptRead
 from ..business_index.cancellation import sticky_cancellation
 from ..business_index.reads import is_index_corrupt, read_database, retry_index_read
 from ..errors import SessionCorruptError, SessionHistoryChanged, SessionPersistError
@@ -29,6 +30,11 @@ if TYPE_CHECKING:
 class SessionReader:
     def __init__(self, store: JsonlSessionStore) -> None:
         self._store = store
+
+    def raw_asset_marks(self, candidates: set[str] | None, check: Callable[[], None]) -> set[str]:
+        from .asset_marks import collect
+
+        return collect(self._store, candidates, check)
 
     def exists(self, session_id: str) -> bool:
         return self._store.exists(session_id)
@@ -121,11 +127,29 @@ class SessionReader:
         cancel_check = sticky_cancellation(cancel_check)
         # Include first-use bootstrap latency, but its physical I/O is separately observed.
         with observe_read(session_id, "range") as cost:
-            yield from self._snapshot(session_id, cancel_check, cost)
+            yield from cast(Iterator[SessionRead], self._snapshot(session_id, cancel_check, cost))
+
+    @contextmanager
+    def input_snapshot(self, session_id: str) -> Iterator[SessionRead | ReceiptRead]:
+        """Pin only receipt facts when the rest of the business view is unavailable."""
+        with observe_read(session_id, "input") as cost:
+            yield from self._snapshot(session_id, None, cost, inputs_only=True)
+
+    def input_run_exists(self, session_id: str, run_id: str) -> bool:
+        with self.input_snapshot(session_id) as read:
+            return (
+                read.latest("user_input_received", "run_terminal", run_id=run_id, active=False)
+                is not None
+            )
 
     def _snapshot(
-        self, session_id: str, cancel_check: CancelCheck, cost: ReadCost
-    ) -> Iterator[SessionRead]:
+        self,
+        session_id: str,
+        cancel_check: CancelCheck,
+        cost: ReadCost,
+        *,
+        inputs_only: bool = False,
+    ) -> Iterator[SessionRead | ReceiptRead]:
         path = self._store._business_index.path(session_id)
         cancelled: list[BaseException] = []
 
@@ -139,21 +163,38 @@ class SessionReader:
             return 0
 
         @contextmanager
-        def pinned(version: SourceVersion) -> Iterator[SessionRead]:
+        def pinned(version: SourceVersion) -> Iterator[SessionRead | ReceiptRead]:
             with read_database(path) as db:
                 db.set_progress_handler(progress, 1000)
-                yield SessionRead(db, version, cancel_check, session_id, cost)
+                try:
+                    view: SessionRead | ReceiptRead = SessionRead(
+                        db, version, cancel_check, session_id, cost
+                    )
+                except SessionHistoryChanged:
+                    if not inputs_only:
+                        raise
+                    view = ReceiptRead(
+                        db,
+                        session_id,
+                        version,
+                        lambda offset, size: self._store._receipt_event_at(
+                            session_id, version, offset, size
+                        ),
+                    )
+                yield view
 
         try:
             with ExitStack() as resources:
 
-                def acquire(version: SourceVersion) -> SessionRead:
+                def acquire(version: SourceVersion) -> SessionRead | ReceiptRead:
                     return retry_index_read(
                         lambda: resources.enter_context(pinned(version)), cancel_check
                     )
 
                 for attempt in range(3):
-                    version = self._store._history_version(session_id, cancel_check)
+                    version = self._store._history_version(
+                        session_id, cancel_check, inputs_only=inputs_only
+                    )
                     try:
                         read = acquire(version)
                         break

@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import {
@@ -14,7 +14,7 @@ import {
 } from "./approvalCandidates";
 import {
   resolvePrimaryActivity,
-  socialAuthRequestRefs,
+  createSocialAuthProjection,
   type PrimaryActivityPresentation,
 } from "./primaryActivity";
 
@@ -37,9 +37,10 @@ export function usePrimaryActivity(): PrimaryActivityPresentation {
   const socialAuthEntries = useSocialAuthRequestsStore((state) => state.entries);
   const setTrackedRequestIds = useSocialAuthRequestsStore((state) => state.setTrackedRequestIds);
 
+  const [projectAuth] = useState(createSocialAuthProjection);
   const socialAuthRefs = useMemo(
-    () => socialAuthRequestRefs(conversation.messages),
-    [conversation.messages],
+    () => projectAuth(conversation.messages),
+    [projectAuth, conversation.messages],
   );
   const socialAuthRequestKey = useMemo(
     () => [...new Set(socialAuthRefs.map((ref) => ref.requestId))].join("\u0000"),
@@ -81,6 +82,7 @@ export function usePrimaryActivity(): PrimaryActivityPresentation {
       pendingApprovals,
       runningCommands,
       socialAuthSnapshots,
+      socialAuthRefs,
     });
   }, [
     commandRuntime,

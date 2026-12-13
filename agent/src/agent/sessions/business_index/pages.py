@@ -8,12 +8,13 @@ from dataclasses import replace
 
 from llm_providers import ModelRuntimeConfig
 
-from ...errors import AgentError
-from ..continuation import continuation_target
+from ..continuation import ContinuationTarget
 from ..events import Event
 from ..query import CancelCheck, SessionHistoryPage, check_cancel
 from ..read_views.display import display_event
 from ..store_types import SourceVersion
+from .recovery import EXECUTION_START as EXECUTION_START
+from .recovery import RecoveryCache, latest_legacy_row, recover
 
 _RECOVERY_TYPES = {
     "user_message",
@@ -33,13 +34,6 @@ _RECOVERY_FIELDS = {
     "event_tool_call_id",
     "tool_call_id",
 }
-
-# Admission marks the first input of a steerable execution. Each later receipt
-# can start a display page, but cannot hide unclosed tools from recovery.
-EXECUTION_START = (
-    "(kind='user_message' OR (kind='system_trigger' AND COALESCE(json_extract(recovery,'$.meta.deferred_delivery'),0)=0) OR "
-    "(kind='user_input_received' AND json_extract(recovery,'$.meta.input_starts_run')=1))"
-)
 
 
 def recovery_body(event: Event) -> str | None:
@@ -69,6 +63,8 @@ def page(
     cancel_check: CancelCheck = None,
     display: bool = False,
     missing: dict[str, str] | None = None,
+    recovery_cache: RecoveryCache | None = None,
+    legacy_indexes: bool = False,
 ) -> SessionHistoryPage:
     if turn_limit < 1:
         raise ValueError("turn_limit must be positive")
@@ -148,23 +144,35 @@ def page(
                     event, meta={**event.meta, "input_status": "applied" if applied else "received"}
                 )
             events.append(event)
-    latest_task = db.execute(
-        f"SELECT position FROM events WHERE active=1 AND {EXECUTION_START} "
-        "ORDER BY position DESC LIMIT 1"
-    ).fetchone()
-    facts = []
-    if latest_task is not None:
-        for row in db.execute(
-            "SELECT recovery FROM events WHERE active=1 AND position>=? "
-            "AND recovery IS NOT NULL ORDER BY position",
-            (latest_task["position"],),
-        ):
-            check_cancel(cancel_check)
-            facts.append(Event.from_jsonl(row["recovery"]))
-    try:
-        recovery = continuation_target(facts)
-    except AgentError:
-        recovery = None
+
+    def resolve() -> ContinuationTarget | None:
+        if legacy_indexes:
+            task = latest_legacy_row(
+                db,
+                ("user_message", "user_input_received", "system_trigger"),
+                minimum=0,
+                predicate=EXECUTION_START,
+            )
+        else:
+            task = db.execute(
+                f"SELECT position,kind FROM events WHERE active=1 AND {EXECUTION_START} "
+                "ORDER BY position DESC LIMIT 1"
+            ).fetchone()
+        if task is None or task["kind"] == "system_trigger":
+            return None
+        return recover(
+            db,
+            tail_generation=None,
+            start=task["position"],
+            check=cancel_check,
+            legacy_indexes=legacy_indexes,
+        )
+
+    recovery = (
+        recovery_cache.read(("business", metadata["session_id"]), version, resolve)
+        if recovery_cache is not None
+        else resolve()
+    )
     check_cancel(cancel_check)
     return SessionHistoryPage(
         session_id=metadata["session_id"],

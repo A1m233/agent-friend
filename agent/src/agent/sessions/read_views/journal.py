@@ -11,7 +11,7 @@ from __future__ import annotations
 import mmap
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from time import sleep
@@ -22,6 +22,7 @@ from llm_providers import (
     validate_model_runtime_config,
 )
 
+from ...file_fingerprint import file_fingerprint
 from ..continuation import ContinuationTarget, continuation_target
 from ..errors import SessionCorruptError
 from ..events import ALLOWED_EVENT_TYPES, ROLLOUT_EVENT_TYPES, Event
@@ -29,6 +30,7 @@ from ..query import CancelCheck, check_cancel
 from ..session import Session
 from ..steering import starts_execution, user_message
 from ..store_types import SourceVersion
+from .checkpoint import MAX_BYTES, PageCheckpoint, pending_ids
 from .display import display_event
 
 _TYPE = re.compile(rb'^\s*\{\s*"type"\s*:\s*"([a-z_]+)"')
@@ -88,6 +90,8 @@ class HistoryWindow:
     read_only: bool
     # Raw offsets are used only to extend the contiguous, persisted legacy suffix.
     positions: tuple[int, ...] = ()
+    source_fingerprint: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
+    checkpoint: PageCheckpoint | None = field(default=None, repr=False, compare=False)
 
 
 def epoch(version: SourceVersion) -> str:
@@ -104,12 +108,15 @@ def records_reverse(
     # physical bytes, but does not dispatch a Python iteration for each rollout
     # record. A header crossing the block edge is conservatively included.
     upper = end
+    # A continued display page usually fits near its byte cursor. Grow the
+    # search blocks when the older records are sparse or individually large.
+    block_size = 4096 if end < len(data) else 256 * 1024
     blocks = 0
     while upper:
         check_cancel(cancel_check)
         if blocks and blocks % 8 == 0:
             sleep(0)
-        lower = max(0, upper - 256 * 1024)
+        lower = max(0, upper - block_size)
         offsets = [match.end() for match in starts.finditer(data, lower, upper)]
         if lower == 0:
             offsets.insert(0, 0)
@@ -124,6 +131,7 @@ def records_reverse(
             match = _TYPE.match(data[start : min(stop, start + 256)])
             yield start, stop, match[1].decode() if match else None
         upper = lower
+        block_size = min(256 * 1024, block_size * 2)
         blocks += 1
 
 
@@ -137,6 +145,27 @@ def _event(data: mmap.mmap, start: int, stop: int) -> Event:
 def _head(data: mmap.mmap) -> Session:
     end = data.find(b"\n")
     return Session.from_events([_event(data, 0, end if end >= 0 else len(data))])
+
+
+def _matches_boundary(
+    checkpoint: PageCheckpoint,
+    data: mmap.mmap,
+    epoch: str,
+    boundary: int,
+    fingerprint: tuple[int, ...] | None,
+) -> bool:
+    if (
+        checkpoint.epoch != epoch
+        or checkpoint.floor != boundary
+        or checkpoint.fingerprint != fingerprint
+        or data[boundary - 1 : boundary] != b"\n"
+    ):
+        return False
+    stop = data.find(b"\n", boundary, min(len(data), boundary + MAX_BYTES + 1))
+    if stop < 0:
+        return False
+    event = _event(data, boundary, stop)
+    return event.type in _TURNS and event.uuid == checkpoint.boundary_id
 
 
 def read_assistant_messages_by_id(
@@ -171,6 +200,7 @@ def read_window(
     history_epoch: str | None = None,
     anchor_event_uuid: str | None = None,
     cancel_check: CancelCheck = None,
+    checkpoint: PageCheckpoint | None = None,
 ) -> HistoryWindow:
     if turn_limit < 1:
         raise ValueError("turn_limit must be positive")
@@ -197,12 +227,28 @@ def read_window(
     has_older = False
     boundary_seen = before is None
     found_anchor = anchor_event_uuid is None
+    carry = None
+    latest_start_bytes = 0
     with path.open("rb") as source:
         if version[2] == 0:
             raise SessionCorruptError("会话文件为空")
+        token = file_fingerprint(source)
+        fingerprint = tuple(token) if token is not None else None
         with mmap.mmap(source.fileno(), version[2], access=mmap.ACCESS_READ) as data:
             session = _head(data)
-            for start, stop, kind in records_reverse(data, version[2], cancel_check):
+            if checkpoint is not None and not (
+                before
+                and found_anchor
+                and _matches_boundary(checkpoint, data, current_epoch, boundary, fingerprint)
+            ):
+                checkpoint = None
+            if checkpoint is not None:
+                inactive.update(checkpoint.inactive)
+                applied.update(checkpoint.applied)
+                latest_complete = boundary_seen = True
+            for start, stop, kind in records_reverse(
+                data, boundary if checkpoint else version[2], cancel_check
+            ):
                 if kind in ROLLOUT_EVENT_TYPES:
                     continue
                 event = _event(data, start, stop)
@@ -232,6 +278,8 @@ def read_window(
                 if not latest_complete:
                     latest.append(event)
                     latest_complete = starts_execution(event)
+                    if latest_complete:
+                        latest_start_bytes = stop - start
                 if start >= boundary:
                     if start == boundary and event.type in _TURNS:
                         boundary_seen = True
@@ -246,6 +294,10 @@ def read_window(
                     continue
                 if event.type in _TURNS:
                     turns += 1
+                    if turns == turn_limit and fingerprint is not None:
+                        # Capture at the returned boundary. The lookahead turn
+                        # belongs to the next page and can change both sets.
+                        carry = pending_ids(inactive, applied)
                     if turns > turn_limit:
                         has_older = True
                 if has_older and latest_complete:
@@ -256,6 +308,8 @@ def read_window(
                 raise ValueError("history cursor must point to a complete turn boundary")
             if not found_anchor:
                 raise KeyError(anchor_event_uuid)
+        if fingerprint is not None and file_fingerprint(source) != token:
+            raise ValueError("History changed; reload the latest page")
     # Records between the preceding turn and this page's first input belong to
     # the preceding turn. Keep metadata at file start only on the oldest page.
     retained.reverse()
@@ -265,9 +319,22 @@ def read_window(
     from ...errors import AgentError
 
     try:
-        recovery = continuation_target(list(reversed(latest)))
+        recovery = (
+            checkpoint.recovery if checkpoint else continuation_target(list(reversed(latest)))
+        )
     except AgentError:
         recovery = None
+    next_checkpoint = None
+    if (
+        has_older
+        and carry is not None
+        and fingerprint is not None
+        and (not recovery or latest_start_bytes <= MAX_BYTES)
+    ):
+        floor, event = retained[0]
+        next_checkpoint = PageCheckpoint(
+            current_epoch, floor, fingerprint, event.uuid, *carry, recovery
+        )
     return HistoryWindow(
         session.session_id,
         tuple(event for _, event in retained),
@@ -276,6 +343,8 @@ def read_window(
         recovery,
         session.origin_kind == "inner_world",
         tuple(start for start, _ in retained),
+        fingerprint,
+        next_checkpoint,
     )
 
 

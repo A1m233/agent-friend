@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import RLock
 
+from ..errors import SessionHistoryChanged
 from ..events import ROLLOUT_EVENT_TYPES, Event
 from ..query import SessionQuerySnapshot
 from ..store_types import SessionReadState, SourceVersion
@@ -19,12 +20,32 @@ class BuildTail:
     )
     size: int = 0
     valid: bool = True
+    receipt_version: SourceVersion | None = None
 
 
 class BusinessBuilds:
     def __init__(self) -> None:
         self.lock = RLock()
         self._active: dict[str, BuildTail] = {}
+
+    def receipt_chunks(self, tail: BuildTail, state: SessionReadState) -> Iterator[bytes]:
+        """Pass one bounded, contiguous suffix through the original journal parser."""
+        with self.lock:
+            if not tail.valid or state.source_version != tail.receipt_version:
+                raise SessionHistoryChanged()
+            batches = tuple(tail.batches)
+        for before, after, records in batches:
+            if before != state.source_version or before[:2] != after[:2]:
+                raise SessionHistoryChanged()
+            offset = before[2]
+            for record in records:
+                if not isinstance(record, bytes):
+                    raise SessionHistoryChanged()
+                offset += len(record)
+                yield record
+            if offset != after[2]:
+                raise SessionHistoryChanged()
+            state.source_version = after
 
     def stream_catch_up(self, tail: BuildTail, state: SessionReadState) -> Iterator[Event]:
         with self.lock:
@@ -57,8 +78,10 @@ class BusinessBuilds:
         return snapshot
 
     @contextmanager
-    def capture(self, session_id: str) -> Iterator[BuildTail]:
-        tail = BuildTail()
+    def capture(
+        self, session_id: str, *, receipt_version: SourceVersion | None = None
+    ) -> Iterator[BuildTail]:
+        tail = BuildTail(receipt_version=receipt_version)
         with self.lock:
             self._active[session_id] = tail
         try:
@@ -84,10 +107,11 @@ class BusinessBuilds:
                 tail.valid = False
                 tail.batches.clear()
                 return
-            # Internal payloads are not needed by appended(), but their raw positions are.
+            # Receipt offsets and rollout validation require exact bytes, including
+            # internal rows. Other readers only need their ordinal and identity.
             retained: list[Event | bytes] = [
                 Event(type=event.type, uuid=event.uuid, ts=event.ts, payload={})
-                if event.type in ROLLOUT_EVENT_TYPES
+                if tail.receipt_version is None and event.type in ROLLOUT_EVENT_TYPES
                 else data
                 for event, data in zip(events, encoded, strict=True)
             ]

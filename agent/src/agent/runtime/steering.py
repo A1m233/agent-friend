@@ -101,6 +101,17 @@ class InputTicket:
         self.run_id = run_id
         self.message_id = message.message_id
         self._result: Future[InputReceipt] = Future()
+        self._publication: Future[None] | None = Future() if message.attachments else None
+
+    def release_after_publication(self, release: Callable[[], None]) -> None:
+        """Release a blob hold after persistence returns, even if the HTTP wait was cancelled."""
+        if self._publication is None:
+            raise ValueError("ticket has no attachments")
+        self._publication.add_done_callback(lambda _: release())
+
+    def _finished_writing(self) -> None:
+        if self._publication is not None:
+            self._publication.set_result(None)
 
     def wait(self, timeout: float | None = None) -> InputReceipt:
         return self._result.result(timeout=timeout)
@@ -192,12 +203,19 @@ class RunInputBuffer:
                 ):
                     raise ValueError("user input persistence returned a mismatched receipt")
             except BaseException as exc:
+                from ..session_requests.errors import InputTargetChanged
+
                 with self._condition:
                     if not ticket._result.done():
                         ticket._result.set_exception(exc)
                     del self._tickets[message.message_id]
                     self._writing = None
+                    if self._first_confirmed and isinstance(exc, InputTargetChanged):
+                        # A stale queued steer cannot tear down another input's live execution.
+                        continue
                 raise
+            finally:
+                ticket._finished_writing()
             with self._condition:
                 self._writing = None
                 if not self._sealed:
@@ -251,9 +269,12 @@ class RunInputBuffer:
         """Close on explicit stop or failure and release every unacknowledged waiter."""
         with self._condition:
             self._sealed = True
+            unwritten = [self._tickets[message.message_id][1] for message in self._waiting]
             self._waiting.clear()
             self._ready.clear()
             for _, ticket in self._tickets.values():
                 if not ticket._result.done():
                     ticket._result.set_exception(InputNotConfirmed(reason))
             self._condition.notify_all()
+        for ticket in unwritten:
+            ticket._finished_writing()

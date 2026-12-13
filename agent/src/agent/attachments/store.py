@@ -10,8 +10,9 @@ import secrets
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator
-from contextlib import suppress
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
@@ -81,6 +82,7 @@ class AttachmentStore:
         self.max_attachment_bytes = max_attachment_bytes
         self.draft_ttl_seconds = draft_ttl_seconds
         self._lock = threading.RLock()
+        self._publishing: Counter[str] = Counter()
         self.blobs_dir = root / "blobs"
         self.metadata_dir = root / "metadata"
         self.drafts_dir = root / "drafts"
@@ -233,6 +235,8 @@ class AttachmentStore:
         *,
         now: float | None = None,
         grace_seconds: float = DEFAULT_GC_GRACE_SECONDS,
+        eligible_asset_ids: set[str] | None = None,
+        cancel_check: Callable[[], None] | None = None,
     ) -> dict[str, int]:
         """Expire abandoned drafts and remove old unreferenced canonical assets."""
 
@@ -241,7 +245,10 @@ class AttachmentStore:
         expired_drafts = 0
         removed_assets = 0
         with self._lock:
+            marked.update(self._publishing)
             for path in self.drafts_dir.glob("*.json"):
+                if cancel_check is not None:
+                    cancel_check()
                 try:
                     payload = json.loads(path.read_text(encoding="utf-8"))
                     ref = AttachmentRef.from_dict(payload["attachment"])
@@ -258,7 +265,11 @@ class AttachmentStore:
                     marked.add(ref.asset_id)
 
             for metadata_path in self.metadata_dir.glob("*.json"):
+                if cancel_check is not None:
+                    cancel_check()
                 asset_id = metadata_path.stem
+                if eligible_asset_ids is not None and asset_id not in eligible_asset_ids:
+                    continue
                 if asset_id in marked or metadata_path.stat().st_mtime > clock - grace_seconds:
                     continue
                 blob = self._blob_path(asset_id)
@@ -270,6 +281,32 @@ class AttachmentStore:
                 self._remove_provider_cache(asset_id)
                 removed_assets += 1
         return {"expired_drafts": expired_drafts, "removed_assets": removed_assets}
+
+    @contextmanager
+    def publishing(self, asset_ids: Iterable[str]) -> Iterator[None]:
+        """Keep verified blobs alive while an acknowledged writer takes ownership."""
+        ids = set(asset_ids)
+        with self._lock:
+            for asset_id in ids:
+                self.verify(asset_id)
+            self._publishing.update(ids)
+        try:
+            yield
+        finally:
+            with self._lock:
+                for asset_id in ids:
+                    self._publishing[asset_id] -= 1
+                    if not self._publishing[asset_id]:
+                        del self._publishing[asset_id]
+
+    def gc_candidates(self, *, now: float) -> set[str]:
+        """Freeze the set eligible to be swept at the supplied instant."""
+        with self._lock:
+            return {
+                path.stem
+                for path in self.metadata_dir.glob("*.json")
+                if path.stat().st_mtime <= now - DEFAULT_GC_GRACE_SECONDS
+            }
 
     def reconcile_if_no_gc_candidates(self) -> dict[str, int] | None:
         """Expire draft leases without reading journals if no blob can be swept."""

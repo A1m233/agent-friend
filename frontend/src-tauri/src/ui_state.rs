@@ -12,6 +12,8 @@ const MIGRATION_RESULT_KEY: &str = "migrationResult";
 #[serde(rename_all = "camelCase")]
 pub struct ChatUiPersistence {
     pub last_chat_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_chat_session_created_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -70,6 +72,7 @@ pub struct PetUiPersistence {
 #[serde(rename_all = "camelCase")]
 pub struct SetLastChatSessionPayload {
     pub session_id: Option<String>,
+    pub created_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +101,9 @@ fn parse_chat_ui(value: Option<serde_json::Value>) -> Result<ChatUiPersistence, 
     let mut state: ChatUiPersistence =
         serde_json::from_value(value).map_err(|e| format!("ui-state: parse chatUi failed: {e}"))?;
     state.last_chat_session_id = normalize_session_id(state.last_chat_session_id);
+    if state.last_chat_session_id.is_none() {
+        state.last_chat_session_created_at = None;
+    }
     Ok(state)
 }
 
@@ -141,8 +147,11 @@ pub fn set_last_chat_session_id<R: Runtime>(
     let store = app
         .store(paths::UI_STATE_STORE_PATH)
         .map_err(|e| e.to_string())?;
+    let id = normalize_session_id(payload.session_id);
+    let created_at = id.as_ref().and(payload.created_at);
     let state = ChatUiPersistence {
-        last_chat_session_id: normalize_session_id(payload.session_id),
+        last_chat_session_id: id,
+        last_chat_session_created_at: created_at,
     };
     store.set(
         CHAT_UI_KEY,
@@ -214,6 +223,7 @@ pub fn migration_replace<R: Runtime>(
             });
         if !exists {
             state.last_chat_session_id = None;
+            state.last_chat_session_created_at = None;
         }
     }
     let store = app
@@ -283,9 +293,28 @@ mod tests {
         assert_eq!(
             parse_chat_ui(Some(value)).expect("parse"),
             ChatUiPersistence {
-                last_chat_session_id: Some("sid-1".to_string())
+                last_chat_session_id: Some("sid-1".to_string()),
+                last_chat_session_created_at: None,
             }
         );
+    }
+
+    #[test]
+    fn chat_restore_preserves_the_original_creation_identity() {
+        let original = "2026-12-12T04:31:42.013579+00:00";
+        let state = parse_chat_ui(Some(serde_json::json!({
+            "lastChatSessionId": "s", "lastChatSessionCreatedAt": original,
+        })))
+        .expect("parse");
+        assert_eq!(
+            state.last_chat_session_created_at.as_deref(),
+            Some(original)
+        );
+        let no_target = parse_chat_ui(Some(serde_json::json!({
+            "lastChatSessionId": " ", "lastChatSessionCreatedAt": original,
+        })))
+        .expect("parse");
+        assert_eq!(no_target, ChatUiPersistence::default());
     }
 
     #[test]

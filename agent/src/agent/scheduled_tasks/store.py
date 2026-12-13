@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from agent.attachments.reference_index import ReferenceSource
 from agent.paths import scheduled_tasks_db_path
 
 from ..scheduling import advance_due_window, schedule_from_dict, schedule_to_dict
@@ -37,6 +38,14 @@ _NON_TERMINAL_STATES = (
     ScheduledOccurrenceState.RUNNING.value,
 )
 _ON_TIME_GRACE = timedelta(minutes=1)
+
+
+_TASK_REFS = ReferenceSource(
+    "scheduled_tasks", "id", "request_options_json", "$", "{p}status!='deleted'", ("status",)
+)
+_OCCURRENCE_REFS = ReferenceSource(
+    "scheduled_occurrences", "id", "task_snapshot_json", "$.request_options"
+)
 
 
 class ScheduledTaskStore:
@@ -136,15 +145,13 @@ class ScheduledTaskStore:
                 (reason, session_id, reason),
             )
 
-    def referenced_assets(self) -> set[str]:
+    def referenced_assets(
+        self, candidates: set[str] | None = None, *, check: Callable[[], None] = lambda: None
+    ) -> set[str]:
         with self._connect() as conn:
-            tasks = conn.execute(
-                "SELECT request_options_json FROM scheduled_tasks WHERE status!='deleted'"
-            ).fetchall()
-            runs = conn.execute("SELECT task_snapshot_json FROM scheduled_occurrences").fetchall()
-        values = [json.loads(row[0]) for row in tasks]
-        values.extend(json.loads(row[0]).get("request_options", {}) for row in runs)
-        return {ref["asset_id"] for options in values for ref in options.get("attachments", [])}
+            result = _TASK_REFS.references(conn, candidates, check)
+            result.update(_OCCURRENCE_REFS.references(conn, candidates, check))
+            return result
 
     def create_due_occurrences(
         self,

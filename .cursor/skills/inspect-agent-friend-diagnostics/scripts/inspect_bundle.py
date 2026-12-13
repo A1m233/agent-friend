@@ -28,6 +28,7 @@ CAPABILITY_HANDLERS = {
     "native-crash-evidence-v1": "nativeCrashEvidence",
     "native-crash-evidence-v2": "nativeCrashEvidence",
     "startup-timeline-v1": "startupTimeline",
+    "startup-timeline-v2": "startupTimeline",
     "desktop-application-launch-v1": "desktopApplications",
     "selected-sessions-v1": "sessions",
     "selected-sessions-v2": "sessions",
@@ -1521,6 +1522,82 @@ def summarize_sandbox_incidents(value: Any) -> dict[str, Any]:
     }
 
 
+VERIFICATION_WALL_FIELDS = (
+    "manifestReadMs",
+    "manifestParseMs",
+    "manifestHashMs",
+    "pathMs",
+    "fileScanWallMs",
+    "otherWallMs",
+)
+VERIFICATION_WORK_FIELDS = (
+    "openMs",
+    "metadataMs",
+    "readMs",
+    "hashMs",
+    "closeMs",
+    "otherFileWorkMs",
+)
+VERIFICATION_CAPABILITIES = {
+    "identity",
+    "runtime-managed-execution-python",
+    "runtime-python",
+    "runtime-support",
+    "avatar-seed",
+    "runtime-vendor",
+    "runtime-connectors",
+    "runtime-models",
+    "other",
+}
+
+
+def _startup_counter(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _startup_duration(value: Any) -> bool:
+    return _startup_counter(value) or (type(value) is float and math.isfinite(value) and value >= 0)
+
+
+def _verification_summary(metrics: dict[str, Any], gaps: set[str]) -> dict[str, Any] | None:
+    base_times = ("totalMs", "metadataMs", "readMs", "hashMs")
+    base_counts = ("manifestFiles", "metadataChecked", "filesVerified", "bytesRead")
+    if not all(_startup_duration(metrics.get(key)) for key in base_times) or not all(
+        _startup_counter(metrics.get(key)) for key in base_counts
+    ):
+        gaps.add("invalid-verification-metrics")
+        return None
+    summary = {key: metrics[key] for key in (*base_times, *base_counts)}
+    detailed_times = (*VERIFICATION_WALL_FIELDS, "openMs", "closeMs", "otherFileWorkMs")
+    detailed_counts = ("openAttempts", "workerCount")
+    # The current shell can export retained journals written by older builds.
+    if not any(key in metrics for key in (*detailed_times, *detailed_counts, "byCapability")):
+        return summary
+    if not all(_startup_duration(metrics.get(key)) for key in detailed_times) or not all(
+        _startup_counter(metrics.get(key)) for key in detailed_counts
+    ):
+        gaps.add("invalid-verification-breakdown")
+        return summary
+    summary.update((key, metrics[key]) for key in (*detailed_times, *detailed_counts))
+    categories = metrics.get("byCapability")
+    if not isinstance(categories, dict):
+        gaps.add("invalid-verification-capability-counts")
+        return summary
+    counts = ("manifestFiles", "openAttempts", "bytesRead", "filesVerified")
+    by_capability = {}
+    for category, values in categories.items():
+        if category not in VERIFICATION_CAPABILITIES:
+            gaps.add("unknown-verification-capability")
+        elif not isinstance(values, dict) or not all(
+            _startup_counter(values.get(key)) for key in counts
+        ):
+            gaps.add("invalid-verification-capability-counts")
+        else:
+            by_capability[category] = {key: values[key] for key in counts}
+    summary["byCapability"] = by_capability
+    return summary
+
+
 def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]) -> dict[str, Any]:
     """Bounded content-free inventory; each process retains its own clock and identity."""
     entries = [
@@ -1529,7 +1606,8 @@ def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]
         if re.fullmatch(r"logs/tauri\.log\.runtime(?:\.[0-9]+)?", info.filename)
     ]
     if not entries:
-        return {"evidence": "missing" if "startup-timeline-v1" in capabilities else "not-collected"}
+        declared = any(CAPABILITY_HANDLERS.get(c) == "startupTimeline" for c in capabilities)
+        return {"evidence": "missing" if declared else "not-collected"}
     phases_allowed = (
         "shell-context",
         "instance-gate",
@@ -1556,14 +1634,6 @@ def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]
     gaps: set[str] = set()
     budget = 4 * 1024 * 1024
     records = 0
-
-    def numeric(value: Any) -> bool:
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value)
-            and value >= 0
-        )
 
     for info in entries:
         if info.file_size > budget:
@@ -1599,8 +1669,8 @@ def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]
             if kind == "frontend-milestone":
                 if (
                     details.get("milestone") not in milestones
-                    or not numeric(details.get("elapsedMs"))
-                    or not numeric(details.get("pageElapsedMs"))
+                    or not _startup_duration(details.get("elapsedMs"))
+                    or not _startup_duration(details.get("pageElapsedMs"))
                     or not isinstance(details.get("pageId"), str)
                     or not re.fullmatch(r"[a-fA-F0-9-]{36}", details["pageId"])
                 ):
@@ -1624,7 +1694,7 @@ def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]
                 or phase_id < 1
                 or phase not in phases_allowed
                 or not all(
-                    numeric(details.get(key))
+                    _startup_duration(details.get(key))
                     for key in ("elapsedMs", "startElapsedMs", "durationMs")
                 )
                 or abs(details["elapsedMs"] - details["startElapsedMs"] - details["durationMs"])
@@ -1657,20 +1727,14 @@ def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]
                 key: details[key] for key in ("elapsedMs", "startElapsedMs", "durationMs", "status")
             }
             metrics = context.get("verification")
-            if phase == "payload-verification" and field == "finish" and isinstance(metrics, dict):
-                keys = (
-                    "totalMs",
-                    "metadataMs",
-                    "readMs",
-                    "hashMs",
-                    "manifestFiles",
-                    "metadataChecked",
-                    "filesVerified",
-                    "bytesRead",
-                )
-                if all(numeric(metrics.get(key)) for key in keys):
-                    row["verification"] = {key: metrics[key] for key in keys}
-                else:
+            if phase == "payload-verification" and field == "finish":
+                if isinstance(context.get("applicable"), bool):
+                    row["verificationApplicable"] = context["applicable"]
+                if isinstance(metrics, dict):
+                    summary = _verification_summary(metrics, gaps)
+                    if summary is not None:
+                        row["verification"] = summary
+                elif "verification" in context:
                     gaps.add("invalid-verification-metrics")
     result = []
     for session, process in processes.items():
@@ -1697,7 +1761,7 @@ def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]
                 "frontendMilestones": process["frontendMilestones"],
             }
         )
-    return {
+    timeline = {
         "evidence": "collected" if processes else "not-collected",
         "processes": result,
         "gaps": sorted(gaps),
@@ -1705,6 +1769,16 @@ def summarize_startup_timeline(archive: zipfile.ZipFile, capabilities: list[str]
         "clock": "process-local-monotonic; frontend elapsed is native receipt time",
         "retention": "bounded journals; absence does not prove a phase did not run",
     }
+    if any(
+        "fileScanWallMs" in row.get("verification", {})
+        for process in result
+        for row in process["phases"]
+    ):
+        timeline["verificationTimeBasis"] = {
+            "wallClockWithinTotalMs": list(VERIFICATION_WALL_FIELDS),
+            "cumulativeFileWorkWithinScan": list(VERIFICATION_WORK_FIELDS),
+        }
+    return timeline
 
 
 def inspect_bundle(path: Path, verify_crc: bool) -> dict[str, Any]:

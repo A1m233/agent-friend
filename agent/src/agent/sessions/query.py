@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 from llm_providers import ModelRuntimeConfig
 
 from .continuation import ContinuationTarget
+from .errors import SessionIndexBusyError
 from .events import ROLLOUT_EVENT_TYPES, Event
 from .query_observation import SessionQueryObservation
 from .session import Channel, Session
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
     from .store import SessionStore
 
 CancelCheck = Callable[[], None] | None
+# Wait only for another local receipt validator. The active reader owns its
+# validation to completion; timing out a waiter must never cancel a writer.
+_RECEIPT_BUILD_WAIT = 10.0
 
 
 def check_cancel(cancel_check: CancelCheck) -> None:
@@ -276,6 +280,7 @@ class SessionQueryCache:
         self._max_bytes = max_bytes
         self._entries: OrderedDict[str, SessionQuerySnapshot] = OrderedDict()
         self._builders: dict[str, tuple[Lock, int]] = {}
+        self._receipt_builders: dict[str, tuple[Lock, int]] = {}
         self._lock = Lock()
 
     def get(
@@ -330,16 +335,20 @@ class SessionQueryCache:
         cancel_check: CancelCheck,
         *,
         observation: SessionQueryObservation | None = None,
+        inputs_only: bool = False,
     ) -> Iterator[None]:
         started = perf_counter()
+        builders = self._receipt_builders if inputs_only else self._builders
         with self._lock:
-            lock, count = self._builders.get(session_id, (Lock(), 0))
-            self._builders[session_id] = (lock, count + 1)
+            lock, count = builders.get(session_id, (Lock(), 0))
+            builders[session_id] = (lock, count + 1)
         acquired = False
         try:
             while not acquired:
                 check_cancel(cancel_check)
                 acquired = lock.acquire(timeout=0.05)
+                if inputs_only and not acquired and perf_counter() - started >= _RECEIPT_BUILD_WAIT:
+                    raise SessionIndexBusyError("会话收件索引仍在校验，请重试")
             if observation is not None:
                 observation.wait_seconds = perf_counter() - started
             check_cancel(cancel_check)
@@ -350,11 +359,11 @@ class SessionQueryCache:
             if acquired:
                 lock.release()
             with self._lock:
-                _, count = self._builders[session_id]
+                _, count = builders[session_id]
                 if count == 1:
-                    self._builders.pop(session_id)
+                    builders.pop(session_id)
                 else:
-                    self._builders[session_id] = (lock, count - 1)
+                    builders[session_id] = (lock, count - 1)
 
 
 def load_session(
@@ -373,11 +382,17 @@ def load_session(
 
 
 def load_business_session(
-    store: SessionStore, session_id: str, *, cancel_check: CancelCheck = None
+    store: SessionStore,
+    session_id: str,
+    *,
+    cancel_check: CancelCheck = None,
+    verify_source: bool = False,
 ) -> Session:
     """Mutable business facts for consumers that never restore the model journal."""
     check_cancel(cancel_check)
-    method = getattr(store, "load_business", None)
+    method = getattr(store, "load_verified_business", None) if verify_source else None
+    if not callable(method):
+        method = getattr(store, "load_business", None)
     if callable(method):
         return cast(Session, method(session_id, cancel_check=cancel_check))
     return load_session(store, session_id, cancel_check=cancel_check)

@@ -24,6 +24,8 @@ class SessionReadState:
     source_version: SourceVersion | None = None
     diagnostics: SessionLoadDiagnostics = SessionLoadDiagnostics()
     event_count: int = 0
+    record_offset: int = 0
+    record_size: int = 0
 
 
 __all__ = ["SessionLoadDiagnostics"]

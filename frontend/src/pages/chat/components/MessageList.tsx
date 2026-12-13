@@ -1,3 +1,5 @@
+import { appendTimelineRow } from "@/stores/messageReplacements";
+import { timelineLookup } from "@/stores/timelineLookup";
 import { continuationRecoveryMode } from "@/stores/taskRecovery";
 import { registerMessageExposure } from "@/lib/desktop-presence/messageExposure";
 import {
@@ -62,7 +64,6 @@ import { MessageQuoteSelectionAction } from "./MessageQuoteSelectionAction";
 import { RunExecutionDisclosure } from "./RunExecutionDisclosure";
 import { RunNotice } from "./activity/RunNotice";
 import {
-  getMessageVirtualItemKey,
   getScrollToBottomBehavior,
   MESSAGE_VIRTUALIZER_ESTIMATED_SIZE_PX,
   MESSAGE_VIRTUALIZER_GAP_PX,
@@ -73,6 +74,7 @@ import {
 import {
   CompactionActivity,
   MessageActivityTail,
+  MessagePrimaryActivityStatus,
 } from "./activity/MessagePrimaryActivity";
 import {
   getMessageScrollDirection,
@@ -87,7 +89,8 @@ import {
 import { ReminderCard } from "./ReminderCard";
 import { ToolActivity } from "./ToolActivity";
 import { ToolCard } from "./ToolCard";
-import { createTurnDisclosureProjection, prepareTurnRows, type TurnRow } from "./turnDisclosure";
+import { createTurnDisclosureProjection, type TurnRow } from "./turnDisclosure";
+import { createTimelineLayout } from "./turnLayout";
 import { ExecutionDisclosureStateProvider } from "./ExecutionDisclosure";
 import { CHAT_MARKDOWN_CONTENT_PROPS } from "./chatMarkdownConfig";
 import { ReferenceSummaryPopover } from "./ReferenceSummaryPopover";
@@ -413,7 +416,7 @@ function MessageContent({
           attachments={message.attachments}
           actionBar={actionBar}
           searchAnchor={message.id === searchAnchorEventUuid ? message.id : undefined}
-          quoteSource={{
+          quoteSource={message.inputDelivery ? undefined : {
             messageEventUuid: message.id,
             textBlockId: message.blocks.find((block) => block.kind === "text")?.mid ?? message.id,
             role: "user",
@@ -584,6 +587,7 @@ function MessageContent({
 
 const MessageItem = memo(function MessageItem({
   message,
+  localFeedback,
   presentation,
   turnRevealTarget,
   activeRunId,
@@ -598,7 +602,7 @@ const MessageItem = memo(function MessageItem({
   onToolDisclosureChange,
 }: MessageItemProps) {
   const actionBar =
-    !shouldShowMessageActionBar(message, activeRunId, editing) ? null : (
+    localFeedback || !shouldShowMessageActionBar(message, activeRunId, editing) ? null : (
       <MessageActionBar
         role={message.role}
         createdAt={message.createdAt}
@@ -634,6 +638,10 @@ const MessageItem = memo(function MessageItem({
         onReferenceSelect={onReferenceSelect}
         onToolDisclosureChange={() => onToolDisclosureChange(message.id)}
       />
+      {message.role === "user" && localFeedback}
+      {message.role === "user" && primaryActivity?.kind === "run" && (
+        <div className="py-2" data-message-activity-tail><MessagePrimaryActivityStatus activity={primaryActivity} /></div>
+      )}
     </div>
   );
 }, areMessageItemsEqual);
@@ -641,6 +649,7 @@ const MessageItem = memo(function MessageItem({
 function areMessageItemsEqual(prev: MessageItemProps, next: MessageItemProps): boolean {
   return (
     prev.message === next.message &&
+    prev.localFeedback === next.localFeedback &&
     prev.presentation === next.presentation &&
     prev.turnRevealTarget === next.turnRevealTarget &&
     prev.activeRunId === next.activeRunId &&
@@ -656,6 +665,7 @@ function areMessageItemsEqual(prev: MessageItemProps, next: MessageItemProps): b
 
 interface MessageItemProps {
   message: ChatMessage;
+  localFeedback?: ReactNode;
   presentation?: TurnRow;
   turnRevealTarget?: string;
   activeRunId?: string;
@@ -704,8 +714,14 @@ function HistoryLoadingState() {
  * 消息列表：领域消息（自写 fetch-SSE 累积）→ 受控渲染。文本交 tdesign 散件，
  * 工具卡片自渲染（tdesign alpha 不出 toolcall 块，见 projection / ToolCard 注释）。
  */
+interface LocalEcho {
+  message: ChatMessage;
+  feedback: ReactNode;
+}
+
 interface MessageTimelineProps {
   messages: ChatMessage[];
+  localEcho?: LocalEcho;
   activeRunId?: string;
   primaryActivity?: PrimaryActivityPresentation;
   streaming?: boolean;
@@ -738,6 +754,7 @@ export function MessageTimeline(props: MessageTimelineProps) {
 
 function MessageTimelineBody({
   messages: runMessages,
+  localEcho,
   activeRunId,
   primaryActivity,
   streaming = false,
@@ -759,14 +776,14 @@ function MessageTimelineBody({
   referenceTarget = null,
   onReferenceTargetHandled,
 }: MessageTimelineProps) {
-  const prepared = useMemo(() => prepareTurnRows(runMessages, activeRunId), [runMessages, activeRunId]);
-  const { messages } = prepared;
+  const [prepareRows] = useState(createTimelineLayout);
+  const messages = useMemo(() => prepareRows(runMessages, activeRunId), [prepareRows, runMessages, activeRunId]);
   const snapshots = useConversationStore((state) => state.runSnapshots);
   const ready = useConversationStore((state) => state.runCalibrationPhase === "ready");
   const auth = useSocialAuthRequestsStore((state) => state.entries);
   const [projectTurns] = useState(createTurnDisclosureProjection);
-  const presentation = useMemo(() => projectTurns(prepared, snapshots, ready, auth),
-    [projectTurns, prepared, snapshots, ready, auth]);
+  const presentation = useMemo(() => projectTurns(messages, snapshots, ready, auth),
+    [projectTurns, messages, snapshots, ready, auth]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const prependingRef = useRef(false);
   const [historyControlVisible, setHistoryControlVisible] = useState(hasOlderHistory);
@@ -796,7 +813,7 @@ function MessageTimelineBody({
   searchTargetRef.current = searchTarget;
   const previousVirtualTotalSizeRef = useRef<number | null>(null);
   const handledHistoryLoadSeqRef = useRef(0);
-  const prevMessagesRef = useRef<ChatMessage[]>([]);
+  const prevMessagesRef = useRef<typeof messages | null>(null);
   const prevSyncRefreshSeqRef = useRef(syncRefreshSeq);
   const scrollButtonVisibleRef = useRef(false);
   const userLayoutMutationRef = useRef<{ messageId: string; scrollTop: number } | null>(null);
@@ -808,8 +825,10 @@ function MessageTimelineBody({
   const revealAnchor = activeSearchAnchor ?? findReadingAnchor;
   const revealedTurnId = useMemo(() => {
     if (!revealAnchor) return undefined;
-    const row = messages[findSearchMessageIndex(messages, revealAnchor)];
-    const target = row && presentation.get(row.id);
+    const index = messages.findAnchor(revealAnchor);
+    if (index < 0) return undefined;
+    const row = messages.at(index);
+    const target = presentation(index);
     if (target?.sections.some((section) => section.execution
       && (row.id === revealAnchor || section.textIds.includes(revealAnchor)))) return target.turn.id;
     return undefined;
@@ -822,11 +841,8 @@ function MessageTimelineBody({
     : 0;
   const scrollButtonBottom = composerInset + SCROLL_BUTTON_GAP_PX;
   const showHistoryStatus = Boolean(onLoadOlderHistory && (hasOlderHistory || historyControlVisible));
-  const lastUserMessageId = [...messages].reverse().find((m) => m.role === "user")?.id ?? null;
-  const getItemKey = useCallback(
-    (index: number) => getMessageVirtualItemKey(messages, index),
-    [messages],
-  );
+  const lastUserMessageId = messages.shape.latestUser < 0 ? null : messages.at(messages.shape.latestUser).id;
+  const getItemKey = messages.shape.getItemKey;
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => scrollRef.current,
@@ -899,12 +915,15 @@ function MessageTimelineBody({
     setUserLayoutMutationMessageId(null);
   }, []);
 
+  const currentLayout = useRef(messages);
+  useLayoutEffect(() => { currentLayout.current = messages; }, [messages]);
   const handleReferenceSelect = useCallback((reference: ChatTextReference) => {
+    const messages = currentLayout.current;
     if (reference.source.kind !== "session_message") {
       toast.error("这条引用来自 QQ 外部消息，当前无法回到原文");
       return;
     }
-    const index = findReferenceMessageIndex(messages, reference);
+    const index = messages.find(row => findReferenceMessageIndex([row], reference) === 0);
     if (index < 0) {
       if (hasOlderHistory && onLoadReferenceHistory) {
         followingRef.current = false;
@@ -925,7 +944,7 @@ function MessageTimelineBody({
     scrollRafRef.current = 0;
     cancelUserLayoutMutation();
     applyFollowEvent({ type: "detach-requested" });
-    const anchorMessage = messages[index];
+    const anchorMessage = messages.at(index);
     setFindReadingAnchor(null);
     setActiveSearchAnchor(reference.source.textBlockId ?? anchorMessage.id);
     virtualizer.scrollToIndex(index, { align: "center" });
@@ -957,7 +976,7 @@ function MessageTimelineBody({
       );
     };
     searchScrollRafRef.current = window.requestAnimationFrame(locate);
-  }, [applyFollowEvent, cancelUserLayoutMutation, clearSearchFeedback, composerInset, messages, virtualizer, hasOlderHistory, onLoadReferenceHistory]);
+  }, [applyFollowEvent, cancelUserLayoutMutation, clearSearchFeedback, composerInset, virtualizer, hasOlderHistory, onLoadReferenceHistory]);
 
   useEffect(() => {
     if (!referenceTarget) {
@@ -1230,15 +1249,15 @@ function MessageTimelineBody({
       prevMessagesRef.current = messages;
       return;
     }
-    const addedMessages = messages.slice(prevMessages.length);
-    const userSentMessage = addedMessages.some((m) => m.role === "user");
+    const previousCount = prevMessages?.length ?? 0;
+    const userSentMessage = messages.shape.latestUser >= previousCount;
     const isBackgroundSync = syncRefreshSeq !== prevSyncRefreshSeqRef.current;
 
     if (import.meta.env.DEV && isBackgroundSync) {
       console.debug("[session-sync][scroll] background messages applied", {
         syncRefreshSeq,
         sticky: followingRef.current,
-        addedMessages: addedMessages.length,
+        addedMessages: Math.max(0, messages.length - previousCount),
       });
     }
 
@@ -1284,7 +1303,7 @@ function MessageTimelineBody({
       return;
     }
     processingSearchTargetTokenRef.current = searchTarget.token;
-    const messageIndex = findSearchMessageIndex(messages, searchTarget.anchorEventUuid);
+    const messageIndex = messages.findAnchor(searchTarget.anchorEventUuid);
     if (messageIndex < 0) {
       processingSearchTargetTokenRef.current = 0;
       handledSearchTargetTokenRef.current = searchTarget.token;
@@ -1442,8 +1461,9 @@ function MessageTimelineBody({
           )}
           {virtualItems.map((virtualItem) => {
             const index = virtualItem.index;
-            const m = messages[index];
-            if (!m) return null;
+            if (index >= messages.length) return null;
+            const m = messages.at(index);
+            const row = presentation(index);
             const editing = editingMessageId === m.id;
             const editDisabled = streaming || historyLoading;
             const canEdit =
@@ -1475,10 +1495,11 @@ function MessageTimelineBody({
                 <div className={CHAT_CONTENT_CONTAINER_CLASS}>
                   <MessageItem
                     message={m}
-                    presentation={presentation.get(m.id)}
-                    turnRevealTarget={revealAnchor && revealedTurnId && presentation.get(m.id)?.turn.id === revealedTurnId
+                    localFeedback={localEcho?.message.id === m.id ? localEcho.feedback : undefined}
+                    presentation={row}
+                    turnRevealTarget={revealAnchor && revealedTurnId && row?.turn.id === revealedTurnId
                       ? revealAnchor : undefined}
-                    activeRunId={activeRunId}
+                    activeRunId={activeRunId === m.runId ? activeRunId : undefined}
                     primaryActivity={primaryActivity === undefined
                       ? undefined
                       : primaryActivity.surface === "message"
@@ -1545,6 +1566,7 @@ function MessageTimelineBody({
 }
 
 interface MessageListProps {
+  localEcho?: LocalEcho;
   referenceTarget?: ChatTextReference | null;
   onReferenceTargetHandled?: () => void;
   composerHeight?: number;
@@ -1554,13 +1576,19 @@ interface MessageListProps {
 
 /** 正式会话 adapter：只负责把 conversation store 接到共享时间线。 */
 export function MessageList({
+  localEcho,
   referenceTarget,
   onReferenceTargetHandled,
   composerHeight = CHAT_COMPOSER_FALLBACK_HEIGHT_PX,
   onFocusComposer,
   primaryActivity,
 }: MessageListProps) {
-  const messages = useConversationStore((s) => s.messages);
+  const committed = useConversationStore((s) => s.messages);
+  const preview = localEcho?.message;
+  // A receipt, push or first history page may already contain the same message.
+  // Keep previews out of shared history and never append them to a different conversation.
+  const messages = useMemo(() => preview && timelineLookup(committed).first(`id:${preview.id}`) < 0
+    ? appendTimelineRow(committed, preview) : committed, [committed, preview]);
   const hasOlderHistory = useConversationStore((s) => s.hasOlderHistory());
   const loadOlderHistory = useConversationStore((s) => s.loadOlderHistory);
   const loadReferenceHistory = useConversationStore((s) => s.loadReferenceHistory);
@@ -1620,6 +1648,7 @@ export function MessageList({
   return (
     <Fragment key={currentSessionId}>
       <MessageTimeline
+        localEcho={localEcho}
         messages={messages}
         emptyLabel={readOnly ? "还没有自主活动记录" : undefined}
         hasOlderHistory={hasOlderHistory}

@@ -26,6 +26,40 @@ function findInShadowRoots(root: ParentNode, selector: string): HTMLElement | nu
 }
 
 describe("ChatSenderBox real component integration", () => {
+  it("does not convert a held action into a click for another run or a new draft", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const onSend = vi.fn();
+    const onStop = vi.fn();
+    const render = (actionKey: string, value = "") => act(async () => {
+      root.render(createElement(ChatSenderBox, {
+        placement: "bottom", value, loading: !value, actionKey, onStop, onSend,
+      }));
+    });
+    try {
+      await render("stop:session:one");
+      const button = findInShadowRoots(container, "button")!;
+      const press = () => button.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, composed: true }));
+      press();
+      await render("stop:other:two");
+      await act(async () => button.click());
+      expect(onStop).not.toHaveBeenCalled();
+      press();
+      await render("send:other", "补充");
+      await act(async () => button.click());
+      expect(onSend).not.toHaveBeenCalled();
+      await act(async () => { press(); button.click(); });
+      expect(onSend).toHaveBeenCalledOnce();
+      await render("stop:other:two");
+      await act(async () => { press(); button.click(); });
+      expect(onStop).toHaveBeenCalledOnce();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
   it("disables the original send button in place and explains why without consuming IME or Shift+Enter", async () => {
     const container = document.createElement("div");
     document.body.append(container);
