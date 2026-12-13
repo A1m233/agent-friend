@@ -2,9 +2,11 @@
 
 import json
 import mmap
+from contextlib import nullcontext
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import IO, Any
 
 from ..errors import SessionCorruptError
 from ..events import ALLOWED_EVENT_TYPES, Event
@@ -24,18 +26,32 @@ class ActivityTimes:
     def path(self, sid: str) -> Path:
         return self.root / (sha256(sid.encode()).hexdigest() + ".json")
 
-    def read(self, sid: str, version: SourceVersion) -> datetime | None:
+    def read(
+        self, sid: str, version: SourceVersion, *, fingerprint: list[int] | None = None
+    ) -> datetime | None:
         try:
             record = json.loads(self.path(sid).read_text(encoding="utf-8"))
-            if record["source"] == list(version):
+            if record["source"] == list(version) and (
+                fingerprint is None or record.get("fingerprint") == fingerprint
+            ):
                 stamp = datetime.fromisoformat(record["ts"])
                 return stamp if stamp.tzinfo is not None else None
         except (OSError, TypeError, ValueError, KeyError):
             pass
         return None
 
-    def publish(self, sid: str, version: SourceVersion, stamp: datetime) -> None:
-        write_cache(self.path(sid), {"source": version, "ts": stamp.isoformat()})
+    def publish(
+        self,
+        sid: str,
+        version: SourceVersion,
+        stamp: datetime,
+        *,
+        fingerprint: list[int] | None = None,
+    ) -> None:
+        record: dict[str, object] = {"source": version, "ts": stamp.isoformat()}
+        if fingerprint is not None:
+            record["fingerprint"] = fingerprint
+        write_cache(self.path(sid), record)
 
     def advance(
         self, sid: str, before: SourceVersion, after: SourceVersion, events: list[Event]
@@ -50,9 +66,11 @@ class ActivityTimes:
         self.path(sid).unlink(missing_ok=True)
 
 
-def latest_timestamp(path: Path, fallback: datetime, check: CancelCheck, size: int) -> datetime:
+def latest_timestamp(
+    path: Path, fallback: datetime, check: CancelCheck, size: int, *, opened: IO[Any] | None = None
+) -> datetime:
     with (
-        path.open("rb") as source,
+        path.open("rb") if opened is None else nullcontext(opened) as source,
         mmap.mmap(source.fileno(), size, access=mmap.ACCESS_READ) as data,
     ):
         for start, stop, kind in records_reverse(data, len(data), check, _STARTS):

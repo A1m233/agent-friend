@@ -38,7 +38,7 @@ import { parseAssistantContent } from "./assistantContent";
 import { applyAssistantImage } from "./assistantImages";
 import { setAssistantItem } from "./assistantPhase";
 import { toolImagesOf } from "./toolImages";
-import { addMissingTerminalSegment } from "./runPresentation";
+import { needsTerminalSegment, terminalAfterInput } from "./runPresentation";
 
 function textMessage(
   id: string,
@@ -138,11 +138,13 @@ export function referencesOf(value: unknown): ChatTextReference[] {
 }
 
 export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
-  let messages: ChatMessage[] = [];
+  const messages: ChatMessage[] = [];
+  const firstUser = new Map<string, string>();
   // tool_call_id → 已落入某条消息的工具块引用，待 result 事件回填（同一对象，回填即生效）。
   const toolBlocks = new Map<string, ToolBlock>();
   const hiddenRunIds = new Set<string>();
   const segments = new Map<string, ChatMessage>();
+  const openSegments = new Map<string, Set<ChatMessage>>();
   let segmentId: string | undefined;
   let replyTo: string | undefined;
   let currentAssistant: ChatMessage | null = null;
@@ -157,10 +159,14 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
     if (segmentId && runId) {
       const existing = segments.get(segmentId);
       if (existing?.runId === runId) return existing;
+      if (existing?.runId) openSegments.get(existing.runId)?.delete(existing);
       const row = { ...assistantMessage(segmentId, createdAt, runId), assistantSegmentId: segmentId,
         replyToUserMessageId: replyTo };
       currentAssistant = row;
       segments.set(segmentId, row);
+      let open = openSegments.get(runId);
+      if (!open) openSegments.set(runId, open = new Set());
+      open.add(row);
       messages.push(row);
       return row;
     }
@@ -180,6 +186,9 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
   for (const ev of events) {
     const p = ev.payload ?? {};
     const runId = asString(ev.meta?.run_id);
+    if (runId && !firstUser.has(runId) && (ev.type === "user_message" || ev.type === "user_input_received")) {
+      firstUser.set(runId, ev.uuid);
+    }
     segmentId = asString(ev.meta?.assistant_segment_id) || undefined;
     replyTo = asString(ev.meta?.reply_to_user_message_id) || undefined;
 
@@ -260,9 +269,8 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
       if (message.inputStatus || ev.meta?.previous_event_id !== undefined || ev.type === "user_input_received") {
         message.runId = runId || undefined;
         message.previousEventId = asString(ev.meta?.previous_event_id) || null;
-        for (const prior of segments.values()) {
-          if (prior.runId === runId) prior.segmentClosed = true;
-        }
+        for (const prior of openSegments.get(runId) ?? []) prior.segmentClosed = true;
+        openSegments.delete(runId);
       }
       if (p.request_source && typeof p.request_source === "object") {
         const source = p.request_source as Record<string, unknown>;
@@ -403,38 +411,53 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
   // header-only row after its user message; orphan/hidden metadata creates none.
   const lastAssistant = new Map<string, ChatMessage>();
   const lastRunRow = new Map<string, ChatMessage>();
+  const runRows = new Map<string, ChatMessage[]>();
+  const addRunRow = (runId: string, row: ChatMessage) => {
+    const rows = runRows.get(runId);
+    if (rows) rows.push(row);
+    else runRows.set(runId, [row]);
+  };
+  const byId = new Map<string, ChatMessage>();
+  const inserted = new Map<ChatMessage, ChatMessage[]>();
+  function insertAfter(anchor: ChatMessage, row: ChatMessage) {
+    const children = inserted.get(anchor);
+    if (children) children.push(row);
+    else inserted.set(anchor, [row]);
+    if (!byId.has(row.id)) byId.set(row.id, row);
+  }
   for (const row of messages) {
+    if (!byId.has(row.id)) byId.set(row.id, row);
     if (!row.runId) continue;
+    addRunRow(row.runId, row);
     lastRunRow.set(row.runId, row);
     if (row.role === "assistant") lastAssistant.set(row.runId, row);
   }
   for (const ev of events) {
     const runId = asString(ev.meta?.run_id);
     if (ev.type !== "run_started" || !runId || hiddenRunIds.has(runId) || lastAssistant.has(runId)) continue;
-    const userEvent = events.find((candidate) => (candidate.type === "user_message"
-      || candidate.type === "user_input_received") && candidate.meta?.run_id === runId);
-    const userIndex = messages.findIndex((message) => message.id === userEvent?.uuid);
-    const source = lastRunRow.get(asString(ev.payload?.source_run_id));
-    const anchorIndex = userIndex >= 0 ? userIndex : source ? messages.indexOf(source) : -1;
-    if (anchorIndex < 0) continue;
+    const first = firstUser.get(runId);
+    const anchor = (first ? byId.get(first) : undefined) ?? lastRunRow.get(asString(ev.payload?.source_run_id));
+    if (!anchor) continue;
     const row = assistantMessage(`run:${runId}`, ev.ts, runId);
     row.status = "interrupted";
-    messages.splice(anchorIndex + 1, 0, row);
+    insertAfter(anchor, row);
+    addRunRow(runId, row);
     lastAssistant.set(runId, row);
-    if (!lastRunRow.has(runId) || lastRunRow.get(runId) === messages[anchorIndex]) lastRunRow.set(runId, row);
+    if (!lastRunRow.has(runId) || lastRunRow.get(runId) === anchor) lastRunRow.set(runId, row);
   }
   // Apply durable facts to their own runs, never the currently selected model.
   for (const ev of events) {
     const runId = asString(ev.meta?.run_id);
     if (!runId || (ev.type !== "run_started" && ev.type !== "assistant_phase" && ev.type !== "run_terminal")) continue;
-    if (ev.type === "run_terminal") {
-      const next = addMissingTerminalSegment(messages, runId, asString(ev.payload?.status));
-      if (next !== messages) {
-        messages = next;
-        for (const row of next) if (row.role === "assistant" && row.runId === runId) lastAssistant.set(runId, row);
-      }
+    const tail = lastRunRow.get(runId);
+    if (ev.type === "run_terminal" && tail?.role === "user" && needsTerminalSegment(asString(ev.payload?.status))) {
+      const added = terminalAfterInput(tail, runId);
+      insertAfter(tail, added);
+      addRunRow(runId, added);
+      lastAssistant.set(runId, added);
+      lastRunRow.set(runId, added);
     }
-    for (const message of messages) {
+    for (const message of runRows.get(runId) ?? []) {
       if (ev.type === "run_terminal" && message.role === "user" && message.runId === runId
         && message.inputStatus === "received") message.unprocessedAtEnd = true;
       if (message.role !== "assistant" || message.runId !== runId) continue;
@@ -465,5 +488,14 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
       }
     }
   }
-  return messages;
+  if (!inserted.size) return messages;
+  const output: ChatMessage[] = [];
+  const stack = messages.slice().reverse();
+  while (stack.length) {
+    const row = stack.pop()!;
+    output.push(row);
+    // Repeated inserts directly after the same anchor put the newest first.
+    for (const child of inserted.get(row) ?? []) stack.push(child);
+  }
+  return output;
 }

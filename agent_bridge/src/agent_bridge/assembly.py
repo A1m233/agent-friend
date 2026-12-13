@@ -21,8 +21,10 @@ import platform
 import sys
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, cast
 
 from agent.approvals import ApprovalBroker, CatastrophicActionPolicy
@@ -480,6 +482,36 @@ def build_runtime(
         llm_providers.LLMAuthError: ``DEEPSEEK_API_KEY`` 缺失或非法（仅做格式预检；
             真正调 LLM 时仍可能再次抛）。
     """
+    # Join before publishing the runtime, including when assembly fails. Both
+    # operations keep their existing failure policy and finish before first use.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="BridgePreparation") as preparation:
+        return _assemble_runtime(settings, runtime_config, desktop_settings_reader, preparation)
+
+
+def _warm_memory(memory: Memory) -> None:
+    started = perf_counter()
+    try:
+        memory.warmup()
+    except Exception:
+        logger.warning("memory warmup failed; continuing startup", exc_info=True)
+    finally:
+        logger.info(
+            "bridge_startup phase=memory_warmup elapsed_ms=%.1f", (perf_counter() - started) * 1000
+        )
+
+
+def _assemble_runtime(
+    settings: BridgeSettings,
+    runtime_config: BridgeRuntimeConfig | None,
+    desktop_settings_reader: DesktopSettingsReader | None,
+    preparation: ThreadPoolExecutor,
+) -> BridgeRuntime:
+    codex_path_value = os.environ.get("AGENT_FRIEND_CODEX_EXECUTABLE")
+    codex_verification = (
+        preparation.submit(verify_codex_executable, Path(codex_path_value))
+        if codex_path_value
+        else None
+    )
     runtime_identity = _runtime_identity_from_env()
     logger.info(
         "[RuntimeContinuity] bridge_runtime_started runtime_instance_id=%s "
@@ -544,7 +576,11 @@ def build_runtime(
         personal_root=personal_skills_root,
         builtin_override_provider=builtin_overrides,
     )
+    started = perf_counter()
     skill_service.initialize()
+    logger.info(
+        "bridge_startup phase=skill_catalog elapsed_ms=%.1f", (perf_counter() - started) * 1000
+    )
     try:
         build_identity = runtime_build_identity()
     except RuntimeError:
@@ -557,11 +593,10 @@ def build_runtime(
         catalog=skill_service,
         product_version=product_version,
     )
-    codex_path_value = os.environ.get("AGENT_FRIEND_CODEX_EXECUTABLE")
     codex_executable: Path | None = None
-    if codex_path_value:
+    if codex_verification is not None:
         try:
-            codex_executable = verify_codex_executable(Path(codex_path_value))
+            codex_executable = codex_verification.result()
         except CodexIdentityError:
             logger.warning("governed Codex payload rejected", exc_info=True)
     command_runtime_root = settings.sessions_dir.parent / "command-runtime"
@@ -697,10 +732,7 @@ def build_runtime(
             search_service=memory_search,
             dense_model_dir=settings.memory_model_dir,
         )
-        try:
-            memory.warmup()
-        except Exception:
-            logger.warning("memory warmup failed; continuing startup", exc_info=True)
+        preparation.submit(_warm_memory, memory)
 
     time_provider = SystemTimeProvider()
     todo_store = TodoStore(settings.todos_db or settings.sessions_dir.parent / "todos" / "todos.db")
@@ -880,7 +912,7 @@ def build_runtime(
     workspace_recovery.set_failure_listener(notification_service.on_workspace_failure)
     agent_runtime.add_terminal_observer(notification_service.on_terminal)
     agent_runtime.listeners.manage_ambient_notifications()
-    transaction_reconciler.add_terminal_observer(notification_service.on_recovered)
+    transaction_reconciler.add_recovered_turn_observer(notification_service.on_recovered)
     approval_broker.add_listener(notification_service.on_approval)
 
     def make_schedule_runtime(

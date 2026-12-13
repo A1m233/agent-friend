@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -67,6 +68,8 @@ class DecodedRequest:
     initial_approval_mode: SessionApprovalMode | None = None
     skills: tuple[SkillSelection, ...] = ()
     references: tuple[QuotedTextReference, ...] = ()
+    input_target: dict[str, str] | None = None
+    apply_model_config: bool = False
 
     @property
     def requested_model(self) -> str | None:
@@ -157,6 +160,23 @@ def resolve_requested_model(payload: RunAgentInput) -> str | None:
     return config.model_id if config is not None else None
 
 
+def _input_target(props: dict[str, Any]) -> dict[str, str] | None:
+    if "inputTarget" not in props:
+        return None
+    target = props["inputTarget"]
+    if target == {"kind": "new"}:
+        return {"kind": "new"}
+    if isinstance(target, dict) and set(target) == {"kind", "createdAt"}:
+        created = target["createdAt"]
+        if target["kind"] == "existing" and isinstance(created, str):
+            try:
+                if datetime.fromisoformat(created).tzinfo is not None:
+                    return {"kind": "existing", "createdAt": created}
+            except ValueError:
+                pass
+    raise DecodeError("inputTarget 必须指定新会话或带创建时间的原会话")
+
+
 def resolve_initial_approval_mode(payload: RunAgentInput) -> SessionApprovalMode | None:
     """Decode the risk-acknowledged approval mode for a not-yet-created session."""
 
@@ -229,6 +249,15 @@ def decode_run_agent_input(payload: RunAgentInput) -> DecodedRequest:
         )
     except ValueError as exc:
         raise DecodeError(f"forwarded_props.{exc}") from exc
+    props = forwarded_props if isinstance(forwarded_props, dict) else {}
+    input_target = _input_target(props)
+    apply_config = props.get("applyModelConfig", False)
+    if not isinstance(apply_config, bool) or (
+        apply_config and (not input_target or not isinstance(props.get("modelConfig"), dict))
+    ):
+        raise DecodeError("applyModelConfig 需要指定目标和模型配置")
+    if input_target and (drafts or skills or references):
+        raise DecodeError("启动待发送只接受普通文字")
     return DecodedRequest(
         thread_id=payload.thread_id,
         run_id=payload.run_id,
@@ -239,4 +268,6 @@ def decode_run_agent_input(payload: RunAgentInput) -> DecodedRequest:
         initial_approval_mode=resolve_initial_approval_mode(payload),
         skills=skills,
         references=tuple(references),
+        input_target=input_target,
+        apply_model_config=apply_config,
     )

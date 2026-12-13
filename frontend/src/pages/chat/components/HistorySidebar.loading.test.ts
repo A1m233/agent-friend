@@ -96,8 +96,6 @@ describe("HistorySidebar session loading", () => {
       root.render(createElement(SidebarProvider, null, createElement(HistorySidebar, {
         memoryInspectorEnabled: false,
         onNewConversation: vi.fn(),
-        blockAutoRestore: vi.fn(),
-        isAutoRestoreBlocked: () => false,
       })));
     });
   }
@@ -232,15 +230,15 @@ describe("HistorySidebar session loading", () => {
     expect(container.textContent).toContain("之前保存的对话");
   });
 
-  it("keeps loading visible until the IM labels in the same refresh are ready", async () => {
+  it("opens the session list while its IM labels are still loading", async () => {
     const providers = deferred<ProviderInfo[]>();
     vi.mocked(imApi.listProviders).mockReturnValue(providers.promise);
     useConnectionStore.setState({ status: "online" });
     await mount();
     await act(async () => listRequest.resolve([session()]));
 
-    expectLoading();
-    expect(container.textContent).not.toContain("之前保存的对话");
+    expect(skeletons()).toHaveLength(0);
+    expect(container.textContent).toContain("之前保存的对话");
 
     await act(async () => providers.resolve([]));
 

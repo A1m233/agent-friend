@@ -268,3 +268,35 @@ def test_closing_a_row_does_not_consume_another_arrival(tmp_path: Path) -> None:
     store.dismiss(closed.notification_id, version=closed.version, now=NOW)
     assert store.get(waiting.notification_id) == waiting
     assert store.consume_sound(waiting.notification_id)
+
+
+def test_existing_ledger_builds_pending_index_and_partial_upgrade_can_resume(
+    tmp_path: Path,
+) -> None:
+    p = tmp_path / "notifications.db"
+    original = NotificationStore(p)
+    viewed = present(original, original.accept(fact(), provided_text="hello"))
+    original.dismiss(viewed.notification_id, version=viewed.version, now=NOW)
+    with sqlite3.connect(p) as db:
+        # The first attempt to open an old ledger can stop between independently restartable DDL.
+        db.execute("DROP INDEX notification_memory_pending")
+        db.execute("DROP TRIGGER notification_changed")
+        db.execute("DROP TRIGGER notification_created")
+        db.execute("DROP TABLE notification_changes")
+    reopened = NotificationStore(p)
+    assert [r.notification_id for r in reopened.memory_candidates(limit=3)] == [
+        viewed.notification_id
+    ]
+    reopened.mark_memory(viewed.notification_id, "projected")
+    assert not reopened.memory_candidates(limit=3)
+    assert reopened.snapshot_since(None)[1][0].delivery["status"] == "dismissed"
+
+
+def test_concurrent_generation_claim_and_read_only_idle_probe(tmp_path: Path) -> None:
+    store = NotificationStore(tmp_path / "notifications.db")
+    item = store.accept(fact())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: store.claim_next(), range(2)))
+    assert [r.notification_id for r in results if r] == [item.notification_id]
+    with store._transaction(), ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(store.claim_next).result(timeout=2) is None

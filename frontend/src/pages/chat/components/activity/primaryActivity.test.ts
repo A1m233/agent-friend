@@ -4,6 +4,8 @@ import type { SocialAuthRequestSnapshot } from "@/services";
 import type { ChatMessage, MessageBlock, ModelResponseProgress } from "@/types/chat";
 import type { RunSnapshot } from "@/types/run";
 import type { SessionRunPresentation } from "@/stores/runPresentation";
+import { appendTimelineRow } from "@/stores/messageReplacements";
+import { timelineLookup } from "@/stores/timelineLookup";
 import type { PendingApproval, RunningCommand } from "./approvalCandidates";
 import {
   resolvePrimaryActivity,
@@ -182,6 +184,66 @@ describe("resolvePrimaryActivity", () => {
       kind: "run",
       phase: "running",
       label: "任务仍在继续…",
+    });
+  });
+
+  describe("the first desktop reply", () => {
+    const human = { ...run(), origin: "human_input" };
+    const user: ChatMessage = {
+      id: "original", role: "user", createdAt: human.created_at, blocks: [],
+      status: "complete", inputDelivery: "submitting", submissionRunId: human.run_id,
+    };
+    const accepted: ChatMessage = {
+      ...user, inputDelivery: undefined, submissionRunId: undefined,
+      runId: human.run_id, inputStatus: "received",
+    };
+    const waiting = {
+      surface: "message", messageId: user.id, kind: "run", label: "正在准备回复…",
+    };
+    const resolve = (messages: ChatMessage[], snapshot = human, phase: SessionRunPresentation["phase"] = "running") =>
+      resolvePrimaryActivity(input({ messages, runPresentation: presentation({ run: snapshot, phase }) }));
+
+    it("keeps one wait on the same message through submit, receipt, and the first assistant activity", () => {
+      expect(resolve([user], { ...human, version: 0, status: "queued" }, "queued")).toMatchObject(waiting);
+      expect(resolve([user], human, "preparing")).toMatchObject(waiting);
+      expect(resolve([accepted])).toMatchObject(waiting);
+      expect(resolve([accepted], human, "stopping")).toMatchObject({
+        surface: "message", messageId: user.id, label: "正在取消当前任务，任务尚未结束…",
+      });
+      expect(resolve([accepted, message([], modelStatus), { ...user, id: "later" }])).toMatchObject({
+        surface: "message", messageId: "assistant-a", kind: "model",
+      });
+    });
+
+    it("does not infer ownership from a neighboring, unconfirmed, or unrelated input", () => {
+      const unrelated: ChatMessage[] = [
+        { ...user, submissionRunId: undefined },
+        { ...user, submissionRunId: "another" },
+        { ...user, inputDelivery: "unknown" },
+        { ...user, inputDelivery: "rejected" },
+        { ...user, runId: "another" },
+        { ...accepted, requestSource: { taskId: "x", taskName: "x", occurrenceId: "x" } },
+      ];
+      for (const row of unrelated) expect(resolve([row]).surface).toBe("dock");
+      expect(resolve([accepted, { ...message(), segmentClosed: true }]).surface).toBe("dock");
+      expect(resolve([accepted, { ...user, id: "later", submissionRunId: "other" }])).toMatchObject(waiting);
+      expect(resolve([accepted], { ...human, control_scope: "other" }).surface).toBe("dock");
+      expect(resolve([accepted], { ...human, session_id: "other" }).surface).toBe("dock");
+      expect(resolve([accepted], { ...human, origin: "session_request" }).surface).toBe("dock");
+    });
+
+    it("paints an optimistic append without a cold scan and reuses the index after a snapshot", () => {
+      let reads = 0;
+      const history = Array.from({ length: 1000 }, (_, i) => ({
+        ...accepted, id: String(i), get runId() { reads++; return `history-${i}`; },
+      }));
+      const fresh = { ...human, version: 0, input_accepted: false, status: "queued" as const };
+      expect(resolve(appendTimelineRow(history, user), fresh, "queued")).toMatchObject(waiting);
+      expect(reads).toBe(0);
+      timelineLookup(history);
+      reads = 0;
+      expect(resolve(appendTimelineRow(history, user))).toMatchObject(waiting);
+      expect(reads).toBe(0);
     });
   });
 

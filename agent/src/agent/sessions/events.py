@@ -203,14 +203,17 @@ class Event:
 
         ``ts`` 序列化为 UTC ISO 8601 字符串。
         """
-        obj = {
+        return json.dumps(self.to_json_object(), ensure_ascii=False)
+
+    def to_json_object(self) -> dict[str, Any]:
+        """Return the wire fields for immediate encoding. Payload and metadata are borrowed."""
+        return {
             "type": self.type,
             "uuid": self.uuid,
             "ts": _serialize_ts(self.ts),
             "payload": self.payload,
             "meta": self.meta,
         }
-        return json.dumps(obj, ensure_ascii=False)
 
     @classmethod
     def from_jsonl(cls, line: str) -> Event:
@@ -233,6 +236,11 @@ class Event:
             obj = json.loads(stripped)
         except json.JSONDecodeError as e:
             raise SessionCorruptError(f"事件行非合法 JSON: {e}") from e
+        return cls.from_json_object(obj)
+
+    @classmethod
+    def from_json_object(cls, obj: object) -> Event:
+        """Validate an already decoded event, taking ownership of its payload and metadata."""
         if not isinstance(obj, dict):
             raise SessionCorruptError(f"事件行顶层必须是 JSON 对象，实际: {type(obj).__name__}")
 

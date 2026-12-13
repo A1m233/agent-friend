@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -257,9 +257,12 @@ def events_at_application(active: list[Event]) -> list[Event]:
         for e in active
     ):
         return active
-    result: list[Event] = []
-    pending: dict[str, Event] = {}
-    for event in active:
+    return list(iter_application_events(active, {}))
+
+
+def iter_application_events(events: Iterable[Event], pending: dict[str, Event]) -> Iterator[Event]:
+    """Consume committed rows in order, carrying unapplied receipts across batches."""
+    for event in events:
         if event.type == "user_input_received" or event.meta.get("deferred_delivery"):
             pending[event.uuid] = event
         elif event.type in {"input_applied", "delivery_applied"}:
@@ -279,16 +282,13 @@ def events_at_application(active: list[Event]) -> list[Event]:
             for uid in ordered:
                 receipt = pending.pop(uid)
                 if uid in deliveries and receipt.meta.get("deferred_delivery"):
-                    result.append(receipt)
+                    yield receipt
                 elif uid in ids and receipt.type == "user_input_received":
-                    result.append(
-                        replace(user_message(receipt), meta={"run_id": event.meta["run_id"]})
-                    )
+                    yield replace(user_message(receipt), meta={"run_id": event.meta["run_id"]})
                 else:
                     raise SessionCorruptError("input application has no active unconsumed receipt")
         else:
-            result.append(event)
-    return result
+            yield event
 
 
 def active_application(event: Event, inactive: set[str]) -> Event | None:

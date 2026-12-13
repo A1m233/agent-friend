@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -194,6 +196,37 @@ def test_builtin_diagnostic_skills_activate_with_complete_resources(
         )
 
 
+def test_builtin_installer_reads_packaged_files_once_and_verifies_installed_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "packaged"
+    entry = _write_skill(source, "example")
+    resource = entry.parent / "resource.bin"
+    resource.write_bytes(b"\0resource bytes\0")
+    fingerprint = _package_digest(source)
+    monkeypatch.setattr("agent.skills.builtin.resources.files", lambda _package: source)
+    reads: list[Path] = []
+    read_bytes = Path.read_bytes
+
+    def count_read(path: Path) -> bytes:
+        reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count_read)
+    installer = BuiltinSkillInstaller(target_root=tmp_path / "skills")
+    installed = installer.install()
+    assert installed.name == fingerprint
+    assert sorted(reads) == sorted([entry, resource])
+    reads.clear()
+    assert installer.install() == installed
+    assert sorted(reads) == sorted(
+        [entry, resource, installed / "example/SKILL.md", installed / "example/resource.bin"]
+    )
+    (installed / "example/resource.bin").write_bytes(b"tampered")
+    with pytest.raises(RuntimeError, match="verification failed"):
+        installer.install()
+
+
 def test_builtin_installer_rejects_unexpected_files_in_existing_bundle(
     tmp_path: Path,
 ) -> None:
@@ -225,6 +258,39 @@ def test_service_refreshes_changed_skill_without_reusing_stale_body(tmp_path: Pa
     assert turn.catalog.generation == initial.generation + 1
     assert turn.activations[0].contents.replace("\r\n", "\n").endswith("version two\n")
     assert turn.activations[0].version != record.version
+
+
+def test_nonblocking_watcher_reconciles_changes_before_subscription(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    personal = tmp_path / "personal"
+    service = SkillCatalogService(personal_root=personal, shared_root=tmp_path / "shared")
+    initial = service.initialize()
+    assert service.refresh(only_if_changed=True) is initial
+    _write_skill(personal, "registration-gap")
+    subscribed = threading.Event()
+    first_poll = threading.Event()
+
+    def watch(
+        *_roots: Path, stop_event: threading.Event, **_kwargs: object
+    ) -> Iterator[set[tuple[object, str]]]:
+        subscribed.set()
+        assert first_poll.wait(5)
+        yield set()
+        stop_event.wait(5)
+
+    monkeypatch.setattr("agent.skills.watcher.watch", watch)
+    service.start(wait_for_ready=False)
+    try:
+        assert subscribed.wait(5)
+        assert all(item.name != "registration-gap" for item in service.snapshot.entries)
+        first_poll.set()
+        _wait_until(
+            lambda: any(item.name == "registration-gap" for item in service.snapshot.entries)
+        )
+    finally:
+        first_poll.set()
+        service.stop()
 
 
 def test_watcher_adds_and_removes_skill_without_restart(tmp_path: Path) -> None:

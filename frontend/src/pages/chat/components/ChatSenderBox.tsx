@@ -4,6 +4,7 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
 } from "react";
 import { ChatSender } from "@tdesign-react/chat";
@@ -22,6 +23,8 @@ interface ChatSenderBoxProps extends ChatSenderProps {
   onNativePasteFiles?: (files: File[]) => void;
   shouldIgnoreNativeValueChange?: () => boolean;
   sendBlocked?: boolean;
+  /** Session-scoped send or execution-scoped stop intent for the shared native action. */
+  actionKey?: string;
   blockedSendReason?: string;
   onBlockedSend?: () => void;
   onNativeEditorChange?: (state: ChatSenderEditorState) => void;
@@ -37,6 +40,7 @@ export const ChatSenderBox = forwardRef<HTMLElement, ChatSenderBoxProps>(
       onNativePasteFiles,
       shouldIgnoreNativeValueChange,
       sendBlocked = false,
+      actionKey,
       blockedSendReason,
       onBlockedSend,
       onNativeEditorChange,
@@ -48,6 +52,7 @@ export const ChatSenderBox = forwardRef<HTMLElement, ChatSenderBoxProps>(
   ) => {
     const senderRef = useRef<HTMLElement | null>(null);
     const composingRef = useRef(false);
+    const pressedAction = useRef<string | null>(null);
     const restoringSelectionRef = useRef(false);
 
     // TDesign's React wrapper binds events through ref.current, so ChatSender must receive an object ref.
@@ -56,11 +61,55 @@ export const ChatSenderBox = forwardRef<HTMLElement, ChatSenderBoxProps>(
     useEffect(() => {
       // Keep the sender's own button, icon and disabled styles. A native title
       // explains the disabled action without replacing it through the actions slot.
-      const button = senderRef.current?.shadowRoot?.querySelector<HTMLElement>(".t-chat__input__button");
-      if (!button || !blockedSendReason || props.loading) return;
-      button.title = blockedSendReason;
-      return () => { button.removeAttribute("title"); };
-    }, [blockedSendReason, props.loading]);
+      const action = senderRef.current?.shadowRoot?.querySelector<HTMLElement>(".t-chat__input__button");
+      if (!action) return;
+      const button = action.shadowRoot?.querySelector("button");
+      const reason = !props.loading && blockedSendReason;
+      if (reason) action.title = reason;
+      if (button) {
+        const label = props.loading ? (props.sendBtnLoading ? "正在停止" : "停止当前回复") : "发送";
+        button.setAttribute("aria-label", label);
+        button.title = reason || label;
+      }
+      return () => {
+        if (reason) action.removeAttribute("title");
+        button?.removeAttribute("aria-label");
+        button?.removeAttribute("title");
+      };
+    }, [blockedSendReason, props.loading, props.sendBtnLoading]);
+
+    useLayoutEffect(() => {
+      const sender = senderRef.current;
+      if (!sender || !actionKey) return;
+      const onAction = (event: Event) => event.composedPath().some(
+        node => node instanceof HTMLElement && node.classList.contains("t-chat__input__button"),
+      );
+      const press = (event: Event) => { pressedAction.current = onAction(event) ? actionKey : null; };
+      const key = (event: KeyboardEvent) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        if (event.repeat && onAction(event)) event.preventDefault();
+        else press(event);
+      };
+      const click = (event: MouseEvent) => {
+        const pressed = pressedAction.current;
+        pressedAction.current = null;
+        if (!onAction(event)) return;
+        // The same native button survives a send, a session change and a run handoff.
+        // Do not reinterpret the second click of a double-click as a stop.
+        if ((pressed && pressed !== actionKey) || (props.loading && event.detail > 1)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      };
+      sender.addEventListener("pointerdown", press, true);
+      sender.addEventListener("keydown", key, true);
+      sender.addEventListener("click", click, true);
+      return () => {
+        sender.removeEventListener("pointerdown", press, true);
+        sender.removeEventListener("keydown", key, true);
+        sender.removeEventListener("click", click, true);
+      };
+    }, [actionKey, props.loading]);
 
     useEffect(() => {
       if (!voiceSelection || !senderRef.current) return;

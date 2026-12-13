@@ -80,14 +80,22 @@ export function isActiveRunMessage(
 }
 
 /** A stop or error can precede the first output for an accepted follow-up. */
+export function terminalAfterInput(row: ChatMessage, runId: string): ChatMessage {
+  return { id: `run:${runId}:after:${row.id}`, runId, role: "assistant",
+    replyToUserMessageId: row.id, createdAt: row.createdAt, status: "streaming", blocks: [] };
+}
+
+export function needsTerminalSegment(outcome: string | null) {
+  return outcome === "failed" || outcome === "cancelled" || outcome === "interrupted";
+}
+
 export function addMissingTerminalSegment(messages: ChatMessage[], runId: string, outcome: string | null): ChatMessage[] {
-  if (outcome !== "failed" && outcome !== "cancelled" && outcome !== "interrupted") return messages;
+  if (!needsTerminalSegment(outcome)) return messages;
   for (let index = messages.length - 1; index >= 0; index--) {
     const row = messages[index];
     if (row.runId !== runId || row.inputDelivery) continue;
     if (row.role === "assistant") return messages;
-    const terminal: ChatMessage = { id: `run:${runId}:after:${row.id}`, runId, role: "assistant",
-      replyToUserMessageId: row.id, createdAt: row.createdAt, status: "streaming", blocks: [] };
+    const terminal = terminalAfterInput(row, runId);
     return [...messages.slice(0, index + 1), terminal, ...messages.slice(index + 1)];
   }
   return messages;
@@ -97,11 +105,16 @@ export function activeRunActivityMessageId(
   messages: readonly ChatMessage[],
   activeRunId: string | null | undefined,
 ): string | null {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message && isActiveRunMessage(message, activeRunId)) return message.id;
+  return activeRunActivityMessage(messages, activeRunId)?.id ?? null;
+}
+
+export function activeRunActivityMessage(
+  messages: readonly ChatMessage[], activeRunId: string | null | undefined,
+): ChatMessage | undefined {
+  if (!activeRunId) return undefined;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (isActiveRunMessage(messages[index], activeRunId)) return messages[index];
   }
-  return null;
 }
 
 export function shouldShowMessageActionBar(

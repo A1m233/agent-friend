@@ -1,14 +1,17 @@
 import type { ChatMessage } from "@/types/chat";
 import type { RunSnapshot } from "@/types/run";
 
-export function isRunAwaitingStart(message: ChatMessage, run: RunSnapshot | undefined): boolean {
+export type RunTimingMessage = Pick<ChatMessage, "runId" | "messageSource" | "status" | "runOutcome"
+  | "runStartedAt" | "runFinishedAt" | "priorExecutionSeconds"> & { blocks: { length: number } };
+
+export function isRunAwaitingStart(message: RunTimingMessage, run: RunSnapshot | undefined): boolean {
   if (run) return run.status === "queued";
   // A fresh optimistic placeholder is not a historical record with missing timing data.
   return message.status === "streaming" && message.blocks.length === 0
     && !message.runOutcome && !message.runStartedAt && !message.runFinishedAt;
 }
 
-export function elapsedRunSeconds(message: ChatMessage, run: RunSnapshot | undefined, now: number): number | null {
+export function elapsedRunSeconds(message: RunTimingMessage, run: RunSnapshot | undefined, now: number): number | null {
   const startedAt = run?.started_at ?? message.runStartedAt;
   const finishedAt = run?.finished_at ?? message.runFinishedAt;
   if (!startedAt || (!finishedAt && run?.status !== "running")) return null;

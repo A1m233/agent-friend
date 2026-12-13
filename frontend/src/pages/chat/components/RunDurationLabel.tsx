@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
-import type { ChatMessage } from "@/types/chat";
 import type { RunSnapshot } from "@/types/run";
-import { elapsedRunSeconds, formatRunDuration } from "./runTiming";
+import { elapsedRunSeconds, formatRunDuration, type RunTimingMessage } from "./runTiming";
 
-export function RunDurationLabel({ message, run }: { message: ChatMessage; run?: RunSnapshot }) {
+export function RunDurationLabel({ message, run }: { message: RunTimingMessage; run?: RunSnapshot }) {
   const live = run?.status === "running";
   const outcome = run?.outcome ?? message.runOutcome;
   const stopped = run?.status === "running" || run?.status === "queued"

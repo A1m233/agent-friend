@@ -41,6 +41,12 @@ export function useBubblePresentation({ onExitComplete }: { onExitComplete?: (id
     let native: BubblePresentationState | null = null;
     let unlisten: (() => void) | undefined;
     let key = "";
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const watchPresentation = () => {
+      if (timer === undefined) {
+        timer = setInterval(() => { if (!key) schedule(); else acknowledge(); }, 1000);
+      }
+    };
     let pending = false;
     let running = false;
     let plannedTarget = "";
@@ -243,10 +249,13 @@ export function useBubblePresentation({ onExitComplete }: { onExitComplete?: (id
       active.forEach((node) => finishedExits.delete(node.dataset.bubbleId!));
       const exits = nodes.filter((node) => node.dataset.state === "exiting" && !finishedExits.has(node.dataset.bubbleId!));
       const nextKey = JSON.stringify([active.map((node) => [node.dataset.bubbleId, height(node)]), exits.map((node) => node.dataset.bubbleId)]);
+      watchPresentation();
       try { await visibility.setVisible(nodes.length > 0); } catch (error) { console.warn("bubble visibility unavailable", error); return; }
       if (stopped || measuredDomRevision !== domRevision) return;
       dirty = false;
       if (!nodes.length) {
+        clearInterval(timer);
+        timer = undefined;
         token += 1; key = ""; pending = false; running = false; revision = Number.POSITIVE_INFINITY;
         completeAnimation = null;
         cancelAnimations(); known.clear(); finishedExits.clear(); return;
@@ -288,7 +297,6 @@ export function useBubblePresentation({ onExitComplete }: { onExitComplete?: (id
     mutation.observe(document.body, { subtree: true, childList: true, characterData: true,
       attributes: true, attributeFilter: ["data-state", "data-truncated"] });
     document.addEventListener("scroll", acknowledge, true);
-    const timer = setInterval(() => { if (!key) schedule(); else acknowledge(); }, 1000);
     void listen<BubblePresentationState>(BUBBLE_LAYOUT_APPLIED_EVENT, (event) => apply(event.payload))
       .then(async (stop) => {
         if (stopped) { stop(); return; }

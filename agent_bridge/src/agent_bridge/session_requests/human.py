@@ -42,7 +42,11 @@ def receipt_for(session_id: str, event: Event) -> InputReceipt:
     if event.type != "user_input_received":
         raise ValueError("user_input_id_conflict")
     return InputReceipt(
-        session_id, event.meta["run_id"], event.uuid, event.meta["previous_event_id"]
+        session_id,
+        event.meta["run_id"],
+        event.uuid,
+        event.meta["previous_event_id"],
+        event.meta.get("input_session_created_at"),
     )
 
 

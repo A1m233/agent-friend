@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
+import agent_bridge.assembly as assembly
 import agent_bridge.runtime_config as bridge_runtime_config_module
 import pytest
 from agent.tools.builtin.conversation_history import ConversationHistoryTool
@@ -28,6 +30,7 @@ from agent import (
     ContextCompactionUnavailableError,
     ContextInputTooLargeError,
     MalformedToolCallError,
+    make_default_registry,
 )
 from llm_providers import (
     LLMModelUnavailableError,
@@ -43,6 +46,75 @@ from runtime_config import (
     DesktopSettingsReader,
     credential_source_for_mode,
 )
+
+
+def test_memory_warmup_overlaps_assembly_and_finishes_before_the_runtime_is_returned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_FRIEND_DATA_DIR", str(tmp_path))
+    started, registered, warmed = threading.Event(), threading.Event(), threading.Event()
+
+    def warmup(_memory: object) -> None:
+        started.set()
+        if registered.wait(5):
+            warmed.set()
+
+    def register_tools(*args: Any, **kwargs: Any) -> Any:
+        assert started.wait(5)
+        registered.set()
+        return make_default_registry(*args, **kwargs)
+
+    monkeypatch.setattr("memory.Memory.warmup", warmup)
+    monkeypatch.setattr(assembly, "make_default_registry", register_tools)
+    runtime = build_runtime(
+        BridgeSettings(memory_enabled=True, im_enabled=False),
+        runtime_config=resolve_bridge_runtime_config(credential_source_for_mode("env-only")),
+    )
+    try:
+        assert warmed.is_set()
+    finally:
+        runtime.close()
+
+
+def test_quiesce_during_scheduled_recovery_keeps_due_work_for_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_FRIEND_DATA_DIR", str(tmp_path))
+    runtime = build_runtime(
+        BridgeSettings(memory_enabled=False, im_enabled=False),
+        runtime_config=resolve_bridge_runtime_config(credential_source_for_mode("env-only")),
+    )
+    assert runtime.agent_runtime and runtime.scheduled_run_tracker and runtime.schedule_coordinator
+    assert runtime.first_party_skill_updater
+    monkeypatch.setattr(runtime.first_party_skill_updater, "start", lambda: None)
+    recovering, release, rechecked, dispatching = (threading.Event() for _ in range(4))
+    snapshot = runtime.agent_runtime.activity_snapshot
+
+    def recover() -> None:
+        recovering.set()
+        assert release.wait(5)
+
+    def observe_activity() -> Any:
+        result = snapshot()
+        if release.is_set() and not result.accepting:
+            rechecked.set()
+        return result
+
+    monkeypatch.setattr(runtime.scheduled_run_tracker, "start", recover)
+    monkeypatch.setattr(runtime.schedule_coordinator, "start", dispatching.set)
+    monkeypatch.setattr(runtime.agent_runtime, "activity_snapshot", observe_activity)
+    with TestClient(create_app_with_runtime(runtime, lifecycle_token="owner")) as client:
+        try:
+            assert recovering.wait(5)
+            response = client.post(
+                "/internal/lifecycle/quiesce", headers={"X-Agent-Friend-Lifecycle-Token": "owner"}
+            )
+            assert response.status_code == 200
+            release.set()
+            assert rechecked.wait(5)
+        finally:
+            release.set()
+    assert not dispatching.is_set()
 
 
 def test_persistent_runtime_registers_recall_past_chats(

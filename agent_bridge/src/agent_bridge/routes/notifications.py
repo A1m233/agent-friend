@@ -58,8 +58,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         return runtime.notification_service
 
     @router.get("")
-    def snapshot() -> dict[str, Any]:
-        return {"notifications": service().snapshot()}
+    def snapshot(since: str | None = None) -> dict[str, Any]:
+        return service().snapshot_since(since)
 
     if runtime.settings.dev_mode:
 

@@ -3,6 +3,12 @@
 详见 README.md 与 docs/requirements/001-foundation-chat-and-memory/design.md §4.1。
 """
 
+import os
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 from .catalog import (
     CATALOG_REVISION,
     DEEPSEEK_API_BASE,
@@ -39,7 +45,6 @@ from .catalog import (
     replace_spec_model,
     validate_model_runtime_config,
 )
-from .client import LLMClient, ResolvedModelLimits
 from .credential_validation import (
     CredentialValidationResult,
     classify_credential_validation_error,
@@ -112,6 +117,45 @@ from .stream_events import (
     ProviderToolCall,
 )
 from .timeouts import ModelCallDeadlineExceeded, ModelTimeoutPolicy
+
+
+def _needs_eager_client() -> bool:
+    # Keep the original import failure for missing SDKs. In DEV mode LiteLLM
+    # can also load .env before settings are read. Never move that side effect
+    # onto a later worker or change the process's dotenv or metadata policy.
+    sdk = find_spec("litellm")
+    if sdk is None:
+        raise ModuleNotFoundError("No module named 'litellm'", name="litellm")
+    if find_spec("openai") is None:
+        raise ModuleNotFoundError("No module named 'openai'", name="openai")
+    if os.environ.get("LITELLM_MODE", "DEV") != "DEV":
+        return False
+    try:
+        roots = [Path.cwd()]
+        if not getattr(sys, "frozen", False):
+            if not sdk.origin:
+                return True
+            roots.append(Path(sdk.origin).absolute().parent)
+        paths = {path for root in roots for path in (root, *root.parents)}
+        return any((path / ".env").exists() for path in paths)
+    except OSError:
+        return True
+
+
+if TYPE_CHECKING or _needs_eager_client():
+    from .client import LLMClient, ResolvedModelLimits
+else:
+
+    def __getattr__(name: str) -> object:
+        if name in {"LLMClient", "ResolvedModelLimits"}:
+            from .client import LLMClient, ResolvedModelLimits
+
+            return LLMClient if name == "LLMClient" else ResolvedModelLimits
+        raise AttributeError(name)
+
+    def __dir__() -> list[str]:
+        return sorted(set(globals()) | set(__all__))
+
 
 __version__ = "0.1.0"
 

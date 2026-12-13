@@ -12,14 +12,27 @@ export function inputRefused(error: unknown): boolean {
   return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
+export function lookupInputReceipt(input: ChatInput): Promise<InputReceipt> {
+  return input.inputTarget ? chatInputsApi.targetedReceipt(input) : chatInputsApi.get(input.threadId, input.messageId);
+}
+
 /** A lost response cannot decide whether the writer already fsynced the input. */
-export async function submitWithReceipt(input: ChatInput, lookupFirst = false): Promise<InputReceipt> {
+export async function submitWithReceipt(input: ChatInput, lookupFirst = false, confirmed?: () => InputReceipt | undefined): Promise<InputReceipt> {
   if (!lookupFirst) {
     try { return await chatInputsApi.submit(input); }
-    catch (error) { if (inputRefused(error)) throw error; }
+    catch (error) {
+      const pushed = confirmed?.();
+      if (pushed) return pushed;
+      if (inputRefused(error)) throw error;
+    }
   }
-  try { return await chatInputsApi.get(input.threadId, input.messageId); }
+  try { return await lookupInputReceipt(input); }
   catch (error) {
+    const pushed = confirmed?.();
+    if (pushed) return pushed;
+    if (input.inputTarget && httpStatus(error) === 409) throw error;
+    // A missing new journal may already have been received and then deleted.
+    if (input.inputTarget?.kind === "new") throw new Error("receipt_unknown", { cause: error });
     if (httpStatus(error) !== 404) throw new Error("receipt_unknown", { cause: error });
   }
   return chatInputsApi.submit(input);

@@ -37,17 +37,18 @@ class BuiltinSkillInstaller:
 
     def install(self) -> Path:
         bundle = resources.files(BUILTIN_PACKAGE)
-        packaged_files = _resource_files(bundle)
+        # Use the same packaged bytes for the directory fingerprint, verification
+        # and installation. This also binds a new install to the exact input hashed.
         files = [
-            (relative, resource)
-            for relative, resource in packaged_files
+            (relative, resource.read_bytes())
+            for relative, resource in _resource_files(bundle)
             if relative != "__init__.py"
         ]
         digest = hashlib.sha256()
-        for relative, resource in files:
+        for relative, content in files:
             digest.update(relative.encode("utf-8"))
             digest.update(b"\0")
-            digest.update(resource.read_bytes())
+            digest.update(content)
             digest.update(b"\0")
         fingerprint = digest.hexdigest()
         system_root = self._target_root / ".system"
@@ -64,10 +65,10 @@ class BuiltinSkillInstaller:
             staging = system_root / f".{fingerprint}.staging-{os.getpid()}-{uuid4().hex}"
             staging.mkdir(parents=False, exist_ok=False)
             try:
-                for relative, resource in files:
+                for relative, content in files:
                     destination = staging / Path(relative)
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_bytes(resource.read_bytes())
+                    destination.write_bytes(content)
                 os.replace(staging, target)
             except FileExistsError:
                 if not target.is_dir():
@@ -78,15 +79,14 @@ class BuiltinSkillInstaller:
         return target
 
     @staticmethod
-    def _matches(target: Path, files: list[tuple[str, Traversable]]) -> bool:
+    def _matches(target: Path, files: list[tuple[str, bytes]]) -> bool:
         try:
-            expected = {relative for relative, _resource in files}
+            expected = {relative for relative, _ in files}
             actual = {
                 path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()
             }
             return actual == expected and all(
-                (target / Path(relative)).read_bytes() == resource.read_bytes()
-                for relative, resource in files
+                (target / relative).read_bytes() == content for relative, content in files
             )
         except OSError:
             return False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from collections import OrderedDict
 from collections.abc import Callable
@@ -13,14 +14,16 @@ from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from time import perf_counter, thread_time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from ..business_index.cancellation import sticky_cancellation
 from ..errors import SessionCorruptError
 from ..query import CancelCheck, check_cancel
 from ..session import Session
 from ..store_types import SourceVersion
 from .codec import RECOVERY_SEMANTICS_VERSION, SNAPSHOT_SCHEMA_VERSION, decode_state, encode_state
 from .digests import SourceDigestTracker, SourceHasher
+from .receipts import ReceiptSuffixes
 
 if TYPE_CHECKING:
     from ..rollout import RolloutCommitState
@@ -57,6 +60,56 @@ def _encode(value: object) -> bytes:
     ).encode("utf-8")
 
 
+# In the canonical v1 envelope, state is the last body field. The fixed
+# framing lets us verify the exact stored bytes without re-encoding the state.
+_BODY = b'{"body":'
+_STATE = b',"state":'
+_DIGEST = b',"sha256":"'
+_END = b'"}'
+_TRAILER_SIZE = len(_DIGEST) + 2 * sha256().digest_size + len(_END)
+
+
+def _trailer(body: bytes | memoryview) -> bytes:
+    return _DIGEST + sha256(body).hexdigest().encode("ascii") + _END
+
+
+def _finite_float(token: str) -> float:
+    # Preserve the writer's allow_nan=False check, including overflowing exponents.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite snapshot number")
+    return value
+
+
+def _header(encoded: bytes) -> tuple[dict[str, Any], int]:
+    # Metadata contains only version numbers, session identity and source digest.
+    # Never search an unbounded or damaged state for its own start marker.
+    boundary = encoded.find(_STATE, len(_BODY), 4096)
+    if not encoded.startswith(_BODY + b"{") or boundary < 0:
+        raise ValueError("invalid snapshot header")
+    header = json.loads(
+        encoded[len(_BODY) : boundary] + b"}",
+        parse_constant=_finite_float,
+        parse_float=_finite_float,
+    )
+    return header, boundary + len(_STATE)
+
+
+def _verified_state(encoded: bytes, start: int, cancel_check: CancelCheck) -> object:
+    view = memoryview(encoded)
+    end = len(view) - _TRAILER_SIZE
+    if end <= start or not encoded.endswith(b"}" + _trailer(view[len(_BODY) : end])):
+        raise ValueError("snapshot digest mismatch")
+    check_cancel(cancel_check)
+    # Decode just the verified state. A memoryview avoids copying the large
+    # body into a second bytes object before UTF-8 decoding.
+    return json.loads(
+        str(view[start : end - 1], "utf-8"),
+        parse_constant=_finite_float,
+        parse_float=_finite_float,
+    )
+
+
 class ExecutionSnapshotCache:
     def __init__(
         self,
@@ -67,6 +120,7 @@ class ExecutionSnapshotCache:
     ) -> None:
         self._root = base_dir / ".execution"
         self._tracker = tracker
+        self.receipts = ReceiptSuffixes()
         self._maintenance_guard = maintenance_guard
         self._lock = RLock()
         self._observations: OrderedDict[str, ExecutionCacheObservation] = OrderedDict()
@@ -116,43 +170,73 @@ class ExecutionSnapshotCache:
         read_source: Callable[[], tuple[SourceVersion, SourceHasher]],
         is_current: Callable[[], bool],
         cancel_check: CancelCheck = None,
+        read_with_suffix: Callable[[int], tuple[SourceVersion, SourceHasher, bytes]] | None = None,
     ) -> Session | None:
+        # A foreground receipt can supersede a preload during any expensive
+        # snapshot step. Never interpret a cancellation as cache corruption.
+        cancel_check = sticky_cancellation(cancel_check)
         check_cancel(cancel_check)
+        suffix = None
         try:
             encoded = self.path(session_id).read_bytes()
-            envelope = json.loads(encoded)
-            body = envelope["body"]
+            check_cancel(cancel_check)
+            header, state_start = _header(encoded)
+            if header.get("source_version") != list(source_version):
+                suffix = self.receipts.get(session_id, source_version)
+                if (
+                    suffix is None
+                    or read_with_suffix is None
+                    or header.get("source_version") != list(suffix.before)
+                ):
+                    raise ValueError("snapshot source mismatch")
             if (
-                envelope.get("sha256") != sha256(_encode(body)).hexdigest()
-                or body.get("schema") != SNAPSHOT_SCHEMA_VERSION
-                or body.get("semantics") != RECOVERY_SEMANTICS_VERSION
-                or body.get("session_id") != session_id
-                or body.get("source_version") != list(source_version)
+                header.get("schema") != SNAPSHOT_SCHEMA_VERSION
+                or header.get("semantics") != RECOVERY_SEMANTICS_VERSION
+                or header.get("session_id") != session_id
             ):
                 raise ValueError("snapshot metadata mismatch")
-            session = decode_state(body.get("state"), session_id)
+            state = _verified_state(encoded, state_start, cancel_check)
+            snapshot_bytes = len(encoded)
+            del encoded
+            check_cancel(cancel_check)
+            session = decode_state(state, session_id)
+            del state
         except FileNotFoundError:
+            check_cancel(cancel_check)
             self._observe(session_id, ExecutionCacheObservation("absent"))
             return None
         except (OSError, ValueError, TypeError, KeyError, AttributeError, SessionCorruptError):
+            check_cancel(cancel_check)
             self._observe(session_id, ExecutionCacheObservation("invalid"))
             return None
         check_cancel(cancel_check)
         started = perf_counter()
         # Always read the entire source for a cold restore, even if mtime and size
-        # are unchanged. A process-local tracker is only for write maintenance.
-        verified_version, hasher = read_source()
+        # are unchanged. An early receipt can have invalidated a perfectly good
+        # snapshot before speculative preparation finished. In that case hash
+        # the original prefix and read the small suffix from the same handle.
+        if suffix is not None and read_with_suffix is not None:
+            verified_version, hasher, data = read_with_suffix(suffix.size)
+        else:
+            verified_version, hasher = read_source()
+            data = b""
+        valid = verified_version == source_version and hasher.hexdigest() == header.get(
+            "source_sha256"
+        )
+        if valid and suffix is not None:
+            try:
+                for event in suffix.decode(data):
+                    session.append(event)
+                hasher.update(data)
+            except (ValueError, TypeError, KeyError, SessionCorruptError):
+                valid = False
         elapsed = (perf_counter() - started) * 1000
-        if (
-            verified_version != source_version
-            or hasher.hexdigest() != body.get("source_sha256")
-            or not is_current()
-        ):
+        if not valid or not is_current():
             self._tracker.discard(session_id)
             self._observe(
                 session_id,
                 ExecutionCacheObservation(
-                    "source_changed", elapsed, source_version[2], len(encoded)
+                    "source_changed", elapsed, source_version[2], snapshot_bytes
                 ),
             )
             return None
@@ -162,7 +246,7 @@ class ExecutionSnapshotCache:
         session.execution_snapshot_digest = hasher.hexdigest()
         self._observe(
             session_id,
-            ExecutionCacheObservation("hit", elapsed, source_version[2], len(encoded)),
+            ExecutionCacheObservation("hit", elapsed, source_version[2], snapshot_bytes),
         )
         return session
 
@@ -210,18 +294,11 @@ class ExecutionSnapshotCache:
             # The canonical body is also the exact byte slice stored inside the
             # unchanged JSON envelope. Do not encode/sort a large tree twice.
             encoded_body = _encode(body)
-            encoded = b"".join(
-                (
-                    b'{"body":',
-                    encoded_body,
-                    b',"sha256":"',
-                    sha256(encoded_body).hexdigest().encode("ascii"),
-                    b'"}',
-                )
-            )
+            del body
+            encoded = (_BODY, encoded_body, _trailer(encoded_body))
             phases["serialization_ms"] = (perf_counter() - phase_started) * 1000
             phases["serialization_cpu_ms"] = (thread_time() - phase_cpu) * 1000
-            size = len(encoded)
+            size = sum(map(len, encoded))
             self._root.mkdir(parents=True, exist_ok=True)
             published = self._publish_encoded(session_id, encoded, is_current, phases)
             status = "stored" if published else "source_changed"
@@ -255,7 +332,7 @@ class ExecutionSnapshotCache:
     def _publish_encoded(
         self,
         session_id: str,
-        encoded: bytes,
+        encoded: tuple[bytes, bytes, bytes],
         is_current: Callable[[], bool],
         phases: dict[str, float],
     ) -> bool:
@@ -272,7 +349,7 @@ class ExecutionSnapshotCache:
                 phase_started, phase_cpu = perf_counter(), thread_time()
                 temporary.unlink(missing_ok=True)
                 with temporary.open("xb") as stream:
-                    stream.write(encoded)
+                    stream.writelines(encoded)
                     stream.flush()
                     os.fsync(stream.fileno())
                 phases["write_flush_ms"] = (perf_counter() - phase_started) * 1000
@@ -293,6 +370,7 @@ class ExecutionSnapshotCache:
 
     def delete(self, session_id: str) -> None:
         """Caller holds the same authoritative maintenance guard used by publish."""
+        self.receipts.discard(session_id)
         self._tracker.discard(session_id)
         self.path(session_id).unlink(missing_ok=True)
         self.path(session_id).with_suffix(".tmp").unlink(missing_ok=True)

@@ -59,6 +59,9 @@ export interface SessionComposerState extends SessionApprovalModeState {
   model: string;
   reasoningPreset: string;
   read_only: boolean;
+  created_at?: string;
+  supports_input_target?: boolean;
+  navigation_visible?: boolean;
 }
 
 export interface SessionPreparation {

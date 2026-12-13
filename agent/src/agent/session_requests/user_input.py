@@ -63,3 +63,4 @@ class InputReceipt:
     run_id: str
     message_id: str
     previous_event_id: str | None
+    session_created_at: str | None = None

@@ -40,7 +40,7 @@ from agent.runtime.steering import RunInputBuffer
 from agent.sessions.continuation import continuation_target
 from agent.sessions.query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot
 from agent.sessions.read_views.display import display_event, public_reasoning_payload
-from agent.system_prompt import DESKTOP_CHAT_SURFACE
+from agent.system_prompt import DESKTOP_CHAT_SURFACE, InteractionSurfaceId
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -203,16 +203,22 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
 
     @app.get("/v1/sessions/{session_id}/composer")
     async def get_composer(session_id: str, request: Request) -> dict[str, Any]:
-        session = await read_session(
-            request, lambda cancel: mgr.composer_session(session_id, cancel_check=cancel)
-        )
-        return {
-            "session_id": session_id,
-            "model": session.current_model,
-            "reasoningPreset": session.current_model_config.reasoning_preset,
-            "read_only": session.origin_kind == "inner_world",
-            **mgr.approval_mode_state(session).to_dict(),
-        }
+        def load(cancel: CancelCheck) -> dict[str, Any]:
+            session = mgr.composer_session(session_id, cancel_check=cancel)
+            visible, approval = mgr.composer_visibility_and_approval(session)
+            return {
+                "session_id": session_id,
+                "model": session.current_model,
+                "reasoningPreset": session.current_model_config.reasoning_preset,
+                "created_at": session.created_at.isoformat(),
+                "supports_input_target": True,
+                "navigation_visible": visible,
+                "read_only": session.origin_kind == "inner_world",
+                **approval.to_dict(),
+            }
+
+        result: dict[str, Any] = await read_session(request, load)
+        return result
 
     @app.get("/v1/sessions/{session_id}/history")
     async def get_history_window(
@@ -657,6 +663,29 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 post_turn_external=runtime.agent_runtime is not None,
             )
 
+        def edit(
+            conv: Conversation,
+            value: str,
+            run_id: str,
+            surface: InteractionSurfaceId | None,
+            cancel: CancelCheck = None,
+        ) -> Iterator[ConversationEvent]:
+            with attachment_plan.publishing() as refs:
+                yield from conv.edit_resend_latest(
+                    value,
+                    attachments=refs,
+                    references=replacement_references,
+                    expected_user_uuid=target.uuid,
+                    expected_user_content=target_content,
+                    expected_reference_fingerprint=quoted_text_references_fingerprint(
+                        original_references
+                    ),
+                    channel="text",
+                    surface=surface,
+                    run_id=run_id,
+                    cancel_check=cancel,
+                )
+
         handle = None
         if runtime.agent_runtime is not None:
 
@@ -665,19 +694,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 run_request: RunRequest,
                 token: CancellationToken,
             ) -> Iterator[ConversationEvent]:
-                return conv.edit_resend_latest(
-                    text,
-                    attachments=attachment_plan.resolve(),
-                    references=replacement_references,
-                    expected_user_uuid=target.uuid,
-                    expected_user_content=target_content,
-                    expected_reference_fingerprint=quoted_text_references_fingerprint(
-                        original_references
-                    ),
-                    channel="text",
-                    surface=run_request.surface,
-                    run_id=run_request.run_id,
-                    cancel_check=token.raise_if_cancelled,
+                return edit(
+                    conv, text, run_request.run_id, run_request.surface, token.raise_if_cancelled
                 )
 
             handle = runtime.agent_runtime.submit(
@@ -701,18 +719,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 run_id=run_id,
                 accept=accept,
                 agent_runtime=runtime.agent_runtime,
-                run_conversation=lambda conv, value: conv.edit_resend_latest(
-                    value,
-                    attachments=attachment_plan.resolve(),
-                    references=replacement_references,
-                    expected_user_uuid=target.uuid,
-                    expected_user_content=target_content,
-                    expected_reference_fingerprint=quoted_text_references_fingerprint(
-                        original_references
-                    ),
-                    channel="text",
-                    surface=DESKTOP_CHAT_SURFACE,
-                    run_id=run_id,
+                run_conversation=lambda conv, value: edit(
+                    conv, value, run_id, DESKTOP_CHAT_SURFACE
                 ),
                 channel="text",
                 surface=DESKTOP_CHAT_SURFACE,

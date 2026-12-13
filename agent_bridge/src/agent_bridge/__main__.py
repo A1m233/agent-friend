@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = config_mode_from_env()
     settings = BridgeSettings(**settings_kwargs_for_mode(mode))
-    app = create_app()
+    app = create_app(settings=settings)
     server = uvicorn.Server(
         uvicorn.Config(
             app,

@@ -6,8 +6,6 @@ import re
 from urllib.parse import urljoin
 
 import httpx
-from lxml import html as lxml_html
-from trafilatura import extract
 
 from ....tool_runtime.evidence import normalize_url
 from .provider import (
@@ -105,6 +103,9 @@ def extract_static_html(
     final_url: str,
 ) -> ExtractedContent:
     """Extract main Markdown and anchor links without performing network I/O."""
+
+    from lxml import html as lxml_html
+    from trafilatura import extract
 
     body = (
         extract(

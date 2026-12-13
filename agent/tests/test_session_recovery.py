@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import json
 import weakref
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -379,6 +380,37 @@ def test_reconciler_appends_recovered_result_from_adapter(tmp_path: Path) -> Non
     result = next(event for event in report.session.events if event.type == "tool_call_result")
     assert result.payload["content"] == "recovered"
     assert result.payload["result_origin"] == "host_recovered_result"
+
+
+@pytest.mark.parametrize("closed", [10, 1000])
+def test_terminal_selection_does_not_rescan_tools_per_finished_run(
+    tmp_path: Path, closed: int
+) -> None:
+    class Requests(dict[tuple[str, str], Event]):
+        visited = 0
+
+        def __iter__(self) -> Iterator[tuple[str, str]]:
+            for key in super().__iter__():
+                self.visited += 1
+                yield key
+
+    store, sid = _store_with_request(tmp_path)
+    recover = ToolTransactionReconciler(store, runtime_instance_id="new")
+    work = recover._transactions(store.load(sid), None)
+    work.requests = tracked = Requests(work.requests)
+    request = next(iter(tracked.values()))
+    for n in range(closed):
+        run_id = f"closed-{n}"
+        tracked[(run_id, "tool")] = request
+        work.results.add((run_id, "tool"))
+        work.prior_owner_runs.add(run_id)
+        work.terminal_runs.add(run_id)
+    work.prior_owner_runs.add("without-tools")
+    assert work.ready_to_close(set()) == {"without-tools"}
+    assert tracked.visited <= len(tracked)
+    work.results.add(("run-1", "event-call-1"))
+    assert work.ready_to_close(set()) == {"without-tools", "run-1"}
+    assert tracked.visited <= 2 * len(tracked)
 
 
 def test_reconciler_only_adds_terminal_after_result_was_already_committed(

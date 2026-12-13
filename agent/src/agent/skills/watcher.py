@@ -25,7 +25,7 @@ class SkillWatcher:
         self._ready_event = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def start(self) -> None:
+    def start(self, *, wait_for_ready: bool = True) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -36,7 +36,8 @@ class SkillWatcher:
             daemon=True,
         )
         self._thread.start()
-        self._ready_event.wait(timeout=2)
+        if wait_for_ready:
+            self._ready_event.wait(timeout=2)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -66,7 +67,9 @@ class SkillWatcher:
                 )
             )
             try:
-                restart = False
+                # A file can change between the initial catalog (or a previous
+                # watch) and subscription. Reconcile once after each subscription.
+                first_poll = True
                 for changes in watch(
                     *roots,
                     stop_event=self._stop_event,
@@ -76,22 +79,21 @@ class SkillWatcher:
                     rust_timeout=1_000,
                     yield_on_timeout=True,
                 ):
-                    self._ready_event.set()
                     if self._stop_event.is_set():
                         return
                     desired = self._existing_watch_roots()
-                    if desired != roots:
-                        self._service.refresh()
-                        restart = True
-                    if changes and self._relevant(changes):
-                        self._service.refresh()
+                    if (
+                        first_poll
+                        or desired != roots
+                        or self._relevant(changes)
+                        or time.monotonic() - last_reconcile >= 60
+                    ):
+                        self._service.refresh(only_if_changed=first_poll)
                         last_reconcile = time.monotonic()
                         desired = self._existing_watch_roots()
-                        restart = restart or desired != roots
-                    elif time.monotonic() - last_reconcile >= 60:
-                        self._service.refresh()
-                        last_reconcile = time.monotonic()
-                    if restart:
+                    first_poll = False
+                    self._ready_event.set()
+                    if desired != roots:
                         break
                 backoff = 1
             except Exception as exc:

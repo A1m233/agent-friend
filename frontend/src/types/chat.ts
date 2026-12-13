@@ -177,6 +177,8 @@ export interface ChatMessage {
   previousEventId?: string | null;
   /** Only local user messages awaiting an authoritative receipt have a delivery state. */
   inputDelivery?: "submitting" | "unknown" | "rejected";
+  /** Local submission candidate only. The receipt decides the actual owner. */
+  submissionRunId?: string;
   /** Explicit journal receipt/apply evidence. Legacy user messages have neither. */
   inputStatus?: "received" | "applied";
   unprocessedAtEnd?: boolean;

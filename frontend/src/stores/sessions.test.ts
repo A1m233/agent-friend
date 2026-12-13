@@ -51,6 +51,7 @@ import type { SessionSummary } from "@/types/meta";
 import {
   collectBoundIMTypesBySession,
   emitSessionsChanged,
+  refreshVisibleSessions,
   startSessionsChangedSubscriber,
   useArchivedSessionsStore,
   useSessionsStore,
@@ -108,6 +109,18 @@ beforeEach(() => {
 });
 
 describe("sessions store", () => {
+  it("shares the navigation read while focus and window visibility events overlap", async () => {
+    const pending = deferred<SessionSummary[]>();
+    mockList.mockReturnValueOnce(pending.promise);
+    const first = refreshVisibleSessions();
+    expect(refreshVisibleSessions()).toBe(first);
+    pending.resolve([summary("s")]);
+    await first;
+    expect(mockList).toHaveBeenCalledTimes(1);
+    mockList.mockResolvedValueOnce([]);
+    await refreshVisibleSessions();
+    expect(mockList).toHaveBeenCalledTimes(2);
+  });
   it("marks the list as loaded only after a successful refresh", async () => {
     const request = deferred<SessionSummary[]>();
     mockList.mockReturnValueOnce(request.promise);

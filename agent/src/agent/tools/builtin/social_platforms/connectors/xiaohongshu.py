@@ -19,8 +19,6 @@ from typing import Any, ClassVar, Protocol, cast
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 
 from agent.paths import user_data_dir
 
@@ -123,6 +121,9 @@ class OfficialMcpTransport:
         return self._read_timeout_seconds
 
     async def _list_tools(self, endpoint: str) -> tuple[McpToolDefinition, ...]:
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
         async with (
             streamable_http_client(endpoint) as (read_stream, write_stream),
             ClientSession(
@@ -141,6 +142,9 @@ class OfficialMcpTransport:
     async def _call_tool(
         self, endpoint: str, name: str, arguments: dict[str, Any]
     ) -> McpCallResult:
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
         timeout_seconds = self._tool_timeout_seconds(name)
         async with (
             streamable_http_client(endpoint) as (read_stream, write_stream),

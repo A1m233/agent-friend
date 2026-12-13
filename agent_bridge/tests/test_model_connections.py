@@ -102,6 +102,23 @@ def test_invalid_committed_configuration_keeps_admission_blocked(tmp_path: Path)
     runtime.finish(token)
 
 
+def test_model_client_failure_releases_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, config, reference = fixture(tmp_path)
+
+    def fail(_spec: object) -> None:
+        raise ImportError("transport unavailable")
+
+    monkeypatch.setattr("llm_providers.LLMClient", fail)
+    with (
+        pytest.raises(ImportError, match="transport unavailable"),
+        runtime.bind(default_model_runtime_config(reference)),
+    ):
+        pytest.fail("A broken client must not be handed to the caller")
+    runtime.finish(runtime.prepare([config["connections"][0]["id"]]))
+
+
 def test_owner_routes_validate_defaults_and_recover_lost_prepare_response(tmp_path: Path) -> None:
     from typing import cast
 
@@ -228,7 +245,7 @@ def test_draft_probe_without_context_runs_bounded_generation_and_tool_roundtrip(
                 ),
             )
 
-    monkeypatch.setattr(inspection, "LLMClient", Client)
+    monkeypatch.setattr("llm_providers.LLMClient", Client)
     result = inspection.inspect_draft(
         {
             "mode": "probe",
@@ -268,7 +285,7 @@ def test_probe_auth_failure_is_redacted_and_skips_tools(
         def stream(self, request: Any) -> Any:
             pytest.fail("must not probe tools after auth failure")
 
-    monkeypatch.setattr(inspection, "LLMClient", Client)
+    monkeypatch.setattr("llm_providers.LLMClient", Client)
     result = inspection.inspect_draft(
         {
             "mode": "probe",

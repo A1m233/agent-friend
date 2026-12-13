@@ -42,6 +42,7 @@ vi.mock("@/services", () => ({
     cancel: vi.fn(),
   },
   sessionsApi: {
+    composer: vi.fn(async (id: string) => ({ session_id: id, read_only: false })),
     get: vi.fn(),
     getOlder: vi.fn(),
     getApprovalMode: vi.fn(),
@@ -56,6 +57,7 @@ vi.mock("@/lib/persistence/chatUi", () => ({
 }));
 
 import { setLastChatSessionId } from "@/lib/persistence/chatUi";
+import { selectStartupChatTarget, useStartupChatTargetStore } from "./startupChatTarget";
 import { setModelCatalogForTests, type ModelCatalog } from "@/lib/model-config";
 import {
   continueToolResultStream,
@@ -1238,6 +1240,45 @@ describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
     expect(mockSetLastChatSessionId).toHaveBeenLastCalledWith(null);
   });
 
+  it("does not navigate a confirmed first receipt to a recreated session", async () => {
+    vi.mocked(sessionsApi.composer).mockResolvedValueOnce({
+      session_id: "first", model: "test", reasoningPreset: "none", read_only: false,
+      created_at: "replacement", supports_input_target: true, navigation_visible: true,
+      approval_mode: "per_request", approval_mode_version: 0,
+    });
+    const opened = await useConversationStore.getState().openSession("first", { expectedCreatedAt: "original" });
+    expect(opened).toBe(false);
+    expect(useConversationStore.getState().currentSessionId).toBeNull();
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(mockSetLastChatSessionId).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newer new-chat choice while validating the first receipt's destination", async () => {
+    const pending = deferred<Awaited<ReturnType<typeof sessionsApi.composer>>>();
+    vi.mocked(sessionsApi.composer).mockReturnValueOnce(pending.promise);
+    const opening = useConversationStore.getState().openSession("first", { expectedCreatedAt: "original" });
+    useConversationStore.getState().newSession();
+    pending.resolve({
+      session_id: "first", model: "test", reasoningPreset: "none", read_only: false,
+      created_at: "original", supports_input_target: true, navigation_visible: true,
+      approval_mode: "per_request", approval_mode_version: 0,
+    });
+    expect(await opening).toBe(false);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(useConversationStore.getState().currentSessionId).toBeNull();
+  });
+
+  it("resumes an interrupted startup restore after opening a notification fails", async () => {
+    const old = { kind: "existing", sessionId: "old", createdAt: "original" } as const;
+    selectStartupChatTarget(old, "old");
+    useConversationStore.setState({ currentSessionId: "old", historyLoading: true });
+    mockGet.mockRejectedValueOnce(new Error("notification target gone"));
+    const opened = await useConversationStore.getState().openSession("other", { failureMode: "previous" });
+    expect(opened).toBe(false);
+    expect(useConversationStore.getState().currentSessionId).toBe("old");
+    expect(useStartupChatTargetStore.getState()).toMatchObject({ target: old, restoringSessionId: "old" });
+  });
+
   it("从归档搜索结果打开消息时保持 detached，并提交稳定事件锚点", async () => {
     mockGet.mockResolvedValue(sessionDetail("sid-archived", "归档历史"));
     const result: SessionMessageSearchResult = {
@@ -1998,7 +2039,7 @@ describe("conversation store · background detail refresh", () => {
     useConversationStore.setState({ currentSessionId: "independent", runSnapshots: {}, runCalibrationPhase: "ready" });
     mockGet.mockRejectedValueOnce(new Error("history unavailable"));
     const refresh = useConversationStore.getState().refreshCurrentSession("independent");
-    expect(openComposerSession).toHaveBeenCalledWith("independent", expect.any(Function));
+    expect(openComposerSession).toHaveBeenCalledWith("independent", expect.any(Function), undefined);
     const apply = vi.mocked(openComposerSession).mock.calls.at(-1)![1];
     apply({ session_id: "independent", model: "deepseek/deepseek-chat", reasoningPreset: "none",
       read_only: false, approval_mode: "per_request", approval_mode_version: 0 });

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from .catalog import ModelPurpose, ModelRuntimeConfig, build_provider_spec
-from .client import LLMClient
 from .protocol import LanguageModel
 
 
@@ -23,6 +22,8 @@ def create_language_model(
     Callers choose a product provider and model, while ``llm_providers`` keeps
     ownership of ``ProviderSpec`` and the concrete LiteLLM-backed client.
     """
+
+    from .client import LLMClient
 
     return LLMClient(
         build_provider_spec(

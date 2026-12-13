@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
+from . import source_lookup
 from .schema import serialize_ts
 
 LAYERS = ("episodic", "semantic", "core_profile_entry")
@@ -174,6 +175,8 @@ class SourceLifecycle:
         if not session_id or not operation_id or kind not in {"rewrite", "delete"}:
             raise ValueError("invalid memory source operation")
         refs = {f"{session_id}#{uid}" for uid in event_uuids}
+        if kind == "rewrite":
+            source_lookup.complete_backfill(self.conn, self.lock, self.transaction)
         with self.transaction():
             key = (session_id, operation_id)
             existing = self.conn.execute(
@@ -238,16 +241,17 @@ class SourceLifecycle:
         creation_identity: str | None,
     ) -> tuple[list[tuple[str, str]], set[str]]:
         """Legacy episode ranges include interior events. Never treat a maintenance approval as evidence."""
-        positions = {uid: i for i, uid in enumerate(source_order)}
+        positions: dict[str, int] | None = None
+        cut: list[int] = []
         # Untagged historical rows predate the first generation-aware deletion.
         accept_legacy = not self.conn.execute(
             "SELECT 1 FROM memory_source_operation WHERE session_id=? AND kind='delete' "
             "AND state='finished' AND creation_identity != ? LIMIT 1",
             (session_id, creation_identity),
         ).fetchone()
-        cut = sorted(positions[uid] for ref in refs if (uid := ref.partition("#")[2]) in positions)
 
         def touches(ref: str) -> bool:
+            nonlocal positions, cut
             if ref in refs:
                 return True
             prefix, sep, tail = ref.partition("#")
@@ -256,19 +260,36 @@ class SourceLifecycle:
                 return False
             if f"{session_id}#{first}" in refs or f"{session_id}#{last}" in refs:
                 return True
+            if positions is None:
+                positions = {uid: i for i, uid in enumerate(source_order)}
+                cut = sorted(
+                    positions[uid] for ref in refs if (uid := ref.partition("#")[2]) in positions
+                )
             if first not in positions or last not in positions:
                 return False
             i = bisect_left(cut, positions[first])
             return i < len(cut) and cut[i] <= positions[last]
 
+        args: dict[str, object] = {
+            "layer": "episodic",
+            "session": session_id,
+            "prefix": session_id + "#%",
+            "wanted": json.dumps(sorted(refs)),
+            "identity": creation_identity,
+            "legacy": accept_legacy,
+        }
+        candidates = source_lookup.candidates(self.conn, session_id, refs, source_order, args)
+        episode_filter = f"e.id IN ({candidates}) AND " if candidates is not None else ""
+        fact_filter = f"t.id IN ({candidates}) AND " if candidates is not None else ""
         episodes: dict[str, str] = {}
         for row in self.conn.execute(
-            """SELECT e.id,e.source_ref,
+            f"""SELECT e.id,e.source_ref,
                 (SELECT json_group_array(s.source_ref) FROM memory_episode_source s WHERE s.episode_id=e.id)
                FROM episodic e LEFT JOIN memory_fact_generation g ON g.layer='episodic' AND g.item_id=e.id
-               WHERE e.source_ref LIKE ? AND (? IS NULL OR g.creation_identity=?
-                    OR (? AND g.creation_identity IS NULL))""",
-            (f"{session_id}#%", creation_identity, creation_identity, accept_legacy),
+               WHERE {episode_filter}e.source_ref LIKE :prefix
+                   AND (:identity IS NULL OR g.creation_identity=:identity
+                        OR (:legacy AND g.creation_identity IS NULL))""",
+            args,
         ):
             direct = json.loads(row[2])
             if (direct and refs.intersection(direct)) or (not direct and touches(row[1])):
@@ -277,15 +298,18 @@ class SourceLifecycle:
 
         aliases = refs.union(episodes, episodes.values())
 
+        args["wanted"] = json.dumps(sorted(refs.union(episodes)))
         for layer in ("semantic", "core_profile_entry"):
+            args["layer"] = layer
             semantic = layer == "semantic"
             include_maintained = " OR t.source='maintenance'" if semantic else ""
             source = "t.source" if semantic else "NULL"
             for row in self.conn.execute(
                 f"SELECT id,provenance,{source} FROM {layer} t LEFT JOIN memory_fact_generation g "
-                "ON g.layer=? AND g.item_id=t.id WHERE (? IS NULL OR g.creation_identity=? "
-                f"OR (? AND g.creation_identity IS NULL){include_maintained})",
-                (layer, creation_identity, creation_identity, accept_legacy),
+                f"ON g.layer=:layer AND g.item_id=t.id WHERE {fact_filter}"
+                "(:identity IS NULL OR g.creation_identity=:identity "
+                f"OR (:legacy AND g.creation_identity IS NULL){include_maintained})",
+                args,
             ):
                 matched = {
                     r
@@ -390,13 +414,7 @@ class SourceLifecycle:
                     (row[2], session_id),
                 )
             if kind == "rewrite":
-                cur = self.conn.execute(
-                    """UPDATE semantic SET deleted_at=?,updated_at=? WHERE deleted_at IS NULL AND id IN (
-                       SELECT o.semantic_id FROM memory_maintenance_origin o GROUP BY o.semantic_id
-                       HAVING COUNT(*)=SUM(EXISTS(SELECT 1 FROM memory_source_hold h
-                         JOIN memory_source_operation op USING(session_id,operation_id)
-                         WHERE h.layer='semantic' AND h.item_id=o.origin_id AND op.state='finished')))""",
-                    (timestamp, timestamp),
+                counts["semantic"] += source_lookup.revoke_maintenance(
+                    self.conn, session_id, operation_id, timestamp
                 )
-                counts["semantic"] += cur.rowcount
             return counts

@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
-import openai
 
 from .catalog import (
     DEEPSEEK_PROVIDER_ID,
@@ -48,6 +47,8 @@ def _status_code(exc: BaseException) -> int | None:
 def classify_credential_validation_error(exc: Exception) -> CredentialValidationResult:
     """Classify only explicit auth evidence as an invalid credential."""
 
+    import openai
+
     status = _status_code(exc)
     if status in {401, 403} or isinstance(
         exc,
@@ -63,11 +64,17 @@ def classify_credential_validation_error(exc: Exception) -> CredentialValidation
     return CredentialValidationResult("temporarily_unavailable", "validation_unavailable")
 
 
+def _openai_client(**kwargs: Any) -> Any:
+    import openai
+
+    return openai.OpenAI(**kwargs)
+
+
 def validate_provider_credential(
     provider_id: str,
     api_key: str,
     *,
-    client_factory: Callable[..., Any] = openai.OpenAI,
+    client_factory: Callable[..., Any] = _openai_client,
     http_client_factory: Callable[..., Any] = httpx.Client,
 ) -> CredentialValidationResult:
     """Call the provider's model-list endpoint without creating a completion."""

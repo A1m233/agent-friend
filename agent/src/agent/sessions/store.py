@@ -20,10 +20,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from threading import Lock
 from time import monotonic, perf_counter
-from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, TextIO, cast
 
 import portalocker
 from portalocker.exceptions import AlreadyLocked, LockException
@@ -34,10 +35,11 @@ from llm_providers import (
     validate_model_runtime_config,
 )
 
+from ..file_fingerprint import file_fingerprint
 from ..message_exposure import content_version
 from . import edit_journal
 from .business_index import BusinessIndex
-from .business_index.builds import BusinessBuilds
+from .business_index.builds import BuildTail, BusinessBuilds
 from .business_index.cancellation import sticky_cancellation
 from .business_index.reads import is_index_busy, is_index_corrupt, retry_index_read
 from .changes import SessionChangeBroker
@@ -80,6 +82,7 @@ from .read_views.journal import read_assistant_messages_by_id
 from .read_views.lines import reverse_lines
 from .recall import RecallBuilder, SessionRecallSnapshot, query_session_recall
 from .recall.index import RecallIndex
+from .recovery_scan import RecoveryChecks, RecoverySource
 from .rollout_encoding import RolloutDecoder
 from .session import Session
 from .store_types import SessionLoadDiagnostics, SessionReadState
@@ -186,10 +189,29 @@ class SessionSummary:
     origin_occurrence_id: str | None = None
 
 
-def navigation_summaries(store: SessionStore) -> list[SessionSummary]:
+NavigationProjection = Callable[[SessionSummary], SessionSummary | None]
+
+
+def recovery_sources(store: SessionStore, cancel_check: CancelCheck) -> Iterator[RecoverySource]:
+    discover = getattr(store, "recovery_sources", None)
+    if callable(discover):
+        yield from cast(Iterator[RecoverySource], discover(cancel_check))
+        return
+    for row in navigation_summaries(store):
+        check_cancel(cancel_check)
+        yield RecoverySource(row.session_id, row.created_at)
+
+
+def navigation_summaries(
+    store: SessionStore, project: NavigationProjection | None = None
+) -> list[SessionSummary]:
     """Identity, title and activity only. The head model is not current configuration."""
+    optimized = getattr(store, "project_navigation", None)
+    if project is not None and optimized is not None:
+        return cast(list[SessionSummary], optimized(project))
     method = getattr(store, "list_navigation", store.list)
-    return cast(list[SessionSummary], method())
+    rows = cast(list[SessionSummary], method())
+    return rows if project is None else [row for item in rows if (row := project(item)) is not None]
 
 
 class SessionStore(Protocol):
@@ -309,6 +331,7 @@ class JsonlSessionStore:
         self._source_digests = SourceDigestTracker()
         self._configuration = ConfigurationCache(self._base_dir)
         self._activity_times = ActivityTimes(self._base_dir)
+        self._recovery_checks = RecoveryChecks(self._base_dir)
         self._execution_cache = ExecutionSnapshotCache(
             self._base_dir, self._source_digests, maintenance_guard=self.maintenance_guard
         )
@@ -316,6 +339,7 @@ class JsonlSessionStore:
         self._activity_cache: OrderedDict[Path, tuple[SourceVersion, SessionActivity]] = (
             OrderedDict()
         )
+        self._navigation_heads: dict[Path, tuple[list[int], SessionSummary]] = {}
         self._summary_lock = Lock()
         # Each lease also remembers whether its current tail has been checked.
         self._writer_versions: dict[str, tuple[SourceVersion, bool]] = {}
@@ -451,6 +475,14 @@ class JsonlSessionStore:
             return
         self._append_events(session_id, events)
 
+    def append_prepared_event(
+        self, session_id: str, event: Event, expected: SourceVersion
+    ) -> tuple[SourceVersion, str] | None:
+        """Carry forward the byte proof of the exact prefix extended by this fsync."""
+        before, after = self._append_events(session_id, [event])
+        digest = self._source_digests.digest(session_id, after) if before == expected else None
+        return (after, digest) if digest is not None else None
+
     @contextmanager
     def maintenance_guard(self, session_id: str) -> Iterator[None]:
         """Serialize file replacement with appends, including the open/rename gap."""
@@ -534,6 +566,7 @@ class JsonlSessionStore:
         chunks: list[bytes],
         is_edit: bool,
     ) -> None:
+        self._execution_cache.receipts.discard(session_id)
         if session_id not in self._writer_versions:
             return
         with suppress(OSError):
@@ -553,7 +586,9 @@ class JsonlSessionStore:
                         digest.update(chunk)
                     self._uncertain_writes[session_id] = (actual, digest.hexdigest())
 
-    def _append_events(self, session_id: str, events: list[Event]) -> None:
+    def _append_events(
+        self, session_id: str, events: list[Event]
+    ) -> tuple[SourceVersion, SourceVersion]:
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
@@ -631,6 +666,18 @@ class JsonlSessionStore:
                             encoded,
                             clean_boundary=clean_boundary,
                         )
+                        self._execution_cache.receipts.record(
+                            session_id,
+                            before,
+                            after,
+                            encoded[0]
+                            if clean_boundary
+                            and session_id in self._writer_versions
+                            and len(events) == 1
+                            and events[0].type == "user_input_received"
+                            and events[0].meta.get("request_fingerprint")
+                            else None,
+                        )
                         self._business_builds.appended(
                             session_id, before, after, events, encoded, clean_boundary
                         )
@@ -682,6 +729,7 @@ class JsonlSessionStore:
             except Exception as exc:
                 # The old persisted version remains distinguishable from `after`.
                 observe_query_maintenance_failure(session_id, exc)
+        return before, after
 
     def _advance_read_caches(
         self,
@@ -817,20 +865,28 @@ class JsonlSessionStore:
             and session.loaded_source_version == self._source_version(path)
         )
 
-    def load_business(self, session_id: str, *, cancel_check: CancelCheck = None) -> Session:
+    def load_verified_business(
+        self, session_id: str, *, cancel_check: CancelCheck = None
+    ) -> Session:
+        return self.load_business(session_id, cancel_check=cancel_check, verify_source=True)
+
+    def load_business(
+        self, session_id: str, *, cancel_check: CancelCheck = None, verify_source: bool = False
+    ) -> Session:
         # Maintenance (including orphan recovery) must not build a persistent
         # chat index for every unopened session. Read only the business journal.
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
-        try:
-            indexed = self._business_index.read_existing(
-                session_id, self._source_version(path), cancel_check
-            )
-            if indexed is not None and self.can_reuse_loaded(indexed):
-                return indexed
-        except (OSError, sqlite3.Error, SessionCorruptError, ValueError):
-            check_cancel(cancel_check)
+        if not verify_source:
+            try:
+                indexed = self._business_index.read_existing(
+                    session_id, self._source_version(path), cancel_check
+                )
+                if indexed is not None and self.can_reuse_loaded(indexed):
+                    return indexed
+            except (OSError, sqlite3.Error, SessionCorruptError, ValueError):
+                check_cancel(cancel_check)
         records, diagnostics, version, _ = self._read_records(
             session_id, query_only=True, cancel_check=cancel_check
         )
@@ -850,6 +906,7 @@ class JsonlSessionStore:
             session_id,
             source_version=version,
             read_source=lambda: self._hash_source(path, cancel_check),
+            read_with_suffix=lambda size: self._hash_prefix(path, cancel_check, size),
             is_current=lambda: self._source_version(path) == version,
             cancel_check=cancel_check,
         )
@@ -979,10 +1036,17 @@ class JsonlSessionStore:
             )
         except (OSError, sqlite3.Error):
             cached = None
-        if cached is not None:
+
+        if isinstance(cached, HistoryWindow):
             if self._source_version(path) != version:
                 raise ValueError("History changed; reload the latest page")
-            return cached
+            with path.open("rb") as handle:
+                token = file_fingerprint(handle)
+            if token is not None and (
+                cached.source_fingerprint is None or tuple(token) == cached.source_fingerprint
+            ):
+                return cached
+            cached = None
         result = read_window(
             path,
             version,
@@ -990,32 +1054,52 @@ class JsonlSessionStore:
             before=before,
             history_epoch=history_epoch,
             cancel_check=cancel_check,
+            checkpoint=cached,
         )
-        try:
-            self._business_index.remember_tail(
-                result,
-                before,
-                lambda: self._source_version(path) == version,
-                cancel_check,
-            )
-        except (OSError, sqlite3.Error, LockException) as exc:
-            observe_query_maintenance_failure(session_id, exc)
-        if self._source_version(path) != version:
-            raise ValueError("History changed; reload the latest page")
+
+        if result.source_fingerprint is None:
+            if self._source_version(path) != version:
+                raise ValueError("History changed; reload the latest page")
+            return result
+        token = list(result.source_fingerprint)
+        with path.open("rb") as pinned:
+
+            def still_current() -> bool:
+                return self._source_version(path) == version and file_fingerprint(pinned) == token
+
+            try:
+                self._business_index.remember_tail(result, before, still_current, cancel_check)
+            except (OSError, sqlite3.Error, LockException) as exc:
+                observe_query_maintenance_failure(session_id, exc)
+            if not still_current():
+                raise ValueError("History changed; reload the latest page")
         return result
 
     def _hash_source(
         self, path: Path, cancel_check: CancelCheck
     ) -> tuple[SourceVersion, SourceHasher]:
+        version, digest, _ = self._hash_prefix(path, cancel_check, 0)
+        return version, digest
+
+    def _hash_prefix(
+        self, path: Path, cancel_check: CancelCheck, suffix_size: int
+    ) -> tuple[SourceVersion, SourceHasher, bytes]:
         with self._read_lock(path, cancel_check) as locked:
             version = self._handle_version(locked, path)
             descriptor = os.dup(locked.fileno())
         digest = sha256()
         with os.fdopen(descriptor, "rb") as source:
-            for chunk in self._read_snapshot_bytes(source, version[2], cancel_check):
+            # The cache rejects a raced version. Never read beyond the pinned file.
+            suffix_size = min(suffix_size, version[2])
+            for chunk in self._read_snapshot_bytes(source, version[2] - suffix_size, cancel_check):
                 digest.update(chunk)
+            suffix = (
+                b"".join(self._read_snapshot_bytes(source, suffix_size, cancel_check))
+                if suffix_size
+                else b""
+            )
         check_cancel(cancel_check)
-        return version, digest
+        return version, digest, suffix
 
     def publish_execution_snapshot(
         self, session: Session, commit: RolloutCommitState | None
@@ -1191,6 +1275,7 @@ class JsonlSessionStore:
         *,
         cancel_check: CancelCheck = None,
         materialize_rollout: bool = True,
+        receipt_tail: BuildTail | None = None,
     ) -> Iterator[Event]:
         """Read a pinned prefix; consumers must exhaust it to validate corruption."""
         cancel_check = sticky_cancellation(cancel_check)
@@ -1228,11 +1313,19 @@ class JsonlSessionStore:
                         snapshot_handles.enter_context(snapshot)
                 if snapshot is not None:
                     chunks = self._read_snapshot_bytes(snapshot, version[2], cancel_check)
+                if receipt_tail is not None:
+                    chunks = chain(
+                        chunks, self._business_builds.receipt_chunks(receipt_tail, state)
+                    )
                 # Read and parse incrementally outside the file lock. Keep the
                 # descriptor alive through the last parsed record.
                 with observation.parsing(), observation.phase("stream_read_parse"):
+                    offset = 0
                     for lineno, line in enumerate(self._snapshot_lines(chunks), start=1):
                         check_cancel(cancel_check)
+                        state.record_offset = offset
+                        state.record_size = len(line)
+                        offset += len(line)
                         digest.update(line)
                         observation.byte_count += len(line)
                         if not line.strip():
@@ -1487,6 +1580,8 @@ class JsonlSessionStore:
         session_id: str,
         cancel_check: CancelCheck,
         observation: SessionQueryObservation | None = None,
+        *,
+        inputs_only: bool = False,
     ) -> SourceVersion:
         try:
             if observation is not None:
@@ -1494,7 +1589,9 @@ class JsonlSessionStore:
             with observe_session_query(session_id) as own:
                 own.action = "hit"
                 own.cache_source = "persistent"
-                return self._ensure_history_version(session_id, cancel_check, own)
+                return self._ensure_history_version(
+                    session_id, cancel_check, own, inputs_only=inputs_only
+                )
         except AlreadyLocked as exc:
             check_cancel(cancel_check)
             raise SessionIndexBusyError("会话索引正在维护，请重试") from exc
@@ -1506,15 +1603,44 @@ class JsonlSessionStore:
                 raise SessionIndexBusyError("会话索引暂时繁忙，请重试") from exc
             raise SessionPersistError("会话索引暂不可用，请重试") from exc
 
+    def _receipt_event_at(
+        self, session_id: str, version: SourceVersion, offset: int, size: int
+    ) -> Event:
+        path = self._existing_path(session_id)
+        if path is None or self._source_version(path) != version:
+            raise SessionHistoryChanged()
+        try:
+            with self._read_lock(path, None) as handle:
+                if self._handle_version(handle, path) != version:
+                    raise SessionHistoryChanged()
+                if offset < 0 or size <= 0 or offset + size > version[2]:
+                    raise SessionCorruptError("invalid receipt position")
+                handle.seek(offset)
+                data = handle.read(size)
+                if len(data) != size:
+                    raise SessionHistoryChanged()
+                return Event.from_jsonl(data.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise SessionCorruptError("invalid receipt encoding") from exc
+        except (OSError, LockException) as exc:
+            raise SessionPersistError("会话收件记录暂不可读") from exc
+
     def _ensure_history_version(
-        self, session_id: str, cancel_check: CancelCheck, observation: SessionQueryObservation
+        self,
+        session_id: str,
+        cancel_check: CancelCheck,
+        observation: SessionQueryObservation,
+        *,
+        inputs_only: bool = False,
     ) -> SourceVersion:
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
         version = self._source_version(path)
         try:
-            if self._business_index.matches(session_id, version, cancel_check):
+            if self._business_index.matches(
+                session_id, version, cancel_check, inputs_only=inputs_only
+            ):
                 return version
         except sqlite3.Error as exc:
             check_cancel(cancel_check)
@@ -1522,6 +1648,42 @@ class JsonlSessionStore:
                 raise
             observe_query_maintenance_failure(session_id, exc)
             self.discard_business_index(session_id)
+        # Coalesce a same-process receipt lookup with its first validation, not
+        # with an export. Other processes still have the bounded lock budget.
+        if inputs_only:
+            with self._query_cache.building(session_id, cancel_check, inputs_only=True):
+                version = self._source_version(path)
+                if self._business_index.matches(
+                    session_id, version, cancel_check, inputs_only=True
+                ):
+                    return version
+                with self._business_index.building(session_id, cancel_check):
+                    version = self._source_version(path)
+                    if self._business_index.matches(
+                        session_id, version, cancel_check, upgrade=True, inputs_only=True
+                    ):
+                        return version
+                    state = SessionReadState()
+                    observation.action = "rebuilt"
+                    observation.cache_source = "journal"
+                    with self._business_builds.capture(session_id, receipt_version=version) as tail:
+                        observation.published = self._business_index.rebuild_receipts(
+                            session_id,
+                            self.iter_events(
+                                session_id,
+                                state,
+                                cancel_check=cancel_check,
+                                materialize_rollout=False,
+                                receipt_tail=tail,
+                            ),
+                            state,
+                            lambda: self._source_version(path) == state.source_version,
+                            cancel_check,
+                        )
+                    if not observation.published:
+                        raise SessionHistoryChanged()
+                    assert state.source_version is not None
+                    return state.source_version
         # An ordinary point/page miss may bootstrap one session, but must not
         # allocate a full SessionQuerySnapshot or expand historical rollout.
         with self._business_index.building(session_id, cancel_check):
@@ -1654,18 +1816,28 @@ class JsonlSessionStore:
     def list_navigation(self) -> list[SessionSummary]:
         return self._list_summaries(navigation=True)
 
-    def _list_summaries(self, *, navigation: bool) -> list[SessionSummary]:
+    def recovery_sources(self, cancel_check: CancelCheck) -> Iterator[RecoverySource]:
+        return self._recovery_checks.sources(self._existing_path, cancel_check)
+
+    def project_navigation(self, project: NavigationProjection) -> list[SessionSummary]:
+        return self._list_summaries(navigation=True, project=project)
+
+    def _list_summaries(
+        self, *, navigation: bool, project: NavigationProjection | None = None
+    ) -> list[SessionSummary]:
         summaries: list[SessionSummary] = []
         try:
             files = sorted(self._base_dir.glob("*.jsonl"))
         except OSError as e:
             raise SessionPersistError(f"列出 base_dir 失败: {self._base_dir}: {e}") from e
 
+        if navigation:
+            with self._summary_lock:
+                for removed in self._navigation_heads.keys() - files:
+                    del self._navigation_heads[removed]
         for path in files:
             summary = (
-                self._read_uncached_summary(path, navigation=True)
-                if navigation
-                else self._read_summary(path)
+                self._navigation_summary(path, project) if navigation else self._read_summary(path)
             )
             if summary is not None:
                 summaries.append(summary)
@@ -1690,6 +1862,7 @@ class JsonlSessionStore:
             with self._summary_lock:
                 self._summary_cache.pop(path, None)
                 self._activity_cache.pop(path, None)
+                self._navigation_heads.pop(path, None)
         except OSError as e:
             raise SessionPersistError(f"删除会话文件失败: {path}: {e}") from e
         self._source_digests.discard(session_id)
@@ -1710,6 +1883,7 @@ class JsonlSessionStore:
             self._execution_cache,
             self._configuration,
             self._activity_times,
+            self._recovery_checks,
         ):
             try:
                 projection.delete(session_id)
@@ -1819,52 +1993,30 @@ class JsonlSessionStore:
         except OSError as exc:
             raise SessionPersistError("枚举会话活动失败") from exc
 
-    def _read_uncached_summary(
-        self, path: Path, *, navigation: bool = False
-    ) -> SessionSummary | None:
-        """读取首行与最后会话消息构造摘要；首行损坏则跳过返回 ``None``。"""
-        try:
-            with path.open("r", encoding="utf-8") as f:
-                first_line = f.readline()
-        except OSError:
-            return None
+    @staticmethod
+    def _decode_summary_head(first_line: str) -> tuple[SessionSummary | None, str | None]:
         if not first_line.strip():
-            return None
+            return None, None
         try:
             head = Event.from_jsonl(first_line)
         except SessionCorruptError:
-            return None
+            return None, None
         if head.type != "session_meta":
-            return None
+            return None, None
         payload = head.payload
         title = payload.get("initial_title")
         persona = payload.get("initial_persona")
         model = payload.get("initial_model")
         if not isinstance(title, str) or not isinstance(persona, str) or not isinstance(model, str):
-            return None
-        updated_at = self._last_conversation_event_at(path, sid=head.uuid, fallback=head.ts)
-        initial_reasoning_preset = (
-            str(payload["initial_reasoning_preset"])
-            if isinstance(payload.get("initial_reasoning_preset"), str)
-            else None
-        )
-        runtime_config = (
-            None
-            if navigation
-            else self._latest_model_runtime_config(
-                path,
-                initial_model=model,
-                initial_reasoning_preset=initial_reasoning_preset,
-            )
-        )
-        return SessionSummary(
+            return None, None
+        initial_preset = payload.get("initial_reasoning_preset")
+        row = SessionSummary(
             session_id=head.uuid,
             title=title,
             created_at=head.ts,
-            updated_at=updated_at,
+            updated_at=head.ts,
             persona=persona,
-            model=runtime_config.model_id if runtime_config else model,
-            reasoning_preset=runtime_config.reasoning_preset if runtime_config else None,
+            model=model,
             origin_kind=(
                 str(payload["origin_kind"]) if isinstance(payload.get("origin_kind"), str) else None
             ),
@@ -1877,9 +2029,76 @@ class JsonlSessionStore:
                 else None
             ),
         )
+        return row, initial_preset if isinstance(initial_preset, str) else None
+
+    def _read_uncached_summary(self, path: Path) -> SessionSummary | None:
+        try:
+            with path.open("r", encoding="utf-8") as source:
+                row, preset = self._decode_summary_head(source.readline())
+        except OSError:
+            return None
+        if row is None:
+            return None
+        updated_at = self._last_conversation_event_at(
+            path, sid=row.session_id, fallback=row.created_at
+        )
+        config = self._latest_model_runtime_config(
+            path, initial_model=row.model, initial_reasoning_preset=preset
+        )
+        return replace(
+            row,
+            updated_at=updated_at,
+            model=config.model_id,
+            reasoning_preset=config.reasoning_preset,
+        )
+
+    def _navigation_summary(
+        self, path: Path, project: NavigationProjection | None
+    ) -> SessionSummary | None:
+        try:
+            with path.open("r", encoding="utf-8") as source:
+                token = file_fingerprint(source)
+                with self._summary_lock:
+                    previous = self._navigation_heads.get(path)
+                if token is not None and previous is not None and token == previous[0]:
+                    header = previous[1]
+                else:
+                    first_line = source.readline()
+                    decoded, _ = self._decode_summary_head(first_line)
+                    if decoded is None:
+                        return None
+                    header = decoded
+                    if (
+                        token is not None
+                        and token == file_fingerprint(source)
+                        and len(first_line) <= 4096
+                    ):
+                        with self._summary_lock:
+                            if previous is not None or len(self._navigation_heads) < 2048:
+                                self._navigation_heads[path] = token, header
+                row = project(header) if project is not None else header
+                if row is None:
+                    return None
+                updated_at = self._last_conversation_event_at(
+                    path,
+                    sid=row.session_id,
+                    fallback=row.created_at,
+                    # Maintenance also enumerates unfiltered navigation summaries. Its
+                    # existing activity records remain usable without upgrading hidden rows.
+                    navigation_source=source if project is not None else None,
+                )
+                return replace(row, updated_at=updated_at)
+        except OSError:
+            return None
 
     def _last_conversation_event_at(
-        self, path: Path, *, sid: str, fallback: datetime, cancel_check: CancelCheck = None
+        self,
+        path: Path,
+        *,
+        sid: str,
+        fallback: datetime,
+        cancel_check: CancelCheck = None,
+        navigation_source: TextIO | None = None,
     ) -> datetime:
         """Return the newest raw user/assistant timestamp without loading the session.
 
@@ -1889,17 +2108,29 @@ class JsonlSessionStore:
         """
         try:
             version = self._source_version(path)
-            cached = self._activity_times.read(sid, version)
-            if cached is not None:
-                return cached
+            token = file_fingerprint(navigation_source) if navigation_source is not None else None
+            size = version[2]
+            current = True
+            if navigation_source is not None:
+                opened = self._version(os.fstat(navigation_source.fileno()))
+                size = opened[2]
+                current = opened == version and token is not None
+            if current:
+                cached = self._activity_times.read(sid, version, fingerprint=token)
+                if cached is not None:
+                    return cached
             stamp = (
-                latest_timestamp(path, fallback, cancel_check, version[2])
-                if version[2]
+                latest_timestamp(path, fallback, cancel_check, size, opened=navigation_source)
+                if size
                 else fallback
             )
-            if self._source_version(path) == version:
+            if (
+                current
+                and self._source_version(path) == version
+                and (navigation_source is None or file_fingerprint(navigation_source) == token)
+            ):
                 with suppress(OSError):
-                    self._activity_times.publish(sid, version, stamp)
+                    self._activity_times.publish(sid, version, stamp, fingerprint=token)
             return stamp
         except OSError:
             return fallback
@@ -2069,6 +2300,17 @@ class NotifyingSessionStore:
         self._inner.append_event(session_id, event)
         self._broker.record_change(session_id, change_kind="content")
 
+    def append_prepared_event(
+        self, session_id: str, event: Event, expected: SourceVersion
+    ) -> tuple[SourceVersion, str] | None:
+        append = getattr(self._inner, "append_prepared_event", None)
+        if not callable(append):
+            self.append_event(session_id, event)
+            return None
+        version = cast(tuple[SourceVersion, str] | None, append(session_id, event, expected))
+        self._broker.record_change(session_id, change_kind="content")
+        return version
+
     def append_events(self, session_id: str, events: list[Event]) -> None:
         append_session_events(self._inner, session_id, events)
         if events:
@@ -2130,6 +2372,16 @@ class NotifyingSessionStore:
 
     def load_business(self, session_id: str, *, cancel_check: CancelCheck = None) -> Session:
         return load_business_session(self._inner, session_id, cancel_check=cancel_check)
+
+    def load_verified_business(
+        self, session_id: str, *, cancel_check: CancelCheck = None
+    ) -> Session:
+        return load_business_session(
+            self._inner, session_id, cancel_check=cancel_check, verify_source=True
+        )
+
+    def recovery_sources(self, cancel_check: CancelCheck) -> Iterator[RecoverySource]:
+        return recovery_sources(self._inner, cancel_check)
 
     def load_execution(self, session_id: str, *, cancel_check: CancelCheck = None) -> Session:
         method = getattr(self._inner, "load_execution", None)
@@ -2208,6 +2460,9 @@ class NotifyingSessionStore:
             exclude_session_ids=exclude_session_ids,
             cancel_check=cancel_check,
         )
+
+    def project_navigation(self, project: NavigationProjection) -> list[SessionSummary]:
+        return navigation_summaries(self._inner, project)
 
     def list_navigation(self) -> list[SessionSummary]:
         return navigation_summaries(self._inner)

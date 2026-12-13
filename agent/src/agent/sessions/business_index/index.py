@@ -15,27 +15,31 @@ from typing import Any
 import portalocker
 from portalocker.exceptions import LockException
 
+from ..errors import SessionCorruptError
 from ..events import ROLLOUT_EVENT_TYPES, Event
 from ..message_access import MessagePage, read_message_page
 from ..query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot, check_cancel
+from ..read_views.checkpoint import PageCheckpoint
 from ..read_views.display import display_event
 from ..read_views.journal import HistoryWindow
 from ..session import Session
 from ..steering import platform_message_keys
 from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion
-from . import build, chat_tail, text_views
+from . import admission, build, chat_tail, message_visibility, text_views
 from .pages import page, recovery_body
-from .reads import is_index_corrupt, read_database, retry_index_read
+from .reads import is_index_busy, is_index_corrupt, read_database, retry_index_read
+from .recovery import PAGE_INDEXES, RecoveryCache
 
 
 def dump(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-_SCHEMA = 7
+_SCHEMA = 8
 _UPGRADABLE_SCHEMAS = (5, 6)
+_POINT_SCHEMA = 7
 # Existing display and maintenance queries need only the unchanged row layout.
-_READABLE_SCHEMAS = (*_UPGRADABLE_SCHEMAS, _SCHEMA)
+_READABLE_SCHEMAS = (*_UPGRADABLE_SCHEMAS, _POINT_SCHEMA, _SCHEMA)
 # Readers may wait briefly for an existing builder. A long export or maintenance
 # writer must not hold input admission until the maintenance lock timeout.
 _BOOTSTRAP_LOCK_TIMEOUT = 0.25
@@ -77,6 +81,7 @@ _DDL = (
     "CREATE INDEX run_order ON events(active,json_extract(body,'$.meta.run_id'),position)",
     _RUN_LOOKUP,
     *_INPUT_LOOKUPS,
+    *PAGE_INDEXES,
     "CREATE INDEX evidence_lookup ON events(json_extract(body,'$.payload.evidence_ref'),active)",
     "CREATE INDEX tool_lookup ON events(json_extract(body,'$.payload.event_tool_call_id'),active)",
     "CREATE INDEX provider_tool_lookup ON events(json_extract(body,'$.payload.tool_call_id'),active)",
@@ -94,25 +99,33 @@ _DDL = (
 )
 
 
-def _upgrade_indexes(db: sqlite3.Connection) -> bool:
+def _upgrade_indexes(db: sqlite3.Connection, *, message_pages: bool) -> bool:
     # Compatible schemas already contain the source facts in their event rows.
     try:
-        for statement in (_RUN_LOOKUP, *_INPUT_LOOKUPS):
+        for statement in (_RUN_LOOKUP, *_INPUT_LOOKUPS, *(PAGE_INDEXES if message_pages else ())):
             db.execute(statement)
     except sqlite3.OperationalError as exc:
         # JSON expression indexes cannot be built over a damaged event body.
         # Confirm damage before falling back to the journal reconstruction.
         if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
             raise
-        if db.execute("SELECT 1 FROM events WHERE NOT json_valid(body) LIMIT 1").fetchone() is None:
+        if (
+            db.execute(
+                "SELECT 1 FROM events WHERE NOT json_valid(body) OR (recovery IS NOT NULL AND NOT json_valid(recovery)) LIMIT 1"
+            ).fetchone()
+            is None
+        ):
             raise
         return False
+    if message_pages:
+        message_visibility.upgrade(db)
     return True
 
 
 class BusinessIndex:
     def __init__(self, base_dir: Path) -> None:
         self.root = base_dir / ".business"
+        self._page_recovery = RecoveryCache()
 
     def path(self, session_id: str) -> Path:
         return self.root / (sha256(session_id.encode("utf-8")).hexdigest() + ".sqlite3")
@@ -163,6 +176,7 @@ class BusinessIndex:
         cancel_check: CancelCheck = None,
         *,
         timeout: float = 60,
+        message_page_version: SourceVersion | None = None,
     ) -> Iterator[sqlite3.Connection]:
         path = self.path(session_id)
         cancelled: list[BaseException] = []
@@ -190,13 +204,29 @@ class BusinessIndex:
                                 "SELECT name FROM sqlite_master WHERE type='table'"
                             )
                         }
+                        needs_pages = message_page_version is not None
+                        if needs_pages and (
+                            "state" not in tables
+                            or not db.execute(
+                                "SELECT 1 FROM state WHERE version=?", (dump(message_page_version),)
+                            ).fetchone()
+                        ):
+                            raise ValueError("history_changed")
                         if (
                             version in _UPGRADABLE_SCHEMAS
-                            and tables >= _REQUIRED_TABLES
-                            and _upgrade_indexes(db)
+                            or (version == _POINT_SCHEMA and needs_pages)
+                        ) and tables >= _REQUIRED_TABLES:
+                            if _upgrade_indexes(db, message_pages=needs_pages):
+                                version = _SCHEMA if needs_pages else _POINT_SCHEMA
+                                db.execute(f"PRAGMA user_version={version}")
+                            elif needs_pages:
+                                raise SessionCorruptError(
+                                    "Cannot upgrade a damaged business projection"
+                                )
+                        if (
+                            version not in (_POINT_SCHEMA, _SCHEMA)
+                            or not tables >= _REQUIRED_TABLES
                         ):
-                            db.execute(f"PRAGMA user_version={_SCHEMA}")
-                        elif version != _SCHEMA or not tables >= _REQUIRED_TABLES:
                             for table in (
                                 "state",
                                 "events",
@@ -241,6 +271,7 @@ class BusinessIndex:
         cancel_check: CancelCheck = None,
         *,
         upgrade: bool = False,
+        inputs_only: bool = False,
     ) -> bool:
         path = self.path(session_id)
         if not path.exists():
@@ -252,7 +283,9 @@ class BusinessIndex:
         def probe() -> tuple[int, bool]:
             with read_database(path, cancel_check) as db:
                 schema = int(db.execute("PRAGMA user_version").fetchone()[0])
-                if schema != _SCHEMA and not (schema in _UPGRADABLE_SCHEMAS and upgrade):
+                if schema not in (_POINT_SCHEMA, _SCHEMA) and not (
+                    schema in _UPGRADABLE_SCHEMAS and upgrade
+                ):
                     return schema, False
                 tables = {
                     row[0]
@@ -261,7 +294,10 @@ class BusinessIndex:
                 if not tables >= _REQUIRED_TABLES:
                     return schema, False
                 row = db.execute("SELECT version FROM state WHERE id=1").fetchone()
-                return schema, row is not None and row["version"] == dump(version)
+                current = row is not None and row["version"] == dump(version)
+                if inputs_only and not current and schema in (_POINT_SCHEMA, _SCHEMA):
+                    current = admission.matches(db, version)
+                return schema, current
 
         schema, current = retry_index_read(probe, cancel_check)
         if current and schema in _UPGRADABLE_SCHEMAS:
@@ -410,6 +446,7 @@ class BusinessIndex:
         with self.database(snapshot.session_id, cancel_check) as db:
             if not is_current():
                 return False
+            admission.clear(db)
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='chat_tail_state'").fetchone():
                 db.execute("DELETE FROM chat_tail_state")
                 db.execute("DELETE FROM chat_tail_rows")
@@ -435,9 +472,10 @@ class BusinessIndex:
                 if isinstance(uuid, str)
             }
             db.executemany("INSERT INTO inactive VALUES (?)", [(uuid,) for uuid in inactive])
+            with_pages = db.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA
             for event in snapshot.events:
                 check_cancel(cancel_check)
-                self._insert(db, snapshot.raw_event_indices[event.uuid], event)
+                self._insert(db, snapshot.raw_event_indices[event.uuid], event, with_pages)
             db.execute(
                 "INSERT INTO state VALUES (1,?,?,?,?,?)",
                 (
@@ -453,6 +491,27 @@ class BusinessIndex:
                 return False
             return True
 
+    def rebuild_receipts(
+        self,
+        session_id: str,
+        events: Iterable[Event],
+        state: SessionReadState,
+        is_current: Callable[[], bool],
+        cancel_check: CancelCheck,
+    ) -> bool:
+        # SQLite's private temporary database bounds heap use. No shared
+        # database writer is held while parsing and verifying the journal.
+        with closing(sqlite3.connect("")) as staged:
+            admission.stage(staged, session_id, events, state)
+            if not is_current():
+                return False
+            with self.database(session_id, cancel_check, timeout=_BOOTSTRAP_LOCK_TIMEOUT) as db:
+                admission.publish(db, staged)
+                if not is_current():
+                    db.rollback()
+                    return False
+                return True
+
     def rebuild_stream(
         self,
         session_id: str,
@@ -463,10 +522,22 @@ class BusinessIndex:
         cancel_check: CancelCheck = None,
     ) -> bool:
         with self.database(session_id, cancel_check, timeout=_BOOTSTRAP_LOCK_TIMEOUT) as db:
-            return build.rebuild(db, events, state, version, self._insert, is_current, cancel_check)
+            admission.clear(db)
+            return build.rebuild(
+                db,
+                events,
+                state,
+                version,
+                self._insert,
+                is_current,
+                cancel_check,
+                with_pages=db.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA,
+            )
 
     @staticmethod
-    def _insert(db: sqlite3.Connection, position: int, event: Event) -> None:
+    def _insert(
+        db: sqlite3.Connection, position: int, event: Event, with_pages: bool = True
+    ) -> None:
         db.execute(
             "INSERT INTO journal_positions VALUES (?,?,?)", (event.uuid, position, event.type)
         )
@@ -483,7 +554,7 @@ class BusinessIndex:
             "INSERT OR REPLACE INTO chat_bodies VALUES (?,?)",
             (event.uuid, display_event(event).to_jsonl()),
         )
-        text_views.insert(db, event)
+        text_views.insert(db, event, position if active else None, with_pages=with_pages)
         if event.type == "user_input_received":
             db.executemany(
                 "INSERT INTO input_sources VALUES (?,?)",
@@ -549,12 +620,17 @@ class BusinessIndex:
                 chat_tail.advance(db, before, after, positioned())
             row = db.execute("SELECT * FROM state WHERE id=1").fetchone()
             if row is None or row["version"] != dump(before) or not is_current():
+                if encoded is not None and is_current():
+                    admission.advance(db, before, after, events, encoded)
+                    if not is_current():
+                        db.rollback()
                 return
             if json.loads(row["diagnostics"])["parse_error_count"]:
                 return
+            with_pages = db.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA
             for position, event in enumerate(events, start=row["count"]):
-                build.apply_rewrite(db, event)
-                self._insert(db, position, event)
+                build.apply_rewrite(db, event, with_pages=with_pages)
+                self._insert(db, position, event, with_pages)
             db.execute(
                 "UPDATE state SET version=?,count=? WHERE id=1",
                 (dump(after), row["count"] + len(events)),
@@ -569,7 +645,13 @@ class BusinessIndex:
 
     def page(self, session_id: str, version: SourceVersion, **kwargs: Any) -> SessionHistoryPage:
         with read_database(self.path(session_id), kwargs.get("cancel_check")) as db:
-            return page(db, version, **kwargs)
+            return page(
+                db,
+                version,
+                recovery_cache=self._page_recovery,
+                legacy_indexes=db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA,
+                **kwargs,
+            )
 
     def page_nowait(
         self, session_id: str, version: SourceVersion, **kwargs: Any
@@ -590,7 +672,13 @@ class BusinessIndex:
             missing: dict[str, str] = {}
             # A display page must not trigger an index upgrade to cache its rows.
             result = page(
-                db, version, display=True, missing=missing if schema == _SCHEMA else None, **kwargs
+                db,
+                version,
+                display=True,
+                missing=missing if schema == _SCHEMA else None,
+                legacy_indexes=schema != _SCHEMA,
+                recovery_cache=self._page_recovery,
+                **kwargs,
             )
         if missing:
             # Older compatible business index: fill only the rows just requested.
@@ -607,19 +695,39 @@ class BusinessIndex:
         return result
 
     def message_page(self, session_id: str, version: SourceVersion, **kwargs: Any) -> MessagePage:
-        with read_database(self.path(session_id), kwargs.get("cancel_check")) as db:
-            return read_message_page(db, version, **kwargs)
+        path = self.path(session_id)
+        check = kwargs.get("cancel_check")
+        with read_database(path, check) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA:
+                return read_message_page(db, version, **kwargs)
+        # Only an actual message-page read needs this optional projection.
+        # Ordinary input receipt, editing, and display can keep using v7. If
+        # another writer owns the index, use the complete existing snapshot.
+        try:
+            with self.database(session_id, check, timeout=0, message_page_version=version):
+                pass  # Publish the upgrade before reading/counting the requested page.
+        except LockException:
+            check_cancel(check)
+        except sqlite3.Error as exc:
+            check_cancel(check)
+            if not is_index_busy(exc):
+                raise
+        with read_database(path, check) as db:
+            legacy = db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA
+            return read_message_page(db, version, legacy=legacy, **kwargs)
 
     def tail_nowait(
         self, session_id: str, version: SourceVersion, **kwargs: Any
-    ) -> HistoryWindow | None:
+    ) -> HistoryWindow | PageCheckpoint | None:
         path = self.path(session_id)
         if not path.exists():
             return None
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
-            return chat_tail.read(db, session_id, version, **kwargs)
+            return chat_tail.read(
+                db, session_id, version, recovery_cache=self._page_recovery, **kwargs
+            )
 
     def remember_tail(
         self,

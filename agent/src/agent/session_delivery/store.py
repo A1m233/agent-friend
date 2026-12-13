@@ -6,12 +6,23 @@ import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from agent.attachments.reference_index import ReferenceSource
+
+_DELIVERY_REFS = ReferenceSource(
+    "deliveries",
+    "delivery_id",
+    "request_json",
+    "$",
+    "({p}conversation_state='queued' OR {p}im_state IN ('pending','sending'))",
+    ("conversation_state", "im_state"),
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +70,12 @@ class SessionDeliveryStore:
                 yield db
         finally:
             db.close()
+
+    def referenced_assets(
+        self, candidates: set[str] | None = None, *, check: Callable[[], None] = lambda: None
+    ) -> set[str]:
+        with self.connection() as db:
+            return _DELIVERY_REFS.references(db, candidates, check)
 
     def submit(
         self, operation_key: str, request: dict[str, Any], *, ttl_seconds: int = 1800

@@ -44,7 +44,7 @@ export function PetBubble() {
   const items = usePetBubbleStore((state) => state.items);
   const expandLegacy = usePetBubbleStore((state) => state.expand);
   const dismissLegacy = usePetBubbleStore((state) => state.dismiss);
-  const records = useNotificationStore((state) => state.records);
+  const candidates = useNotificationStore((state) => state.bubbleCandidates);
   const expanded = useNotificationStore((state) => state.expanded);
   const ready = useNotificationStore((state) => state.ready);
   const ownedAttempts = useNotificationStore((state) => state.ownedAttempts);
@@ -58,11 +58,8 @@ export function PetBubble() {
     return () => { alive.current = false; };
   }, []);
 
-  const notifications = useMemo(() => {
-    if (!ready) return [];
-    const available = Object.fromEntries(Object.entries(records).filter(([id]) => !closing.has(id)));
-    return selectBubbleNotifications(available);
-  }, [records, ready, closing]);
+  const notifications = useMemo(() => ready ? selectBubbleNotifications(candidates, closing) : [],
+    [candidates, ready, closing]);
 
   const desired = useMemo<VisualRow[]>(() => {
     const prepared = notifications.filter((item) => item.delivery.status === "presented"

@@ -41,6 +41,7 @@ from ..core_profile import (
     validate_core_value,
 )
 from ..host_episodes import HostEpisodeConflict, HostEpisodeWriteResult
+from . import source_lookup
 from .maintenance import MaintenanceRepository
 from .schema import (
     DDL_STATEMENTS,
@@ -313,6 +314,7 @@ class SqliteMemoryStore:
                     (str(SCHEMA_VERSION),),
                 )
                 self._conn.commit()
+                source_lookup.install(self._conn, self.sources.transaction)
         except sqlite3.Error:
             self._conn.close()
             logger.exception("sqlite store initialization failed for %s", db_path)
@@ -786,6 +788,7 @@ class SqliteMemoryStore:
         if not session_id or not event_uuids:
             return {"episodic": 0, "semantic": 0, "core": 0}
         operation = str(uuid4())
+        source_lookup.complete_backfill(self._conn, self._lock, self.sources.transaction)
         with self.sources.transaction():
             self.sources.prepare(session_id, operation, "rewrite", event_uuids=event_uuids)
             return self.sources.resolve(

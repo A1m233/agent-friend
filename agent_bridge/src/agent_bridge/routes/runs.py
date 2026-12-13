@@ -52,8 +52,15 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         return runtime.agent_runtime
 
     @router.get("/sessions/{session_id}/requests")
-    def list_requests(session_id: str) -> dict[str, Any]:
+    def list_requests(
+        session_id: str, pending_scheduled: bool = Query(False, alias="pendingScheduled")
+    ) -> dict[str, Any]:
         service = runtime.session_request_service
+        if pending_scheduled and service is not None:
+            return {
+                "requests": service.store.pending_scheduled(session_id),
+                "pendingScheduled": True,
+            }
         return {"requests": service.store.list(session_id) if service else []}
 
     @router.get("/runs")

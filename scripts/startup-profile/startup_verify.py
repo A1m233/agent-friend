@@ -24,6 +24,31 @@ METRICS = (
     "bytesRead",
 )
 
+TIMING_METRICS = (
+    "manifestReadMs",
+    "manifestParseMs",
+    "manifestHashMs",
+    "pathMs",
+    "fileScanWallMs",
+    "otherWallMs",
+    "workerCount",
+    "openAttempts",
+    "openMs",
+    "closeMs",
+    "otherFileWorkMs",
+)
+CAPABILITIES = {
+    "identity",
+    "runtime-managed-execution-python",
+    "runtime-python",
+    "runtime-support",
+    "avatar-seed",
+    "runtime-vendor",
+    "runtime-connectors",
+    "runtime-models",
+    "other",
+}
+
 
 def summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
     values = [row["wallElapsedMs"] for row in samples if row["ok"]]
@@ -39,6 +64,7 @@ def verification_metrics(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
     result = {key: value.get(key) for key in METRICS}
+    result.update({key: value[key] for key in TIMING_METRICS if key in value})
     if any(
         isinstance(number, bool)
         or not isinstance(number, (float, int))
@@ -47,6 +73,18 @@ def verification_metrics(value: Any) -> dict[str, Any] | None:
         for number in result.values()
     ):
         return None
+    if "byCapability" in value:
+        report = value["byCapability"]
+        if not isinstance(report, dict) or set(report) - CAPABILITIES:
+            return None
+        counts = ("manifestFiles", "openAttempts", "filesVerified", "bytesRead")
+        if any(
+            not isinstance(row, dict)
+            or any(type(row.get(k)) is not int or row[k] < 0 for k in counts)
+            for row in report.values()
+        ):
+            return None
+        result["byCapability"] = {key: {k: row[k] for k in counts} for key, row in report.items()}
     return result
 
 

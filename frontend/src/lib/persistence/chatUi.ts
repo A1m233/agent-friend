@@ -1,9 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { SessionSummary } from "@/types/meta";
 import { isTauri } from "@/utils/tauri";
 
 export interface ChatUiPersistence {
   lastChatSessionId: string | null;
+  lastChatSessionCreatedAt?: string;
 }
 
 export const DEFAULT_CHAT_UI_PERSISTENCE: ChatUiPersistence = {
@@ -16,19 +16,11 @@ function normalizeSessionId(value: unknown): string | null {
 
 export function normalizeChatUiPersistence(value: unknown): ChatUiPersistence {
   if (!value || typeof value !== "object") return DEFAULT_CHAT_UI_PERSISTENCE;
-  return {
-    lastChatSessionId: normalizeSessionId(
-      (value as Partial<ChatUiPersistence>).lastChatSessionId,
-    ),
-  };
-}
-
-export function resolveRestorableChatSessionId(
-  lastSessionId: string | null,
-  sessions: Pick<SessionSummary, "session_id">[],
-): string | null {
-  if (!lastSessionId) return null;
-  return sessions.some((s) => s.session_id === lastSessionId) ? lastSessionId : null;
+  const state = value as Partial<ChatUiPersistence>;
+  const lastChatSessionId = normalizeSessionId(state.lastChatSessionId);
+  const createdAt = state.lastChatSessionCreatedAt;
+  return { lastChatSessionId, ...(lastChatSessionId && typeof createdAt === "string" && createdAt
+    ? { lastChatSessionCreatedAt: createdAt } : {}) };
 }
 
 export async function getChatUiPersistence(): Promise<ChatUiPersistence> {
@@ -36,9 +28,14 @@ export async function getChatUiPersistence(): Promise<ChatUiPersistence> {
   return normalizeChatUiPersistence(await invoke("get_chat_ui_persistence"));
 }
 
-export async function setLastChatSessionId(sessionId: string | null): Promise<void> {
+let lastWrite = Promise.resolve();
+
+export async function setLastChatSessionId(sessionId: string | null, createdAt?: string): Promise<void> {
   if (!isTauri()) return;
-  await invoke("set_last_chat_session_id", {
-    payload: { sessionId: normalizeSessionId(sessionId) },
-  });
+  // Keep an older selection from overwriting a later creation identity or explicit New.
+  const write = lastWrite.then(() => invoke<void>("set_last_chat_session_id", {
+    payload: { sessionId: normalizeSessionId(sessionId), ...(sessionId && createdAt ? { createdAt } : {}) },
+  }));
+  lastWrite = write.catch(() => {});
+  return write;
 }

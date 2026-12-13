@@ -25,10 +25,15 @@ def maintenance_session(
     *,
     purpose: MaintenancePurpose,
     raw: bool = False,
+    verify_source: bool = False,
     cancel_check: CancelCheck = None,
 ) -> Session:
-    session = (load_session if raw else load_business_session)(
-        store, session_id, cancel_check=cancel_check
+    session = (
+        load_session(store, session_id, cancel_check=cancel_check)
+        if raw
+        else load_business_session(
+            store, session_id, cancel_check=cancel_check, verify_source=verify_source
+        )
     )
     with suppress(Exception):
         logger.debug(

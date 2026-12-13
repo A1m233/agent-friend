@@ -9,24 +9,27 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
     time::Duration,
 };
 use tauri::{path::BaseDirectory, AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::{install_contract, paths};
+use crate::{paths, runtime_services::RuntimeServiceSupervisor};
 
 const BUILTIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const BUILTIN_BUNDLE_VERSION: &str = "040-2026-06-30";
 const RESOURCE_SEED_ROOT: &str = "avatar-seed";
 const LIVE2D_HIYORI_ID: &str = "builtin:live2d:hiyori";
 
-static BUILTIN_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+type SeedDigest = (&'static str, u64, &'static str);
+const BUILTIN_DIGESTS: &[SeedDigest] =
+    include!(concat!(env!("OUT_DIR"), "/avatar-seed-digests.rs"));
 
 const ARK_SPINE_SLUGS: &[&str] = &[
     "002_amiya",
@@ -53,12 +56,6 @@ struct BuiltinManifest {
     files: BTreeMap<String, u64>,
 }
 
-#[derive(Clone, Debug)]
-struct SeedDir {
-    source: PathBuf,
-    target_rel: PathBuf,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledAvatarModelResources {
@@ -79,129 +76,149 @@ fn builtin_dir() -> PathBuf {
     paths::builtin_avatar_models_dir()
 }
 
-fn manifest_path() -> PathBuf {
-    builtin_dir().join("manifest.json")
-}
-
-fn normalize_rel(path: &Path) -> String {
-    path.components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn collect_files(
-    source_root: &Path,
-    target_rel_root: &Path,
-    manifest_files: &mut BTreeMap<String, u64>,
-) -> Result<Vec<(PathBuf, PathBuf, u64)>, String> {
-    fn visit(
-        dir: &Path,
-        source_root: &Path,
-        target_rel_root: &Path,
-        manifest_files: &mut BTreeMap<String, u64>,
-        out: &mut Vec<(PathBuf, PathBuf, u64)>,
-    ) -> Result<(), String> {
-        for entry in fs::read_dir(dir).map_err(|e| format!("read seed dir {dir:?} failed: {e}"))? {
-            let entry = entry.map_err(|e| format!("read seed entry in {dir:?} failed: {e}"))?;
-            let path = entry.path();
-            let metadata = entry
-                .metadata()
-                .map_err(|e| format!("read seed metadata {path:?} failed: {e}"))?;
-            if metadata.is_dir() {
-                visit(&path, source_root, target_rel_root, manifest_files, out)?;
-                continue;
-            }
-            if !metadata.is_file() {
-                continue;
-            }
-            let rel = path.strip_prefix(source_root).map_err(|e| {
-                format!("strip seed prefix {source_root:?} from {path:?} failed: {e}")
-            })?;
-            let target_rel = target_rel_root.join(rel);
-            let size = metadata.len();
-            manifest_files.insert(normalize_rel(&target_rel), size);
-            out.push((path, target_rel, size));
-        }
-        Ok(())
+fn is_redirect(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & REPARSE_POINT != 0
     }
-
-    let mut out = Vec::new();
-    visit(
-        source_root,
-        source_root,
-        target_rel_root,
-        manifest_files,
-        &mut out,
-    )?;
-    Ok(out)
-}
-
-fn read_manifest(path: &Path) -> Option<BuiltinManifest> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn write_manifest(path: &Path, manifest: &BuiltinManifest) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create manifest parent {parent:?} failed: {e}"))?;
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
     }
-    let raw = serde_json::to_string_pretty(manifest)
-        .map_err(|e| format!("serialize manifest failed: {e}"))?;
-    fs::write(path, raw).map_err(|e| format!("write manifest {path:?} failed: {e}"))
 }
 
-fn copy_seed_files(seed_dirs: &[SeedDir]) -> Result<BuiltinManifest, String> {
-    let target_root = builtin_dir();
-    let mut files = BTreeMap::new();
-    let mut pending = Vec::new();
-
-    for seed in seed_dirs {
-        if !seed.source.is_dir() {
-            return Err(format!("avatar seed dir missing: {:?}", seed.source));
-        }
-        pending.extend(collect_files(&seed.source, &seed.target_rel, &mut files)?);
+/// Inspect every component below the user data root before touching the leaf. Only the
+/// repair path may create directories, and replaces files rather than writing through links.
+fn local_file(data: &Path, relative: &Path, repair: bool) -> Result<PathBuf, String> {
+    let data_metadata = fs::symlink_metadata(data)
+        .map_err(|error| format!("read avatar data directory {data:?}: {error}"))?;
+    if is_redirect(&data_metadata) || !data_metadata.is_dir() {
+        return Err(format!("unexpected avatar data directory: {data:?}"));
     }
-
-    for (source, target_rel, expected_len) in pending {
-        let target = target_root.join(&target_rel);
-        let should_copy = match fs::metadata(&target) {
-            Ok(metadata) => !metadata.is_file() || metadata.len() != expected_len,
-            Err(_) => true,
+    let mut path = data.to_owned();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err("invalid avatar resource path".into());
         };
-        if !should_copy {
-            continue;
+        path.push(name);
+        let directory = parts.peek().is_some();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata)
+                if !is_redirect(&metadata)
+                    && (if directory {
+                        metadata.is_dir()
+                    } else {
+                        metadata.is_file()
+                    }) => {}
+            Ok(_) => return Err(format!("unexpected avatar resource type: {path:?}")),
+            Err(error) if repair && error.kind() == std::io::ErrorKind::NotFound => {
+                if directory {
+                    fs::create_dir(&path)
+                        .map_err(|e| format!("create avatar directory {path:?}: {e}"))?;
+                }
+            }
+            Err(error) => return Err(format!("read avatar resource {path:?}: {error}")),
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create model asset parent {parent:?} failed: {e}"))?;
-        }
-        fs::copy(&source, &target)
-            .map_err(|e| format!("copy avatar seed {source:?} -> {target:?} failed: {e}"))?;
     }
+    Ok(path)
+}
 
+fn builtin_file(data: &Path, rel: &str, repair: bool) -> Result<PathBuf, String> {
+    local_file(
+        data,
+        &Path::new(paths::AVATAR_MODELS_DIR)
+            .join("builtin")
+            .join(rel),
+        repair,
+    )
+}
+
+fn read_sized_file(path: &Path, size: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() != size {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(size + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size).then_some(bytes)
+}
+
+fn builtin_copy_matches(data: &Path, digests: &[SeedDigest]) -> bool {
+    let Ok(manifest_path) = builtin_file(data, "manifest.json", false) else {
+        return false;
+    };
+    let Some(manifest) = fs::File::open(manifest_path).ok().and_then(|file| {
+        // A bounded receipt for product-owned assets. No paths from it are opened.
+        if file.metadata().ok()?.len() > 128 * 1024 {
+            return None;
+        }
+        serde_json::from_reader::<_, BuiltinManifest>(file.take(128 * 1024)).ok()
+    }) else {
+        return false;
+    };
+    manifest.schema_version == BUILTIN_MANIFEST_SCHEMA_VERSION
+        && manifest.bundle_version == BUILTIN_BUNDLE_VERSION
+        && !digests.is_empty()
+        && manifest.files.len() == digests.len()
+        && digests.iter().all(|&(relative, size, hash)| {
+            manifest.files.get(relative) == Some(&size)
+                && builtin_file(data, relative, false)
+                    .ok()
+                    .and_then(|path| read_sized_file(&path, size))
+                    .is_some_and(|bytes| format!("{:x}", Sha256::digest(&bytes)) == hash)
+        })
+}
+
+fn replace_builtin_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = target.with_extension(format!("{}.partial", rand::random::<u64>()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| format!("create avatar resource {temporary:?}: {error}"))?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temporary, target));
+    if let Err(error) = result {
+        let _ = fs::remove_file(temporary);
+        return Err(format!("install avatar resource {target:?}: {error}"));
+    }
+    Ok(())
+}
+
+fn install_verified_seeds(
+    data: &Path,
+    live2d: &Path,
+    spine: &Path,
+    digests: &[SeedDigest],
+) -> Result<(), String> {
+    fs::create_dir_all(data).map_err(|error| format!("create avatar data directory: {error}"))?;
+    let mut files = BTreeMap::new();
+    for &(relative, size, hash) in digests {
+        let source = if let Some(rest) = relative.strip_prefix("live2d/hiyori/") {
+            live2d.join(rest)
+        } else if let Some(rest) = relative.strip_prefix("spine/ark-models/") {
+            spine.join(rest)
+        } else {
+            return Err("unknown builtin avatar seed".into());
+        };
+        let bytes = read_sized_file(&source, size)
+            .filter(|bytes| format!("{:x}", Sha256::digest(bytes)) == hash)
+            .ok_or_else(|| format!("avatar seed digest mismatch: {relative}"))?;
+        let target = builtin_file(data, relative, true)?;
+        replace_builtin_file(&target, &bytes)?;
+        files.insert(relative.to_owned(), size);
+    }
     let manifest = BuiltinManifest {
         schema_version: BUILTIN_MANIFEST_SCHEMA_VERSION,
-        bundle_version: BUILTIN_BUNDLE_VERSION.to_string(),
+        bundle_version: BUILTIN_BUNDLE_VERSION.into(),
         files,
     };
-    write_manifest(&manifest_path(), &manifest)?;
-    Ok(manifest)
-}
-
-fn manifest_matches_installed(manifest: &BuiltinManifest) -> bool {
-    if manifest.schema_version != BUILTIN_MANIFEST_SCHEMA_VERSION
-        || manifest.bundle_version != BUILTIN_BUNDLE_VERSION
-    {
-        return false;
-    }
-    let target_root = builtin_dir();
-    manifest.files.iter().all(|(rel, expected_len)| {
-        fs::metadata(target_root.join(rel))
-            .map(|metadata| metadata.is_file() && metadata.len() == *expected_len)
-            .unwrap_or(false)
-    })
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+    replace_builtin_file(&builtin_file(data, "manifest.json", true)?, &manifest_bytes)
 }
 
 fn dev_public_dir(relative: &str) -> PathBuf {
@@ -211,17 +228,14 @@ fn dev_public_dir(relative: &str) -> PathBuf {
         .join(relative)
 }
 
-fn resolve_seed_dir(app: &tauri::AppHandle, resource_rel: &str, dev_public_rel: &str) -> PathBuf {
-    if let Ok(resource_root) = app.path().resource_dir() {
-        if let Ok(Some(active)) = install_contract::discover_active_payload(Some(&resource_root)) {
-            let path = active
-                .payload_root
-                .join(RESOURCE_SEED_ROOT)
-                .join(resource_rel);
-            if path.is_dir() {
-                return path;
-            }
-        }
+fn resolve_seed_dir(
+    app: &tauri::AppHandle,
+    payload_root: Option<&Path>,
+    resource_rel: &str,
+    dev_public_rel: &str,
+) -> PathBuf {
+    if let Some(root) = payload_root {
+        return root.join(RESOURCE_SEED_ROOT).join(resource_rel);
     }
     let resource = app
         .path()
@@ -238,49 +252,12 @@ fn resolve_seed_dir(app: &tauri::AppHandle, resource_rel: &str, dev_public_rel: 
     dev_public_dir(dev_public_rel)
 }
 
-fn seed_dirs(app: &tauri::AppHandle) -> Vec<SeedDir> {
-    vec![
-        SeedDir {
-            source: resolve_seed_dir(app, "live2d/hiyori", "live2d-models/hiyori"),
-            target_rel: PathBuf::from("live2d").join("hiyori"),
-        },
-        SeedDir {
-            source: resolve_seed_dir(app, "spine/ark-models", "spine-models/ark-models"),
-            target_rel: PathBuf::from("spine").join("ark-models"),
-        },
-    ]
-}
-
-pub fn ensure_builtin_avatar_models_installed(app: &tauri::AppHandle) -> Result<(), String> {
-    let _guard = BUILTIN_INSTALL_LOCK
-        .lock()
-        .map_err(|_| "avatar model install lock poisoned".to_string())?;
-    let path = manifest_path();
-    if let Some(manifest) = read_manifest(&path) {
-        if manifest_matches_installed(&manifest) {
-            log::info!(
-                "avatar models: builtin assets already installed at {:?}",
-                builtin_dir()
-            );
-            return Ok(());
-        }
-    }
-
-    let manifest = copy_seed_files(&seed_dirs(app))?;
-    log::info!(
-        "avatar models: installed builtin assets at {:?}; files={}",
-        builtin_dir(),
-        manifest.files.len()
-    );
-    Ok(())
-}
-
 fn path_string(path: PathBuf) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn live2d_resources() -> InstalledAvatarModelResources {
-    let model3 = builtin_dir()
+fn live2d_resources(builtin: &Path) -> InstalledAvatarModelResources {
+    let model3 = builtin
         .join("live2d")
         .join("hiyori")
         .join("Hiyori.model3.json");
@@ -299,8 +276,8 @@ fn live2d_resources() -> InstalledAvatarModelResources {
     }
 }
 
-fn spine_resources(slug: &str) -> InstalledAvatarModelResources {
-    let dir = builtin_dir().join("spine").join("ark-models").join(slug);
+fn spine_resources(builtin: &Path, slug: &str) -> InstalledAvatarModelResources {
+    let dir = builtin.join("spine").join("ark-models").join(slug);
     let base = format!("build_char_{slug}");
     let skeleton = dir.join(format!("{base}.skel"));
     let atlas = dir.join(format!("{base}.atlas"));
@@ -394,7 +371,57 @@ struct UserModelState {
 
 type UserModelDebouncer = Debouncer<RecommendedWatcher, FileIdMap>;
 
+#[derive(Default)]
+struct BuiltinCopy {
+    // Only provisioning can use this observation. Each new batch of catalog callers
+    // verifies the editable user copy; concurrent webviews share the in-flight read.
+    last_check: Mutex<Option<bool>>,
+    reading: Mutex<Weak<OnceLock<bool>>>,
+}
+
+impl BuiltinCopy {
+    fn batch(&self) -> Arc<OnceLock<bool>> {
+        let mut reading = self.reading.lock().expect("avatar copy read lock");
+        if let Some(batch) = reading.upgrade() {
+            return batch;
+        }
+        let batch = Arc::new(OnceLock::new());
+        *reading = Arc::downgrade(&batch);
+        batch
+    }
+
+    fn read(&self, batch: &OnceLock<bool>, check: impl FnOnce() -> bool) -> bool {
+        *batch.get_or_init(|| {
+            let mut last = self.last_check.lock().expect("avatar copy check lock");
+            let available = check();
+            *last = Some(available);
+            available
+        })
+    }
+
+    fn prepare(
+        &self,
+        check: impl FnOnce() -> bool,
+        install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let observed = *self.last_check.lock().expect("avatar copy check lock");
+        if observed.unwrap_or_else(|| self.read(&self.batch(), check)) {
+            return Ok(false);
+        }
+        let mut last = self.last_check.lock().expect("avatar copy check lock");
+        if *last == Some(true) {
+            return Ok(false);
+        }
+        install()?;
+        *last = Some(true);
+        Ok(true)
+    }
+}
+
 pub struct AvatarModelManager {
+    builtin_copy: BuiltinCopy,
+    restored_catalog: OnceLock<()>,
+    needs_refresh: AtomicBool,
     state: RwLock<UserModelState>,
     debouncer: Mutex<Option<UserModelDebouncer>>,
     scanning: AtomicBool,
@@ -403,27 +430,73 @@ pub struct AvatarModelManager {
 
 impl AvatarModelManager {
     pub fn new() -> Self {
-        let validated = read_user_catalog()
-            .map(|catalog| {
-                catalog
-                    .models
-                    .into_iter()
-                    .map(|model| (model.candidate.id.clone(), model))
-                    .collect()
-            })
-            .unwrap_or_default();
         Self {
-            state: RwLock::new(UserModelState {
-                scan: UserModelScanSnapshot::default(),
-                validated,
-            }),
+            builtin_copy: BuiltinCopy::default(),
+            restored_catalog: OnceLock::new(),
+            needs_refresh: AtomicBool::new(false),
+            state: RwLock::new(UserModelState::default()),
             debouncer: Mutex::new(None),
             scanning: AtomicBool::new(false),
             dirty_again: AtomicBool::new(false),
         }
     }
 
-    pub fn start(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+    fn restore_catalog(&self) {
+        self.restored_catalog.get_or_init(|| {
+            if let Some(catalog) = read_user_catalog() {
+                self.state.write().expect("avatar state lock").validated = catalog
+                    .models
+                    .into_iter()
+                    .map(|model| (model.candidate.id.clone(), model))
+                    .collect();
+            }
+        });
+    }
+
+    pub(crate) async fn prepare(
+        self: &Arc<Self>,
+        app: AppHandle,
+        supervisor: &RuntimeServiceSupervisor,
+    ) -> Result<(), String> {
+        let manager = self.clone();
+        supervisor
+            .with_avatar_seeds(move |root| {
+                let data = paths::user_data_dir();
+                let repaired = manager.builtin_copy.prepare(
+                    || builtin_copy_matches(&data, BUILTIN_DIGESTS),
+                    || {
+                        install_verified_seeds(
+                            &data,
+                            &resolve_seed_dir(&app, root, "live2d/hiyori", "live2d-models/hiyori"),
+                            &resolve_seed_dir(
+                                &app,
+                                root,
+                                "spine/ark-models",
+                                "spine-models/ark-models",
+                            ),
+                            BUILTIN_DIGESTS,
+                        )
+                    },
+                )?;
+                manager.restore_catalog();
+                manager.start(app.clone())?;
+                let retry = manager.needs_refresh.swap(false, Ordering::AcqRel);
+                if repaired || retry {
+                    let _ = app.emit(EVENT_CATALOG_CHANGED, ());
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    fn start(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        let mut watcher = self
+            .debouncer
+            .lock()
+            .map_err(|_| "avatar model watcher lock poisoned".to_string())?;
+        if watcher.is_some() {
+            return Ok(());
+        }
         ensure_user_model_root()?;
         self.request_scan(app.clone());
         let manager = Arc::clone(self);
@@ -452,10 +525,7 @@ impl AvatarModelManager {
         debouncer
             .cache()
             .add_root(&watch_root, RecursiveMode::Recursive);
-        *self
-            .debouncer
-            .lock()
-            .map_err(|_| "avatar model watcher lock poisoned".to_string())? = Some(debouncer);
+        *watcher = Some(debouncer);
         Ok(())
     }
 
@@ -465,23 +535,35 @@ impl AvatarModelManager {
             return;
         }
         let manager = Arc::clone(self);
-        std::thread::spawn(move || loop {
-            manager.dirty_again.store(false, Ordering::Release);
-            match scan_user_models(&manager.state) {
-                Ok(snapshot) => {
-                    let _ = app.emit(EVENT_SCAN_UPDATED, &snapshot);
-                    let _ = app.emit(EVENT_CATALOG_CHANGED, serde_json::json!({}));
+        let supervisor = app.state::<Arc<RuntimeServiceSupervisor>>().inner().clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                manager.dirty_again.store(false, Ordering::Release);
+                let scanning = manager.clone();
+                let result = supervisor
+                    .with_avatar_data(move || {
+                        scanning.restore_catalog();
+                        scan_user_models(&scanning.state)
+                    })
+                    .await;
+                match result {
+                    Ok((snapshot, catalog_changed)) => {
+                        let _ = app.emit(EVENT_SCAN_UPDATED, &snapshot);
+                        if catalog_changed {
+                            let _ = app.emit(EVENT_CATALOG_CHANGED, serde_json::json!({}));
+                        }
+                    }
+                    Err(error) => log::error!("avatar models: user scan failed: {error}"),
                 }
-                Err(error) => log::error!("avatar models: user scan failed: {error}"),
-            }
-            if !manager.dirty_again.swap(false, Ordering::AcqRel) {
-                manager.scanning.store(false, Ordering::Release);
-                if manager.dirty_again.swap(false, Ordering::AcqRel)
-                    && !manager.scanning.swap(true, Ordering::AcqRel)
-                {
-                    continue;
+                if !manager.dirty_again.swap(false, Ordering::AcqRel) {
+                    manager.scanning.store(false, Ordering::Release);
+                    if manager.dirty_again.swap(false, Ordering::AcqRel)
+                        && !manager.scanning.swap(true, Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    break;
                 }
-                break;
             }
         });
     }
@@ -495,8 +577,12 @@ fn ensure_user_model_root() -> Result<PathBuf, String> {
 }
 
 fn read_user_catalog() -> Option<UserCatalogFile> {
-    let raw = fs::read_to_string(paths::avatar_model_catalog_path()).ok()?;
-    serde_json::from_str(&raw).ok()
+    let relative = Path::new(paths::AVATAR_MODELS_DIR).join(paths::AVATAR_MODEL_CATALOG_FILE);
+    let path = local_file(&paths::user_data_dir(), &relative, false).ok()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<UserCatalogFile>(&raw)
+        .ok()
+        .filter(|catalog| catalog.schema_version == USER_CATALOG_SCHEMA_VERSION)
 }
 
 fn write_user_catalog(state: &UserModelState) -> Result<(), String> {
@@ -719,7 +805,9 @@ fn scan_model_dir(root: &Path, dir: &Path) -> Result<UserSpineCandidate, String>
     })
 }
 
-fn scan_user_models(state: &RwLock<UserModelState>) -> Result<UserModelScanSnapshot, String> {
+fn scan_user_models(
+    state: &RwLock<UserModelState>,
+) -> Result<(UserModelScanSnapshot, bool), String> {
     let root = ensure_user_model_root()?;
     let mut directories = fs::read_dir(&root)
         .map_err(|error| format!("read user model root {root:?} failed: {error}"))?
@@ -781,14 +869,16 @@ fn scan_user_models(state: &RwLock<UserModelState>) -> Result<UserModelScanSnaps
     let mut current = state
         .write()
         .map_err(|_| "avatar model state poisoned".to_string())?;
+    let previous_count = current.validated.len();
     current.validated.retain(|id, model| {
         snapshot.candidates.iter().any(|candidate| {
             candidate.id == *id && candidate.content_revision == model.candidate.content_revision
         })
     });
     current.scan = snapshot.clone();
+    let catalog_changed = current.validated.len() != previous_count;
     write_user_catalog(&current)?;
-    Ok(snapshot)
+    Ok((snapshot, catalog_changed))
 }
 
 #[derive(Deserialize)]
@@ -882,21 +972,106 @@ pub fn complete_user_avatar_model_validation(
 }
 
 #[tauri::command]
-pub fn get_installed_avatar_model_resources(
+pub async fn get_installed_avatar_model_resources(
     app: tauri::AppHandle,
     manager: State<'_, Arc<AvatarModelManager>>,
+    supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<Vec<InstalledAvatarModelResources>, String> {
-    // Configured webviews can request the catalog while Tauri setup is still installing the
-    // bundled seed files. Waiting on the same install lock prevents a first-launch empty catalog
-    // from being cached by the pet window until the next process restart.
-    ensure_builtin_avatar_models_installed(&app)?;
+    let result = load_installed_catalog(app, &manager, &supervisor).await;
+    if result.is_err() {
+        manager.needs_refresh.store(true, Ordering::Release);
+    }
+    result
+}
+
+async fn load_installed_catalog(
+    app: AppHandle,
+    manager: &Arc<AvatarModelManager>,
+    supervisor: &RuntimeServiceSupervisor,
+) -> Result<Vec<InstalledAvatarModelResources>, String> {
+    let selected = app
+        .state::<Arc<Mutex<crate::settings::Settings>>>()
+        .lock()
+        .map_err(|_| "settings lock poisoned")?
+        .avatar_model_id
+        .clone();
+    let reader = manager.clone();
+    let batch = reader.builtin_copy.batch();
+    let early = supervisor
+        .with_avatar_data(move || {
+            let data = paths::user_data_dir();
+            if !reader
+                .builtin_copy
+                .read(&batch, || builtin_copy_matches(&data, BUILTIN_DIGESTS))
+            {
+                return Ok(None);
+            }
+            reader.restore_catalog();
+            let state = reader
+                .state
+                .read()
+                .map_err(|_| "avatar model state poisoned")?;
+            if selected.starts_with("user:") && !state.validated.contains_key(&selected) {
+                return Ok(None);
+            }
+            if !state.validated.is_empty() {
+                let data = fs::canonicalize(&data).map_err(|e| e.to_string())?;
+                if !state
+                    .validated
+                    .values()
+                    .all(|model| user_model_belongs_to_data(&data, &model.candidate))
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(installed_resources(&builtin_dir(), &state)))
+        })
+        .await?;
+    if let Some(resources) = early {
+        return Ok(resources);
+    }
+    manager.prepare(app, supervisor).await?;
+    let reader = manager.clone();
+    supervisor
+        .with_avatar_data(move || {
+            let state = reader
+                .state
+                .read()
+                .map_err(|_| "avatar model state poisoned")?;
+            Ok(installed_resources(&builtin_dir(), &state))
+        })
+        .await
+}
+
+fn user_model_belongs_to_data(data: &Path, model: &UserSpineCandidate) -> bool {
+    let user_root = data.join(paths::AVATAR_MODELS_DIR).join("user/spine38");
+    let dir = Path::new(&model.model_dir);
+    if dir.parent() != Some(user_root.as_path()) {
+        return false;
+    }
+    std::iter::once(&model.skeleton_path)
+        .chain(std::iter::once(&model.atlas_path))
+        .chain(&model.texture_paths)
+        .all(|raw| {
+            let path = Path::new(raw);
+            path.starts_with(dir)
+                && path
+                    .strip_prefix(data)
+                    .is_ok_and(|relative| local_file(data, relative, false).is_ok())
+        })
+}
+
+fn installed_resources(
+    builtin: &Path,
+    state: &UserModelState,
+) -> Vec<InstalledAvatarModelResources> {
     let mut resources = Vec::with_capacity(1 + ARK_SPINE_SLUGS.len());
-    resources.push(live2d_resources());
-    resources.extend(ARK_SPINE_SLUGS.iter().map(|slug| spine_resources(slug)));
-    let state = manager
-        .state
-        .read()
-        .map_err(|_| "avatar model state poisoned".to_string())?;
+    resources.push(live2d_resources(builtin));
+    resources.extend(
+        ARK_SPINE_SLUGS
+            .iter()
+            .map(|slug| spine_resources(builtin, slug)),
+    );
     resources.extend(
         state
             .validated
@@ -916,7 +1091,7 @@ pub fn get_installed_avatar_model_resources(
                 default_animation: Some(model.default_animation.clone()),
             }),
     );
-    Ok(resources)
+    resources
 }
 
 #[cfg(test)]
@@ -962,23 +1137,140 @@ mod tests {
     }
 
     #[test]
-    fn collect_files_records_target_relative_lengths() {
-        let dir = temp_dir("collect");
-        let source = dir.join("source");
-        fs::create_dir_all(source.join("nested")).expect("create nested");
-        fs::write(source.join("nested").join("model.txt"), "abc").expect("write seed");
+    fn user_copy_requires_the_built_seed_bytes_and_repairs_only_builtin() {
+        const TEST_DIGESTS: &[SeedDigest] = &[(
+            "live2d/hiyori/model",
+            3,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )];
+        let root = temp_dir("builtin-copy");
+        let live = root.join("source");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("model"), b"abc").unwrap();
+        let user = root.join("avatar-models/user");
+        fs::create_dir_all(&user).unwrap();
+        fs::write(user.join("custom"), b"user-model").unwrap();
+        assert!(!builtin_copy_matches(&root, TEST_DIGESTS));
+        install_verified_seeds(&root, &live, &live, TEST_DIGESTS).unwrap();
+        assert!(builtin_copy_matches(&root, TEST_DIGESTS));
+        let target = builtin_file(&root, TEST_DIGESTS[0].0, false).unwrap();
+        fs::write(&target, b"abd").unwrap();
+        assert!(!builtin_copy_matches(&root, TEST_DIGESTS));
+        install_verified_seeds(&root, &live, &live, TEST_DIGESTS).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"abc");
+        let manifest = builtin_file(&root, "manifest.json", false).unwrap();
+        let mut empty: BuiltinManifest =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        empty.files.clear();
+        fs::write(&manifest, serde_json::to_vec(&empty).unwrap()).unwrap();
+        assert!(!builtin_copy_matches(&root, TEST_DIGESTS));
+        assert!(local_file(&root, Path::new("../out-of-scope"), false).is_err());
+        fs::write(live.join("model"), b"bad").unwrap();
+        assert!(install_verified_seeds(&root, &live, &live, TEST_DIGESTS).is_err());
+        assert_eq!(fs::read(user.join("custom")).unwrap(), b"user-model");
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        let mut manifest_files = BTreeMap::new();
-        let files = collect_files(&source, Path::new("live2d/hiyori"), &mut manifest_files)
-            .expect("collect");
+    #[test]
+    fn overlapping_catalog_reads_and_startup_preparation_share_a_completed_hash() {
+        let copy = BuiltinCopy::default();
+        let first = copy.batch();
+        let other = copy.batch();
+        assert!(copy.read(&first, || true));
+        assert!(copy.read(&other, || panic!("duplicate hash")));
+        copy.prepare(
+            || panic!("unnecessary startup verification"),
+            || panic!("healthy copy overwritten"),
+        )
+        .unwrap();
+        drop(first);
+        drop(other);
+        assert!(!copy.read(&copy.batch(), || false));
+        let repaired = std::cell::Cell::new(false);
+        copy.prepare(
+            || panic!("known damaged copy re-read"),
+            || {
+                repaired.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(repaired.get());
+    }
 
-        assert_eq!(files.len(), 1);
-        assert_eq!(
-            manifest_files.get("live2d/hiyori/nested/model.txt"),
-            Some(&3)
+    #[test]
+    fn redirected_user_copy_directory_is_never_read_or_repaired_through() {
+        let data = temp_dir("redirected-copy");
+        let link = data.join(paths::AVATAR_MODELS_DIR);
+        let target = data.join("separate");
+        fs::create_dir(&target).unwrap();
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "New-Item -ItemType Junction -Path $env:AF_AVATAR_TEST_LINK -Target $env:AF_AVATAR_TEST_TARGET -ErrorAction Stop | Out-Null"])
+                .env("AF_AVATAR_TEST_LINK", &link).env("AF_AVATAR_TEST_TARGET", &target)
+                .output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for repair in [false, true] {
+            assert!(builtin_file(&data, "manifest.json", repair).is_err());
+        }
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn local_catalog_keeps_the_validated_custom_models_identity_and_resources() {
+        let data = temp_dir("custom-catalog").canonicalize().unwrap();
+        let dir = data
+            .join(paths::AVATAR_MODELS_DIR)
+            .join("user/spine38/custom");
+        fs::create_dir_all(&dir).unwrap();
+        let asset = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, name).unwrap();
+            path_string(path)
+        };
+        let mut candidate = UserSpineCandidate {
+            id: "user:spine38:custom".into(),
+            name: "custom".into(),
+            model_dir: path_string(dir.clone()),
+            skeleton_path: asset("custom.skel"),
+            atlas_path: asset("custom.atlas"),
+            texture_paths: vec![asset("custom.png")],
+            content_revision: "revision".into(),
+            runtime_version: "3.8.99".into(),
+        };
+        assert!(user_model_belongs_to_data(&data, &candidate));
+        let mut state = UserModelState::default();
+        state.validated.insert(
+            candidate.id.clone(),
+            ValidatedUserModel {
+                candidate: candidate.clone(),
+                default_animation: "idle".into(),
+            },
         );
-
-        fs::remove_dir_all(dir).expect("cleanup");
+        let resources = installed_resources(&data.join("empty-builtin"), &state);
+        let custom = resources
+            .iter()
+            .find(|item| item.id == candidate.id)
+            .unwrap();
+        assert_eq!(custom.resources["skeletonPath"], candidate.skeleton_path);
+        assert_eq!(custom.default_animation.as_deref(), Some("idle"));
+        candidate.atlas_path = path_string(data.join("outside"));
+        assert!(!user_model_belongs_to_data(&data, &candidate));
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

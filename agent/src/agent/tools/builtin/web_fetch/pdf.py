@@ -6,7 +6,6 @@ from io import BytesIO
 from typing import Any
 
 import httpx
-from pypdf import PdfReader
 
 from .provider import (
     ExtractedContent,
@@ -81,6 +80,8 @@ def download_and_extract_pdf(
 
 
 def extract_pdf_text(data: bytes, *, focus: str | None = None) -> tuple[str, int, int, bool]:
+    from pypdf import PdfReader
+
     try:
         reader = PdfReader(BytesIO(data))
     except Exception as exc:

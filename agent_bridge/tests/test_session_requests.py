@@ -83,6 +83,7 @@ async def test_startup_attachment_gc_preserves_old_journal_reference_without_ind
                 attachment_store=assets,
                 persistent_session_manager=manager,
                 persistent_store=store,
+                session_delivery=None,
                 scheduled_task_store=None,
                 session_request_service=None,
             ),
@@ -273,7 +274,8 @@ async def test_task_and_occurrence_assets_survive_draft_expiry_and_task_deletion
         BridgeRuntime,
         SimpleNamespace(
             attachment_store=assets,
-            persistent_session_manager=SimpleNamespace(list=lambda **kwargs: []),
+            persistent_store=JsonlSessionStore(tmp_path / "sessions"),
+            session_delivery=None,
             scheduled_task_store=tasks,
             session_request_service=SimpleNamespace(store=requests),
         ),

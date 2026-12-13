@@ -11,7 +11,7 @@ from llm_providers.connections.codec import decode_connections
 from llm_providers.errors import LLMModelUnavailableError
 from llm_providers.stream_events import LLMStreamEvent
 
-from llm_providers import LanguageModel, LLMClient, ModelRequest, ModelResponse, ModelRuntimeConfig
+from llm_providers import LanguageModel, ModelRequest, ModelResponse, ModelRuntimeConfig
 from runtime_config import CredentialSource, DesktopSettingsReader, require_secret
 
 
@@ -67,6 +67,8 @@ class ConnectionRuntime:
             identity = spec.provider_id or ""
             self._active[identity] += 1
         try:
+            from llm_providers import LLMClient
+
             yield LLMClient(spec)
         finally:
             with self._guard:

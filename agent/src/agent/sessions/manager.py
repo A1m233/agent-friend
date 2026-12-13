@@ -258,6 +258,7 @@ class SessionManager:
             lambda session: bool(
                 getattr(self._store, "can_reuse_loaded", lambda _: False)(session)
             ),
+            resident=lambda sid: sid in self._runtime_states,
         )
         self._transaction_reconciler = transaction_reconciler
         self._tool_execution_evidence_store = tool_execution_evidence_store
@@ -442,6 +443,7 @@ class SessionManager:
         origin_id: str | None = None,
         origin_occurrence_id: str | None = None,
         initial_events: tuple[Event, ...] = (),
+        created_at: datetime | None = None,
     ) -> Session:
         """创建新会话并落盘首行 ``session_meta`` 事件。
 
@@ -486,6 +488,7 @@ class SessionManager:
             reasoning_preset=runtime_config.reasoning_preset,
             persona_id=persona_id,
             session_id=session_id,
+            created_at=created_at,
             channel=channel,  # type: ignore[arg-type]
             origin_kind=origin_kind,
             origin_id=origin_id,
@@ -618,15 +621,27 @@ class SessionManager:
             raise SessionCorruptError("会话历史无法恢复，请检查会话状态")
         return session
 
+    def foreground_execution(self, session_id: str) -> AbstractContextManager[None]:
+        return self._preparation.foreground(session_id)
+
+    def startup_recovery_status(
+        self, reconciler: ToolTransactionReconciler, sid: str, created_at: datetime
+    ) -> Literal["idle", "binding", "resident"]:
+        # Only _restore_runtime_state with this very reconciler can take
+        # over the startup check. A speculative read never runs recovery.
+        if self._transaction_reconciler is not reconciler:
+            return "idle"
+        binding = self._preparation.is_foreground(sid)
+        state = self._runtime_states.get(sid)
+        if state is not None and state.rollout_recorder.session.created_at == created_at:
+            return "resident"
+        return "binding" if binding else "idle"
+
     def prepare_execution(self, session_id: str) -> str:
-        if session_id in self._runtime_states:
-            return "ready"
         return self._preparation.request(session_id)
 
     def preparation_status(self, session_id: str) -> str:
-        return (
-            "ready" if session_id in self._runtime_states else self._preparation.status(session_id)
-        )
+        return self._preparation.status(session_id)
 
     def cancel_preparation(self, session_id: str) -> None:
         self._preparation.cancel(session_id)
@@ -637,12 +652,27 @@ class SessionManager:
             return cast(Session, loader(session_id, cancel_check=cancel_check))
         raise NotImplementedError("store does not support configuration reads")
 
+    def composer_visibility_and_approval(
+        self, session: Session
+    ) -> tuple[bool, SessionApprovalModeState]:
+        metadata_store = self._metadata_store
+        with (
+            metadata_store.read_item(session.session_id)
+            if metadata_store is not None
+            else nullcontext(SessionMetadata())
+        ) as metadata:
+            visible = metadata.archived_at is None and session.origin_kind not in {
+                "inner_world",
+                "scheduled_task",
+            }
+            return visible, self.approval_mode_state(session)
+
     @contextmanager
     def _mutation_owner(
-        self, session_id: str, *, claim_prepared: bool = False
+        self, session_id: str, *, prepared: Literal["take", "append"] | None = None
     ) -> Iterator[_MutationOwner]:
         """One foreground writer, including handoff of a repaired lease to residency."""
-        with serialized_session(session_id):
+        with serialized_session(session_id), ExitStack() as resources:
             state = self._runtime_states.get(session_id)
             if state is not None:
                 validate = getattr(state.writer_lease, "validate", None)
@@ -654,18 +684,27 @@ class SessionManager:
                 }:
                     raise SessionCorruptError("会话历史未通过完整性校验")
             owner = _MutationOwner(state, None)
-            if state is None:
-                prepared = self._preparation.peek(session_id) if claim_prepared else None
-                if prepared is not None:
-                    owner.temporary, current = self._preparation.acquire_for_execution(prepared)
+            borrowed = (
+                resources.enter_context(self._preparation.writer_for_append(session_id))
+                if state is None and prepared == "append"
+                else None
+            )
+            if borrowed is not None:
+                owner.prepared, owner.temporary = borrowed.session, borrowed.lease
+            elif state is None:
+                session = self._preparation.peek(session_id) if prepared else None
+                if session is not None:
+                    owner.temporary, current = self._preparation.acquire_for_execution(session)
                     if current:
-                        owner.prepared = prepared
+                        owner.prepared = session
                 else:
                     owner.temporary = self._preparation.acquire_for_mutation(session_id)
             try:
                 yield owner
             finally:
-                if owner.temporary is not None:
+                if borrowed is not None:
+                    borrowed.lease = owner.temporary
+                elif owner.temporary is not None:
                     owner.temporary.release()
 
     def _recover_tail(self, owner: _MutationOwner, session: Session) -> None:
@@ -684,7 +723,21 @@ class SessionManager:
         delivery: bool = False,
     ) -> Iterator[Session | None]:
         """Guard an idle or owner-authorized change. Never hold across a model request."""
-        with self._mutation_owner(session_id, claim_prepared=True) as owner:
+        with self._verified_mutation(
+            session_id, expected_created_at=expected_created_at, delivery=delivery, prepared="take"
+        ) as owner:
+            yield owner.session
+
+    @contextmanager
+    def _verified_mutation(
+        self,
+        session_id: str,
+        *,
+        expected_created_at: datetime | None,
+        delivery: bool,
+        prepared: Literal["take", "append"],
+    ) -> Iterator[_MutationOwner]:
+        with self._mutation_owner(session_id, prepared=prepared) as owner:
             if delivery:
                 if self.is_archived(session_id):
                     raise AgentError("target_session_archived")
@@ -714,7 +767,7 @@ class SessionManager:
                         loaded = self._load_for_preparation(session_id, None)
                         if torn:
                             self._recover_tail(owner, loaded)
-            yield owner.session
+            yield owner
             if owner.temporary is not None:
                 self._remember_verified(session_id, owner.temporary)
 
@@ -730,15 +783,45 @@ class SessionManager:
             self._verified_mutation_version = None
             logger.debug("unable to retain verified version sid=%s", session_id, exc_info=True)
 
+    def _append_owned_event(self, owner: _MutationOwner, session_id: str, event: Event) -> None:
+        resident = owner.session
+        prepared = owner.prepared if resident is None else None
+        version = prepared.loaded_source_version if prepared is not None else None
+        append = getattr(self._store, "append_prepared_event", None)
+        if prepared is not None and version is not None and callable(append):
+            # The store observes both versions under the file lock of this exact fsync.
+            committed = append(session_id, event, version)
+            prepared.append(event)
+            if committed is not None:
+                prepared.loaded_source_version, prepared.execution_snapshot_digest = committed
+        else:
+            self._store.append_event(session_id, event)
+            if resident is not None:
+                resident.append(event)
+            elif prepared is not None:
+                # Stores without exact append evidence fall back to a fresh execution read.
+                prepared.loaded_source_version = None
+
     def update_model_config(
-        self, session_id: str, *, model: str | None, reasoning_preset: str | None
+        self,
+        session_id: str,
+        *,
+        model: str | None,
+        reasoning_preset: str | None,
+        expected_created_at: datetime | None = None,
     ) -> ModelRuntimeConfig:
         """Persist next-turn settings without constructing or restoring a Conversation.
 
         The caller owns the session mutation reservation. A cold session also needs
         the cross-process writer lease; resident state already owns that lease.
         """
-        with self.mutation(session_id) as session:
+        with self._verified_mutation(
+            session_id,
+            expected_created_at=expected_created_at,
+            delivery=expected_created_at is not None,
+            prepared="append",
+        ) as owner:
+            session = owner.session or owner.prepared
             current = (
                 session.current_model_config
                 if session is not None
@@ -766,18 +849,23 @@ class SessionManager:
                     "to": {"model": target.model_id, "reasoningPreset": target.reasoning_preset},
                 },
             )
-            self._store.append_event(session_id, event)
-            if session is not None:
-                session.append(event)
+            self._append_owned_event(owner, session_id, event)
             return target
 
     def append_received_input(
-        self, session_id: str, event: Event, *, require_new: bool = False
+        self,
+        session_id: str,
+        event: Event,
+        *,
+        require_new: bool = False,
+        expected_created_at: datetime | None = None,
     ) -> Event:
         """Called by the session owner, or under the caller's idle mutation reservation."""
         if event.type != "user_input_received" or not event.meta.get("request_fingerprint"):
             raise ValueError("expected a fingerprinted human input")
-        return self._append_input_fact(session_id, event, require_new=require_new)
+        return self._append_input_fact(
+            session_id, event, require_new=require_new, expected_created_at=expected_created_at
+        )
 
     def append_applied_inputs(self, session_id: str, event: Event) -> Event:
         """Persist a model-bound batch only after all of its inputs have been received."""
@@ -793,7 +881,7 @@ class SessionManager:
             raise ValueError("expected a run terminal")
         run_id = terminal.meta["run_id"]
         with self._mutation_owner(session_id) as owner:
-            with self.reader.snapshot(session_id) as read:
+            with self.reader.input_snapshot(session_id) as read:
                 if read.diagnostics.unhandled_tail_corruption:
                     raise SessionCorruptError("会话尾部需要恢复，暂时不能确认运行终态")
                 receipt = read.event(message_id, active=False)
@@ -814,20 +902,42 @@ class SessionManager:
                     owner.session.append(terminal)
 
     def _append_input_fact(
-        self, session_id: str, event: Event, *, require_new: bool = False
+        self,
+        session_id: str,
+        event: Event,
+        *,
+        require_new: bool = False,
+        expected_created_at: datetime | None = None,
     ) -> Event:
+        from ..session_requests.errors import InputTargetChanged
+        from ..session_requests.target import require_creation
         from .steering import platform_message_keys
 
-        with self._mutation_owner(session_id) as owner:
+        with self._mutation_owner(session_id, prepared="append") as owner:
             with ExitStack() as snapshots:
-                read = snapshots.enter_context(self.reader.snapshot(session_id))
+                read = snapshots.enter_context(self.reader.input_snapshot(session_id))
+                source = event.meta.get("input_source") or {}
+                desktop = source.get("desktop_input")
+                if desktop is not None:
+                    expected = desktop["target"].get("createdAt")
+                    creation = datetime.fromisoformat(expected) if expected else expected_created_at
+                    if creation is None or self.is_archived(session_id):
+                        raise InputTargetChanged()
+                    head = require_creation(read, session_id, creation)
+                    if head.payload.get("origin_kind") == "inner_world":
+                        raise InputTargetChanged()
+                    event = dataclasses.replace(
+                        event, meta={**event.meta, "input_session_created_at": head.ts.isoformat()}
+                    )
                 if read.diagnostics.unhandled_tail_corruption:
                     # Only the cold execution owner can recover a torn journal. Release
                     # the pinned read before writing, then derive receipt provenance
                     # from the repaired journal under the same writer lease.
                     snapshots.close()
-                    self._recover_tail(owner, self._load_for_preparation(session_id, None))
-                    read = snapshots.enter_context(self.reader.snapshot(session_id))
+                    self._recover_tail(
+                        owner, owner.prepared or self._load_for_preparation(session_id, None)
+                    )
+                    read = snapshots.enter_context(self.reader.input_snapshot(session_id))
                 existing = read.event(event.uuid, active=False)
                 if existing is not None:
                     if (
@@ -881,9 +991,7 @@ class SessionManager:
                             raise AgentError("input_run_mismatch")
                         if read.applied_checkpoint_id(uid) is not None:
                             raise AgentError("input_already_applied")
-            self._store.append_event(session_id, event)
-            if owner.session is not None:
-                owner.session.append(event)
+            self._append_owned_event(owner, session_id, event)
             return event
 
     def append_delivered_message(
@@ -995,34 +1103,38 @@ class SessionManager:
             archived: ``False`` 返回普通列表，``True`` 返回已归档列表。
             query: 可选标题搜索。搜索在合成后的展示标题上执行。
         """
-        metadata = self._metadata_store.load_all() if self._metadata_store is not None else {}
-        summaries = []
-        for summary in navigation_summaries(self._store) if navigation else self._store.list():
-            item = metadata.get(summary.session_id)
-            summaries.append(
-                dataclasses.replace(
+        metadata_for = None
+        if self._metadata_store is not None:
+            metadata_for = (
+                self._metadata_store.navigation_metadata()
+                if navigation
+                else self._metadata_store.load_all().get
+            )
+        query_text = query.strip().casefold() if query else ""
+
+        def project(summary: SessionSummary) -> SessionSummary | None:
+            if summary.origin_kind == "inner_world":
+                return None
+            if not include_scheduled and summary.origin_kind == "scheduled_task":
+                return None
+            item = metadata_for(summary.session_id) if metadata_for is not None else None
+            if item is not None:
+                summary = dataclasses.replace(
                     summary,
                     title=item.display_title or summary.title,
                     archived_at=item.archived_at,
                     approval_mode=item.approval_mode,
                     approval_mode_version=item.approval_mode_version,
                 )
-                if item is not None
-                else summary
-            )
-        query_text = query.strip().casefold() if query else ""
-        result: list[SessionSummary] = []
-        for summary in summaries:
-            if summary.origin_kind == "inner_world":
-                continue
-            if not include_scheduled and summary.origin_kind == "scheduled_task":
-                continue
             if (summary.archived_at is not None) != archived:
-                continue
+                return None
             if query_text and query_text not in summary.title.casefold():
-                continue
-            result.append(summary)
-        return result
+                return None
+            return summary
+
+        if navigation:
+            return navigation_summaries(self._store, project)
+        return [row for item in self._store.list() if (row := project(item)) is not None]
 
     @serialized_mutation
     def rename(self, session_id: str, title: str) -> SessionSummary:

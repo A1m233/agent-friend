@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from .errors import SessionError, SessionPersistError
 from .events import Event
-from .reading import SessionRead, session_reader
+from .reading import InputRead, session_reader
 from .store_types import SourceVersion
 
 if TYPE_CHECKING:
@@ -28,9 +28,9 @@ def confirm_journal_version(store: SessionStore, session_id: str, version: Sourc
 
 
 def confirmed_input_event(
-    store: SessionStore, session_id: str, lookup: Callable[[SessionRead], Event | None]
+    store: SessionStore, session_id: str, lookup: Callable[[InputRead], Event | None]
 ) -> Event | None:
-    with session_reader(store).snapshot(session_id) as read:
+    with session_reader(store).input_snapshot(session_id) as read:
         event = lookup(read)
         version = read.source_version
     if event is not None and event.type == "user_input_received":

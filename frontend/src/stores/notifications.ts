@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { notificationsApi } from "@/services/api/notifications";
+import { BUBBLE_VISIBLE_TOASTS } from "@/components/pet/bubbleWindowSize";
 import type { AgentNotification, NotificationKind } from "@/types/notification";
 import type { PushEnvelope } from "@/types/push";
 import { isTauri } from "@/utils/tauri";
@@ -9,21 +10,58 @@ const PRIORITIES: Record<NotificationKind, number> = {
   needs_action: 0, run_failed: 1, run_interrupted: 1, todo_due: 2, reply_ready: 3, ambient: 4,
 };
 const RETRY_MS = 5_000;
+const IDLE_SYNC_MS = 30_000;
+// Point lookups retain terminal revisions across push, receipt and snapshot races.
+// Only immutable views are published to React.
+const records = new Map<string, AgentNotification>();
+
+export function getNotificationRecord(id: string): AgentNotification | undefined {
+  return records.get(id);
+}
+
+function unsettled(item: AgentNotification | undefined): boolean {
+  return item?.delivery.status === "pending" || item?.delivery.status === "prepared";
+}
+
+function bubbleCandidate(item: AgentNotification | undefined): boolean {
+  return item?.generationStatus === "ready" && (unsettled(item) || item.delivery.status === "presented");
+}
+
+function compareCandidates(a: AgentNotification, b: AgentNotification): number {
+  return (PRIORITIES[a.kind] ?? 4) - (PRIORITIES[b.kind] ?? 4)
+    || a.createdAt.localeCompare(b.createdAt) || a.notificationId.localeCompare(b.notificationId);
+}
+
+function mergeCandidates(
+  previous: readonly AgentNotification[], changes: ReadonlyMap<string, AgentNotification | null>,
+): readonly AgentNotification[] {
+  if (!changes.size) return previous;
+  const additions = Array.from(changes.values()).filter((item) => item !== null).sort(compareCandidates);
+  const next: AgentNotification[] = [];
+  let i = 0;
+  for (const row of previous) {
+    if (changes.has(row.notificationId)) continue;
+    while (i < additions.length && compareCandidates(additions[i], row) < 0) next.push(additions[i++]);
+    next.push(row);
+  }
+  while (i < additions.length) next.push(additions[i++]);
+  return next;
+}
 
 export function selectBubbleNotifications(
-  records: Record<string, AgentNotification>, limit = 4,
+  candidates: readonly AgentNotification[], closing?: ReadonlySet<string>,
 ): AgentNotification[] {
-  return Object.values(records)
-    .filter((item) => item.generationStatus === "ready"
-      && ["pending", "prepared", "presented"].includes(item.delivery.status))
-    .sort((a, b) => (PRIORITIES[a.kind] ?? 4) - (PRIORITIES[b.kind] ?? 4)
-      || a.createdAt.localeCompare(b.createdAt)
-      || a.notificationId.localeCompare(b.notificationId))
-    .slice(0, limit);
+  const selected: AgentNotification[] = [];
+  for (const item of candidates) {
+    if (!closing?.has(item.notificationId)) selected.push(item);
+    if (selected.length === BUBBLE_VISIBLE_TOASTS) break;
+  }
+  return selected;
 }
 
 interface NotificationState {
-  records: Record<string, AgentNotification>;
+  bubbleCandidates: readonly AgentNotification[];
+  unsettledCount: number;
   expanded: Record<string, boolean>;
   ready: boolean;
   ownedAttempts: Record<string, number>;
@@ -32,51 +70,71 @@ interface NotificationState {
 }
 
 export const useNotificationStore = create<NotificationState>((set) => ({
-  records: {}, expanded: {}, ready: false, ownedAttempts: {},
+  bubbleCandidates: [], unsettledCount: 0, expanded: {}, ready: false, ownedAttempts: {},
   merge: (items) => set((state) => {
-    let records = state.records;
+    const changes = new Map<string, AgentNotification | null>();
+    let unsettledCount = state.unsettledCount;
     for (const item of items) {
       if (!item.notificationId || !Number.isSafeInteger(item.version)) continue;
-      const previous = records[item.notificationId];
+      const previous = records.get(item.notificationId);
       if (previous && previous.version >= item.version) continue;
-      if (records === state.records) records = { ...records };
-      records[item.notificationId] = item;
+      records.set(item.notificationId, item);
+      unsettledCount += Number(unsettled(item)) - Number(unsettled(previous));
+      if (bubbleCandidate(item)) changes.set(item.notificationId, item);
+      else if (bubbleCandidate(previous)) changes.set(item.notificationId, null);
     }
-    return records === state.records ? state : { records };
+    const bubbleCandidates = mergeCandidates(state.bubbleCandidates, changes);
+    return bubbleCandidates === state.bubbleCandidates && unsettledCount === state.unsettledCount
+      ? state : { bubbleCandidates, unsettledCount };
   }),
   expand: (id) => set((state) => ({ expanded: { ...state.expanded, [id]: true } })),
 }));
 
 let generation = 0;
+let cursor: string | undefined;
 let refreshPromise: Promise<void> | null = null;
+let refreshAgain = false;
 let windowId = "";
 const preparing = new Set<string>();
 const presenting = new Set<string>();
 const dismissing = new Set<string>();
 const retryAfter = new Map<string, number>();
 
-export async function refreshNotifications(): Promise<void> {
-  if (refreshPromise) return refreshPromise;
+export function refreshNotifications({ recheckAfterPending = true } = {}): Promise<void> {
+  if (refreshPromise) {
+    if (recheckAfterPending) refreshAgain = true;
+    return refreshPromise;
+  }
   const token = generation;
-  const promise = (async () => {
+  const promise = Promise.resolve().then(async () => {
     try {
-      const snapshot = await notificationsApi.snapshot();
-      if (token !== generation) return;
-      useNotificationStore.getState().merge(snapshot.notifications);
-      useNotificationStore.setState({ ready: true });
-    } catch (error) {
-      if (token === generation) useNotificationStore.setState({ ready: false });
-      if (import.meta.env.DEV) console.debug("notification snapshot unavailable", error);
+      do {
+        if (token !== generation) return;
+        refreshAgain = false;
+        try {
+          const snapshot = await notificationsApi.snapshot(cursor);
+          if (token !== generation) return;
+          cursor = snapshot.cursor;
+          useNotificationStore.getState().merge(snapshot.notifications);
+          useNotificationStore.setState({ ready: true });
+        } catch (error) {
+          if (token !== generation) return;
+          useNotificationStore.setState({ ready: false });
+          if (import.meta.env.DEV) console.debug("notification snapshot unavailable", error);
+        }
+      } while (refreshAgain);
+    } finally {
+      if (refreshPromise === promise) refreshPromise = null;
     }
-  })();
+  });
   refreshPromise = promise;
-  try { await promise; } finally { if (refreshPromise === promise) refreshPromise = null; }
+  return promise;
 }
 
 /** Prepare only items selected for the visible stack; sound is owned by native push. */
 export async function prepareNotification(id: string): Promise<void> {
   const store = useNotificationStore.getState();
-  const item = store.records[id];
+  const item = getNotificationRecord(id);
   if (!store.ready || !item || !["pending", "prepared"].includes(item.delivery.status)
     || (item.delivery.status === "prepared" && store.ownedAttempts[id] === item.delivery.attempt)
     || preparing.has(id) || (retryAfter.get(id) ?? 0) > Date.now()) return;
@@ -105,7 +163,7 @@ export async function prepareNotification(id: string): Promise<void> {
 export async function recordNotificationPresented(
   id: string, text: string, truncated: boolean,
 ): Promise<void> {
-  const item = useNotificationStore.getState().records[id];
+  const item = getNotificationRecord(id);
   if (!useNotificationStore.getState().ready || !item || item.delivery.status !== "prepared"
     || useNotificationStore.getState().ownedAttempts[id] !== item.delivery.attempt
     || presenting.has(id) || (retryAfter.get(`present:${id}`) ?? 0) > Date.now()) return;
@@ -126,7 +184,7 @@ export async function recordNotificationPresented(
 }
 
 export async function dismissNotification(id: string): Promise<void> {
-  let item = useNotificationStore.getState().records[id];
+  let item = getNotificationRecord(id);
   if (!item || dismissing.has(id)) return;
   dismissing.add(id);
   const token = generation;
@@ -140,7 +198,7 @@ export async function dismissNotification(id: string): Promise<void> {
         if (token !== generation) return;
         if (import.meta.env.DEV) console.debug("notification dismissal deferred", error);
         await refreshNotifications();
-        const current = useNotificationStore.getState().records[id];
+        const current = getNotificationRecord(id);
         if (token !== generation || !current || current.version <= item.version
           || ["dismissed", "invalidated"].includes(current.delivery.status)) return;
         // Preparation/presentation may advance the version while a close is in flight.
@@ -155,6 +213,8 @@ export async function dismissNotification(id: string): Promise<void> {
 export function startNotificationSubscriber(): () => void {
   if (!isTauri()) return () => {};
   const token = ++generation;
+  cursor = undefined;
+  refreshPromise = null;
   windowId = crypto.randomUUID();
   const unlisteners: UnlistenFn[] = [];
   let stopped = false;
@@ -162,6 +222,7 @@ export function startNotificationSubscriber(): () => void {
     for (const [eventName, callback] of [
       ["notification://changed", (event: { payload: PushEnvelope }) => {
         if (event.payload.notification) useNotificationStore.getState().merge([event.payload.notification]);
+        else void refreshNotifications();
       }],
       ["notification://push-reconnected", () => { void refreshNotifications(); }],
       ["settings://changed", () => { void refreshNotifications(); }],
@@ -174,18 +235,38 @@ export function startNotificationSubscriber(): () => void {
     }
     await refreshNotifications();
   })().catch((error) => console.warn("notification subscription unavailable", error));
-  // Also re-evaluates unlock/foreground state and transient prepare failures.
-  const timer = setInterval(() => {
-    void refreshNotifications().then(() => {
-      for (const item of selectBubbleNotifications(useNotificationStore.getState().records)) {
-        void prepareNotification(item.notificationId);
-      }
-    });
-  }, RETRY_MS);
+  let timer: ReturnType<typeof setTimeout>;
+  let scheduledDelay: number | undefined;
+  function schedule(): void {
+    if (stopped || generation !== token) return;
+    // Old Bridges return full snapshots. Keep their original retry cadence.
+    const { ready, unsettledCount } = useNotificationStore.getState();
+    const delay = cursor && ready && !unsettledCount
+      ? IDLE_SYNC_MS : RETRY_MS;
+    if (scheduledDelay === delay) return;
+    clearTimeout(timer);
+    scheduledDelay = delay;
+    timer = setTimeout(() => {
+      scheduledDelay = undefined;
+      void refreshNotifications({ recheckAfterPending: false }).then(() => {
+        if (stopped || generation !== token) return;
+        const state = useNotificationStore.getState();
+        if (state.unsettledCount) {
+          for (const item of selectBubbleNotifications(state.bubbleCandidates)) {
+            void prepareNotification(item.notificationId);
+          }
+        }
+        schedule();
+      });
+    }, delay);
+  }
+  const unsubscribe = useNotificationStore.subscribe(schedule);
+  schedule();
   return () => {
     stopped = true;
     generation += 1;
-    clearInterval(timer);
+    clearTimeout(timer);
+    unsubscribe();
     unlisteners.forEach((unlisten) => unlisten());
     useNotificationStore.setState({ ready: false, ownedAttempts: {} });
   };
@@ -193,8 +274,10 @@ export function startNotificationSubscriber(): () => void {
 
 export function resetNotificationsForTests(): void {
   generation += 1;
+  cursor = undefined;
+  records.clear();
   refreshPromise = null;
   windowId = "";
   preparing.clear(); presenting.clear(); dismissing.clear(); retryAfter.clear();
-  useNotificationStore.setState({ records: {}, expanded: {}, ready: false, ownedAttempts: {} });
+  useNotificationStore.setState({ bubbleCandidates: [], unsettledCount: 0, expanded: {}, ready: false, ownedAttempts: {} });
 }

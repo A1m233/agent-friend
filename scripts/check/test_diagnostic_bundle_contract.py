@@ -302,6 +302,157 @@ def test_startup_timeline_legacy_and_invalid_records(tmp_path: Path) -> None:
     assert result["gaps"] == ["invalid-json-line"]
 
 
+def _verification_zip(
+    path: Path, samples: list[tuple[dict[str, object], bool, str]], *, legacy: bool = False
+) -> dict:
+    contract = _load_contract()
+    if legacy:
+        contract["schemaRevision"] = 26
+        for capability in contract["capabilities"]:
+            if capability["id"] == "startup-timeline-v2":
+                capability["id"] = "startup-timeline-v1"
+    _build_bundle(path, contract)
+    events = []
+    for index, (metrics, applicable, finish_status) in enumerate(samples, 1):
+        for kind, status, elapsed, context in (
+            ("phase-started", "running", 0, {}),
+            (
+                "phase-finished",
+                finish_status,
+                12,
+                {"verification": metrics, "applicable": applicable},
+            ),
+        ):
+            events.append(
+                json.dumps(
+                    {
+                        "processSessionId": f"{index}-100",
+                        "source": "startup",
+                        "kind": kind,
+                        "details": {
+                            "phaseId": 1,
+                            "phase": "payload-verification",
+                            "status": status,
+                            "startElapsedMs": 0,
+                            "elapsedMs": elapsed,
+                            "durationMs": elapsed,
+                            "context": context,
+                        },
+                    }
+                )
+            )
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("logs/tauri.log.runtime", "\n".join(events))
+    summary = INSPECTOR.inspect_bundle(path, verify_crc=True)
+    assert summary["manifest"]["unhandledCapabilities"] == []
+    return summary["startupTimeline"]
+
+
+def _legacy_verification() -> dict[str, object]:
+    return {
+        "totalMs": 12,
+        "metadataMs": 2,
+        "readMs": 12,
+        "hashMs": 1,
+        "manifestFiles": 2,
+        "metadataChecked": 2,
+        "filesVerified": 1,
+        "bytesRead": 10,
+    }
+
+
+def _detailed_verification() -> dict[str, object]:
+    return {
+        **_legacy_verification(),
+        "manifestReadMs": 0.5,
+        "manifestParseMs": 0.3,
+        "manifestHashMs": 0.1,
+        "pathMs": 0.1,
+        "fileScanWallMs": 10,
+        "otherWallMs": 1,
+        "workerCount": 2,
+        "openAttempts": 2,
+        "openMs": 3,
+        "closeMs": 0.01,
+        "otherFileWorkMs": 0.09,
+        "byCapability": {
+            "runtime-python": {
+                "manifestFiles": 2,
+                "filesVerified": 1,
+                "openAttempts": 2,
+                "bytesRead": 10,
+            },
+        },
+    }
+
+
+def test_startup_verification_reports_work_separately_from_elapsed_and_keeps_old_rows(
+    tmp_path: Path,
+) -> None:
+    old = _legacy_verification()
+    current = _detailed_verification()
+    timeline = _verification_zip(
+        tmp_path / "mixed.zip", [(old, True, "ok"), (current, True, "error")]
+    )
+    assert timeline["gaps"] == []
+    legacy_phase, failed_phase = [process["phases"][0] for process in timeline["processes"]]
+    assert legacy_phase["verification"] == old
+    assert failed_phase["verification"] == current
+    assert failed_phase["verification"]["readMs"] > failed_phase["verification"]["fileScanWallMs"]
+    assert timeline["processes"][1]["failedPhases"] == [1]
+    basis = timeline["verificationTimeBasis"]
+    assert (
+        "pathMs" in basis["wallClockWithinTotalMs"]
+        and "fileScanWallMs" in basis["wallClockWithinTotalMs"]
+    )
+    assert "readMs" in basis["cumulativeFileWorkWithinScan"]
+    assert set(basis["wallClockWithinTotalMs"]).isdisjoint(basis["cumulativeFileWorkWithinScan"])
+    old_bundle = _verification_zip(tmp_path / "old.zip", [(old, True, "ok")], legacy=True)
+    assert old_bundle["gaps"] == []
+    assert old_bundle["processes"][0]["phases"][0]["verification"] == old
+    assert "verificationTimeBasis" not in old_bundle
+
+
+def test_startup_verification_zero_counts_are_distinct_from_invalid_or_unknown_fields(
+    tmp_path: Path,
+) -> None:
+    skipped = dict.fromkeys(_detailed_verification(), 0)
+    skipped["byCapability"] = {}
+    invalid = dict(_detailed_verification(), openAttempts=True)
+    categories = {
+        "other": {
+            "manifestFiles": 2,
+            "openAttempts": 1,
+            "filesVerified": 1,
+            "bytesRead": 1,
+            "path": "DO_NOT_PRINT",
+        },
+        "identity": {"manifestFiles": 1, "openAttempts": 0.5, "filesVerified": 1, "bytesRead": 1},
+        "DO_NOT_PRINT": {"path": "DO_NOT_PRINT"},
+    }
+    timeline = _verification_zip(
+        tmp_path / "invalid.zip",
+        [
+            (skipped, False, "ok"),
+            (invalid, True, "error"),
+            (dict(_detailed_verification(), byCapability=categories), True, "error"),
+        ],
+    )
+    skipped_phase, invalid_phase, categories_phase = [p["phases"][0] for p in timeline["processes"]]
+    assert skipped_phase["verificationApplicable"] is False
+    assert skipped_phase["verification"] == skipped
+    assert invalid_phase["verification"] == _legacy_verification()
+    assert categories_phase["verification"]["byCapability"] == {
+        "other": {"manifestFiles": 2, "openAttempts": 1, "filesVerified": 1, "bytesRead": 1}
+    }
+    assert set(timeline["gaps"]) == {
+        "invalid-verification-breakdown",
+        "invalid-verification-capability-counts",
+        "unknown-verification-capability",
+    }
+    assert "DO_NOT_PRINT" not in json.dumps(timeline)
+
+
 def test_v3_lifecycle_in_old_bundle_has_no_fabricated_recovery_facts(tmp_path: Path) -> None:
     contract = _load_contract()
     contract["schemaRevision"] = 25

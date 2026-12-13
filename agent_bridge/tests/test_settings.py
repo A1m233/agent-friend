@@ -90,7 +90,13 @@ def test_main_treats_keyboard_interrupt_as_clean_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = SimpleNamespace(state=SimpleNamespace(lifecycle_controller=None))
-    monkeypatch.setattr(bridge_main, "create_app", lambda: app)
+    seen: list[BridgeSettings] = []
+
+    def create_app(*, settings: BridgeSettings) -> Any:
+        seen.append(settings)
+        return app
+
+    monkeypatch.setattr(bridge_main, "create_app", create_app)
 
     def interrupt(_server: Any) -> None:
         raise KeyboardInterrupt
@@ -98,3 +104,4 @@ def test_main_treats_keyboard_interrupt_as_clean_shutdown(
     monkeypatch.setattr("agent_bridge.__main__.uvicorn.Server.run", interrupt)
 
     assert bridge_main.main([]) == 0
+    assert len(seen) == 1

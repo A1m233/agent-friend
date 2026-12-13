@@ -20,10 +20,12 @@ import logging
 import os
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from threading import Event as ThreadEvent
+from threading import Thread
+from time import perf_counter
 
 from agent.paths import log_dir
 from fastapi import FastAPI
@@ -91,15 +93,15 @@ def _add_tauri_production_cors(app: FastAPI) -> None:
     )
 
 
-def create_app() -> FastAPI:
+def create_app(*, settings: BridgeSettings | None = None) -> FastAPI:
     """``uvicorn --factory`` 入口；进程启动时被调用一次。
 
-    本函数**不**显式接受参数；配置 mode 通过 ``AGENT_FRIEND_CONFIG_MODE`` 设置。
-    默认桌面主路径只读 process env + system keyring；存量 ``.env`` 需显式
-    ``legacy-dotenv`` mode。
+    工厂入口自行读取配置，CLI 透传已读取的监听和运行设置。
+    配置 mode 通过 ``AGENT_FRIEND_CONFIG_MODE`` 设置。
     """
     mode = config_mode_from_env()
-    settings = BridgeSettings(**settings_kwargs_for_mode(mode))
+    if settings is None:
+        settings = BridgeSettings(**settings_kwargs_for_mode(mode))
     _configure_logging(settings.log_level, console=not getattr(sys, "frozen", False))
     logging.getLogger(__name__).info(
         "agent_bridge logging configured log_dir=%s pid=%s executable=%s base_executable=%s config_mode=%s",
@@ -109,20 +111,37 @@ def create_app() -> FastAPI:
         getattr(sys, "_base_executable", ""),
         mode,
     )
+    started = perf_counter()
     credentials = credential_source_for_mode(mode)
     runtime_config = resolve_bridge_runtime_config(credentials)
-    runtime = build_runtime(settings, runtime_config=runtime_config)
+    logging.getLogger(__name__).info(
+        "bridge_startup phase=runtime_config elapsed_ms=%.1f", (perf_counter() - started) * 1000
+    )
     inspector_env = os.environ.get("AGENT_FRIEND_MEMORY_INSPECTOR_ENABLED")
     memory_inspector_enabled = (
         inspector_env.lower() == "true"
         if inspector_env is not None
         else os.environ.get("AGENT_BRIDGE_DEV_MODE", "false").lower() == "true"
     )
-    return create_app_with_runtime(
-        runtime,
-        lifecycle_token=os.environ.get(LIFECYCLE_TOKEN_ENV),
-        memory_inspector_enabled=memory_inspector_enabled,
-    )
+    # Only imports process-wide modules. The first model request synchronizes
+    # through Python's import lock, even for callers that never enter lifespan.
+    model_warmup = Thread(target=_warm_model_client, name="BridgeModelPreparation")
+    model_warmup.start()
+    try:
+        started = perf_counter()
+        runtime = build_runtime(settings, runtime_config=runtime_config)
+        logging.getLogger(__name__).info(
+            "bridge_startup phase=assembly elapsed_ms=%.1f", (perf_counter() - started) * 1000
+        )
+        return create_app_with_runtime(
+            runtime,
+            lifecycle_token=os.environ.get(LIFECYCLE_TOKEN_ENV),
+            memory_inspector_enabled=memory_inspector_enabled,
+            model_warmup=model_warmup,
+        )
+    except BaseException:
+        model_warmup.join()
+        raise
 
 
 def create_app_with_runtime(
@@ -131,11 +150,13 @@ def create_app_with_runtime(
     lifecycle_token: str | None = None,
     shutdown_callback: Callable[[], None] | None = None,
     memory_inspector_enabled: bool = True,
+    model_warmup: Thread | None = None,
 ) -> FastAPI:
     """测试 helper：直接传入已经装配好的 :class:`BridgeRuntime`，绕过环境变量加载。
 
     006 起新增。生产用 :func:`create_app`，测试 / 集成场景注入 runtime。
     """
+    started = perf_counter()
     app = FastAPI(
         title="agent-bridge",
         version="0.1.0",
@@ -143,7 +164,7 @@ def create_app_with_runtime(
             "agent-friend 的 HTTP SSE 出口；M6.2 启用 OpenAI + AG-UI 双协议 + meta REST；"
             "M14.5 起加 push channel + 可选 dev fire-source。"
         ),
-        lifespan=_make_lifespan(runtime),
+        lifespan=_make_lifespan(runtime, model_warmup=model_warmup),
     )
     register_companionship_routes(app, runtime)
     _add_tauri_production_cors(app)
@@ -200,10 +221,30 @@ def create_app_with_runtime(
 
             register_connection_routes(app, controller, runtime.connection_runtime)
 
+    logging.getLogger(__name__).info(
+        "bridge_startup phase=routes elapsed_ms=%.1f", (perf_counter() - started) * 1000
+    )
     return app
 
 
-def _make_lifespan(runtime: BridgeRuntime):  # type: ignore[no-untyped-def]
+def _warm_model_client() -> None:
+    """Import the transport concurrently with local readiness, without creating a client."""
+    started = perf_counter()
+    logger = logging.getLogger(__name__)
+    try:
+        from llm_providers import LLMClient
+    except Exception as error:
+        # Keep the real import on first use. Never log provider configuration.
+        logger.warning("bridge_startup phase=model_client failed=%s", type(error).__name__)
+    else:
+        logger.info(
+            "bridge_startup phase=model_client client=%s elapsed_ms=%.1f",
+            LLMClient.__name__,
+            (perf_counter() - started) * 1000,
+        )
+
+
+def _make_lifespan(runtime: BridgeRuntime, *, model_warmup: Thread | None = None):  # type: ignore[no-untyped-def]
     """构造 FastAPI lifespan：启动期拉起 AgentRuntime；退出期 stop + drain。"""
 
     @asynccontextmanager
@@ -211,19 +252,22 @@ def _make_lifespan(runtime: BridgeRuntime):  # type: ignore[no-untyped-def]
         await asyncio.to_thread(
             runtime.persistent_session_manager.deletions.recover, deletion_cleanup_steps(runtime)
         )
-        if runtime.notification_service is not None:
-            runtime.notification_service.start()
         if runtime.skill_service is not None:
-            runtime.skill_service.start()
+            # The complete initial catalog is already installed by build_runtime.
+            # The watcher reconciles the registration gap on its first poll.
+            runtime.skill_service.start(wait_for_ready=False)
         if runtime.first_party_skill_updater is not None:
             runtime.first_party_skill_updater.start()
         if runtime.agent_runtime is not None:
             runtime.agent_runtime.start()
+        reconciliation_stopping = ThreadEvent()
         reconciliation_task = (
             asyncio.create_task(
                 asyncio.to_thread(
                     runtime.transaction_reconciler.reconcile_known_sessions,
                     mutation=runtime.persistent_session_manager.mutation,
+                    binding_status=runtime.persistent_session_manager.startup_recovery_status,
+                    stopping=reconciliation_stopping,
                 )
             )
             if runtime.transaction_reconciler is not None
@@ -233,10 +277,41 @@ def _make_lifespan(runtime: BridgeRuntime):  # type: ignore[no-untyped-def]
             runtime.im_runtime.start()
         if runtime.session_delivery is not None:
             runtime.session_delivery.start()
+        # Observers and wake listeners are registered during assembly. A new
+        # notification or scheduled occurrence is durable even while its workers
+        # are recovering. The scheduler must not claim work until recovery ends.
+        startup_stopping = asyncio.Event()
+        startup_tasks: list[asyncio.Task[None]] = []
+
+        def start_dispatch() -> None:
+            # An owner can quiesce the runtime while old occurrences are being
+            # recovered. Leave due work in the ledger for the next accepting runtime.
+            if runtime.agent_runtime and not runtime.agent_runtime.activity_snapshot().accepting:
+                return
+            if runtime.schedule_coordinator is not None:
+                runtime.schedule_coordinator.start()
+
+        if runtime.notification_service is not None:
+            startup_tasks.append(
+                asyncio.create_task(
+                    _start_recovering_service(
+                        "notifications", runtime.notification_service.start, startup_stopping
+                    )
+                )
+            )
         if runtime.scheduled_run_tracker is not None:
-            runtime.scheduled_run_tracker.start()
-        if runtime.schedule_coordinator is not None:
-            runtime.schedule_coordinator.start()
+            startup_tasks.append(
+                asyncio.create_task(
+                    _start_recovering_service(
+                        "scheduled_tasks",
+                        runtime.scheduled_run_tracker.start,
+                        startup_stopping,
+                        on_ready=start_dispatch,
+                    )
+                )
+            )
+        elif runtime.schedule_coordinator is not None:
+            start_dispatch()
         residency_stopping = asyncio.Event()
         residency_task = asyncio.create_task(
             maintain_session_residency(runtime, residency_stopping)
@@ -248,17 +323,22 @@ def _make_lifespan(runtime: BridgeRuntime):  # type: ignore[no-untyped-def]
         try:
             yield
         finally:
+            reconciliation_stopping.set()
+            startup_stopping.set()
             attachment_stopping.set()
-            await attachment_task
             residency_stopping.set()
+            # Never stop a worker or close its database beneath a startup recovery.
+            await asyncio.gather(*startup_tasks)
+            if model_warmup is not None and model_warmup.is_alive():
+                await asyncio.to_thread(model_warmup.join)
+            await attachment_task
             await residency_task
             if runtime.notification_service is not None:
                 runtime.notification_service.quiesce()
             if reconciliation_task is not None:
-                try:
-                    await asyncio.wait_for(asyncio.shield(reconciliation_task), timeout=5.0)
-                except TimeoutError:
-                    reconciliation_task.cancel()
+                # Cancelling to_thread's asyncio wrapper leaves the actual reader alive.
+                # Finish the current durable operation before closing runtime dependencies.
+                await reconciliation_task
             if runtime.schedule_coordinator is not None:
                 runtime.schedule_coordinator.stop(timeout=5.0)
             if runtime.scheduled_run_tracker is not None:
@@ -278,6 +358,31 @@ def _make_lifespan(runtime: BridgeRuntime):  # type: ignore[no-untyped-def]
             runtime.close()
 
     return lifespan
+
+
+async def _start_recovering_service(
+    name: str,
+    start: Callable[[], object],
+    stopping: asyncio.Event,
+    *,
+    on_ready: Callable[[], None] | None = None,
+) -> None:
+    retry_seconds = 1.0
+    while not stopping.is_set():
+        try:
+            started = perf_counter()
+            await asyncio.to_thread(start)
+            if on_ready is not None and not stopping.is_set():
+                on_ready()
+            logging.getLogger(__name__).info(
+                "bridge_startup phase=%s elapsed_ms=%.1f", name, (perf_counter() - started) * 1000
+            )
+            return
+        except Exception:
+            logging.getLogger(__name__).exception("%s startup recovery failed", name)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stopping.wait(), timeout=retry_seconds)
+            retry_seconds = min(60.0, retry_seconds * 2)
 
 
 class IsoLocalFormatter(logging.Formatter):

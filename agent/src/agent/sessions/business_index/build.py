@@ -12,6 +12,7 @@ from ..events import Event
 from ..query import CancelCheck, check_cancel
 from ..session import Session
 from ..store_types import SessionReadState, SourceVersion
+from . import message_visibility
 
 CONFIG_KINDS = (
     "session_meta",
@@ -26,12 +27,14 @@ def dump(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def apply_rewrite(db: sqlite3.Connection, event: Event) -> None:
+def apply_rewrite(db: sqlite3.Connection, event: Event, *, with_pages: bool) -> None:
     if event.type != "turn_rewrite":
         return
     ids = [(uid,) for uid in event.payload.get("inactive_event_uuids", []) if isinstance(uid, str)]
     db.executemany("INSERT OR IGNORE INTO inactive VALUES (?)", ids)
     db.executemany("UPDATE events SET active=0 WHERE uuid=?", ids)
+    if with_pages:
+        message_visibility.deactivate(db, ids)
 
 
 def metadata(db: sqlite3.Connection, epoch: str) -> dict[str, object]:
@@ -64,9 +67,11 @@ def rebuild(
     events: Iterable[Event],
     state: SessionReadState,
     version: SourceVersion,
-    insert: Callable[[sqlite3.Connection, int, Event], None],
+    insert: Callable[[sqlite3.Connection, int, Event, bool], None],
     is_current: Callable[[], bool],
     cancel_check: CancelCheck,
+    *,
+    with_pages: bool,
 ) -> bool:
     """Consume a validated journal once, retaining only one record in Python."""
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='chat_tail_state'").fetchone():
@@ -88,8 +93,8 @@ def rebuild(
         db.execute(f"DELETE FROM {table}")
     for position, event in enumerate(events):
         check_cancel(cancel_check)
-        apply_rewrite(db, event)
-        insert(db, position, event)
+        apply_rewrite(db, event, with_pages=with_pages)
+        insert(db, position, event, with_pages)
     if state.source_version is None or not is_current():
         db.rollback()
         return False

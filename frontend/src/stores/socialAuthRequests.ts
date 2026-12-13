@@ -24,6 +24,28 @@ export interface SocialAuthRequestEntry {
   error: string | null;
 }
 
+type AuthEntries = Record<string, SocialAuthRequestEntry>;
+const previousEntryUpdate = new WeakMap<AuthEntries, { entries: WeakRef<AuthEntries>; id: string }>();
+
+function updateEntry(entries: AuthEntries, id: string, patch: Partial<SocialAuthRequestEntry>) {
+  const next = { ...entries, [id]: { ...(entries[id] ?? emptyEntry()), ...patch } };
+  previousEntryUpdate.set(next, { entries: new WeakRef(entries), id });
+  return { entries: next };
+}
+
+export function changedSocialAuthRequests(previous: AuthEntries | undefined, current: AuthEntries) {
+  const ids = new Set<string>();
+  for (let left = 32; current !== previous; left--) {
+    if (!left) return undefined;
+    const link = previousEntryUpdate.get(current);
+    const parent = link?.entries.deref();
+    if (!link || !parent) return undefined;
+    ids.add(link.id);
+    current = parent;
+  }
+  return ids;
+}
+
 interface SocialAuthRequestsState {
   entries: Record<string, SocialAuthRequestEntry>;
   trackedRequestIds: readonly string[];
@@ -112,16 +134,7 @@ export const useSocialAuthRequestsStore = create<SocialAuthRequestsState>((set, 
     const requestVersion = mutationVersion.get(requestId) ?? 0;
     const lifetime = requestLifetimes.get(requestId);
     const task = (async () => {
-      set((state) => ({
-        entries: {
-          ...state.entries,
-          [requestId]: {
-            ...(state.entries[requestId] ?? emptyEntry()),
-            loading: true,
-            error: null,
-          },
-        },
-      }));
+      set((state) => updateEntry(state.entries, requestId, { loading: true, error: null }));
       try {
         const snapshot = await socialAuthApi.get(requestId);
         if (
@@ -129,33 +142,14 @@ export const useSocialAuthRequestsStore = create<SocialAuthRequestsState>((set, 
           || requestLifetimes.get(requestId) !== lifetime
           || (mutationVersion.get(requestId) ?? 0) !== requestVersion
         ) return;
-        set((state) => ({
-          entries: {
-            ...state.entries,
-            [requestId]: {
-              ...(state.entries[requestId] ?? emptyEntry()),
-              snapshot,
-              loading: false,
-              error: null,
-            },
-          },
-        }));
+        set((state) => updateEntry(state.entries, requestId, { snapshot, loading: false, error: null }));
       } catch {
         if (
           !get().trackedRequestIds.includes(requestId)
           || requestLifetimes.get(requestId) !== lifetime
           || (mutationVersion.get(requestId) ?? 0) !== requestVersion
         ) return;
-        set((state) => ({
-          entries: {
-            ...state.entries,
-            [requestId]: {
-              ...(state.entries[requestId] ?? emptyEntry()),
-              loading: false,
-              error: "暂时无法读取登录状态，请稍后再试。",
-            },
-          },
-        }));
+        set((state) => updateEntry(state.entries, requestId, { loading: false, error: "暂时无法读取登录状态，请稍后再试。" }));
       } finally {
         if (requestLifetimes.get(requestId) === lifetime) {
           refreshInFlight.delete(requestId);
@@ -172,43 +166,14 @@ export const useSocialAuthRequestsStore = create<SocialAuthRequestsState>((set, 
     const lifetime = requestLifetimes.get(requestId);
     mutationVersion.set(requestId, (mutationVersion.get(requestId) ?? 0) + 1);
     clearPoll(requestId);
-    set((state) => ({
-      entries: {
-        ...state.entries,
-        [requestId]: {
-          ...(state.entries[requestId] ?? emptyEntry()),
-          loading: false,
-          submitting: true,
-          error: null,
-        },
-      },
-    }));
+    set((state) => updateEntry(state.entries, requestId, { loading: false, submitting: true, error: null }));
     try {
       const snapshot = await actionRequest(requestId, action);
       if (!get().trackedRequestIds.includes(requestId) || requestLifetimes.get(requestId) !== lifetime) return;
-      set((state) => ({
-        entries: {
-          ...state.entries,
-          [requestId]: {
-            ...(state.entries[requestId] ?? emptyEntry()),
-            snapshot,
-            submitting: false,
-            error: null,
-          },
-        },
-      }));
+      set((state) => updateEntry(state.entries, requestId, { snapshot, submitting: false, error: null }));
     } catch {
       if (!get().trackedRequestIds.includes(requestId) || requestLifetimes.get(requestId) !== lifetime) return;
-      set((state) => ({
-        entries: {
-          ...state.entries,
-          [requestId]: {
-            ...(state.entries[requestId] ?? emptyEntry()),
-            submitting: false,
-            error: "这次操作没有成功，请刷新状态后再试。",
-          },
-        },
-      }));
+      set((state) => updateEntry(state.entries, requestId, { submitting: false, error: "这次操作没有成功，请刷新状态后再试。" }));
     } finally {
       if (requestLifetimes.get(requestId) === lifetime) schedulePoll(requestId);
     }

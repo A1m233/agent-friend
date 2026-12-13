@@ -89,7 +89,28 @@ def parser() -> argparse.ArgumentParser:
     )
     installed.add_argument("--installer", required=True, type=Path)
     installed.add_argument("--artifacts", required=True, type=Path)
-    for command in (build, verify, report, installed):
+    first_chat = sub.add_parser(
+        "first-chat", help="Windows installer-smoke desktop with a local model"
+    )
+    first_chat.add_argument("--installer", required=True, type=Path)
+    first_chat.add_argument(
+        "--candidate-worktree",
+        type=Path,
+        help="candidate source worktree for locating governed staging",
+    )
+    first_chat.add_argument(
+        "--state-dir", type=Path, help="same package state root used for the candidate build"
+    )
+    first_chat.add_argument("--artifacts", required=True, type=Path)
+    first_chat.add_argument(
+        "--repeats", type=int, default=5, help="number of regular launches for each target (1..10)"
+    )
+    first_chat.add_argument(
+        "--check-optimistic",
+        action="store_true",
+        help="two controlled optimistic send checks (restore, new), excluded from timings",
+    )
+    for command in (build, verify, report, installed, first_chat):
         command.add_argument(
             "--output", required=True, type=Path, help="new JSON file; no overwrite"
         )
@@ -101,6 +122,14 @@ def main(argv: list[str] | None = None) -> int:
     args = cli.parse_args(argv)
     if args.command == "verify" and (not 1 <= args.repeats <= 10 or not 0 < args.timeout <= 300):
         cli.error("repeats must be 1..10 and timeout must be >0 and <=300 seconds")
+    if args.command == "first-chat" and not 1 <= args.repeats <= 10:
+        cli.error("repeats must be 1..10")
+    if args.command == "first-chat":
+        from first_chat_host import maybe_relay
+
+        result = maybe_relay(args)
+        if result is not None:
+            return result
     # Reserve before any build or payload read; refuse to destroy existing evidence.
     with args.output.open("x", encoding="utf-8", newline="\n") as destination:
         report: dict[str, Any] = {"schemaVersion": 1, "ok": False}
@@ -121,6 +150,18 @@ def main(argv: list[str] | None = None) -> int:
                 from installed_evidence import collect
 
                 collect(args.installer, args.artifacts, report)
+            elif args.command == "first-chat":
+                from first_chat import collect as first_chat
+
+                first_chat(
+                    args.installer,
+                    args.artifacts,
+                    args.repeats,
+                    args.check_optimistic,
+                    report,
+                    args.candidate_worktree,
+                    args.state_dir,
+                )
             else:
                 build_helper(args.target_dir, report)
         except (

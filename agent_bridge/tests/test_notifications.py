@@ -16,8 +16,10 @@ from agent.runtime.models import RunOutcome, RunSnapshot, RunStatus
 from agent.session_workspaces.manager import WorkspaceManager
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
 from agent.session_workspaces.types import AccessFailure
+from agent.sessions import ToolTransactionReconciler
 from agent.sessions.metadata import SessionMetadataStore
 from agent.sessions.reading import session_reader
+from agent.sessions.reading.turns import RecoveredEvents, turn_inputs
 from agent.sessions.steering import applied_input_event, received_input_event
 from agent.todos import (
     AgentResponseStatus,
@@ -373,6 +375,71 @@ def _completed_run() -> RunSnapshot:
         finished_at=NOW,
         version=3,
     )
+
+
+@pytest.mark.parametrize("extra", [10, 1000])
+def test_recovery_collects_only_selected_turns_in_one_history_pass(extra: int) -> None:
+    class MeasuredHistory(list[Event]):
+        visited = 0
+
+        def __reversed__(self) -> Iterator[Event]:
+            for event in super().__reversed__():
+                self.visited += 1
+                yield event
+
+    history = MeasuredHistory(
+        Event("user_message", f"other-{i}", NOW, {"content": "other"}, {"run_id": f"unrelated-{i}"})
+        for i in range(extra)
+    )
+    history.extend(
+        [
+            _turn_receipt("first", "first", first=True),
+            _turn_receipt("supplement", "supplement"),
+            Event(
+                "run_started",
+                "start",
+                NOW,
+                {"run_id": "next", "source_run_id": "r"},
+                {"run_id": "next"},
+            ),
+            applied_input_event("next", 1, ["supplement"]),
+            # The new run must not retroactively adopt a later input from its parent.
+            _turn_receipt("late", "late"),
+            Event("user_message", "third-input", NOW, {"content": "separate"}, {"run_id": "third"}),
+        ]
+    )
+    turns = RecoveredEvents.for_runs(history, {"r", "next", "third"}, include_replies=False)
+    assert history.visited == len(history)
+    assert turns["r"].event("late") is not None
+    assert turns["next"].event("late") is None
+    assert turns["third"].event("first") is None
+    assert turns["third"].event("other-0") is None
+    source = turn_inputs(turns["next"], "next")
+    assert source.initial and source.initial.uuid == "first"
+    assert [e.uuid for e in source.supplements] == ["supplement"]
+
+
+def test_multiple_recovered_notifications_reuse_verified_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, _ = service(tmp_path)
+    for rid in ("a", "b"):
+        meta = {"run_id": rid, "owner_runtime_instance_id": "old"}
+        svc.sessions.append_event(
+            "s", Event("user_message", f"in-{rid}", NOW, {"content": rid}, meta)
+        )
+        svc.sessions.append_event(
+            "s", Event("run_started", f"start-{rid}", NOW, {"run_id": rid}, meta)
+        )
+    reconciler = ToolTransactionReconciler(svc.sessions, runtime_instance_id="new")
+    reconciler.add_recovered_turn_observer(svc.on_recovered)
+    monkeypatch.setattr(RecoveredEvents, "for_run", lambda *_: pytest.fail("per-terminal reread"))
+    assert reconciler.reconcile_session("s").appended_run_terminals == 2
+    assert reconciler.reconcile_session("s").appended_run_terminals == 0
+    assert sorted((item.fact.run_id, item.fact.task) for item in svc.store.list()) == [
+        ("a", "a"),
+        ("b", "b"),
+    ]
 
 
 def test_one_notice_uses_the_applied_inputs_in_order_even_after_another_run(tmp_path: Path) -> None:
@@ -1003,3 +1070,263 @@ def test_sound_bookkeeping_failure_does_not_block_notification_delivery(
     item = svc.accept(fact(), provided_text="ready")
     assert signals == [(item.to_wire(), False)]
     assert svc.snapshot() == [item.to_wire()]
+
+
+def test_idle_notification_cost_is_independent_of_completed_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    svc, _ = service(tmp_path)
+    query_counts: list[tuple[int, int]] = []
+    real_connect = sqlite3.connect
+    for size in (10, 5000):
+        with svc.store._transaction() as conn:
+            for i in range(0 if size == 10 else 10, size):
+                event = replace(fact(), event_key=f"ended-{i}")
+                conn.execute(
+                    "INSERT INTO notifications VALUES (?,?,?,'ready','text','provided',1,?,?,NULL)",
+                    (
+                        event.notification_id,
+                        "local:" + event.event_key,
+                        json.dumps(event.to_dict()),
+                        NOW.isoformat(),
+                        NOW.isoformat(),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO notification_deliveries VALUES (?,'pet',?)",
+                    (
+                        event.notification_id,
+                        json.dumps(
+                            {
+                                "status": "dismissed",
+                                "presentedAt": NOW.isoformat(),
+                                "memoryStatus": "projected",
+                            }
+                        ),
+                    ),
+                )
+            epoch, revision = conn.execute(
+                "SELECT epoch, (SELECT MAX(revision) FROM notification_changes) FROM notification_ledger_identity"
+            ).fetchone()
+        sql: list[str] = []
+        steps = 0
+
+        def count() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        def connect(*args: Any, queries: list[str] = sql, **kwargs: Any) -> sqlite3.Connection:
+            connection: sqlite3.Connection = real_connect(*args, **kwargs)
+            connection.set_trace_callback(queries.append)
+            connection.set_progress_handler(count, 1)
+            return connection
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", connect)
+            assert not svc.run_once()
+            empty = svc.snapshot_since(f"{epoch}.{revision}")
+            assert empty["notifications"] == []
+        assert not any("BEGIN IMMEDIATE" in q for q in sql)
+        query_counts.append((sum(q.lstrip().upper().startswith("SELECT") for q in sql), steps))
+    assert query_counts[1][0] == query_counts[0][0]
+    assert query_counts[1][1] <= query_counts[0][1] + 30
+
+
+def test_worker_observes_commit_between_empty_check_and_sleep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc, _ = service(tmp_path)
+    reached = threading.Event()
+    resume = threading.Event()
+    generated = threading.Event()
+    original = svc.store.claim_next
+    timeouts: list[float] = []
+    wait = svc._wake.wait_for
+
+    def claim() -> Any:
+        item = original()
+        if not reached.is_set():
+            reached.set()
+            assert resume.wait(5)
+        return item
+
+    def waiting(predicate: Callable[[], bool], timeout: float) -> bool:
+        timeouts.append(timeout)
+        return wait(predicate, timeout)
+
+    def publish(r: dict[str, Any], sound: bool) -> None:
+        if r["generationStatus"] == "ready":
+            generated.set()
+
+    svc.publisher = publish
+    monkeypatch.setattr(svc.store, "claim_next", claim)
+    monkeypatch.setattr(svc._wake, "wait_for", waiting)
+    thread = threading.Thread(target=svc._worker)
+    thread.start()
+    try:
+        assert reached.wait(5)
+        svc.accept(fact())
+        resume.set()
+        assert generated.wait(5)
+        assert svc.store.get(fact().notification_id).generation_status == "ready"
+        assert timeouts and min(timeouts) > 5
+    finally:
+        resume.set()
+        svc.quiesce()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_worker_discovers_external_commit_without_local_signal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+
+    import agent_bridge.notifications.service as notifications
+
+    svc, _ = service(tmp_path)
+    item = svc.accept(fact(), provided_text="given")
+    ready = threading.Event()
+    resting = threading.Event()
+    wait = svc._wake.wait_for
+
+    def observe(predicate: Callable[[], bool], timeout: float) -> bool:
+        resting.set()
+        return wait(predicate, timeout)
+
+    monkeypatch.setattr(notifications, "_EXTERNAL_CHECK_SECONDS", 0.1)
+    monkeypatch.setattr(svc._wake, "wait_for", observe)
+    svc.publisher = lambda row, sound: ready.set() if row["generationStatus"] == "ready" else None
+    thread = threading.Thread(target=svc._worker)
+    thread.start()
+    try:
+        assert resting.wait(5)
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sqlite3,sys\nwith sqlite3.connect(sys.argv[1]) as c:\n c.execute(\"UPDATE notifications SET generation_status='pending',version=version+1 WHERE notification_id=?\", (sys.argv[2],))",
+                str(svc.store.path),
+                item.notification_id,
+            ],
+            check=True,
+            timeout=10,
+        )
+        assert ready.wait(5)
+    finally:
+        svc.quiesce()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_projection_batch_failure_yields_to_other_receipts_and_reopens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_bridge.notifications.service as notifications
+
+    svc, _ = service(tmp_path)
+    ids = []
+    for i in range(5):
+        item = svc.accept(replace(fact(), event_key=f"run-{i}"), provided_text="text")
+        started = svc.prepare(item.notification_id, version=item.version, window_id="w")
+        svc.presented(
+            item.notification_id, attempt=started.delivery["attempt"], text="text", truncated=False
+        )
+        ids.append(item.notification_id)
+    failing = sorted(ids)[0]
+    episodes: set[str] = set()
+    calls: list[str] = []
+
+    # Model the interruption boundary between an idempotent memory write and its ledger receipt.
+    def write(episode: Any) -> str:
+        calls.append(episode.notification_id)
+        episodes.add(episode.notification_id)
+        if episode.notification_id == failing and calls.count(failing) == 1:
+            raise OSError("reply interrupted")
+        return "inserted"
+
+    monkeypatch.setattr(notifications, "_PROJECTION_BATCH", 2)
+    svc.memory = cast(Any, SimpleNamespace(record_host_episode=write))
+    while svc.run_once():
+        pass
+    assert episodes == set(ids)
+    assert svc.store.get(failing).delivery["memoryStatus"] == "pending"
+    assert all(
+        svc.store.get(i).delivery["memoryStatus"] == "projected" for i in ids if i != failing
+    )
+    assert len(calls) == len(ids) and 0 < svc._wait_seconds() <= 1
+    svc.store = NotificationStore(svc.store.path)
+    svc.clock = lambda: NOW + timedelta(seconds=2)
+    assert not svc.run_once()
+    assert svc.store.get(failing).delivery["memoryStatus"] == "projected"
+    assert calls.count(failing) == 2
+
+
+def test_incremental_snapshot_preserves_missed_changes_tombstones_and_expiry(
+    tmp_path: Path,
+) -> None:
+    svc, _ = service(tmp_path)
+    initial = svc.snapshot_since(None)
+    other = NotificationStore(svc.store.path)
+    a = other.accept(fact(), provided_text="text")
+    b = other.accept(replace(fact(), event_key="second"), provided_text="other")
+    other.dismiss(a.notification_id, version=a.version, now=NOW)
+    delta = svc.snapshot_since(initial["cursor"])
+    assert sorted(
+        [(r["notificationId"], r["delivery"]["status"]) for r in delta["notifications"]]
+    ) == sorted([(a.notification_id, "dismissed"), (b.notification_id, "pending")])
+    assert not svc.snapshot_since(delta["cursor"])["notifications"]
+    svc.clock = lambda: NOW + timedelta(days=2)
+    later = svc.snapshot_since(delta["cursor"])
+    assert [(r["notificationId"], r["generationStatus"]) for r in later["notifications"]] == [
+        (b.notification_id, "expired")
+    ]
+    assert not svc.snapshot_since(later["cursor"])["notifications"]
+    # A different Bridge opening the same ledger can continue the previous cursor.
+    svc.store = NotificationStore(svc.store.path)
+    assert svc.snapshot_since(later["cursor"]) == {"notifications": [], "cursor": later["cursor"]}
+    assert len(svc.snapshot_since("different-ledger.90")["notifications"]) == 2
+
+
+def test_disabled_memory_classifies_old_receipts_once_and_reenable_finds_them(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_bridge.notifications.service as notifications
+
+    svc, _ = service(tmp_path)
+    for i in range(5):
+        # The old writer adds no memory capability hint to the display receipt.
+        item = svc.store.accept(replace(fact(), event_key=f"old-{i}"), provided_text="hello")
+        prepared = svc.store.prepare(item.notification_id, version=item.version, window_id="w")
+        svc.store.presented(
+            item.notification_id,
+            attempt=prepared.delivery["attempt"],
+            text=item.text,
+            truncated=False,
+            now=NOW,
+        )
+    monkeypatch.setattr(notifications, "_PROJECTION_BATCH", 2)
+    iterations = 0
+    while svc.run_once():
+        iterations += 1
+        assert iterations <= 2
+    assert iterations == 2
+    assert not svc.store.memory_candidates(limit=10, without_memory=True)
+    pending = svc.store.memory_candidates(limit=10)
+    assert len(pending) == 5 and all(r.delivery["memoryStatus"] == "pending" for r in pending)
+    written: list[Any] = []
+    svc.memory = cast(Any, SimpleNamespace(record_host_episode=lambda item: written.append(item)))
+    while svc.run_once():
+        pass
+    assert len(written) == 5
+    assert not svc.store.memory_candidates(limit=10)

@@ -6,6 +6,7 @@ import hashlib
 import logging
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,6 +61,7 @@ class SkillCatalogService:
         self._watcher_enabled = watcher_enabled
         self._builtin_override_provider = builtin_override_provider
         self._lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
         self._snapshot = SkillCatalogSnapshot(generation=0, fingerprint="", entries=())
         self._watcher_state = SkillWatcherState()
         self._subscribers: list[SnapshotSubscriber] = []
@@ -93,7 +95,7 @@ class SkillCatalogService:
         self._builtin_root = self._installer.install()
         return self.refresh()
 
-    def start(self) -> None:
+    def start(self, *, wait_for_ready: bool = True) -> None:
         if self._builtin_root is None:
             self.initialize()
         if not self._watcher_enabled or self._watcher is not None:
@@ -101,7 +103,7 @@ class SkillCatalogService:
         from .watcher import SkillWatcher
 
         self._watcher = SkillWatcher(self)
-        self._watcher.start()
+        self._watcher.start(wait_for_ready=wait_for_ready)
 
     def stop(self) -> None:
         watcher = self._watcher
@@ -109,24 +111,29 @@ class SkillCatalogService:
         if watcher is not None:
             watcher.stop()
 
-    def refresh(self) -> SkillCatalogSnapshot:
-        if self._builtin_root is None:
-            self._builtin_root = self._installer.install()
-        previous = self.snapshot
-        roots = (
-            *self._effective_builtin_roots(),
-            SkillRoot("personal", self.personal_root),
-            SkillRoot("shared", self.shared_root),
-        )
-        candidate = self._loader.load(roots, generation=previous.generation + 1)
-        with self._lock:
-            self._snapshot = candidate
-            self._watcher_state = SkillWatcherState(
-                status=("healthy" if self._watcher_state.status != "stopped" else "stopped"),
-                last_refresh_at=datetime.now(UTC).isoformat(),
-                watch_roots=self.watch_roots,
+    def refresh(self, *, only_if_changed: bool = False) -> SkillCatalogSnapshot:
+        # A watcher catch-up and a managed update can overlap. Serialize rebuilding
+        # and publishing while a normal turn can still read the committed snapshot.
+        with self._refresh_lock:
+            if self._builtin_root is None:
+                self._builtin_root = self._installer.install()
+            previous = self.snapshot
+            roots = (
+                *self._effective_builtin_roots(),
+                SkillRoot("personal", self.personal_root),
+                SkillRoot("shared", self.shared_root),
             )
-            subscribers = tuple(self._subscribers)
+            candidate = self._loader.load(roots, generation=previous.generation + 1)
+            if only_if_changed and replace(candidate, generation=previous.generation) == previous:
+                return previous
+            with self._lock:
+                self._snapshot = candidate
+                self._watcher_state = SkillWatcherState(
+                    status=("healthy" if self._watcher_state.status != "stopped" else "stopped"),
+                    last_refresh_at=datetime.now(UTC).isoformat(),
+                    watch_roots=self.watch_roots,
+                )
+                subscribers = tuple(self._subscribers)
         logger.info(
             "Skill catalog refreshed generation=%d valid=%d invalid=%d fingerprint=%s",
             candidate.generation,

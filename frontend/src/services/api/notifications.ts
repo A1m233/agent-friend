@@ -10,7 +10,10 @@ function requireDebugBuild(): void {
 }
 
 export const notificationsApi = {
-  snapshot: (): Promise<{ notifications: AgentNotification[] }> => http.get<unknown, { notifications: AgentNotification[] }>("/v1/notifications"),
+  snapshot: (since?: string): Promise<{ notifications: AgentNotification[]; cursor?: string }> =>
+    http.get<unknown, { notifications: AgentNotification[]; cursor?: string }>(
+      since ? `/v1/notifications?since=${encodeURIComponent(since)}` : "/v1/notifications",
+    ),
   prepare: (id: string, version: number, windowId: string): Promise<PreparedNotification> =>
     http.post<unknown, PreparedNotification>(`${path(id)}/prepare`, { version, windowId }),
   presented: (

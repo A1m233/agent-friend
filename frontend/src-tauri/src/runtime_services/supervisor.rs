@@ -1,3 +1,4 @@
+use super::discovery::Discovery;
 use super::model::{
     BackgroundDemandSnapshot, RuntimeServiceError, RuntimeServiceKind, RuntimeServicePhase,
     RuntimeServiceSnapshot,
@@ -92,11 +93,11 @@ impl ServiceSlot {
 }
 
 pub struct RuntimeServiceSupervisor {
-    migration: RwLock<()>,
+    migration: Arc<RwLock<()>>,
     migration_work_dir: PathBuf,
     slots: HashMap<RuntimeServiceKind, Arc<Mutex<ServiceSlot>>>,
     operations: HashMap<RuntimeServiceKind, Arc<Mutex<()>>>,
-    launch_context: RuntimeLaunchContext,
+    discovery: Discovery,
     voice_public_url: Mutex<Option<String>>,
     tunnel_child: Mutex<Option<Child>>,
     client: reqwest::Client,
@@ -106,9 +107,10 @@ pub struct RuntimeServiceSupervisor {
 }
 
 #[derive(Clone, Debug)]
-enum RuntimeLaunchContext {
+pub(super) enum RuntimeLaunchContext {
     Source(PathBuf),
     Packaged {
+        activation: Activation,
         launcher: PathBuf,
         memory_model_dir: PathBuf,
         identity: install_contract::BuildIdentity,
@@ -116,7 +118,33 @@ enum RuntimeLaunchContext {
         version_history: serde_json::Value,
         profile: install_contract::InstallProfile,
     },
-    Unavailable(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Activation {
+    install_root: PathBuf,
+    payload_root: PathBuf,
+    receipt: install_contract::ActiveInstallReceipt,
+    invalid: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RuntimeLaunchContext {
+    pub(super) fn validate_activation(&self) -> Result<(), String> {
+        if let Self::Packaged { activation, .. } = self {
+            use std::sync::atomic::Ordering;
+            if activation.invalid.load(Ordering::Acquire) {
+                return Err("install_integrity_active_changed".into());
+            }
+            if let Err(error) = install_contract::check_active_receipt(
+                &activation.install_root,
+                &activation.receipt,
+            ) {
+                activation.invalid.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Serializes directory replacement with in-flight desktop service operations.
@@ -153,51 +181,70 @@ impl MigrationServices<'_> {
 }
 
 impl RuntimeServiceSupervisor {
-    pub(crate) fn from_environment(
+    pub(crate) fn for_desktop(
+        identity: &crate::desktop_instance::DesktopInstanceIdentity,
         resource_dir: Option<PathBuf>,
         observer: Arc<RuntimeObserver>,
     ) -> Self {
-        let phase = observer.phase("runtime-discovery", serde_json::json!({}));
-        let repo_root = std::env::var_os("AGENT_FRIEND_REPO_ROOT")
-            .map(PathBuf::from)
+        let repo_root = identity
+            .worktree
+            .as_ref()
             .and_then(|path| path.canonicalize().ok());
-        let launch_context = match repo_root {
-            Some(path) => RuntimeLaunchContext::Source(path),
-            None => match discover_packaged_runtime(resource_dir.as_deref(), Some(&observer)) {
-                Ok(Some(context)) => context,
-                Ok(None) => RuntimeLaunchContext::Unavailable(
-                    "runtime_unavailable: packaged build identity is unavailable".to_string(),
-                ),
-                Err(error) => {
-                    log::error!("packaged runtime rejected: {error}");
-                    RuntimeLaunchContext::Unavailable(error)
-                }
-            },
+        let packaged = identity.build_identity.is_some();
+        let process_job = if packaged {
+            PackagedProcessJob::new().map(|job| Some(Arc::new(job)))
+        } else {
+            Ok(None)
         };
-        let mut supervisor = Self::new(launch_context, paths::migration_work_dir());
-        phase.finish(!matches!(
-            supervisor.launch_context,
-            RuntimeLaunchContext::Unavailable(_)
-        ));
-        supervisor.observer = Some(observer);
-        supervisor
+        let job_error = process_job
+            .as_ref()
+            .err()
+            .map(|error| format!("runtime_job_create_failed: {error}"));
+        let worker_observer = observer.clone();
+        let discovery = Discovery::new(move |shutdown| {
+            let phase = worker_observer.phase("runtime-discovery", serde_json::json!({}));
+            let result = (|| {
+                if let Some(error) = &job_error {
+                    return Err(error.clone());
+                }
+                if !packaged {
+                    if let Some(path) = &repo_root {
+                        return Ok(RuntimeLaunchContext::Source(path.clone()));
+                    }
+                }
+                discover_packaged_runtime(resource_dir.as_deref(), Some(&worker_observer), &|| {
+                    Discovery::check_cancelled(shutdown)
+                })?
+                .ok_or_else(|| "runtime_unavailable: packaged build identity is unavailable".into())
+            })();
+            phase.finish(result.is_ok());
+            result
+        });
+        Self::with_discovery(
+            discovery,
+            process_job.ok().flatten(),
+            paths::migration_work_dir(),
+            Some(observer),
+        )
     }
 
-    fn new(launch_context: RuntimeLaunchContext, migration_work_dir: PathBuf) -> Self {
-        let (launch_context, process_job) =
-            if matches!(launch_context, RuntimeLaunchContext::Packaged { .. }) {
-                match PackagedProcessJob::new() {
-                    Ok(job) => (launch_context, Some(Arc::new(job))),
-                    Err(error) => (
-                        RuntimeLaunchContext::Unavailable(format!(
-                            "runtime_job_create_failed: {error}"
-                        )),
-                        None,
-                    ),
-                }
-            } else {
-                (launch_context, None)
-            };
+    #[cfg(test)]
+    fn unavailable(reason: &str, migration_work_dir: PathBuf) -> Self {
+        let reason = reason.to_owned();
+        Self::with_discovery(
+            Discovery::new(move |_| Err(reason.clone())),
+            None,
+            migration_work_dir,
+            None,
+        )
+    }
+
+    fn with_discovery(
+        discovery: Discovery,
+        process_job: Option<Arc<PackagedProcessJob>>,
+        migration_work_dir: PathBuf,
+        observer: Option<Arc<RuntimeObserver>>,
+    ) -> Self {
         let slots = [RuntimeServiceKind::Bridge, RuntimeServiceKind::Voice]
             .into_iter()
             .map(|service| (service, Arc::new(Mutex::new(ServiceSlot::new(service)))))
@@ -207,17 +254,17 @@ impl RuntimeServiceSupervisor {
             .map(|service| (service, Arc::new(Mutex::new(()))))
             .collect();
         Self {
-            migration: RwLock::new(()),
+            migration: Arc::new(RwLock::new(())),
             migration_work_dir,
             slots,
             operations,
-            launch_context,
+            discovery,
             voice_public_url: Mutex::new(None),
             tunnel_child: Mutex::new(None),
             client: reqwest::Client::new(),
             process_job,
             observed_readiness: Mutex::new(HashMap::new()),
-            observer: None,
+            observer,
         }
     }
 
@@ -226,6 +273,99 @@ impl RuntimeServiceSupervisor {
             supervisor: self,
             _reservation: self.migration.write().await,
         }
+    }
+
+    pub(crate) fn begin_verification(&self) {
+        self.discovery.begin();
+    }
+
+    pub(crate) fn cancel_startup(&self) {
+        self.discovery.shutdown();
+    }
+
+    pub(super) fn retry_failed_verification(&self) {
+        self.discovery.retry_if_invalid();
+    }
+
+    pub(crate) async fn verify_before_recovery(&self, app: &AppHandle) -> Result<(), String> {
+        let mut retry = self.discovery.retry_signal();
+        let mut shutdown = self.discovery.shutdown_signal();
+        loop {
+            Discovery::check_cancelled(&shutdown)?;
+            let Err(error) = self.discovery.verified().await else {
+                return Ok(());
+            };
+            Discovery::check_cancelled(&shutdown)?;
+            log::error!("runtime startup verification failed: {error}");
+            self.publish_startup_error(
+                app,
+                RuntimeServicePhase::Unavailable,
+                "install_integrity_unavailable",
+                &error,
+            )
+            .await;
+            tokio::select! {
+                changed = retry.changed() => changed.map_err(|_| "runtime_verification_interrupted")?,
+                _ = shutdown.changed() => return Err("runtime_startup_cancelled".into()),
+            }
+        }
+    }
+
+    pub(crate) async fn publish_startup_error(
+        &self,
+        app: &AppHandle,
+        phase: RuntimeServicePhase,
+        code: &str,
+        error: &str,
+    ) {
+        for service in [RuntimeServiceKind::Bridge, RuntimeServiceKind::Voice] {
+            let slot_ref = self.slot(service);
+            let mut slot = slot_ref.lock().await;
+            if phase == RuntimeServicePhase::Unavailable && slot.snapshot.generation > 0 {
+                // An explicit start already owns the phase and result of this generation.
+                continue;
+            }
+            slot.fail(phase, code, error.to_owned());
+            emit(Some(app), &slot.snapshot);
+        }
+    }
+
+    /// Moves the admission guard into the blocking worker so cancellation of the
+    /// webview request cannot release it halfway through copying avatar assets.
+    pub(crate) async fn with_avatar_seeds<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Option<&Path>) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let context = self.discovery.verified().await?;
+        self.with_avatar_data(move || {
+            context.validate_activation()?;
+            let root = match context.as_ref() {
+                RuntimeLaunchContext::Packaged { activation, .. } => {
+                    Some(activation.payload_root.as_path())
+                }
+                RuntimeLaunchContext::Source(_) => None,
+            };
+            work(root)
+        })
+        .await
+    }
+
+    /// User assets have their own lifetime; reading them never selects an installation.
+    pub(crate) async fn with_avatar_data<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let admission = self.migration.clone().read_owned().await;
+        crate::data_migration::journal::require_settled(&self.migration_work_dir)?;
+        self.discovery.check_open()?;
+        let shutdown = self.discovery.shutdown_signal();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _admission = admission;
+            Discovery::check_cancelled(&shutdown)?;
+            work()
+        })
+        .await
+        .map_err(|error| format!("avatar_resource_task_failed: {error}"))?
     }
 
     fn slot(&self, service: RuntimeServiceKind) -> Arc<Mutex<ServiceSlot>> {
@@ -257,7 +397,7 @@ impl RuntimeServiceSupervisor {
             .client
             .get(format!(
                 "{}/internal/lifecycle/background-demand",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .timeout(Duration::from_secs(1))
@@ -291,7 +431,7 @@ impl RuntimeServiceSupervisor {
             .client
             .post(format!(
                 "{}/internal/runtime-credentials/validate",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .json(&serde_json::json!({
@@ -332,7 +472,7 @@ impl RuntimeServiceSupervisor {
             .client
             .post(format!(
                 "{}/internal/model-connections/{action}",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .json(&body)
@@ -370,7 +510,7 @@ impl RuntimeServiceSupervisor {
             .client
             .post(format!(
                 "{}/internal/todos/mutate",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .json(&body)
@@ -399,7 +539,7 @@ impl RuntimeServiceSupervisor {
             .client
             .get(format!(
                 "{}/internal/migration/im-credentials",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .send()
@@ -428,7 +568,7 @@ impl RuntimeServiceSupervisor {
             .client
             .get(format!(
                 "{}/internal/migration/inventory",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .send()
@@ -460,7 +600,7 @@ impl RuntimeServiceSupervisor {
             .client
             .post(format!(
                 "{}/internal/migration/im-credentials/replace",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .json(payload)
@@ -488,7 +628,7 @@ impl RuntimeServiceSupervisor {
             .client
             .post(format!(
                 "{}/internal/migration/memory-index/rebuild",
-                self.launch_context.base_url(RuntimeServiceKind::Bridge)
+                RuntimeServiceKind::Bridge.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .send()
@@ -530,6 +670,7 @@ impl RuntimeServiceSupervisor {
         service: RuntimeServiceKind,
         start_reason: &str,
     ) -> Result<RuntimeServiceSnapshot, String> {
+        self.discovery.check_open()?;
         let start_reason = validate_runtime_start_reason(start_reason)?;
         let operation_ref = self.operation(service);
         let _operation = operation_ref.lock().await;
@@ -556,17 +697,24 @@ impl RuntimeServiceSupervisor {
             .map(|observer| observer.phase("service-start", context.clone()));
         emit(app, &slot.snapshot);
 
-        if let RuntimeLaunchContext::Unavailable(error) = &self.launch_context {
-            slot.fail(
-                RuntimeServicePhase::Unavailable,
-                "install_integrity_unavailable",
-                error.clone(),
-            );
-            emit(app, &slot.snapshot);
-            return Err(error_message(&slot.snapshot));
-        }
+        drop(slot);
+        let verified = self.discovery.verified().await;
+        let mut slot = slot_ref.lock().await;
+        self.discovery.check_open()?;
+        let launch_context = match verified {
+            Ok(context) => context,
+            Err(error) => {
+                slot.fail(
+                    RuntimeServicePhase::Unavailable,
+                    "install_integrity_unavailable",
+                    error,
+                );
+                emit(app, &slot.snapshot);
+                return Err(error_message(&slot.snapshot));
+            }
+        };
 
-        let service_port = self.launch_context.port(service);
+        let service_port = launch_context.port(service);
         if port_is_occupied(service_port) {
             slot.fail(
                 RuntimeServicePhase::Failed,
@@ -585,15 +733,18 @@ impl RuntimeServiceSupervisor {
             .observer
             .as_ref()
             .map(|observer| observer.phase("service-spawn", context.clone()));
-        let spawned = spawn_service(
-            &self.launch_context,
-            service,
-            &token,
-            voice_public_url.as_deref(),
-            self.process_job.as_deref(),
-            generation,
-            start_reason,
-        );
+        let spawned = Discovery::while_open(&self.discovery.shutdown_signal(), || {
+            launch_context.validate_activation()?;
+            spawn_service(
+                &launch_context,
+                service,
+                &token,
+                voice_public_url.as_deref(),
+                self.process_job.as_deref(),
+                generation,
+                start_reason,
+            )
+        });
         if let Some(phase) = spawn_phase {
             phase.finish(spawned.is_ok());
         }
@@ -615,9 +766,11 @@ impl RuntimeServiceSupervisor {
             .observer
             .as_ref()
             .map(|observer| observer.phase("service-readiness", context));
-        let timeout = self.launch_context.readiness_timeout(service);
+        let timeout = launch_context.readiness_timeout(service);
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut shutdown = self.discovery.shutdown_signal();
         while tokio::time::Instant::now() < deadline {
+            Discovery::check_cancelled(&shutdown)?;
             let mut slot = slot_ref.lock().await;
             if slot.snapshot.generation != generation {
                 return Err("service operation was superseded".to_string());
@@ -636,14 +789,17 @@ impl RuntimeServiceSupervisor {
                 }
             }
             drop(slot);
-            let Ok(readiness) =
-                tokio::time::timeout_at(deadline, self.readiness(service, &token)).await
-            else {
-                break;
+            let readiness = tokio::select! {
+                _ = shutdown.changed() => return Err("runtime_startup_cancelled".into()),
+                result = tokio::time::timeout_at(deadline, self.readiness(service, &token, &launch_context)) => match result {
+                    Ok(readiness) => readiness,
+                    Err(_) => break,
+                },
             };
             match readiness {
                 Ok(true) => {
                     let mut slot = slot_ref.lock().await;
+                    Discovery::check_cancelled(&shutdown)?;
                     if slot.snapshot.generation != generation {
                         return Err("service operation was superseded".to_string());
                     }
@@ -867,6 +1023,7 @@ impl RuntimeServiceSupervisor {
     }
 
     pub async fn cleanup_owned_children(&self) {
+        self.cancel_startup();
         for service in [RuntimeServiceKind::Bridge, RuntimeServiceKind::Voice] {
             let slot_ref = self.slot(service);
             let mut slot = slot_ref.lock().await;
@@ -893,16 +1050,28 @@ impl RuntimeServiceSupervisor {
         &self,
         app: Option<&AppHandle>,
     ) -> Result<RuntimeServiceSnapshot, String> {
+        let _admission = self.migration.read().await;
+        crate::data_migration::journal::require_settled(&self.migration_work_dir)?;
         if self.tunnel_child.lock().await.is_some() {
-            return self.start(app, RuntimeServiceKind::Voice).await;
+            return self
+                .start_owned(app, RuntimeServiceKind::Voice, DEFAULT_RUNTIME_START_REASON)
+                .await;
         }
-        let cloudflared = self.cloudflared_executable()?;
-        let voice_port = self.launch_context.port(RuntimeServiceKind::Voice);
+        let launch_context = self.discovery.verified().await?;
+        let cloudflared = Self::cloudflared_executable(&launch_context)?;
+        let voice_port = launch_context.port(RuntimeServiceKind::Voice);
         let process_job = self.process_job.clone();
 
-        self.stop(app, RuntimeServiceKind::Voice).await?;
+        self.stop_owned(app, RuntimeServiceKind::Voice).await?;
+        let shutdown = self.discovery.shutdown_signal();
         let tunnel_result = tokio::task::spawn_blocking(move || {
-            spawn_quick_tunnel(&cloudflared, voice_port, process_job.as_deref())
+            spawn_quick_tunnel(
+                &cloudflared,
+                voice_port,
+                process_job.as_deref(),
+                &launch_context,
+                &shutdown,
+            )
         })
         .await
         .map_err(|error| format!("tunnel_task_failed: cloudflared task failed: {error}"))?;
@@ -911,7 +1080,9 @@ impl RuntimeServiceSupervisor {
             Err(error) => {
                 // Tunnel failure must not take down local voice input. Restore local-mode voice
                 // before surfacing the call-specific failure.
-                let restore = self.start(app, RuntimeServiceKind::Voice).await;
+                let restore = self
+                    .start_owned(app, RuntimeServiceKind::Voice, DEFAULT_RUNTIME_START_REASON)
+                    .await;
                 return Err(match restore {
                     Ok(_) => error,
                     Err(restore_error) => {
@@ -920,9 +1091,18 @@ impl RuntimeServiceSupervisor {
                 });
             }
         };
-        *self.tunnel_child.lock().await = Some(child);
+        let mut tunnel = self.tunnel_child.lock().await;
+        if let Err(error) = self.discovery.check_open() {
+            terminate_child(&mut Some(child));
+            return Err(error);
+        }
+        *tunnel = Some(child);
+        drop(tunnel);
         *self.voice_public_url.lock().await = Some(public_url);
-        match self.start(app, RuntimeServiceKind::Voice).await {
+        match self
+            .start_owned(app, RuntimeServiceKind::Voice, DEFAULT_RUNTIME_START_REASON)
+            .await
+        {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => {
                 terminate_child(&mut *self.tunnel_child.lock().await);
@@ -946,8 +1126,8 @@ impl RuntimeServiceSupervisor {
         self.restart(app, RuntimeServiceKind::Voice).await
     }
 
-    fn cloudflared_executable(&self) -> Result<PathBuf, String> {
-        match &self.launch_context {
+    fn cloudflared_executable(context: &RuntimeLaunchContext) -> Result<PathBuf, String> {
+        match context {
             RuntimeLaunchContext::Source(_) => std::env::var_os("AGENT_FRIEND_CLOUDFLARED_PATH")
                 .map(PathBuf::from)
                 .ok_or_else(|| {
@@ -970,18 +1150,20 @@ impl RuntimeServiceSupervisor {
                 }
                 Ok(executable)
             }
-            RuntimeLaunchContext::Unavailable(_) => {
-                Err("tunnel_binary_missing: runtime launch context is unavailable".to_string())
-            }
         }
     }
 
-    async fn readiness(&self, service: RuntimeServiceKind, token: &str) -> Result<bool, String> {
+    async fn readiness(
+        &self,
+        service: RuntimeServiceKind,
+        token: &str,
+        launch_context: &RuntimeLaunchContext,
+    ) -> Result<bool, String> {
         let response = self
             .client
             .get(format!(
                 "{}/internal/lifecycle/readiness",
-                self.launch_context.base_url(service)
+                service.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .send()
@@ -1001,7 +1183,7 @@ impl RuntimeServiceSupervisor {
                 "status": body.get("status"),
             }),
         );
-        validate_readiness_identity(&body, service, &self.launch_context)
+        validate_readiness_identity(&body, service, launch_context)
     }
 
     pub async fn install_integrity_runtime_evidence(&self) -> serde_json::Value {
@@ -1012,7 +1194,7 @@ impl RuntimeServiceSupervisor {
                 "voice": observed.get(&RuntimeServiceKind::Voice),
             },
             "jobObject": {
-                "packaged": matches!(self.launch_context, RuntimeLaunchContext::Packaged { .. }),
+                "packaged": install_contract::embedded_identity().is_ok_and(|value| value.is_some()),
                 "created": self.process_job.is_some(),
                 "assignedCount": self.process_job.as_ref().map(|job| job.assigned_count()).unwrap_or(0),
             }
@@ -1028,7 +1210,7 @@ impl RuntimeServiceSupervisor {
             .client
             .post(format!(
                 "{}/internal/lifecycle/shutdown",
-                self.launch_context.base_url(service)
+                service.base_url()
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token);
         let request = if service == RuntimeServiceKind::Bridge {
@@ -1094,11 +1276,16 @@ fn validate_readiness_identity(
 fn discover_packaged_runtime(
     resource_dir: Option<&Path>,
     observer: Option<&Arc<RuntimeObserver>>,
+    check: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<Option<RuntimeLaunchContext>, String> {
     let phase =
         observer.map(|observer| observer.phase("payload-verification", serde_json::json!({})));
     let mut metrics = install_contract::VerificationMetrics::default();
-    let result = install_contract::discover_active_payload_with_metrics(resource_dir, &mut metrics);
+    let result = install_contract::discover_active_payload_with_metrics_cancellable(
+        resource_dir,
+        &mut metrics,
+        check,
+    );
     if let Some(phase) = phase {
         phase.finish_with_context(
             result.is_ok(),
@@ -1130,6 +1317,12 @@ fn discover_packaged_runtime(
         && managed_python_root.join("bin").join("uv.exe").is_file()
     {
         Ok(Some(RuntimeLaunchContext::Packaged {
+            activation: Activation {
+                install_root: active.install_root,
+                payload_root: active.payload_root,
+                receipt: active.receipt,
+                invalid: Default::default(),
+            },
             launcher,
             memory_model_dir,
             identity: active.identity,
@@ -1156,12 +1349,8 @@ impl RuntimeLaunchContext {
                 RuntimeServiceKind::Bridge => profile.bridge_port,
                 RuntimeServiceKind::Voice => profile.voice_port,
             },
-            Self::Source(_) | Self::Unavailable(_) => service.port(),
+            Self::Source(_) => service.port(),
         }
-    }
-
-    fn base_url(&self, service: RuntimeServiceKind) -> String {
-        format!("http://127.0.0.1:{}", self.port(service))
     }
 }
 
@@ -1244,9 +1433,6 @@ fn spawn_service(
             configure_packaged_process(&mut command);
             command
         }
-        RuntimeLaunchContext::Unavailable(_) => {
-            return Err("runtime launch context is unavailable".to_string())
-        }
     };
     if let Some(public_url) = voice_public_url {
         command.env("VOICE_BRIDGE_PUBLIC_URL", public_url);
@@ -1285,6 +1471,8 @@ fn spawn_quick_tunnel(
     executable: &Path,
     port: u16,
     process_job: Option<&PackagedProcessJob>,
+    context: &RuntimeLaunchContext,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<(Child, String), String> {
     let mut command = Command::new(executable);
     command
@@ -1298,9 +1486,12 @@ fn spawn_quick_tunnel(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     configure_packaged_process(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("tunnel_start_failed: failed to launch cloudflared: {error}"))?;
+    let mut child = Discovery::while_open(shutdown, || {
+        context.validate_activation()?;
+        command
+            .spawn()
+            .map_err(|error| format!("tunnel_start_failed: failed to launch cloudflared: {error}"))
+    })?;
     if let Some(job) = process_job {
         if let Err(error) = job.assign(&child) {
             let _ = child.kill();
@@ -1499,8 +1690,8 @@ mod tests {
     #[test]
     fn missing_source_root_is_explicitly_unavailable() {
         tauri::async_runtime::block_on(async {
-            let supervisor = RuntimeServiceSupervisor::new(
-                RuntimeLaunchContext::Unavailable("runtime_unavailable".to_string()),
+            let supervisor = RuntimeServiceSupervisor::unavailable(
+                "runtime_unavailable",
                 std::env::temp_dir().join(format!("af-no-migration-{}", rand::random::<u64>())),
             );
             let error = supervisor
@@ -1519,10 +1710,8 @@ mod tests {
     async fn migration_waits_for_in_flight_starts_and_blocks_restart_until_recovery() {
         let work =
             std::env::temp_dir().join(format!("af-runtime-migration-{}", rand::random::<u64>()));
-        let supervisor = RuntimeServiceSupervisor::new(
-            RuntimeLaunchContext::Unavailable("fixture runtime unavailable".into()),
-            work.clone(),
-        );
+        let supervisor =
+            RuntimeServiceSupervisor::unavailable("fixture runtime unavailable", work.clone());
         let operation = supervisor.operation(RuntimeServiceKind::Bridge);
         let hold = operation.lock().await;
         let start = supervisor.start(None, RuntimeServiceKind::Bridge);
@@ -1595,6 +1784,7 @@ mod tests {
     #[test]
     fn packaged_paths_are_stable_and_do_not_require_python() {
         let context = RuntimeLaunchContext::Packaged {
+            activation: test_activation(),
             launcher: PathBuf::from(
                 "C:/Program Files/agent-friend/packages/build-123/runtime/python/agent-friend-runtime.exe",
             ),
@@ -1645,14 +1835,34 @@ mod tests {
         std::fs::create_dir_all(&model).unwrap();
         std::fs::write(&launcher, b"test").unwrap();
 
-        let context = discover_packaged_runtime(Some(&resource_dir), None).unwrap();
+        let context = discover_packaged_runtime(Some(&resource_dir), None, &|| Ok(())).unwrap();
 
         assert!(context.is_none());
         std::fs::remove_dir_all(resource_dir).unwrap();
     }
 
+    fn test_activation() -> Activation {
+        Activation {
+            install_root: PathBuf::new(),
+            payload_root: PathBuf::from("packages/build-123"),
+            receipt: install_contract::ActiveInstallReceipt {
+                schema_version: 1,
+                profile_id: "production".into(),
+                build_identity_sha256: "c".repeat(64),
+                build_id: "build-123".into(),
+                payload_relative_path: "packages/build-123".into(),
+                payload_manifest_sha256: "e".repeat(64),
+                activated_at: "test-activation".into(),
+                transaction_id: "first".into(),
+                version_history: None,
+            },
+            invalid: Default::default(),
+        }
+    }
+
     fn packaged_test_context() -> RuntimeLaunchContext {
         RuntimeLaunchContext::Packaged {
+            activation: test_activation(),
             launcher: PathBuf::from("runtime.exe"),
             memory_model_dir: PathBuf::from("model"),
             identity: install_contract::BuildIdentity {
@@ -1670,6 +1880,118 @@ mod tests {
             version_history: serde_json::Value::Null,
             profile: install_contract::embedded_profile().unwrap(),
         }
+    }
+
+    #[test]
+    fn changed_activation_invalidates_every_copy_of_the_verified_context() {
+        let root = std::env::temp_dir().join(format!("af-activation-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut context = packaged_test_context();
+        let RuntimeLaunchContext::Packaged { activation, .. } = &mut context else {
+            unreachable!()
+        };
+        activation.install_root = root.clone();
+        let receipt = activation.receipt.clone();
+        let path = root.join(install_contract::ACTIVE_INSTALL_FILE);
+        let write = |receipt: &install_contract::ActiveInstallReceipt| {
+            std::fs::write(&path, serde_json::to_vec(receipt).unwrap()).unwrap()
+        };
+        write(&receipt);
+        context.validate_activation().unwrap();
+        let other_consumer = context.clone();
+        let mut replaced = receipt.clone();
+        replaced.transaction_id = "second".into();
+        write(&replaced);
+        assert!(context.validate_activation().is_err());
+        write(&receipt);
+        assert!(other_consumer.validate_activation().is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reading_user_avatar_assets_does_not_request_an_installation_or_start_a_service() {
+        let root = std::env::temp_dir().join(format!("af-avatar-read-{}", rand::random::<u64>()));
+        let supervisor = RuntimeServiceSupervisor::with_discovery(
+            Discovery::new(|_| panic!("a local user asset read started payload verification")),
+            None,
+            root,
+            None,
+        );
+        assert_eq!(supervisor.with_avatar_data(|| Ok(17)).await.unwrap(), 17);
+        assert_eq!(
+            supervisor
+                .snapshot(RuntimeServiceKind::Bridge)
+                .await
+                .generation,
+            0
+        );
+        supervisor.cancel_startup();
+        assert!(supervisor
+            .with_avatar_data(|| -> Result<(), String> { panic!("exit allowed avatar read") })
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn verified_avatar_work_cannot_overtake_or_outlive_migration_admission() {
+        let root =
+            std::env::temp_dir().join(format!("af-avatar-migration-{}", rand::random::<u64>()));
+        let supervisor = Arc::new(RuntimeServiceSupervisor::with_discovery(
+            Discovery::new(|_| Ok(RuntimeLaunchContext::Source("repo".into()))),
+            None,
+            root.clone(),
+            None,
+        ));
+        let (entered, mut active) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = mpsc::channel();
+        let task_supervisor = supervisor.clone();
+        let request = tokio::spawn(async move {
+            task_supervisor
+                .with_avatar_seeds(move |root| {
+                    assert!(root.is_none());
+                    entered.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        active.recv().await.unwrap();
+        request.abort();
+        let migration = supervisor.reserve_data_migration();
+        tokio::pin!(migration);
+        tokio::select! {
+            biased;
+            _ = &mut migration => panic!("migration overtook a cancelled caller's active copy"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        let admission = migration.await;
+        let operation = root.join("op");
+        std::fs::create_dir_all(&operation).unwrap();
+        std::fs::write(
+            operation.join("journal.json"),
+            br#"{"schemaVersion":1,"phase":"filesSwapping"}"#,
+        )
+        .unwrap();
+        drop(admission);
+        let error = supervisor
+            .with_avatar_seeds(|_| -> Result<(), String> {
+                panic!("pending recovery allowed avatar writes")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.contains("migration_recovery_required"));
+        let read = supervisor
+            .with_avatar_data(|| -> Result<(), String> {
+                panic!("read-only preview bypassed an unfinished import")
+            })
+            .await
+            .unwrap_err();
+        assert!(read.contains("migration_recovery_required"));
+        let voice = supervisor.prepare_voice_runtime(None).await.unwrap_err();
+        assert!(voice.contains("migration_recovery_required"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

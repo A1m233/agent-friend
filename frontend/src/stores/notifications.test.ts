@@ -22,6 +22,7 @@ vi.mock("@/utils/tauri", () => ({ isTauri: mocks.isTauri }));
 
 import {
   dismissNotification,
+  getNotificationRecord,
   prepareNotification,
   recordNotificationPresented,
   refreshNotifications,
@@ -115,14 +116,45 @@ afterEach(() => {
 });
 
 describe("notification versions and visible queue", () => {
+  it.each([10, 5000])("updates the live queue without revisiting %i closed records", (count) => {
+    let visits = 0;
+    const history = Array.from({ length: count }, (_, i) => {
+      const closed = dismissed(notification(`closed-${i}`));
+      return new Proxy(closed, { get(target, key, receiver) {
+        visits++;
+        return Reflect.get(target, key, receiver);
+      } });
+    });
+    const active = notification("live");
+    const merge = useNotificationStore.getState().merge;
+    merge([...history, active]);
+    const before = useNotificationStore.getState().bubbleCandidates;
+    visits = 0;
+    merge([dismissed(notification("another-closed"))]);
+    expect(useNotificationStore.getState().bubbleCandidates).toBe(before);
+    const approval = notification("approval", { kind: "needs_action" });
+    merge([approval, { ...active, version: 2, text: "new" }]);
+    const next = useNotificationStore.getState().bubbleCandidates;
+    expect(selectBubbleNotifications(next).map((item) => item.notificationId)).toEqual(["approval", "live"]);
+    expect(selectBubbleNotifications(next, new Set(["approval"]))[0].text).toBe("new");
+    expect(before).toEqual([active]);
+    expect(visits).toBe(0);
+    // A newer terminal revision remains authoritative even though the row left the view.
+    merge([notification("closed-0")]);
+    expect(getNotificationRecord("closed-0")).toBe(history[0]);
+    expect(useNotificationStore.getState().bubbleCandidates).toBe(next);
+    expect(useNotificationStore.getState().unsettledCount).toBe(2);
+  });
+
   it("keeps newer terminal state when snapshots and push events arrive out of order", () => {
     const newest = notification("n1", { version: 4, delivery: { status: "dismissed" } });
     const store = useNotificationStore.getState();
     store.merge([newest]);
     store.merge([notification("n1", { version: 2 }), notification("n1", { version: 4, text: "旧文案" })]);
     store.merge([notification("bad", { version: Number.NaN })]);
-    expect(useNotificationStore.getState().records).toEqual({ n1: newest });
-    expect(selectBubbleNotifications(useNotificationStore.getState().records)).toEqual([]);
+    expect(getNotificationRecord("n1")).toEqual(newest);
+    expect(getNotificationRecord("bad")).toBeUndefined();
+    expect(selectBubbleNotifications(useNotificationStore.getState().bubbleCandidates)).toEqual([]);
   });
 
   it("prioritizes actionable ready notifications and leaves overflow outside the stack", () => {
@@ -135,7 +167,7 @@ describe("notification versions and visible queue", () => {
       notification("invalidated", { delivery: { status: "invalidated" } }),
     ];
     ready(...items);
-    expect(selectBubbleNotifications(useNotificationStore.getState().records)
+    expect(selectBubbleNotifications(useNotificationStore.getState().bubbleCandidates)
       .map((item) => item.notificationId)).toEqual(["approval", "failed", "todo", "reply"]);
   });
 
@@ -149,8 +181,8 @@ describe("notification versions and visible queue", () => {
 
   it("does not prepare or acknowledge the queued fifth notification", async () => {
     ready(...[1, 2, 3, 4, 5].map((number) => notification(`n${number}`)));
-    mocks.prepare.mockImplementation(async (id: string) => prepared(useNotificationStore.getState().records[id]));
-    for (const item of selectBubbleNotifications(useNotificationStore.getState().records)) {
+    mocks.prepare.mockImplementation(async (id: string) => prepared(getNotificationRecord(id)!));
+    for (const item of selectBubbleNotifications(useNotificationStore.getState().bubbleCandidates)) {
       await prepareNotification(item.notificationId);
     }
     await recordNotificationPresented("n5", "排队文本", false);
@@ -223,7 +255,7 @@ describe("notification presentation ownership", () => {
     await recordNotificationPresented("n1", item.text, false);
     await recordNotificationPresented("n1", item.text, false);
     expect(mocks.invoke).not.toHaveBeenCalled();
-    expect(useNotificationStore.getState().records.n1.delivery.status).toBe("presented");
+    expect(getNotificationRecord("n1")!.delivery.status).toBe("presented");
   });
 
   it("dismisses once and ignores older snapshots that would reopen the notification", async () => {
@@ -238,7 +270,7 @@ describe("notification presentation ownership", () => {
     await first;
     useNotificationStore.getState().merge([item]);
     expect(mocks.dismiss).toHaveBeenCalledExactlyOnceWith("n1", 3);
-    expect(selectBubbleNotifications(useNotificationStore.getState().records)).toEqual([]);
+    expect(selectBubbleNotifications(useNotificationStore.getState().bubbleCandidates)).toEqual([]);
   });
 
   it("discards a presentation response from a previous subscriber lifetime", async () => {
@@ -253,7 +285,8 @@ describe("notification presentation ownership", () => {
     resetNotificationsForTests();
     pending.resolve(receipt(claimed.notification));
     await operation;
-    expect(useNotificationStore.getState().records).toEqual({});
+    expect(getNotificationRecord("n1")).toBeUndefined();
+    expect(useNotificationStore.getState().bubbleCandidates).toEqual([]);
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
@@ -271,7 +304,7 @@ describe("notification presentation ownership", () => {
     ]);
     pending.resolve(receipt(claimed.notification));
     await operation;
-    expect(useNotificationStore.getState().records.n1.delivery.status).toBe("dismissed");
+    expect(getNotificationRecord("n1")!.delivery.status).toBe("dismissed");
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
@@ -309,7 +342,7 @@ describe("notification presentation ownership", () => {
       version: 4, delivery: { status: "dismissed", attempt: 1 },
     }) });
     await closeOperation;
-    expect(useNotificationStore.getState().records.n1.delivery.status).toBe("dismissed");
+    expect(getNotificationRecord("n1")!.delivery.status).toBe("dismissed");
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
@@ -325,18 +358,18 @@ describe("notification presentation ownership", () => {
     await dismissNotification("n1");
     expect(mocks.dismiss.mock.calls).toEqual([["n1", 2], ["n1", 3]]);
     expect(mocks.snapshot).toHaveBeenCalledTimes(1);
-    expect(useNotificationStore.getState().records.n1).toEqual(dismissed);
-    expect(selectBubbleNotifications(useNotificationStore.getState().records)).toEqual([]);
+    expect(getNotificationRecord("n1")).toEqual(dismissed);
+    expect(selectBubbleNotifications(useNotificationStore.getState().bubbleCandidates)).toEqual([]);
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 });
 
 describe("notifications that replace a closed row", () => {
   beforeEach(() => {
-    mocks.prepare.mockImplementation(async (id: string) => prepared(useNotificationStore.getState().records[id]));
-    mocks.presented.mockImplementation(async (id: string) => receipt(useNotificationStore.getState().records[id], true));
+    mocks.prepare.mockImplementation(async (id: string) => prepared(getNotificationRecord(id)!));
+    mocks.presented.mockImplementation(async (id: string) => receipt(getNotificationRecord(id)!, true));
     mocks.dismiss.mockImplementation(async (id: string) => ({
-      notification: dismissed(useNotificationStore.getState().records[id]),
+      notification: dismissed(getNotificationRecord(id)!),
     }));
   });
 
@@ -355,7 +388,7 @@ describe("notifications that replace a closed row", () => {
       .map((id) => [id, 1, `实际显示 ${id}`, false]));
     expect(mocks.invoke).not.toHaveBeenCalled();
     for (const id of ["B", "C", "D", "E"]) {
-      expect(useNotificationStore.getState().records[id].delivery.status).toBe("presented");
+      expect(getNotificationRecord(id)!.delivery.status).toBe("presented");
     }
   });
 
@@ -369,9 +402,9 @@ describe("notifications that replace a closed row", () => {
     const second = dismissNotification("B");
     expect(mocks.dismiss.mock.calls).toEqual([["A", 1], ["B", 1]]);
     useNotificationStore.getState().merge([notification("Z", { kind: "needs_action" })]);
-    closingB.resolve({ notification: dismissed(useNotificationStore.getState().records.B) });
+    closingB.resolve({ notification: dismissed(getNotificationRecord("B")!) });
     await second;
-    closingA.resolve({ notification: dismissed(useNotificationStore.getState().records.A) });
+    closingA.resolve({ notification: dismissed(getNotificationRecord("A")!) });
     await first;
 
     for (const id of ["E", "F", "Z"]) {
@@ -391,16 +424,16 @@ describe("notifications that replace a closed row", () => {
 
     const closeOperation = dismissNotification("A");
     await prepareNotification("E");
-    const claimed = useNotificationStore.getState().records.E;
+    const claimed = getNotificationRecord("E")!;
     const presentOperation = recordNotificationPresented("E", "补位的实际显示文本…", true);
     expect(mocks.presented).toHaveBeenCalledExactlyOnceWith("E", 1, "补位的实际显示文本…", true);
-    closing.resolve({ notification: dismissed(useNotificationStore.getState().records.A) });
+    closing.resolve({ notification: dismissed(getNotificationRecord("A")!) });
     await closeOperation;
-    expect(useNotificationStore.getState().records.A.delivery.status).toBe("dismissed");
+    expect(getNotificationRecord("A")!.delivery.status).toBe("dismissed");
 
     presenting.resolve(receipt(claimed, true));
     await presentOperation;
-    expect(useNotificationStore.getState().records.E.delivery.status).toBe("presented");
+    expect(getNotificationRecord("E")!.delivery.status).toBe("presented");
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
@@ -416,7 +449,7 @@ describe("notifications that replace a closed row", () => {
     await dismissNotification("A");
 
     expect(mocks.dismiss.mock.calls).toEqual([["A", 1], ["A", 2]]);
-    expect(selectBubbleNotifications(useNotificationStore.getState().records)
+    expect(selectBubbleNotifications(useNotificationStore.getState().bubbleCandidates)
       .map((item) => item.notificationId)).toEqual(["Z", "B", "C", "D"]);
     for (const id of ["E", "Z", "D"]) {
       await prepareNotification(id);
@@ -449,7 +482,69 @@ describe("notification subscriber initialization", () => {
     pending.resolve({ notifications: [notification()] });
     await refreshNotifications();
     expect(useNotificationStore.getState().ready).toBe(false);
-    expect(useNotificationStore.getState().records).toEqual({});
+    expect(getNotificationRecord("n1")).toBeUndefined();
+    expect(useNotificationStore.getState().bubbleCandidates).toEqual([]);
     expect(mocks.prepare).not.toHaveBeenCalled();
+  });
+});
+
+describe("idle notification catch-up", () => {
+  it.each([true, false])("coalesces reconnects during a snapshot and keeps newer pushes (cursor %s)", async (incremental) => {
+    vi.useFakeTimers();
+    type Snapshot = { notifications: AgentNotification[]; cursor?: string };
+    const open = deferred<Snapshot>();
+    const catchup = deferred<Snapshot>();
+    mocks.snapshot.mockReturnValueOnce(open.promise).mockReturnValueOnce(catchup.promise);
+    const stop = startNotificationSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const events = new Map(mocks.listen.mock.calls.map(([name, callback]) => [name, callback]));
+      const pushed = dismissed(notification("A"));
+      events.get("notification://changed")!({ payload: { notification: pushed } });
+      events.get("notification://changed")!({ payload: { kind: "notification_changed" } });
+      events.get("notification://push-reconnected")!({});
+      events.get("settings://changed")!({});
+      expect(mocks.snapshot).toHaveBeenCalledTimes(1);
+      open.resolve({ notifications: [notification("A")], cursor: incremental ? "ledger.1" : undefined });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.snapshot.mock.calls).toEqual([[undefined], [incremental ? "ledger.1" : undefined]]);
+      expect(getNotificationRecord("A")).toBe(pushed);
+      const missed = notification("missed");
+      catchup.resolve({ notifications: [missed], cursor: incremental ? "ledger.2" : undefined });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useNotificationStore.getState().bubbleCandidates).toEqual([missed]);
+      expect(mocks.snapshot).toHaveBeenCalledTimes(2);
+    } finally { stop(); }
+  });
+
+  it("uses the cursor for idle probes, push gaps, and newly due presentation work", async () => {
+    vi.useFakeTimers();
+    mocks.snapshot.mockResolvedValue({ notifications: [], cursor: "db.1" });
+    const stop = startNotificationSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(mocks.snapshot).toHaveBeenCalledTimes(1);
+      const restored = notification("missed", { version: 3, delivery: { status: "dismissed" } });
+      mocks.snapshot.mockResolvedValueOnce({ notifications: [restored], cursor: "db.2" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(mocks.snapshot).toHaveBeenLastCalledWith("db.1");
+      expect(getNotificationRecord("missed")).toEqual(restored);
+      const active = notification("pending");
+      mocks.prepare.mockResolvedValue(prepared(active));
+      useNotificationStore.getState().merge([active]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(mocks.snapshot).toHaveBeenLastCalledWith("db.2");
+      expect(mocks.prepare).toHaveBeenCalled();
+    } finally { stop(); }
+  });
+  it("recovers from a server without cursors at the legacy retry interval", async () => {
+    vi.useFakeTimers();
+    const stop = startNotificationSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(mocks.snapshot).toHaveBeenCalledTimes(2);
+      expect(mocks.snapshot).toHaveBeenLastCalledWith(undefined);
+    } finally { stop(); }
   });
 });
