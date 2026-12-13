@@ -131,6 +131,31 @@ def test_rename_out_of_backend_keeps_the_removed_path(repository: Path) -> None:
     assert set(plan["changedPaths"]) == {"agent/src/core.py", "frontend/src/core.py"}
 
 
+def test_check_and_package_share_remote_base_and_content_evidence(repository: Path) -> None:
+    from install_contract import checkout_installer_impact
+
+    # Local main is stale and the trusted remote already includes installer changes.
+    prompt = "agent/src/agent/companionship/activity.md"
+    supervisor = "frontend/src-tauri/src/runtime_services/supervisor.rs"
+    write(repository, prompt)
+    write(repository, supervisor)
+    git(repository, "add", ".")
+    git(repository, "commit", "-m", "remote installer changes")
+    git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    write(repository, prompt, "new wording")
+    plan = plan_for_checkout(repository, "origin/main", [])
+    impact = checkout_installer_impact(repository)
+    assert plan["baseCommit"] == impact["baseCommit"] != git(repository, "rev-parse", "main")
+    assert plan["contentOnlyPaths"] == impact["contentOnlyPaths"] == [prompt]
+    assert plan["windowsPackageRequired"] is impact["packageRequired"] is False
+    assert plan["localStages"] == ["backend"]
+    write(repository, supervisor, "changed installed supervisor")
+    assert checkout_installer_impact(repository)["minimumVerificationLevel"] == "full-matrix"
+    git(repository, "update-ref", "-d", "refs/remotes/origin/main")
+    with pytest.raises(ValueError, match="Cannot resolve"):
+        checkout_installer_impact(repository)
+
+
 def test_unstaged_deletion_and_staged_change_cannot_cancel_each_other(repository: Path) -> None:
     write(repository, "agent/src/core.py", "staged backend change\n")
     git(repository, "add", ".")

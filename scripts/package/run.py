@@ -45,9 +45,8 @@ from install_contract import (
     build_installer_verification_inputs,
     canonical_json_bytes,
     canonical_windows_install_root,
-    changed_repository_paths,
+    checkout_installer_impact,
     classify_installed_version,
-    classify_installer_impact,
     max_package_verification_level,
     payload_install_relative_path,
     read_active_install_receipt,
@@ -1958,7 +1957,7 @@ def _installer_contract_report(
             "savedLanguage": "preselected",
             "pairedMessageCount": len(language_pairs),
         },
-        "impact": classify_installer_impact(changed_repository_paths(REPO_ROOT)),
+        "impact": checkout_installer_impact(REPO_ROOT),
         "verificationInputs": current_inputs.to_json_dict(),
     }
 
@@ -2578,9 +2577,7 @@ def _execute(args: argparse.Namespace) -> int:
     verification_inputs = (
         _installer_verification_inputs() if args.step in {"installer", "all"} else None
     )
-    impact = classify_installer_impact(
-        changed_repository_paths(REPO_ROOT, base=pin["commit"] if pin else "main")
-    )
+    impact = checkout_installer_impact(REPO_ROOT, base=pin["commit"] if pin else "origin/main")
     effective_level = _effective_package_verification_level(
         impact,
         requested=args.verification_level,
@@ -2588,6 +2585,7 @@ def _execute(args: argparse.Namespace) -> int:
         smoke_report=args.smoke_report,
     )
     print(f"package_required_by_code: {str(bool(impact['packageRequired'])).lower()}")
+    print(f"impact_base_commit: {impact['baseCommit']}")
     print(f"minimum_verification_level: {impact['minimumVerificationLevel']}")
     print(f"effective_verification_level: {effective_level.value}")
     verified = _verify_installer_smoke_gate(
@@ -2606,6 +2604,7 @@ def _execute(args: argparse.Namespace) -> int:
             f"{args.smoke_report.resolve()} "
             f"candidate={verified['candidate']['buildId']} "
             f"package_input_sha256={verification_inputs.package_input_sha256}"
+            f" verification_protocol_sha256={verification_inputs.verification_protocol_sha256}"
         )
 
     project = read_project_version(REPO_ROOT)

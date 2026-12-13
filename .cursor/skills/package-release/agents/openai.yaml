@@ -1,4 +1,4 @@
 interface:
   display_name: "安装包与版本治理"
-  short_description: "构建并治理 agent-friend Windows 安装包及稳定与内测版本渠道"
-  default_prompt: "使用 $package-release 查询版本并构建受治理的 Windows 安装包。"
+  short_description: "评估打包必要性，管理 agent-friend 的 Windows 安装包和版本发布"
+  default_prompt: "使用 $package-release 评估当前改动需要哪些验证，说明现有证据能否复用以及何时才需要打包。"

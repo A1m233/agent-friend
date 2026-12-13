@@ -7,7 +7,7 @@ codexLoad: preflight
 
 # 冻结 Runtime 打包纪律
 
-本 Rule 负责 coding agent 在修改会进入 Windows 冻结 Python runtime 的代码、依赖和打包配置时，提前识别打包风险并留下可执行验证。它不负责版本、正式制品、trusted-beta 或发布；这些仍由 `package-release` Skill 负责。
+本 Rule 负责识别 Windows 冻结 Python runtime 特有的风险，定义相应专项。构建时机见 [dev-workflow](dev-workflow.mdc)，必要性、等级与证据复用见 [windows-installer-integrity](windows-installer-integrity.mdc)。命中路径只需先分类。
 
 可执行事实以 `scripts/package/run.*`、`scripts/package/dependency_policy.py`、`scripts/package/windows/agent_friend_runtime.spec`、`scripts/package/windows/hooks/` 和 `scripts/package/runtime_entry.py` 为准。Rule 不复制这些文件中的依赖名单或收集算法。
 
@@ -21,17 +21,17 @@ codexLoad: preflight
 
 ### 冻结运行时影响范围
 
-命中 glob 只表示必须检查，不表示每次都要构建冻结 runtime。先检查本次 diff；只有出现以下任一事实才算二级 `package-sensitive`：
+对照 diff 和机器分类检查以下二级 `package-sensitive` 风险。
 
-- 冻结 runtime 项目的直接依赖新增、删除、替换或版本约束变化；
+- 冻结 runtime 项目的运行时直接依赖新增、删除、替换或版本约束变化；
 - `uv.lock` 变化影响这些项目的运行时依赖闭包；
 - 新增 package data 类型、改变资源收集范围或目标路径、改变相对包路径文件读取 / `importlib.resources` 契约、动态导入、entry point、插件发现或原生库加载；
 - 修改 PyInstaller spec、hook、runtime supplement、staging 或 frozen doctor；
-- 新增或改变一项必须在安装包内工作的用户可见能力，且现有 frozen capability smoke 未覆盖其高风险路径。
+- 用户可见能力存在源码环境无法验证的冻结加载或启动差异，且现有 frozen capability smoke 未覆盖该路径。
 
-纯业务逻辑、测试、注释或文档改动，如果不具备上述事实，保持一级 `standard`，不要求运行 PyInstaller，也不要求构建 local-test runtime。已由现有收集机制完整覆盖的内置 Skill，若只修改既有文本资源、metadata、内容摘要或 manifest source pin，同样属于 `standard`；此类变更执行下方内容专项，不重跑无关的源码全量检查或整套 frozen capability smoke。
+没有冻结或安装风险的普通业务、测试、注释和文档改动保持一级 `standard`。脚本能确认既有提示词、人格或 README 仅改内容，或依赖变化仅限开发环境，且收集、加载与运行时依赖闭包不变时，同样按一级执行受影响的源码检查。提示词仍须按 `agent-prompt-composition` 实际渲染与对齐。不能凭扩展名推断新增、删除、迁移资源或不明依赖变化属于纯内容。
 
-不要因为本 Rule 被加载就扩大验证范围。若语义上命中上述事实但机器路径分类仍为一级，使用标准 runner 的 `--verification-level package-sensitive` 主动升档。机器分类器若把上述“既有内置 Skill 纯内容同步”升为二级，应先按本 Rule 的语义边界修正分类器和对应测试，不得用一次次手工降级绕过。
+现有收集机制完整覆盖的内置 Skill 仅改既有文本、metadata、摘要或 manifest source pin 时，执行下方内容专项。其余变更不套用此豁免。
 
 ## 打包敏感变更的处理
 
@@ -53,10 +53,6 @@ codexLoad: preflight
 
 无法确认纯内容边界、同时存在其它改动或已知基线失败时，回到 `dev-workflow` 按影响选择源码检查。新安装包仍执行标准构建内置的完整性、doctor / capability smoke 与所需矩阵；内容专项不能替代制品验证。
 
-打包敏感的代码或配置发生实质变化时：
-
-1. 按 `dev-workflow` 完成受影响源码检查；输入、平台、环境和配置未变的已通过结果可以复用，不因进入 runtime 构建阶段再跑一次。
-2. 在 Windows x64 环境显式调用 `package-release` Skill 的 `runtime-only` 路径，由它准备共同的 Guide baseline 并运行 local-test frozen runtime 验证；命令与必需参数只在该 Skill 维护。以 staging 后 doctor 和 frozen capability smoke 的结果为准。本入口只验证 runtime，不自动构建 installer、安装到本机或发布。
-3. 只有用户明确要求安装包、发布、版本操作或 trusted-beta 时，才进入 `package-release` Skill 的完整 installer 工作流。
+需要补冻结验证时，按 [windows-installer-integrity](windows-installer-integrity.mdc) 确认构建必要性后调用 `package-release`。取同一候选 staging 后的 doctor 和 frozen capability smoke 结果。仅验证冻结能力才走 `runtime-only`，完整候选已经覆盖的路径不再单独冻结。
 
 非 Windows 环境无法执行冻结 runtime 验证时，应明确记录 `verification gap`，不得把 source-env 单测、import smoke 或未 staging 的裸 PyInstaller 目录表述为冻结验证通过。打包或 doctor 失败时保留 fail-closed 原因并修正实际收集/能力覆盖，不得绕过门禁。

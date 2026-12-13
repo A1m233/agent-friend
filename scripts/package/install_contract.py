@@ -12,13 +12,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from impact_evidence import WRAPPER_PATHS, standard_content_paths, wrapper_behavior
+
 PROFILE_SCHEMA_VERSION = 1
 BUILD_IDENTITY_SCHEMA_VERSION = 1
 PAYLOAD_MANIFEST_SCHEMA_VERSION = 1
 ACTIVE_INSTALL_SCHEMA_VERSION = 1
 ACTIVE_INSTALL_FILE = "active-install.json"
-INSTALLER_VERIFICATION_SCHEMA_VERSION = 1
-INSTALLER_VERIFICATION_SCOPE = "windows-installer-shared-behavior-v1"
+INSTALLER_VERIFICATION_SCHEMA_VERSION = 2
+INSTALLER_VERIFICATION_SCOPE = "windows-installer-shared-behavior-v2"
+LEGACY_VERIFICATION_SCOPE = "windows-installer-shared-behavior-v1"
 WINDOWS_INSTALLER_MANUFACTURER = "agentfriend"
 
 BUILD_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -160,7 +163,16 @@ INSTALLER_VERIFICATION_EXCLUDED_PREFIXES = (
     "frontend/src/__tests__/",
     "frontend/src/test/",
     "memory_eval/",
+    # Standalone checks and measurement tools, not invoked by the build or install matrix.
+    "scripts/check/",
+    "scripts/command-runtime/admin_probe/",
+    "scripts/command-runtime/workspace_probe/",
+    "scripts/desktop-visual/",
     "scripts/dev/",
+    "scripts/rust-check/",
+    "scripts/startup-profile/",
+    "scripts/tauri-runtime-regression/",
+    "scripts/test/",
     "tools/",
 )
 INSTALLER_VERIFICATION_EXCLUDED_FILES = {
@@ -180,12 +192,15 @@ INSTALLER_VERIFICATION_EXCLUDED_FILES = {
     "scripts/readme.md",
     "voice_bridge/readme.md",
 }
+# Only the external matrix driver can change independently of a built candidate.
+# Shared build/verification modules remain package inputs.
+VERIFICATION_PROTOCOL_FILES = {"scripts/package/installer_smoke.py"}
 INSTALLER_VERIFICATION_REQUIRED_FILES = {
+    *VERIFICATION_PROTOCOL_FILES,
     "frontend/package.json",
     "frontend/pnpm-lock.yaml",
     "frontend/src-tauri/cargo.lock",
     "scripts/package/install_contract.py",
-    "scripts/package/installer_smoke.py",
     "scripts/package/run.py",
     "scripts/package/windows/nsis-hooks.nsh",
     "uv.lock",
@@ -263,7 +278,7 @@ def is_installer_verification_input(path: str) -> bool:
 
     The exclusion list is intentionally narrow. Unknown files fail safe by participating in
     the fingerprint; only guidance, requirements/evidence, generated instruction surfaces, and
-    repository-level explanatory files are excluded.
+    independent probes and repository-level explanatory files are excluded.
     """
 
     normalized = _canonical_repository_path(path).casefold()
@@ -318,14 +333,41 @@ def max_package_verification_level(
     return max(parsed, key=PACKAGE_VERIFICATION_LEVEL_ORDER.__getitem__)
 
 
-def changed_repository_paths(root: Path, base: str = "main") -> set[str]:
-    """Classify the branch and working tree, including removals and untracked inputs."""
-    ancestor = subprocess.check_output(
-        ["git", "merge-base", "HEAD", base], cwd=root, text=True
-    ).strip()
+def checkout_installer_impact(root: Path, base: str = "origin/main") -> dict[str, Any]:
+    """Resolve the same trusted ancestor for check planning and package commands."""
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=root, text=True, stderr=subprocess.PIPE
+        ).strip()
+
+    try:
+        base_commit = git("rev-parse", "--verify", f"{base}^{{commit}}")
+        head_commit = git("rev-parse", "HEAD")
+        ancestor = git("merge-base", head_commit, base_commit)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            f"Cannot resolve check baseline {base!r}; fetch/verify the baseline."
+        ) from error
+    if ancestor != base_commit:
+        raise ValueError(
+            f"HEAD does not contain baseline {base!r} ({base_commit}); "
+            "integrate the latest baseline before selecting checks for the merge."
+        )
+    paths = changed_repository_paths(root, base=base_commit)
+    return {
+        "base": base,
+        "baseCommit": base_commit,
+        "headCommit": head_commit,
+        **_classify_paths(paths, standard_content_paths(root, base_commit, paths)),
+    }
+
+
+def changed_repository_paths(root: Path, base: str = "origin/main") -> set[str]:
+    """Include both committed changes since a verified ancestor and all worktree layers."""
     # Include both sides of a rename; removing a protected input is material.
     commands = [
-        ["diff", "--no-renames", "--name-only", "-z", ancestor, "HEAD"],
+        ["diff", "--no-renames", "--name-only", "-z", base, "HEAD"],
         ["diff", "--no-renames", "--name-only", "-z", "HEAD"],
         ["diff", "--cached", "--no-renames", "--name-only", "-z"],
         ["ls-files", "--others", "--exclude-standard", "-z"],
@@ -339,25 +381,26 @@ def changed_repository_paths(root: Path, base: str = "main") -> set[str]:
 
 
 def classify_installer_impact(paths: set[str]) -> dict[str, Any]:
-    """Return the independent package trigger and minimum verification level.
+    """Conservative classification when only paths are available."""
+    return _classify_paths(paths, set())
 
-    The legacy function name remains the public import used by the package runner. Its machine
-    result now models the two decisions separately: ordinary product changes do not force a
-    package, while package-sensitive and installer-protocol changes do.
-    """
 
+def _classify_paths(paths: set[str], content_only: set[str]) -> dict[str, Any]:
     normalized = sorted({_canonical_repository_path(path) for path in paths})
-    by_level = {
-        level: [path for path in normalized if package_verification_level_for_path(path) == level]
-        for level in PackageVerificationLevel
+    by_level: dict[PackageVerificationLevel, list[str]] = {
+        level: [] for level in PackageVerificationLevel
     }
-    minimum = max_package_verification_level(
-        *(package_verification_level_for_path(path) for path in normalized)
-    )
+    for path in normalized:
+        level = package_verification_level_for_path(path)
+        if level == PackageVerificationLevel.PACKAGE_SENSITIVE and path in content_only:
+            level = PackageVerificationLevel.STANDARD
+        by_level[level].append(path)
+    minimum = max_package_verification_level(*(level for level, files in by_level.items() if files))
     return {
         "classification": minimum.value,
         "minimumVerificationLevel": minimum.value,
         "packageRequired": minimum != PackageVerificationLevel.STANDARD,
+        "contentOnlyPaths": sorted(content_only),
         "changedPaths": normalized,
         "standardPaths": by_level[PackageVerificationLevel.STANDARD],
         "packageSensitivePaths": by_level[PackageVerificationLevel.PACKAGE_SENSITIVE],
@@ -377,12 +420,28 @@ class InstallerVerificationInputs:
     package_input_sha256: str
     file_count: int
     build_environment: tuple[tuple[str, str], ...]
+    verification_protocol_sha256: str | None = None
+
+    def same_package_as(self, other: InstallerVerificationInputs) -> bool:
+        """Allow rerunning a new matrix against an intact v2 build, never reusing its result."""
+        return (
+            self.schema_version == other.schema_version == INSTALLER_VERIFICATION_SCHEMA_VERSION
+            and self.scope == other.scope == INSTALLER_VERIFICATION_SCOPE
+            and self.package_input_sha256 == other.package_input_sha256
+            and self.file_count == other.file_count
+            and self.build_environment == other.build_environment
+        )
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
             "schemaVersion": self.schema_version,
             "scope": self.scope,
             "packageInputSha256": self.package_input_sha256,
+            **(
+                {"verificationProtocolSha256": self.verification_protocol_sha256}
+                if self.schema_version == INSTALLER_VERIFICATION_SCHEMA_VERSION
+                else {}
+            ),
             "fileCount": self.file_count,
             "buildEnvironment": dict(self.build_environment),
         }
@@ -397,6 +456,7 @@ class InstallerVerificationInputs:
                 schema_version=int(value["schemaVersion"]),
                 scope=str(value["scope"]),
                 package_input_sha256=str(value["packageInputSha256"]),
+                verification_protocol_sha256=value.get("verificationProtocolSha256"),
                 file_count=int(value["fileCount"]),
                 build_environment=tuple(
                     sorted((str(key), str(item)) for key, item in environment.items())
@@ -404,11 +464,19 @@ class InstallerVerificationInputs:
             )
         except (KeyError, TypeError, ValueError) as error:
             raise RuntimeError("invalid installer verification inputs contract") from error
-        if inputs.schema_version != INSTALLER_VERIFICATION_SCHEMA_VERSION:
+        # Archived releases are verified against their own historical evidence.
+        if inputs.schema_version == 1:
+            expected_scope = LEGACY_VERIFICATION_SCOPE
+        elif inputs.schema_version == INSTALLER_VERIFICATION_SCHEMA_VERSION:
+            expected_scope = INSTALLER_VERIFICATION_SCOPE
+            protocol = inputs.verification_protocol_sha256
+            if not isinstance(protocol, str) or not SHA256_PATTERN.fullmatch(protocol):
+                raise RuntimeError("installer verification protocol SHA-256 is invalid")
+        else:
             raise RuntimeError(
                 f"unsupported installer verification inputs schema: {inputs.schema_version}"
             )
-        if inputs.scope != INSTALLER_VERIFICATION_SCOPE:
+        if inputs.scope != expected_scope:
             raise RuntimeError(f"unsupported installer verification scope: {inputs.scope!r}")
         if not SHA256_PATTERN.fullmatch(inputs.package_input_sha256):
             raise RuntimeError("installer verification package input SHA-256 is invalid")
@@ -455,6 +523,8 @@ def build_installer_verification_inputs(
                 f"installer verification input escaped repository root: {relative}"
             ) from error
         if not path.exists():
+            if relative.casefold() in INSTALLER_VERIFICATION_REQUIRED_FILES:
+                raise RuntimeError(f"required installer verification input is missing: {relative}")
             missing_files.add(relative)
             continue
         if not path.is_file():
@@ -464,12 +534,31 @@ def build_installer_verification_inputs(
         root,
         tuple(resolved_files),
     )
-    files = [
-        {"path": relative, "missing": True}
-        if relative in missing_files
-        else {"path": relative, "gitBlobOid": blob_oids[relative]}
-        for relative in included_paths
-    ]
+    files = []
+    protocol = []
+    for relative in included_paths:
+        entry: dict[str, Any] = {"path": relative}
+        if relative in missing_files:
+            entry["missing"] = True
+        elif relative in WRAPPER_PATHS:
+            # The two launchers document each script change in header comments.
+            # Keep executable changes bound to the package, including invocation flags.
+            behavior = wrapper_behavior(resolved_files[relative].read_bytes())
+            entry["gitBlobOid"] = (
+                subprocess.check_output(
+                    ["git", "hash-object", f"--path={relative}", "--stdin"],
+                    cwd=root,
+                    input=behavior,
+                )
+                .decode("ascii")
+                .strip()
+            )
+        else:
+            entry["gitBlobOid"] = blob_oids[relative]
+        if relative.casefold() in VERIFICATION_PROTOCOL_FILES:
+            protocol.append(entry)
+        else:
+            files.append(entry)
     manifest = {
         "schemaVersion": INSTALLER_VERIFICATION_SCHEMA_VERSION,
         "scope": INSTALLER_VERIFICATION_SCOPE,
@@ -481,6 +570,7 @@ def build_installer_verification_inputs(
         schema_version=INSTALLER_VERIFICATION_SCHEMA_VERSION,
         scope=INSTALLER_VERIFICATION_SCOPE,
         package_input_sha256=sha256_bytes(canonical_json_bytes(manifest)),
+        verification_protocol_sha256=sha256_bytes(canonical_json_bytes(protocol)),
         file_count=len(files),
         build_environment=tuple(environment.items()),
     )

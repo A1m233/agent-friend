@@ -35,6 +35,14 @@ alwaysApply: true
 - 普通入口默认执行受影响阶段；Codex 选中多个阶段时分别运行 `--stage backend|frontend|rust` 中计划要求的项。`--stage all` 保留为显式全量入口；Codex 单命令串联多阶段仍需 `--allow-long-running`。缺少可信基线时可显式跑全量，不得把无法生成计划当作没有改动。
 - 纯文档/指引可能没有产品检查阶段，但仍执行适用的文档、Skill validator、adapter sync/doctor 等专项。已通过且输入、环境和配置未变的检查可以复用；commit、push 或内容等价的 merge 本身不要求重跑。主干前进或解决冲突后重新计算影响，复验受影响部分。
 
+## 打包验证时机（需求与修复）
+
+**开发和排查期间默认不打包。** 按当前问题选最小可用验证。业务逻辑先跑源码测试，窗口、焦点和超时先用原生专项，按钮、图标和输入框交互先用组件测试或已获授权的 Tauri dev。即使整个需求最终需要完整安装矩阵，局部修复也按此顺序迭代。真实桌面视觉验收仍遵守 `frontend-visual-verification`。
+
+`windowsPackageRequired` / `packageRequired` 和验证等级描述合入前要取得的证据。先完成开发环境可做的验证，待相关代码和交互稳定后，在最终候选上集中补齐。只有用户明确要求现在出包，或必须先取得冻结或安装态独有证据才能继续且没有可用候选时，才提前构建。指纹变化只影响证据复用，不单独触发构建。
+
+每次准备冻结 runtime 或构建安装包前，按 [windows-installer-integrity](windows-installer-integrity.mdc) 判断必要性、等级和复用范围。仅需验证时到相应证据齐备即止。提交、合入、推送和切换工作树本身不触发打包或重跑矩阵。用 Git diff 核对合入变化，保留原候选与已验内容的关联，不将旧报告当作新包的证据。相同输入只因工作树路径或换行符导致指纹漂移时，停止并报告门禁缺陷，不用重新打包掩盖误判。
+
 ## 验证平台（需求与修复）
 
 计划按实际原生影响重复传 `--affected-platform macos|windows`；纯共享逻辑无原生行为变化时可省略。平台与安装包要求继续复用 installer-contract 分类，不被本地阶段分流取消。
@@ -74,8 +82,6 @@ alwaysApply: true
 该自动授权不覆盖普通 feature/fix 分支 push、普通 commit/rebase、只合入不推送、只推送非 `main` 分支、package-release 或独立的 guide 维护请求。任一仓库存在来源不明的 dirty 文件、基线或语义无法判断、公开内容有 secret/私有实现风险、远端分叉或需要非 fast-forward/force-push/amend/delete、验证或 push 失败、复核后产品状态变化，或跨仓部分完成状态无法唯一续跑时，立即停止并报告，不猜测处理。
 
 同一任务内按 `product_state_summary + merge-main-and-push` 去重：相同产品 HEAD、tracked diff、untracked 文件集合/内容已经检查或维护后不重复执行；产品状态实质变化后必须重新复核。用户直接要求独立检查或更新知识时进入 maintainer Skill 的手动模式，不套用自动授权。
-
-提交、合入和推送是版本控制操作，本身不构成重新构建安装包、重跑 installer smoke 或重新执行真实安装验收的理由。安装器相关需求已经用某一精确 feature head 完成机器验证和用户验收时，只要合入结果在安装行为输入上与该 head 相同，保留原证据关联即可；用 Git diff 核对合入树，不得为了“在 main 再确认一次”主动打包。只有用户明确要求生成新安装包，或后续确实改变了安装行为输入 / 验证契约并准备构建新包时，才进入对应打包门禁。若相同 Git 内容因 worktree 路径、换行符或 checkout 表现得到不同验证指纹，应停止并报告门禁缺陷，不得用重新打包掩盖误判。
 
 合入时保留 merge commit，便于后续从历史看到"哪些 commit 属于哪个需求"。
 

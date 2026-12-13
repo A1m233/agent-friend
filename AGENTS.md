@@ -28,11 +28,11 @@
 | `frontend-visual-verification.mdc` | agent-friend 桌面前端视觉验收授权规范：改 Tauri 窗口 UI 时先询问是否做真实桌面端视觉验收；确认后才启动桌面端、截图、DOM 或 Playwright/CDP。 |
 | `frozen-runtime-packaging.mdc` | agent-friend 冻结 Python runtime 的打包影响分类与验证纪律：约束运行时依赖、资源读取、动态导入、PyInstaller spec/hooks 和 package… |
 | `repo-directory-layout.mdc` | 仓库与模块的目录编排：顶层职责、模块用文件夹、单文件职责 |
-| `windows-installer-integrity.mdc` | agent-friend Windows 安装器完整性、版本化 payload、运行时身份、进程生命周期、本地化和真实覆盖升级的 Coding Agent 门禁 |
+| `windows-installer-integrity.mdc` | agent-friend 冻结或安装候选的构建必要性、验证等级与证据复用，以及 Windows 安装器完整性和真实覆盖升级的门禁 |
 
 <!-- codex-rule-loading:start -->
 <!-- codex-adapter-format: 2 -->
-<!-- codex-adapter-source-sha256: f8072fa0d5d39fc13a124f06ea26815870fd0749be24c3f701b47664f491a6f5 -->
+<!-- codex-adapter-source-sha256: 71d7a93b3a4919abd5a74d035974172f521fcdd6c334177d76653d9b2df55465 -->
 ## Codex Rule Loading
 
 This section is generated from Cursor rule frontmatter. Cursor loads some rules automatically; Codex only sees AGENTS.md, so the adapter maps Cursor rule semantics into explicit Codex instructions.
@@ -317,6 +317,14 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 - 普通入口默认执行受影响阶段；Codex 选中多个阶段时分别运行 `--stage backend|frontend|rust` 中计划要求的项。`--stage all` 保留为显式全量入口；Codex 单命令串联多阶段仍需 `--allow-long-running`。缺少可信基线时可显式跑全量，不得把无法生成计划当作没有改动。
 - 纯文档/指引可能没有产品检查阶段，但仍执行适用的文档、Skill validator、adapter sync/doctor 等专项。已通过且输入、环境和配置未变的检查可以复用；commit、push 或内容等价的 merge 本身不要求重跑。主干前进或解决冲突后重新计算影响，复验受影响部分。
 
+## 打包验证时机（需求与修复）
+
+**开发和排查期间默认不打包。** 按当前问题选最小可用验证。业务逻辑先跑源码测试，窗口、焦点和超时先用原生专项，按钮、图标和输入框交互先用组件测试或已获授权的 Tauri dev。即使整个需求最终需要完整安装矩阵，局部修复也按此顺序迭代。真实桌面视觉验收仍遵守 `frontend-visual-verification`。
+
+`windowsPackageRequired` / `packageRequired` 和验证等级描述合入前要取得的证据。先完成开发环境可做的验证，待相关代码和交互稳定后，在最终候选上集中补齐。只有用户明确要求现在出包，或必须先取得冻结或安装态独有证据才能继续且没有可用候选时，才提前构建。指纹变化只影响证据复用，不单独触发构建。
+
+每次准备冻结 runtime 或构建安装包前，按 [windows-installer-integrity](windows-installer-integrity.mdc) 判断必要性、等级和复用范围。仅需验证时到相应证据齐备即止。提交、合入、推送和切换工作树本身不触发打包或重跑矩阵。用 Git diff 核对合入变化，保留原候选与已验内容的关联，不将旧报告当作新包的证据。相同输入只因工作树路径或换行符导致指纹漂移时，停止并报告门禁缺陷，不用重新打包掩盖误判。
+
 ## 验证平台（需求与修复）
 
 计划按实际原生影响重复传 `--affected-platform macos|windows`；纯共享逻辑无原生行为变化时可省略。平台与安装包要求继续复用 installer-contract 分类，不被本地阶段分流取消。
@@ -356,8 +364,6 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 该自动授权不覆盖普通 feature/fix 分支 push、普通 commit/rebase、只合入不推送、只推送非 `main` 分支、package-release 或独立的 guide 维护请求。任一仓库存在来源不明的 dirty 文件、基线或语义无法判断、公开内容有 secret/私有实现风险、远端分叉或需要非 fast-forward/force-push/amend/delete、验证或 push 失败、复核后产品状态变化，或跨仓部分完成状态无法唯一续跑时，立即停止并报告，不猜测处理。
 
 同一任务内按 `product_state_summary + merge-main-and-push` 去重：相同产品 HEAD、tracked diff、untracked 文件集合/内容已经检查或维护后不重复执行；产品状态实质变化后必须重新复核。用户直接要求独立检查或更新知识时进入 maintainer Skill 的手动模式，不套用自动授权。
-
-提交、合入和推送是版本控制操作，本身不构成重新构建安装包、重跑 installer smoke 或重新执行真实安装验收的理由。安装器相关需求已经用某一精确 feature head 完成机器验证和用户验收时，只要合入结果在安装行为输入上与该 head 相同，保留原证据关联即可；用 Git diff 核对合入树，不得为了“在 main 再确认一次”主动打包。只有用户明确要求生成新安装包，或后续确实改变了安装行为输入 / 验证契约并准备构建新包时，才进入对应打包门禁。若相同 Git 内容因 worktree 路径、换行符或 checkout 表现得到不同验证指纹，应停止并报告门禁缺陷，不得用重新打包掩盖误判。
 
 合入时保留 merge commit，便于后续从历史看到"哪些 commit 属于哪个需求"。
 
@@ -578,7 +584,7 @@ Before starting work that matches a trigger below, read the rule file and apply 
 | `frontend-ui-conventions.mdc` | frontend/** | agent-friend 前端 UI 编写规范：语义化组件选型、组件复用与设计 token CSS 变量化 | `.cursor/rules/frontend-ui-conventions.mdc` |
 | `frontend-visual-verification.mdc` | frontend/** | agent-friend 桌面前端视觉验收授权规范：改 Tauri 窗口 UI 时先询问是否做真实桌面端视觉验收；确认后才启动桌面端、截图、DOM 或 Playwright/CDP。 | `.cursor/rules/frontend-visual-verification.mdc` |
 | `frozen-runtime-packaging.mdc` | [".cursor/skills/maintain-af-memory/**", "agent/src/**", "agent/pyproject.toml", "agent_bridge/src/**", "agent_bridge/pyproject.toml", "llm_providers/src/**", "llm_providers/pyproject.toml", "memory/src/**", "memory/pyproject.toml", "runtime_config/src/**", "runtime_config/pyproject.toml", "voice_bridge/src/**", "voice_bridge/pyproject.toml", "uv.lock", "scripts/package/**"] | agent-friend 冻结 Python runtime 的打包影响分类与验证纪律：约束运行时依赖、资源读取、动态导入、PyInstaller spec/hooks 和 package… | `.cursor/rules/frozen-runtime-packaging.mdc` |
-| `windows-installer-integrity.mdc` | ["scripts/package/**", "frontend/src-tauri/src/install_contract.rs", "frontend/src-tauri/src/bin/agent-friend-installer-helper.rs", "frontend/src-tauri/src/runtime_services/**", "frontend/src-tauri/src/diagnostics/**", "agent_bridge/src/agent_bridge/lifecycle.py", "voice_bridge/src/voice_bridge/lifecycle.py", "runtime_config/src/runtime_config/build_identity.py"] | agent-friend Windows 安装器完整性、版本化 payload、运行时身份、进程生命周期、本地化和真实覆盖升级的 Coding Agent 门禁 | `.cursor/rules/windows-installer-integrity.mdc` |
+| `windows-installer-integrity.mdc` | ["scripts/package/**", "frontend/src-tauri/src/install_contract.rs", "frontend/src-tauri/src/bin/agent-friend-installer-helper.rs", "frontend/src-tauri/src/runtime_services/**", "frontend/src-tauri/src/diagnostics/**", "agent_bridge/src/agent_bridge/lifecycle.py", "voice_bridge/src/voice_bridge/lifecycle.py", "runtime_config/src/runtime_config/build_identity.py"] | agent-friend 冻结或安装候选的构建必要性、验证等级与证据复用，以及 Windows 安装器完整性和真实覆盖升级的门禁 | `.cursor/rules/windows-installer-integrity.mdc` |
 
 <!-- codex-rule-loading:end -->
 
@@ -602,7 +608,7 @@ Before starting work that matches a trigger below, read the rule file and apply 
 | `inspect-agent-friend-diagnostics` | Safely inspect and interpret agent-friend local diagnostic ZIP bundles. Use in the agent-friend… |
 | `maintain-af-memory` | 在用户要求检查、整理或纠正 agent-friend（AF）的普通 Semantic 记忆时，核对来源，判断记忆质量，给出调整方案并核验实际写入。不负责 Episodic 或 Core 的维… |
 | `maintain-agent-friend-guide` | 检查 agent-friend 产品变更是否需要更新公开用户知识，维护并发布 agent-friend-guide immutable release，或为新桌面安装包刷新离线 builti… |
-| `package-release` | 在 agent-friend 项目中管理桌面产品版本、构建 Windows 安装包、发布或更新产品 GitHub Release 及 changelog，并管理打包工作区。Use when… |
+| `package-release` | 在 agent-friend 中执行桌面产品版本管理、Windows 构建、产品 GitHub Release 与 changelog、打包缓存或制品管理。用户要求上述操作，或项目规则确定当… |
 | `showcase-update` | 按用户意图检查、生成或同步、预览、提交或发布 agent-friend 的公开 showcase。当用户要求验证现有 showcase、更新 sanitized snapshot、运行或发布… |
 | `tdesign-chat-style` | 在 agent-friend 前端调整 TDesign Chat 对话组件具体视觉样式的标准流程。Use when 用户想修改对话页里的 TDesign Chat / ChatMessage… |
 | `volcengine-docs-fetch` | Fetch and summarize Volcengine documentation pages reliably. Use when the user gives a volcengi… |

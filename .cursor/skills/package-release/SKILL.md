@@ -1,13 +1,16 @@
 ---
 name: package-release
-description: 在 agent-friend 项目中管理桌面产品版本、构建 Windows 安装包、发布或更新产品 GitHub Release 及 changelog，并管理打包工作区。Use when 用户要求打包、查询或设置产品版本、发布或更新产品 Release / 变更说明、管理打包缓存或制品，或 frozen-runtime-packaging Rule 明确调用 runtime-only 验证时使用；不因单纯 commit、merge、push 或已完成验收触发，Guide 知识库发布由 maintain-agent-friend-guide 负责。
+description: 在 agent-friend 中执行桌面产品版本管理、Windows 构建、产品 GitHub Release 与 changelog、打包缓存或制品管理。用户要求上述操作，或项目规则确定当前需要冻结或安装态验证时使用。开发迭代、指纹变化和 Git 操作本身不触发构建。Guide 发布由 maintain-agent-friend-guide 负责。
 ---
 
 # Package Release
 
 本地版本、制品路径和构建约束以 `scripts/package/run.*` 的输出及其校验的 manifest 为准；远端发布状态以产品仓库的 GitHub Release 为准。不要自行拼接制品路径、重写版本比较算法、搜索替换版本字段，或运行裸 `pnpm tauri build` 冒充完整产品安装包。
 
-先按请求选路径。只发布已有安装包、更新 Release 或整理 changelog 时，直接进入“产品 GitHub Release 与变更说明”；这些动作本身不要求重新打包、升级版本、刷新 Guide baseline 或执行安装验收。发布已有正式包仍须核对原构建的完整矩阵和制品证据，不能仅凭主干来源记录认定验证通过；缺失时停止发布，不能把“无需重跑”解释为免除验证。
+先按请求选路径，到目标完成即止。
+
+- 版本查询或设置、影响评估、工作区或制品管理只执行所需入口。只发布已有安装包、更新 Release 或整理 changelog 时，直接进入“产品 GitHub Release 与变更说明”。这些动作本身不触发构建、Guide 刷新或安装验收。发布已有正式包须核对原构建的完整矩阵及制品证据，缺失时停止发布。
+- 需要构建或验收时，先按 [dev-workflow](../../rules/dev-workflow.mdc) 和 [windows-installer-integrity](../../rules/windows-installer-integrity.mdc) 判断时机、必要性与等级。每次新构建前按该 Rule 说明理由。仅需冻结验证走 `runtime-only`。还需安装候选时直接走安装包工作流，用同一候选覆盖冻结检查、安装态专项和所需矩阵。
 
 ## 入口
 
@@ -51,7 +54,9 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 
 ## 首次实际构建的共同前置
 
-本节由 `runtime-only` 与安装包工作流共同使用；在第一次执行任何实际构建（包括 `installer-smoke-build`）前完成。`version-status`、`version-set`、`trusted-beta-configure`、`installer-contract`、`workspace-status` 和 `workspace-gc` 等只读/配置动作不触发。
+本节由 `runtime-only` 与安装包工作流共同使用，在第一次执行任何实际构建（包括 `installer-smoke-build`）前完成。仅查询、配置或管理工作区不触发。
+
+所有打包 smoke 使用 fake/missing credential，不调用真实 LLM 或 provider API，凭据值或 hash 不进入验证指纹。若另行执行真实对话或语音验收，遵守 `llm-api-confirm`。
 
 源码验证由 `dev-workflow` 负责：核对精确构建提交及其相对已刷新、可信 `origin/main` 的变化，复用主干和本次任务已通过且输入、平台、环境与配置未变的结果。仅因开始打包、切换到隔离构建工作树或进入正式包阶段，不重跑前端、后端、Rust 全量检查。新增变化只补受影响验证；Guide baseline 纯内容同步执行 `frozen-runtime-packaging` 的内容专项。基线失败、来源不明或验证条件变化时不沿用旧结果。此复用不替代新制品的内置检查与安装矩阵证据。
 
@@ -64,7 +69,7 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 
 ## 仅验证冻结 runtime（runtime-only）
 
-由 `frozen-runtime-packaging` Rule 明确要求验证打包敏感变更时，使用本路径；用户只要求构建 runtime 时也保持这一范围。它不进入下方安装包工作流，不修改版本、不构建 installer、不安装或发布。
+仅补 [冻结专项](../../rules/frozen-runtime-packaging.mdc) 或用户只要求 runtime 时使用本路径。不修改版本、不构建 installer、不安装或发布。
 
 1. 确认 Windows x64 环境和 Rule 要求的受影响源码检查结果；运行 `version-status`、`installer-contract` 核对源码状态、打包目录与验证等级，不降低脚本给出的 floor。
 2. 完成“首次实际构建的共同前置”，取得本次验证的精确 Guide 输入，再执行：
@@ -73,22 +78,22 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
    .\scripts\package\run.ps1 runtime-verify --local-test --verification-level package-sensitive --guide-repo <PATH> --guide-commit <SHA>
    ```
 
-3. 以 staging 后 doctor 和 frozen capability smoke 为结果，回报 build ID、持久验证报告、精确版本与验证状态，然后返回原任务。纯验证成功后中间 runtime 会回收，不把已经删除的 runtime 路径作为交付物；需要稍后继续 installer 时明确使用保留型 `runtime`。若代码 floor 另要求 `full-matrix`，说明本次 runtime 证据只覆盖冻结能力，剩余安装器验收仍由原工作流按 `windows-installer-integrity` Rule 处理，不能把本路径当成完整验收。
+3. 以 staging 后 doctor 和 frozen capability smoke 为结果，回报 build ID、持久验证报告、精确版本与验证状态，然后返回原任务。纯验证成功后中间 runtime 会回收。明确需要保留 runtime 时用 `runtime` 替换 `runtime-verify`，不串行执行两者。若用户仅要求 runtime 且仍需安装矩阵，明确标记矩阵待验。
 
 ## 安装包工作流
 
-1. 先运行 `version-status` 和 `installer-contract`，向用户展示项目稳定版本、源码 dirty 状态、本机最新正式版本、trusted-beta 目标与下一自动候选版本、正式制品可构建状态、脚本解析出的目录、`impact.packageRequired`、`impact.minimumVerificationLevel` 和 `verificationInputs.packageInputSha256`。不要自行降低脚本给出的最低等级。若当前目标包含安装到本机 production，必须在任何实际构建前按同一渠道参数运行 `production-install-plan`；它读取真实安装注册表、active receipt 与 build identity，确定 `absent / upgrade / repair / downgrade-blocked`。不得用 `version-status` 的制品库版本代替真实安装身份。
-2. 产品稳定版本仍只接受用户明确给出的 SemVer，通过 `version-set` 同步。可信内测每个开发周期只配置一次用户明确给出的下一稳定版本：`trusted-beta-configure <next-stable-semver>`；脚本随后自动生成单调递增的 `<target>-beta.<UTC YYYYMMDD>.<sequence>`。目标缺失或过期时询问用户，不自行选择 major/minor/patch，也不联网查远端版本。
-3. 独立判断是否需要产包。一级改动默认不自动打包；只有用户要求测试包、AC 要求真实安装、准备交付用户或 release 时才产包。二级/三级代码改动即使用户没有要求分发包，也必须在合入前构建验证 candidate。然后根据用户意图选择渠道：
+1. 先运行 `version-status` 和 `installer-contract`，向用户展示项目稳定版本、源码 dirty 状态、本机最新正式版本、trusted-beta 目标与下一自动候选版本、正式制品可构建状态、脚本解析出的目录、`impact.packageRequired`、`impact.minimumVerificationLevel` 和 `verificationInputs` 中的构建与验证协议指纹。正式复用以脚本绑定实际 Guide 输入后的校验为准。若当前目标包含安装到本机 production，必须在任何实际构建前按同一渠道参数运行 `production-install-plan`；它读取真实安装注册表、active receipt 与 build identity，确定 `absent / upgrade / repair / downgrade-blocked`。不得用 `version-status` 的制品库版本代替真实安装身份。
+2. 产品稳定版本只接受用户明确给出的 SemVer，需要修改时用 `version-set` 同步。可信内测每个开发周期通过 `trusted-beta-configure <next-stable-semver>` 配置一次用户明确给出的下一稳定版本。脚本随后自动生成单调递增的 `<target>-beta.<UTC YYYYMMDD>.<sequence>`。仅在需要可信内测渠道且目标缺失或过期时询问用户，不自行选择 major/minor/patch，也不联网查远端版本。
+3. 仅需隔离验收时用 `installer-smoke` profile，完成第 4 步所需验证即返回，不追加 production 构建。需要交付安装包时按用户意图选择渠道。
    - 正式公开发布：只有用户明确要求 release 时使用 `all --release`；先满足“公开稳定版的源码来源”，再由脚本验证稳定项目版本、clean worktree、版本与不可变制品门禁。裸 `all` 不是有效构建意图。
    - 可信内测分发：用户明确要求给可信测试者使用时使用 `all --trusted-beta`，不得加 `--local-test`；脚本从已配置目标自动分配预发布版本。提醒安装包可被提取长期凭据、不得公开发布。
-   - 本机验证未提交代码：`all --local-test`；不得把 dirty 的 release/trusted-beta 静默降级为 local-test。只有验证凭据封装本身时才组合 `--local-test --trusted-beta`，该产物仍不可分发。
-4. 先完成“首次实际构建的共同前置”，再按最低验证等级执行：
-   - `standard`：如果决定产包，执行一次标准完整构建及其内置确定性检查；普通需求未要求包时不打包。
-   - `package-sensitive`：合入前至少构建真实 frozen candidate，并以 doctor/capability smoke 为证据；用户需要完整包时再继续 installer。语义上需要但脚本未自动识别时用 `--verification-level package-sensitive` 升档。
-   - `full-matrix`：先确定是否已有当前工作流明确记录且指纹匹配的 smoke report；不得搜索或猜测“最近报告”。已有报告时交给 production `installer|all --smoke-report <PATH>` 的门禁校验并复用，不重复构建 smoke candidate 或重跑矩阵。无匹配报告时运行 `installer-smoke-build` → `installer-smoke` → `installer-smoke-verify`，三个步骤都传入本次 package-baseline 的同一组 `--guide-repo` / `--guide-commit`，确保构建和验证重算的是同一 package input。默认只构建一次 candidate 并由它提供受校验 fixture；只有显式给出已验证 baseline build ID 时才复用历史 baseline。矩阵覆盖升级/修复、降级拒绝、目录漂移/迁移/回滚、进程占用、失败恢复和身份错配。stable release 自动升到该级，必须具有匹配的完整矩阵证据，不要求重复执行已被门禁确认可复用的验证。
+   - 本机测试包使用 `all --local-test`，可包含未提交代码。不得把 dirty 的 release/trusted-beta 静默降级为 local-test。只有验证凭据封装本身时才组合 `--local-test --trusted-beta`，该产物仍不可分发。
+4. 先核对当前工作流已记录的候选、报告与 Guide 输入，按 [复用范围](../../rules/windows-installer-integrity.mdc#复用候选与矩阵报告) 从缺失的步骤继续。新构建先完成“首次实际构建的共同前置”。同一候选的所有 smoke 步骤使用同一组 `--guide-repo` 和 `--guide-commit`。
+   - 已有匹配的完整报告时，用 `installer-smoke-verify` 核验，或交给第 5 步的生产构建门禁核验。无需重跑矩阵。只需安装态专项时，在已核实身份的候选上补测，不扩大为完整矩阵。
+   - 需要隔离候选且无可用构建时，执行一次 `installer-smoke-build`，保留构建报告。默认由同一候选提供受校验 fixture，只有显式给出已验证 baseline build ID 时才复用历史 baseline。先做必要的安装态专项，避免把未稳定的交互带入矩阵。
+   - 需要 `full-matrix` 且无匹配报告时，用该候选执行 `installer-smoke --smoke-build-report <PATH>`，再用报告、精确 build ID 与安装器运行 `installer-smoke-verify`。验证协议单独变化时，从保留的原构建报告开始重验。校验失败先定位原因，不自动重建。隔离验证完成后回报候选身份、报告路径、结果和未验项。
    - 安装器语言发生变化时，`installer-contract` 必须报告交互式 selector 为 `always`。可见 UI 验收同时覆盖无历史语言与已保存 English 的身份；仅在全新隔离身份看到一次 selector，不能证明真实产品升级仍允许选语言。
-5. 调用脚本完成目标构建。准备安装到当前机器时，production `installer|all` 必须附带 `--for-current-install`，让脚本在创建 build workspace 和冻结 runtime 前重新执行同一安装计划并 fail closed；`--trusted-beta --local-test` 使用受治理的下一 beta 版本，`--local-test` 只改变可发布性，不得把候选版本降回项目稳定版本。脚本计算 `effective_verification_level=max(代码 floor, release floor, 用户升档)`；用户传入较低等级不会降档。`full-matrix` production `installer|all` 必须传入已验证的 `--smoke-report <PATH>`。打包 smoke 使用 fake/missing credential，不调用真实 LLM 或 provider API；凭据值或 hash 不进入验证指纹。若另行执行真实对话/语音验收，遵守 `llm-api-confirm`。
+5. 调用脚本完成目标构建。准备安装到当前机器时，production `installer|all` 必须附带 `--for-current-install`，让脚本在创建 build workspace 和冻结 runtime 前重新执行同一安装计划并 fail closed。`--trusted-beta --local-test` 使用受治理的下一 beta 版本，`--local-test` 只改变可发布性，不得把候选版本降回项目稳定版本。脚本计算 `effective_verification_level=max(代码 floor, release floor, 用户升档)`，用户传入较低等级不会降档。`full-matrix` production `installer|all` 必须传入已验证的 `--smoke-report <PATH>`。
 6. 构建开始时核对脚本输出的 `package_version`、`release_channel` 和可选 `target_release_version`；回报绝对安装包路径、build ID、精确版本、模式、敏感标识和 SHA/manifest 核验结果。不得把同版本包描述为升级包，不得用 build ID 判断版本先后。失败时原样保留脚本的 fail-closed 原因，不绕过门禁。
 
 ## 产品 GitHub Release 与变更说明
@@ -137,8 +142,7 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 - `trusted-beta` 是可分发给明确可信对象的敏感预发布渠道，不是 local-test，也不是稳定 release；正式制品一旦生成不可覆盖。
 - stable release 版本来自同步的项目版本；trusted-beta 精确包版本由脚本从一次性配置的下一稳定版本派生。build ID 只负责构建追溯和完整性，不参与安装器新旧比较。
 - `version-status` 的“最新版本”只来自本机有效正式 manifest；local-test、损坏目录和远端 GitHub Release 不参与。真实安装兼容性只以 `production-install-plan` 为准。
-- 分步重试只能使用脚本返回的 build ID 和 `--reuse-build-id`，不要猜测“最近一次”worktree 产物。
-- `sourceTreeSha256` 用于完整源码追溯，`packageInputSha256` 与 candidate build/hash 用于验证证据复用。输入未变时可显式复用当前工作流记录的证据；脚本拒绝旧 schema、输入、环境、build 或 installer hash 不匹配的报告。
+- 从保留的 runtime 继续生成 installer 时，用该次构建返回的 build ID 和 `--reuse-build-id`。隔离矩阵重试使用原构建报告，独立核验使用实际返回的矩阵报告。不得猜测“最近一次”产物。
 - `installer-smoke` 只允许受治理的 `installer-smoke` profile，并在同一账户使用完全隔离的安装、注册表、快捷方式、启动项、数据、设置、日志、keyring 和端口 namespace；它不授权修改 production。
 - 打包或 smoke 产生的旧 build 只能按精确 build ID 在受治理 work/release 根内清理或迁出；不得把低磁盘导致的文件截断当作安装器回归，也不得为了腾空间删除当前 baseline、candidate、源码或真实用户状态。
 - 真实 production 覆盖升级不是普通 build 的隐含步骤。只有匹配候选的隔离 smoke report 和项目检查通过后，展示脚本 preflight、当前安装与候选身份，并为该候选的一次升级取得用户明确授权；未授权时保持停止。

@@ -12,6 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # Local-test builds and installer smoke use a private source checkout.
+# Compare with origin/main. A new matrix protocol may remeasure a retained v2 candidate.
 # Windows checkout cleanup enables long paths for that Git command only.
 # Skill command failures include the runtime's sanitized diagnostic facts.
 # Installer smoke reports scenario progress and fails any normal installer run exceeding 600s.
