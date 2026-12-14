@@ -32,7 +32,7 @@
 
 <!-- codex-rule-loading:start -->
 <!-- codex-adapter-format: 2 -->
-<!-- codex-adapter-source-sha256: 71d7a93b3a4919abd5a74d035974172f521fcdd6c334177d76653d9b2df55465 -->
+<!-- codex-adapter-source-sha256: fcc11962d1c517e18454105f3e27323bf25fc67751a6a3cb981f4bdab6905559 -->
 ## Codex Rule Loading
 
 This section is generated from Cursor rule frontmatter. Cursor loads some rules automatically; Codex only sees AGENTS.md, so the adapter maps Cursor rule semantics into explicit Codex instructions.
@@ -93,6 +93,8 @@ The following `<codex-rule>` blocks are active instructions, not reference mater
 
 ## 设计前先确认边界
 
+- 新增消费者或改变跨模块行为时，从仓库根目录的 `docs/architecture/README.md` 按业务流程找到事实由谁维护、何时生效、已有读取入口能回答什么问题。核对正常与失败路径，尤其是收件、采纳和执行等可能分离的状态。入口不足时说明缺口和影响，再决定如何扩展，避免在调用方维护第二份事实。
+- 涉及业务意图时结合调用方、真实数据含义和行为用例判断。字符串、正则或语法树可以用于定位，不能根据命中或未命中推断语义正确。证据不足时指出待核实项。
 - 先识别本次改动属于哪个模块、能力或数据流，优先沿用现有模块边界、命名和抽象风格。
 - 如果改动会跨越多个职责域，先说明调用关系和数据所有权，再决定代码放在哪里。
 - 不因为小改动顺手重排无关模块；确实需要调整边界时，应说明原因和影响范围。
@@ -307,6 +309,10 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 
 ## 按影响范围验证（需求与修复）
 
+职责、公共入口、适用范围或例外发生变化时，同次交付核对生产者、现有消费者和失败路径，从 `docs/architecture/README.md` 定位并更新受影响的现行说明与回归。保持边界的局部改动无需补文档或跑独立审计。用户明确要求架构审计时，读取仓库内的 `.cursor/skills/audit-agent-friend-architecture/SKILL.md` 并只读执行。
+
+执行 `scripts/check/run.*` 会先核验架构引用。修改现行说明时，即使计划未选中产品阶段，也要执行一次默认入口，`--plan` 只显示计划。过期声明、已证实的行为或成本退化需在交付前处理。合法例外应限定场景并提供正反例，不能为单点失败放宽全局约束。
+
 日常交付默认把已刷新、受治理的 `origin/main` 当作已验证基线，只验证本次变化及受影响的依赖和契约。没有反证时，不要求每个小改动重新证明整个主干。验证证据绑定具体源码内容、平台和配置；Windows 通过不等于 macOS 已验收。已知基线检查失败、验证配置失效或来源无法确认时，不沿用“main 已通过”的假设，先恢复可信基线或显式执行全量检查。
 
 用当前主机的 `scripts/check/run.sh` 或 `run.ps1 --plan --base origin/main` 查看计划。脚本包含分支提交、暂存/未暂存修改、未跟踪文件和删除/重命名前后路径，输出精确 base/head、`localStages` 和逐路径依据；不联网获取 CI 状态，也不把计划当成通过证据。基线不存在、无共同历史或尚未集成最新基线时先处理来源/集成问题，不用旧分支检查替代合入结果验证。
@@ -462,11 +468,12 @@ issue 修复以 `docs/issues/<NNN>-slug/README.md` 为入口。登记 issue 只�
 > 通用的"文档工程纪律"（产文档前的 declare 流程、三铁律、反模式警告、判定标准等）
 > 已上移到个人级 rule `docs-discipline`。本文件**仅承载本项目特有**的目录与命名约定。
 
-`docs/` 下分五类文档，**职责不重叠**：
+`docs/` 下分六类文档，**职责不重叠**：
 
 | 目录                 | 职责                                                                 |
 | -------------------- | -------------------------------------------------------------------- |
 | `docs/decisions/`    | 项目级重大决策（产品愿景、技术栈、架构原则等长期方向）               |
+| `docs/architecture/` | 按业务流程查当前跨模块职责、稳定约束、合法例外和验证入口，随契约更新 |
 | `docs/requirements/` | 具体需求文档与配套技术方案                                           |
 | `docs/explorations/` | 长期话题的探索 / 讨论记录（非决策、非需求，过程笔记性质）            |
 | `docs/issues/`       | 已知但暂不修复的问题 / 技术债登记（待处理 backlog）                  |
@@ -482,6 +489,7 @@ issue 修复以 `docs/issues/<NNN>-slug/README.md` 为入口。登记 issue 只�
 详细规则索引：
 
 - 决策类：@docs/decisions/README.md
+- 现行架构：@docs/architecture/README.md
 - 需求类：@docs/requirements/README.md
 - 探索类：@docs/explorations/README.md
 - 问题类：@docs/issues/README.md
@@ -602,6 +610,7 @@ Before starting work that matches a trigger below, read the rule file and apply 
 | `add-issue` | 在 agent-friend 仓库的 docs/issues/ 下登记一个"已知但暂不修复"的问题（bug、体感瑕疵、技术债、设计弱点）。当用户说"记一个 issue"、"登记问题"、"先记… |
 | `add-shadcn-component` | 在 agent-friend 前端（frontend/src/components/ui/）通过 shadcn CLI 引入通用 UI 组件的标准流程。当按 frontend-ui-conv… |
 | `agent-handoff` | 把 feature-delivery 流程中当前 session 的工作交接给下一个 agent。产出 transfer prompt（给对方粘贴）+ 当前 session 收尾 list（… |
+| `audit-agent-friend-architecture` | 仅用户明确要求架构审计、排查架构漂移或点名本 Skill 时使用。只读检查 agent-friend 的实现与现行设计，识别设计本身的缺陷。日常开发、一般代码评审和故障排查不触发。 |
 | `clean-agent-friend-worktrees` | 显式盘点并安全删除 agent-friend 的 Git/Codex worktree。仅当用户明确调用 `$clean-agent-friend-worktrees` 时使用；检查 dir… |
 | `desktop-visual-inspection` | 在 agent-friend 真实桌面端观察和验证视觉、DOM、交互与产品内 E2E 状态的标准流程。Use only when 用户明确要求真实桌面端视觉验收、截图、DOM、Playwri… |
 | `fix-issue` | 把用户明确点名的 docs/issues/NNN-slug/ 已登记 issue 闭环——读 issue、核对现状、落地修复、验证、标记 resolved 并提交。仅当用户给出 issue… |
