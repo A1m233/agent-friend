@@ -352,6 +352,29 @@ describe("startup text consent and durable delivery", () => {
     expect(useDraftStore.getState().workspaces[HOME_DRAFT_KEY]?.text).toBe("稍后继续");
   });
 
+  it("resubmits the same guarded input after a missing receipt for an existing session", async () => {
+    expect(queueStartupText("保留原文", "original")).toBe(true);
+    const { sessionId, messageId, runId } = useStartupTextStore.getState().entry!;
+    const post = vi.spyOn(http, "post")
+      .mockRejectedValueOnce({ status: 503 })
+      .mockRejectedValueOnce({ status: 404 })
+      .mockResolvedValueOnce({
+        accepted: true, sessionId, messageId, ownerRunId: runId, sessionCreatedAt: original, previousEventId: null,
+      });
+
+    await advanceStartupText();
+    await vi.waitFor(() => expect(useStartupTextStore.getState().entry).toBeNull());
+    expect(post.mock.calls.map(([path]) => path)).toEqual([
+      "/ag-ui/input/targeted", "/ag-ui/input/targeted/receipt", "/ag-ui/input/targeted",
+    ]);
+    const body = post.mock.calls[0]![1];
+    expect(body).toMatchObject({
+      threadId: "original", runId, messages: [{ id: messageId, content: "保留原文" }],
+      forwardedProps: { inputTarget: { kind: "existing", createdAt: original } },
+    });
+    expect(post.mock.calls.map(([, data]) => data)).toEqual([body, body, body]);
+  });
+
   it("uses only guarded routes and never recreates a new session after an unknown receipt", async () => {
     selectStartupChatTarget({ kind: "new" });
     useConversationStore.setState({ currentSessionId: null });

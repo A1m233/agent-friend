@@ -8,11 +8,12 @@ alwaysApply: true
 > 通用的"文档工程纪律"（产文档前的 declare 流程、三铁律、反模式警告、判定标准等）
 > 已上移到个人级 rule `docs-discipline`。本文件**仅承载本项目特有**的目录与命名约定。
 
-`docs/` 下分五类文档，**职责不重叠**：
+`docs/` 下分六类文档，**职责不重叠**：
 
 | 目录                 | 职责                                                                 |
 | -------------------- | -------------------------------------------------------------------- |
 | `docs/decisions/`    | 项目级重大决策（产品愿景、技术栈、架构原则等长期方向）               |
+| `docs/architecture/` | 按业务流程查当前跨模块职责、稳定约束、合法例外和验证入口，随契约更新 |
 | `docs/requirements/` | 具体需求文档与配套技术方案                                           |
 | `docs/explorations/` | 长期话题的探索 / 讨论记录（非决策、非需求，过程笔记性质）            |
 | `docs/issues/`       | 已知但暂不修复的问题 / 技术债登记（待处理 backlog）                  |
@@ -28,6 +29,7 @@ alwaysApply: true
 详细规则索引：
 
 - 决策类：@docs/decisions/README.md
+- 现行架构：@docs/architecture/README.md
 - 需求类：@docs/requirements/README.md
 - 探索类：@docs/explorations/README.md
 - 问题类：@docs/issues/README.md

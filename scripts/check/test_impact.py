@@ -97,6 +97,9 @@ def repository(tmp_path: Path) -> Path:
     write(tmp_path, "frontend/src/button.tsx")
     write(tmp_path, "agent/src/core.py")
     write(tmp_path, "README.md")
+    write(
+        tmp_path, "docs/architecture/README.md", "[Source][src]\n\n[src]: ../../agent/src/core.py\n"
+    )
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-m", "baseline")
     git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -239,6 +242,69 @@ def test_cli_document_only_does_not_claim_tests_passed(
     output = capsys.readouterr().out
     assert "no tests executed" in output
     assert "stages passed" not in output
+
+
+@pytest.mark.parametrize("args", [[], ["--stage", "frontend"], ["--stage", "backend"]])
+def test_architecture_references_checked_even_without_backend(
+    repository: Path,
+    runner: Any,
+    args: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write(repository, "docs/architecture/README.md", "[Source][src]\n\n[src]: missing.py\n")
+    monkeypatch.setattr(runner, "_run_frontend", lambda: pytest.fail("unexpected frontend"))
+    monkeypatch.setattr(runner, "_run_backend", lambda _: pytest.fail("unexpected backend"))
+    assert runner.main(["--plan"]) == 0
+    assert json.loads(capsys.readouterr().out)["localStages"] == []
+    assert runner.main(args) == 1
+    error = capsys.readouterr().err
+    assert "docs/architecture/README.md:3" in error and "missing.py" in error
+
+
+def test_renamed_python_entry_breaks_reference_but_local_edit_does_not(
+    repository: Path,
+    runner: Any,
+) -> None:
+    page = "docs/architecture/README.md"
+    source = "agent/src/core.py"
+    description = (
+        "[查找][py:Reader.lookup] [创建][py:build]\n"
+        "`matrix[i][j]`\n"
+        "```md\n[example]: ignored.md\n```\n"
+        "[py:Reader.lookup]: ../../agent/src/core.py\n"
+        "[py:build]: ../../agent/src/core.py\n"
+    )
+    write(repository, page, description)
+    original = (
+        "raise RuntimeError('do not import')\n"
+        "def build(): pass\n"
+        "class Reader:\n    async def lookup(self): return 1\n"
+        "class Other:\n    def lookup(self): pass\n"
+    )
+    check = runner.check_references
+    write(repository, source, original)
+    assert check(repository) == []
+    write(repository, source, original.replace("return 1", "return 2"))
+    assert check(repository) == []
+    write(repository, source, original.replace("async def lookup", "async def fetch"))
+    [error] = check(repository)
+    assert "Reader.lookup" in error and "core.py" in error
+    write(repository, page, description.replace("Reader.lookup", "Reader.fetch"))
+    assert check(repository) == []
+
+
+def test_missing_index_undefined_reference_and_duplicate_definition(
+    repository: Path,
+    runner: Any,
+) -> None:
+    page = "docs/architecture/README.md"
+    write(repository, page, "[read][lost]\n\n[src]: README.md\n[SRC]: README.md\n")
+    errors = runner.check_references(repository)
+    assert any("lost" in error for error in errors)
+    assert any("duplicate" in error for error in errors)
+    (repository / page).unlink()
+    assert "README.md" in runner.check_references(repository)[0]
 
 
 def test_cli_full_check_is_available_without_baseline_and_stops_at_failure(

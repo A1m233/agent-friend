@@ -1,0 +1,76 @@
+# 启动与数据读取
+
+## 已经看到气泡，首条消息还在等什么？
+
+1. [桌面启动输入][startup-text]只在当前窗口为明确新建或已核实创建身份的原会话保留一条普通文字。目标未定时保留草稿。气泡和等待提示可以先出现。本地等待不会为这条消息创建服务端执行、启动计时或提供撤回操作，也不会跨重启自动补发。
+2. [桌面壳][shell]可在服务准备期间展示窗口。安装态仍逐文件验证，迁移恢复失败会阻止普通启动。提交要等连接、模型配置、运行校准和目标条件就绪。响应丢失按[原请求核对收件][persistence]，打开历史失败也要保留已确认的收件事实。
+3. 回执可以早于执行者绑定。核对一次发送时，分别追踪提交、持久化收件、执行开始、[具体输入的采纳][meaning]和首个主模型请求。测量各自的时间和次数，避免把客户端收到回执的时间当成服务端开始执行的时间。
+
+### 同一会话正在预热或恢复
+
+[收件路由][input-route]从入场校验起取得[前台优先权][py:SessionManager.foreground_execution]，[执行端][requests]接续保护恢复、绑定和重试。期间轮询不能重启预热。未完成的预读可以取消，仍有效的就绪结果连同写入租约交给前台。
+
+[后台工具事务恢复][py:ToolTransactionReconciler.reconcile_known_sessions]按[绑定状态][py:SessionManager.startup_recovery_status]让出只读工作，先查其他会话。只有同一恢复器、同一创建身份的驻留执行者才可接管。未成功绑定仍需补查，进入写入阶段后前台到来不能中断修复。
+
+核对[视图切换与回执乱序][startup-tests]、[前台抢占、绑定失败与退出][contention]。Windows 安装态分段测量见[脚本索引][scripts]的 `startup-profile first-chat` 和 [195 实测边界][measurements]。本机模型替身的请求到达时间不含真实推理耗时。首次缺索引与保留索引重开要分组。
+
+## 要读哪一部分会话？
+
+| 业务任务 | 入口与成本边界 |
+| --- | --- |
+| 查身份、配置或指定消息 | 从 [session_reader][py:session_reader] 选用 `identity`、`state` 或 `events_by_id`。能力缺失时明确失败，不能回退到整份会话。 |
+| 核对收件或运行是否已存在 | [收件快照][py:SessionReader.input_snapshot]可以只建立位置索引并核实来源，避免先生成完整展示数据。保留[失活记录、并发追加和来源替换的验证][input-tests]。 |
+| 合并多项业务判断 | 在[同一版本快照][py:SessionReader.snapshot]内按[业务目的][meaning]选查询。版本变化时旧结论失效。短锁只允许有界重试纯读取，不能连带重放调用方的写入。 |
+| 打开聊天历史 | [按轮分页][py:SessionManager.query_page]。在[历史路由][history-route]中仅指定 `view=active` 仍会读全部有效历史，还需要 `turn_limit`。见[分页与游标失效回归][pages]。 |
+
+## 没有新通知，后台还在做什么？
+
+[NotificationService.run_once][py:NotificationService.run_once]分别检查工作区、记忆投影与生成队列。通知已展示，写入记忆仍可能在重试。[记忆候选][py:NotificationStore.memory_candidates]按重试时间分批取待处理的展示回执，[领取生成任务][py:NotificationStore.claim_next]先查有无待办，空队列无需占用写事务。空闲线程等待本地变更，并保留到期重试和外部写入复查。
+
+桌面[增量同步][py:NotificationService.snapshot_since]还要复核未结束的投递。[账本游标][py:NotificationStore.snapshot_since]有效时只返回变化，包含失效记录。首次同步或游标失效允许取完整快照。
+
+[空闲增长回归][py:test_idle_notification_cost_is_independent_of_completed_history]固定零待办、游标已追平，仅增加已处理通知。它合计检查一次后台处理与一次增量同步的 SELECT 次数、SQLite 虚拟机步数，并排除主动申请写事务。单条 SQL 也可能扫描整个账本。唤醒遗漏、外部提交和失败重试由同文件的并发与恢复用例另验。
+
+## 何时允许完整读取？
+
+- 首次建索引、来源变动无法证明前缀连续、损坏核验或执行恢复可能需要扫描日志。把这些成本与健康定点查询分开，取消或失败不能发布不完整结果。
+- 完整导出、旧版未分页历史和[全文召回][py:SessionReader.recall_text]按各自契约覆盖所需范围。全文排名需要相关文本，内部模型记录无需随之装载。
+- [维护读取][maintenance]声明具体用途。例如[附件回收][py:reconcile_attachments]要核对任务、请求、投递和原始日志中的引用，包含已失活记录。证明不足时重查，核对失败则放弃清理。见[附件转交与回收回归][attachment-tests]。
+
+沿 [183 读取审计][audit]追查历史消费者时，先看实施后的迁移对账，再核对当前调用链。[结构检查][structure]覆盖已知全读入口与回调。判断业务范围是否合适，还需固定结果量，增加无关历史，覆盖命中、未命中和空页。对照[冷热读取回归][read-tests]与[输入查询回归][input-tests]，同时检查 SQL 步数、[正文解码量][read-cost]、[文件读取量][file-cost]和内存遍历。有效上下文或实际输出本身增长时，单独记录这部分开销。
+
+[startup-text]: ../../frontend/src/stores/startupText.ts
+[shell]: ../../frontend/src-tauri/src/lib.rs
+[persistence]: session-persistence.md
+[meaning]: session-semantics.md
+[input-route]: ../../agent_bridge/src/agent_bridge/protocols/ag_ui/routes.py
+[py:SessionManager.foreground_execution]: ../../agent/src/agent/sessions/manager.py
+[requests]: ../../agent_bridge/src/agent_bridge/session_requests/service.py
+[py:ToolTransactionReconciler.reconcile_known_sessions]: ../../agent/src/agent/sessions/recovery.py
+[py:SessionManager.startup_recovery_status]: ../../agent/src/agent/sessions/manager.py
+[startup-tests]: ../../frontend/src/stores/startupText.test.ts
+[contention]: ../../agent_bridge/tests/test_startup_input_contention.py
+[scripts]: ../../scripts/README.md
+[measurements]: ../requirements/195-data-access-and-runtime-performance/progress.md
+[py:session_reader]: ../../agent/src/agent/sessions/reading/reader.py
+[py:SessionReader.input_snapshot]: ../../agent/src/agent/sessions/reading/reader.py
+[input-tests]: ../../agent/tests/test_session_input_queries.py
+[py:SessionReader.snapshot]: ../../agent/src/agent/sessions/reading/reader.py
+[py:SessionManager.query_page]: ../../agent/src/agent/sessions/manager.py
+[history-route]: ../../agent_bridge/src/agent_bridge/routes/meta.py
+[pages]: ../../agent_bridge/tests/test_session_history_pages.py
+[py:NotificationService.run_once]: ../../agent_bridge/src/agent_bridge/notifications/service.py
+[py:NotificationStore.memory_candidates]: ../../agent/src/agent/notifications/store.py
+[py:NotificationStore.claim_next]: ../../agent/src/agent/notifications/store.py
+[py:NotificationService.snapshot_since]: ../../agent_bridge/src/agent_bridge/notifications/service.py
+[py:NotificationStore.snapshot_since]: ../../agent/src/agent/notifications/store.py
+[py:test_idle_notification_cost_is_independent_of_completed_history]: ../../agent_bridge/tests/test_notifications.py
+[maintenance]: ../../agent/src/agent/sessions/reading/maintenance.py
+[py:SessionReader.recall_text]: ../../agent/src/agent/sessions/reading/reader.py
+[py:reconcile_attachments]: ../../agent_bridge/src/agent_bridge/attachment_reconciliation.py
+[attachment-tests]: ../../agent/tests/test_attachment_reference_indexes.py
+[audit]: ../requirements/183-unified-session-reading/read-audit.md
+[structure]: ../../agent/tests/test_session_reading_architecture.py
+[read-tests]: ../../agent/tests/test_session_reading.py
+[read-cost]: ../../agent/src/agent/sessions/reading/observation.py
+[file-cost]: ../../agent/src/agent/sessions/file_observation.py

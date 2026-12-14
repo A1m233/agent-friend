@@ -11,6 +11,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from architecture_refs import check_references
 from impact import STAGES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -155,6 +156,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if pytest_args and "backend" not in stages:
         parser.error("pytest arguments require a selected backend stage")
+
+    errors = check_references(ROOT)
+    if errors:
+        print("[error] Check architecture references:", *errors, sep="\n", file=sys.stderr)
+        return 1
+    print("===> architecture references passed", flush=True)
     if not stages:
         print("===> no affected local stages; no tests executed (content/adapter checks may apply)")
         return 0
