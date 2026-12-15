@@ -430,7 +430,7 @@ LLM、长期记忆、桌面形态、语音通道和多入口接入组合成一�
 | `memory/` | 长期记忆系统：SQLite store、LLM 抽取、reconcile、检索召回 |
 | `agent_eval/` | Agent 行为契约评测工具源码；公开快照不包含私有 case/report 资产 |
 | `memory_eval/` | 记忆召回质量评测：benchmark adapter、LLM judge、baseline report |
-| `llm_providers/` | LLM provider 适配层，当前通过 LiteLLM 收敛不同模型服务 |
+| `llm_providers/` | 模型连接与请求适配，按模型规格选择协议和传输方式 |
 | `runtime_config/` | 运行时配置与凭据解析：系统凭据、环境变量和桌面配置模式 |
 | `agent_bridge/` | HTTP/SSE bridge，提供 OpenAI-compatible、AG-UI、IM 与内部 push 边界 |
 | `voice_bridge/` | 语音通话控制面与 RTC / ASR / TTS 集成边界 |
@@ -555,11 +555,36 @@ snapshot command index.
 """
 
 
+# Module READMEs link directly to architecture pages omitted from the public snapshot.
+# Match only this inline link form, keeping the label and leaving code examples alone.
+ARCHITECTURE_LINK = re.compile(
+    r"(?P<ticks>`+).*?(?P=ticks)"
+    r"|(?<![!\\])\[(?P<label>[^\[\]\n]+)\]\(\.\./docs/architecture/[^()\s]+\.md(?:#[^()\s]*)?\)"
+)
+
+
+def public_module_readme(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    fence = ""
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif stripped.startswith(("```", "~~~")):
+            fence = stripped[: len(stripped) - len(stripped.lstrip(stripped[0]))]
+        elif not line.startswith(("    ", "\t")):
+            lines[index] = ARCHITECTURE_LINK.sub(lambda m: m["label"] or m[0], line)
+    return "".join(lines)
+
+
 def sanitize_text(path: str, text: str) -> str:
     if path == "README.md":
         return public_readme()
     if path == "scripts/README.md":
         return public_scripts_readme()
+    if path.count("/") == 1 and path.endswith("/README.md"):
+        text = public_module_readme(text)
     if path == "pyproject.toml":
         text = text.replace('    "experiments/agent-contract-eval-spike",\n', "")
     if path == "uv.lock":

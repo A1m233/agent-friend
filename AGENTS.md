@@ -32,7 +32,7 @@
 
 <!-- codex-rule-loading:start -->
 <!-- codex-adapter-format: 2 -->
-<!-- codex-adapter-source-sha256: fcc11962d1c517e18454105f3e27323bf25fc67751a6a3cb981f4bdab6905559 -->
+<!-- codex-adapter-source-sha256: f347308c7bd172a2762ec865859b7a18118fda8d8603ce04c5b8075831cb1527 -->
 ## Codex Rule Loading
 
 This section is generated from Cursor rule frontmatter. Cursor loads some rules automatically; Codex only sees AGENTS.md, so the adapter maps Cursor rule semantics into explicit Codex instructions.
@@ -93,7 +93,7 @@ The following `<codex-rule>` blocks are active instructions, not reference mater
 
 ## 设计前先确认边界
 
-- 新增消费者或改变跨模块行为时，从仓库根目录的 `docs/architecture/README.md` 按业务流程找到事实由谁维护、何时生效、已有读取入口能回答什么问题。核对正常与失败路径，尤其是收件、采纳和执行等可能分离的状态。入口不足时说明缺口和影响，再决定如何扩展，避免在调用方维护第二份事实。
+- 新增消费者或改变跨模块行为时，从 `docs/architecture/README.md` 按业务问题找专题。从代码入手也要核对模块 README、接口说明和真实调用方。确认事实由谁维护、何时生效，尤其是收件、采纳和执行等可能分离的状态。核对正常与失败路径。已有入口不足时先说明缺口，避免在调用方维护第二份事实。
 - 涉及业务意图时结合调用方、真实数据含义和行为用例判断。字符串、正则或语法树可以用于定位，不能根据命中或未命中推断语义正确。证据不足时指出待核实项。
 - 先识别本次改动属于哪个模块、能力或数据流，优先沿用现有模块边界、命名和抽象风格。
 - 如果改动会跨越多个职责域，先说明调用关系和数据所有权，再决定代码放在哪里。
@@ -309,9 +309,9 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 
 ## 按影响范围验证（需求与修复）
 
-职责、公共入口、适用范围或例外发生变化时，同次交付核对生产者、现有消费者和失败路径，从 `docs/architecture/README.md` 定位并更新受影响的现行说明与回归。保持边界的局部改动无需补文档或跑独立审计。用户明确要求架构审计时，读取仓库内的 `.cursor/skills/audit-agent-friend-architecture/SKILL.md` 并只读执行。
+职责、公共入口、适用范围或例外变化时，改动方在同次交付核对生产者、消费者和失败路径。按 `docs/architecture/README.md` 的分工更新受影响的说明和回归，检查模块 README 及源码附近有无冲突指引。保持边界的局部改动无需补文档或跑独立审计。用户明确要求架构审计时，读取 `.cursor/skills/audit-agent-friend-architecture/SKILL.md` 并只读执行。
 
-执行 `scripts/check/run.*` 会先核验架构引用。修改现行说明时，即使计划未选中产品阶段，也要执行一次默认入口，`--plan` 只显示计划。过期声明、已证实的行为或成本退化需在交付前处理。合法例外应限定场景并提供正反例，不能为单点失败放宽全局约束。
+`--plan` 的 `architectureImpact` 提供查阅线索。命中不要求逐页改写，未命中仍需检查新消费者和间接调用。实际执行 `scripts/check/run.*` 会先核验架构引用、导航和图表。修改现行说明时，若未选中产品阶段也要跑默认入口。过期声明、已证实的行为或成本退化需在交付前处理。合法例外应限定场景并提供正反例，不能为单点失败放宽全局约束。
 
 日常交付默认把已刷新、受治理的 `origin/main` 当作已验证基线，只验证本次变化及受影响的依赖和契约。没有反证时，不要求每个小改动重新证明整个主干。验证证据绑定具体源码内容、平台和配置；Windows 通过不等于 macOS 已验收。已知基线检查失败、验证配置失效或来源无法确认时，不沿用“main 已通过”的假设，先恢复可信基线或显式执行全量检查。
 
@@ -473,7 +473,7 @@ issue 修复以 `docs/issues/<NNN>-slug/README.md` 为入口。登记 issue 只�
 | 目录                 | 职责                                                                 |
 | -------------------- | -------------------------------------------------------------------- |
 | `docs/decisions/`    | 项目级重大决策（产品愿景、技术栈、架构原则等长期方向）               |
-| `docs/architecture/` | 按业务流程查当前跨模块职责、稳定约束、合法例外和验证入口，随契约更新 |
+| `docs/architecture/` | 根目录放全局知识与导航，`topics/` 按业务专题维护当前契约、例外和验证入口 |
 | `docs/requirements/` | 具体需求文档与配套技术方案                                           |
 | `docs/explorations/` | 长期话题的探索 / 讨论记录（非决策、非需求，过程笔记性质）            |
 | `docs/issues/`       | 已知但暂不修复的问题 / 技术债登记（待处理 backlog）                  |

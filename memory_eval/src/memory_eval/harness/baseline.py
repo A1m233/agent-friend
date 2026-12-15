@@ -145,8 +145,8 @@ def write(
 ) -> Path:
     """把 ``outcomes`` 序列化成 baseline JSON 写入 ``out_dir``，返回写入路径。
 
-    JSON 结构见 012 design §6.2（schema_version=2）：``schema_version`` / ``run`` /
-    ``macro`` / ``per_question``，每题含完整 ``recalled`` 内容，便于离线 / 后续再判分。
+    读取时按 ``schema_version`` 区分历史格式。每题保留完整 ``recalled`` 内容，
+    便于离线复核。各版记录的检索信息见 ``memory_eval/baselines/README.md``。
     """
     outcome_list = list(outcomes)
     out_dir.mkdir(parents=True, exist_ok=True)

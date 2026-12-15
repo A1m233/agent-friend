@@ -26,6 +26,17 @@ def _load_snapshot_module() -> ModuleType:
 RUN = _load_snapshot_module()
 
 
+def test_module_readme_keeps_labels_for_unpublished_architecture_pages() -> None:
+    assert RUN.is_allowed("agent/README.md")
+    assert not RUN.is_allowed("docs/architecture/topics/memory.md")
+    links = "[长期记忆](../docs/architecture/topics/memory.md)和[归属](../docs/architecture/ownership.md#id)"
+    other = "见 [源码](src/agent/) 和 [外部](https://example.org/docs/architecture/page.md)。"
+    examples = f"`{links}`\n\n```md\n{links}\n```\n"
+    text = f"{links}。{other}\n{examples}"
+    assert RUN.sanitize_text("agent/README.md", text) == f"长期记忆和归属。{other}\n{examples}"
+    assert RUN.sanitize_text("agent/example.py", text) == text
+
+
 def test_private_identity_can_be_configured_without_embedding_owner_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

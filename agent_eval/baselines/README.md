@@ -1,16 +1,7 @@
 # agent_eval / baselines
 
-这里存放被明确标记为 baseline 的 agent 行为契约评测结果。生成方式：
+值得长期对比的行为评测结果存放在这里。按[行为评测入口](../README.md)确认授权、模型来源、用例清单和成本后，在相应命令中加 `--baseline`。单独传此参数仍会默认选择全部契约。
 
-```bash
-./scripts/agent-eval/run.sh --baseline --note "before prompt change"
-```
+与[普通报告](../reports/README.md)使用同一套 [JSON 结构](../src/agent_eval/baseline.py)。比较时核对模型、实际选取的样本、用例集摘要和工具配置。C2 受 Tavily 配置影响，可先查 `run.tools`。若 `working_tree_dirty=true`，还需核对当时未提交的改动。
 
-baseline 与 `../reports/` 使用同一套 JSON schema，但语义更强：它是后续对比的锚点。只有值得长期对照的运行结果才放这里，避免被临时 smoke / 小规模调参结果污染。
-
-约定：
-
-- baseline 文件随代码入 git。
-- 不要为了“清爽”批量删除旧 baseline。
-- `working_tree_dirty=true` 的 baseline 要谨慎解读。
-- C2 结果受 `TAVILY_API_KEY` 是否配置影响，报告里的 `run.tools` 会记录当时工具可用性。
+基线随代码归档，提交前核对其中的原文与参数是否适合分享。保留旧基线，避免以临时调试结果覆盖已记录的对照。

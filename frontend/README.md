@@ -1,62 +1,32 @@
 # frontend
 
-`agent-friend` 的**桌面前端**模块（Tauri 2 桌宠外壳 + 统一主窗口）。
+桌面应用的 React 窗口和 Tauri 原生宿主都在这里。先从[系统全景](../docs/architecture/system-map.md)看进程关系，再按下面的入口定位代码。
 
-它既是当前可用的"正经前端"，也是未来桌宠形态的前端层。详见需求 [`docs/requirements/010-desktop-shell-and-chat-ui`](../docs/requirements/010-desktop-shell-and-chat-ui)。
+## 启动与检查
 
-## 技术栈
+命令在仓库根目录执行。Node 和 pnpm 的版本要求见 [package.json](package.json)，编译桌面宿主还需要 Rust 工具链。全项目初始化会尝试安装前端依赖，缺少合适的 Node 或 pnpm 时可能跳过这一步。
 
-- **Tauri 2**（桌面外壳，多窗口）+ **Rust**
-- **React 19** + **TypeScript 5** + **Vite 6**
-- **Tailwind CSS 4**（`@tailwindcss/vite`，主题走 CSS 变量）
-- **shadcn/ui**（copy-in 纯 UI 组件）+ **Zustand**（状态）+ **Axios**（REST）
-- 流式：自写 fetch-SSE 消费 AG-UI（类型来自 `@ag-ui/core`）
+| 操作 | macOS、Linux | Windows |
+| --- | --- | --- |
+| 全项目初始化 | `./scripts/setup/run.sh` | `.\scripts\setup\run.ps1` |
+| 单独安装前端依赖 | `./scripts/frontend/install.sh` | `.\scripts\frontend\install.ps1` |
+| 启动桌面开发环境 | `./scripts/dev/run.sh` | `.\scripts\dev\run.ps1` |
+| 核对当前开发实例 | `./scripts/dev/run.sh status` | `.\scripts\dev\run.ps1 status` |
+| 浏览器联调 | `./scripts/dev/run.sh --web` | `.\scripts\dev\run.ps1 --web` |
+| 前端单测 | `./scripts/frontend/test.sh` | `.\scripts\frontend\test.ps1` |
+| 完整前端检查 | `./scripts/check/run.sh --stage frontend` | `.\scripts\check\run.ps1 --stage frontend` |
+| 构建前端静态资源 | `./scripts/frontend/build.sh` | `.\scripts\frontend\build.ps1` |
 
-详见决策 [`0003-frontend-stack-and-phase1-kickoff`](../docs/decisions/0003-frontend-stack-and-phase1-kickoff/README.md)。
+日常开发使用 `scripts/dev`。只启动 Vite 时可用 `./scripts/frontend/web.sh` 或 `.\scripts\frontend\web.ps1`。浏览器与桌面端的服务启动方式和通信路径见[开发运行环境](../docs/architecture/topics/development.md)。完整安装包另走[桌面构建与安装流程](../docs/architecture/topics/packaging.md)。
 
-## 起步
+## 按问题找代码
 
-> 任何"非写代码"操作走 `scripts/`，不要手记 `pnpm ...` 长命令。
+| 问题 | 实现入口 | 跨模块说明 |
+| --- | --- | --- |
+| 窗口从哪里打开，谁管理本机服务？ | [Rust 宿主](src-tauri/src/lib.rs)、[窗口配置](src-tauri/tauri.conf.json)、[首次引导窗](src-tauri/src/onboarding/window.rs)、[多页构建](vite.config.ts) | [桌面运行时](../docs/architecture/topics/desktop-runtime.md) |
+| 切换会话、设置或其他面板后，哪些状态还在？ | [主窗口](src/pages/chat/App.tsx)、[各页面](src/pages/)、[Zustand 状态](src/stores/) | [前端状态与多窗口](../docs/architecture/topics/frontend-state.md) |
+| 发送后如何确认收件和接收进度？ | [普通与指定目标的输入请求](src/services/api/chatInputs.ts)、[回执核对](src/stores/chatInputTransport.ts)、[桌面推送订阅](src-tauri/src/push_subscriber.rs) | [Bridge 协议与推送](../docs/architecture/topics/bridge.md) |
+| 为什么某段回复被收起或替换？ | [事件归并](src/stores/conversationReducer.ts)、[阶段判断](src/stores/assistantPhase.ts)、[聊天组件](src/pages/chat/components/) | [助手回复与执行过程](../docs/architecture/topics/reply-display.md) |
+| 桌宠、气泡和通话窗口怎样协作？ | [桌宠](src/pages/pet/)、[气泡](src/pages/bubble/)、[通话](src/pages/voice-call/) | [桌宠与气泡](../docs/architecture/topics/pet.md)、[语音输入与通话](../docs/architecture/topics/voice.md) |
 
-> 根目录的 `./scripts/setup/run.sh` 已会一并装前端依赖；下面是只想单独操作前端时用。
-
-| 操作 | mac/linux | windows |
-|---|---|---|
-| 安装依赖（也可用根 `setup`） | `./scripts/frontend/install.sh` | `.\scripts\frontend\install.ps1` |
-| 桌面端开发（双窗口） | `./scripts/frontend/dev.sh` | `.\scripts\frontend\dev.ps1` |
-| 仅 web 调试（浏览器） | `./scripts/frontend/web.sh` | `.\scripts\frontend\web.ps1` |
-| 构建安装包 | `./scripts/frontend/build.sh` | `.\scripts\frontend\build.ps1` |
-
-前置工具链：Node 22+、pnpm（`corepack enable pnpm`）、Rust（Tauri 需要）。
-
-## 目录结构
-
-```text
-frontend/
-├── index.html / pet.html / chat.html   # 多窗口 = 多 entry（单 build）
-├── vite.config.ts                      # 多 entry + tailwind 插件
-├── src/
-│   ├── pages/{pet,chat,...}/            # 窗口入口与主窗口内容 surface
-│   ├── components/ui/                  # shadcn/ui copy-in 纯 UI 组件
-│   ├── stores/                         # Zustand store（会话 / 历史 / persona / 连接）
-│   ├── services/                       # 基础请求层（axios + fetch-SSE）
-│   ├── styles/                         # index.css + theme/（CSS 变量换肤）
-│   ├── hooks/ utils/ types/ constants/
-│   └── ...
-└── src-tauri/                          # Tauri Rust 工程 + tauri.conf.json（双窗口）
-```
-
-## 窗口模型
-
-产品窗口按交互形态拆分：
-
-- **pet**（`pet.html`）：透明、置顶、无边框的桌宠悬浮窗。
-- **bubble**（`bubble.html`）：跟随桌宠的独立气泡窗。
-- **chat**（`chat.html`）：统一主窗口；左侧切换会话、设置、IM 接入和 owner-mode 记忆面板，右侧展示对应内容。
-- **voice-call**（`voice-call.html`）：独立的语音通话小窗。
-
-设置、IM 接入和 Memory Inspector 作为 `chat` 主窗口内的平级内容 surface，不再各自创建普通内容窗口。跨窗口状态以 bridge / Tauri 主进程为真相源，前端 store 仅为视图缓存。
-
-## 与后端通信
-
-通过 `agent-bridge`（默认 `http://127.0.0.1:18800`）的 HTTP + SSE：REST 走 meta / 会话接口，对话走 `POST /ag-ui/run`。详见需求 [`006-agent-bridge`](../docs/requirements/006-agent-bridge)。
+通用交互优先查[已有组件](src/components/ui/)，主题变量在 [styles/theme](src/styles/theme/)。对话核心组件、通用控件与样式的选用范围见[前端 UI 规范](../.cursor/rules/frontend-ui-conventions.mdc)。

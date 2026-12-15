@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-# run.py checks architecture references before product stages. --plan only reports the plan.
+# --plan reports checks and advisory architecture matches. Execution verifies the knowledge base.
 # Neither entry point builds an installer or syncs Python for planning.
 source scripts/_lib/python312.sh
 build_python
