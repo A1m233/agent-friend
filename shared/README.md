@@ -1,26 +1,5 @@
 # shared
 
-`agent-friend` 的**跨模块共享层**。
+本目录仅作预留，当前没有共享包或统一生成的跨语言协议。包之间的直接依赖见[系统全景](../docs/architecture/system-map.md)。
 
-## 定位
-
-存放被多个模块复用的内容：
-
-- 跨模块的类型定义 / 数据模型（pydantic 模型等）
-- 跨模块共享的常量
-- 跨语言协议（未来 Python ↔ TypeScript 前端通信时的 schema）
-
-> 不放业务逻辑。任何"行为"应放在对应的业务模块（`agent` / `memory` / `llm_providers`）。
-
-## 状态
-
-孵化期按需创建。如果某个类型只在一个模块内使用，应放在该模块内部，**不要默认就放 shared**。
-
-## 边界
-
-- 不依赖任何其他业务模块（位于依赖图最底层）
-- 被任何业务模块依赖
-
-## 未来扩展
-
-当 `frontend/` 启动时，本模块可能需要导出 JSON Schema 或类似的契约描述，供 TypeScript 端生成对应类型。具体方案在 Phase 1 启动前评估。
+修改跨模块数据时，先找[负责写入和解释该事实的模块](../docs/architecture/ownership.md)，再沿实际传输路径检查消费者。例如修改桌面收件回执时，需同时核对 [Bridge 回执构造](../agent_bridge/src/agent_bridge/protocols/ag_ui/routes.py)、[前端类型与校验](../frontend/src/services/api/chatInputs.ts)和[响应丢失后的回查](../frontend/src/stores/chatInputTransport.ts)。收件与后续推送的关系见 [Bridge 协议](../docs/architecture/topics/bridge.md)。

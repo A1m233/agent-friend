@@ -1,15 +1,13 @@
 """``LLMClient``：统一 LLM provider 接口、流式事件与错误模型。
 
-默认 transport 使用 LiteLLM；存在已确认协议差异的 provider 可在本层接入专用
-transport，避免兼容逻辑泄漏到 Conversation 等上层模块。
+调用方按需要选择返回形式，客户端按绑定的 ProviderSpec 选择协议。
+非流式请求也可以使用 Responses，不能从返回形式推断底层协议。
 
-提供两个公开方法：
+- :meth:`LLMClient.generate` 返回包含文本及可选诊断、用量的 ModelResponse。
+- :meth:`LLMClient.complete` 是复用 generate 的兼容入口，只返回文本。
+- :meth:`LLMClient.stream` 逐个返回事件，供对话循环处理增量和工具调用。
 
-- :meth:`LLMClient.complete` — 同步一次性返回完整回复
-- :meth:`LLMClient.stream`   — 流式返回事件序列（generator 风格）
-
-详见 docs/requirements/001-foundation-chat-and-memory/design.md §4.1.2 与
-docs/requirements/005-engine-tool-calling-and-web-search/design.md §4.5。
+选路、重试边界和验证入口见 docs/architecture/topics/providers.md。
 """
 
 from __future__ import annotations
@@ -374,7 +372,7 @@ class LLMClient:
 
         Raises:
             LLMAuthError: API key 错或缺失。
-            LLMRateLimitError: 触发限速（LiteLLM 自带 retry 用尽后）。
+            LLMRateLimitError: 触发限速且客户端不再重试。
             LLMNetworkError: 网络错或超时。
             LLMBadRequestError: 请求格式错或上下文超长。
             LLMProviderError: 其他 Provider 侧错误。

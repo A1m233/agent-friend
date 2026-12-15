@@ -1,11 +1,7 @@
 # agent_eval / reports
 
-默认 `./scripts/agent-eval/run.sh` 会把结果写到这里。这里的 JSON 是一次正式运行证据，适合随代码入 git，便于之后回看失败 case 的 query、tool calls、final text 和运行条件。
+[行为评测入口](../README.md)默认把整批用例的报告写到这里。复核时先看 `run.selection` 和工具配置，再检查逐例输入、调用轨迹、答复与判分。`working_tree_dirty=true` 表示提交号不能完整代表当时的代码。限量运行只能说明实际覆盖的样本。
 
-注意：
+保留原始 JSON，判分有误时另记人工结论，按[评测治理规则](../../.cursor/rules/agent-eval-governance.mdc)核对归因与复验范围。真实重跑仍须先取得授权。报告可能包含会话原文与工具参数，归档前核对脱敏范围。
 
-- `working_tree_dirty=true` 时，`git_commit` 不能完整代表当时实际代码状态。
-- 小规模运行（例如 `--limit-cases 1`）可以放这里，但不能当作全量质量指标。
-- 不要手动编辑 JSON；需要修正时重新运行生成新文件。
-
-如果一次运行要作为后续对比锚点，请加 `--baseline` 写到 `../baselines/`。
+要建立[长期对照](../baselines/README.md)，在运行前明确选择 `--baseline`。

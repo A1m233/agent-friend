@@ -11,7 +11,10 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from architecture_refs import check_references
+from architecture.diagrams import check_diagrams
+from architecture.impact import architecture_impact
+from architecture.references import check_references, read_pages
+from architecture.workspace import check_workspace
 from impact import STAGES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,7 +35,9 @@ def _parser() -> argparse.ArgumentParser:
         help="Allow multiple stages in one Codex command despite the timeout risk.",
     )
     parser.add_argument(
-        "--plan", action="store_true", help="Print the verification plan without running checks."
+        "--plan",
+        action="store_true",
+        help="List checks and architecture hints without running checks.",
     )
     parser.add_argument(
         "--affected-platform",
@@ -125,6 +130,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.plan:
         if args.stage or pytest_args or args.allow_long_running:
             parser.error("--plan cannot run a stage or accept test options")
+        assert plan is not None
+        try:
+            plan["architectureImpact"] = architecture_impact(
+                ROOT, plan["baseCommit"], plan["changedPaths"]
+            )
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            # A draft document or unavailable source must never hide the product test plan.
+            plan["architectureImpact"] = {"advisoryOnly": True, "unavailable": str(exc)}
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
     if args.stage not in {None, "affected"} and (args.affected_platform or args.base):
@@ -157,11 +170,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if pytest_args and "backend" not in stages:
         parser.error("pytest arguments require a selected backend stage")
 
-    errors = check_references(ROOT)
+    pages = list(read_pages(ROOT.resolve()))
+    errors = check_references(ROOT, pages)
+    errors.extend(check_workspace(ROOT))
+    if any(page.diagrams for page in pages):
+        docs_changed = plan and any(
+            path.startswith("docs/architecture/") for path in plan["changedPaths"]
+        )
+        if docs_changed or "frontend" in stages or (ROOT / "frontend/node_modules").is_dir():
+            errors.extend(check_diagrams(ROOT, pages))
+        else:
+            print(
+                "===> Mermaid not checked (no frontend dependencies); use the default "
+                "entry with frontend dependencies for architecture changes",
+                flush=True,
+            )
     if errors:
-        print("[error] Check architecture references:", *errors, sep="\n", file=sys.stderr)
+        print("[error] Check architecture:", *errors, sep="\n", file=sys.stderr)
         return 1
-    print("===> architecture references passed", flush=True)
+    print("===> architecture references, navigation and workspace checks passed", flush=True)
     if not stages:
         print("===> no affected local stages; no tests executed (content/adapter checks may apply)")
         return 0

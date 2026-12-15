@@ -307,6 +307,109 @@ def test_missing_index_undefined_reference_and_duplicate_definition(
     assert "README.md" in runner.check_references(repository)[0]
 
 
+def test_navigation_must_reach_topics_through_real_links(repository: Path, runner: Any) -> None:
+    index = "docs/architecture/README.md"
+    first = "docs/architecture/topics/first.md"
+    second = "docs/architecture/topics/second.md"
+    write(repository, first, "[B][b]\n\n[b]: second.md\n")
+    write(repository, second, "[A][a]\n\n[a]: first.md\n")
+    example = "`[A][a]`\n\n~~~md\n[A][a]\n~~~\n\n[a]: topics/first.md\n"
+    write(repository, index, example)
+    errors = runner.check_references(repository)
+    assert len(errors) == 2
+    assert all("not reachable" in error for error in errors)
+    write(repository, index, "[Start][A]\n\n" + example)
+    assert runner.check_references(repository) == []
+
+
+def test_architecture_hints_rank_changed_definitions_but_keep_other_consumers(
+    repository: Path, runner: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = "agent/src/对话.py"
+    original = (
+        "raise RuntimeError('never import the product')\n"
+        "class Service:\n"
+        "    async def send(self): return 1\n"
+        "    def read(self): return 7\n"
+    )
+    write(repository, path, original)
+    write(repository, "agent/README.md")
+    git(repository, "add", ".")
+    git(repository, "commit", "-m", "base with service")
+    git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    one = "docs/architecture/topics/send.md"
+    two = "docs/architecture/topics/read.md"
+    write(repository, one, "[send][py:Service.send]\n\n[py:Service.send]: ../../../" + path)
+    write(repository, two, "[read][py:Service.read]\n\n[py:Service.read]: ../../../" + path)
+    write(repository, path, "# new line\n" + original.replace("return 1", "return 2"))
+    git(repository, "add", path)
+
+    def hints() -> dict[str, Any]:
+        assert runner.main(["--plan"]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["localStages"] == ["backend"]
+        assert plan["architectureImpact"]["advisoryOnly"] is True
+        return plan["architectureImpact"]
+
+    impact = hints()
+    assert impact["symbolMatches"] == [{"source": path, "symbol": "Service.send", "pages": [one]}]
+    assert impact["fileMatches"] == [{"source": path, "pages": [two]}]
+    assert impact["moduleReadmes"] == ["agent/README.md"]
+    write(repository, path, "def incomplete(")
+    impact = hints()
+    assert impact["fileOnlyFallback"] == [path]
+    assert set(impact["fileMatches"][0]["pages"]) == {one, two}
+    (repository / path).unlink()
+    assert {item["symbol"] for item in hints()["symbolMatches"]} == {
+        "Service.send",
+        "Service.read",
+    }
+
+
+def test_new_definition_and_new_consumer_have_distinct_plan_evidence(
+    repository: Path, runner: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(repository, "agent/src/new.py", "def claim(): pass\n")
+    write(repository, "agent/src/consumer.py", "from new import claim\n")
+    write(
+        repository,
+        "docs/architecture/README.md",
+        "[Claim][py:claim]\n\n[py:claim]: ../../agent/src/new.py\n",
+    )
+    assert runner.main(["--plan"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert "agent/src/consumer.py" in plan["changedPaths"]
+    assert plan["architectureImpact"]["symbolMatches"][0]["symbol"] == "claim"
+    assert not plan["architectureImpact"]["fileMatches"]
+
+
+def test_mermaid_gate_handles_fences_and_keeps_plan_readonly(
+    repository: Path,
+    runner: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    index = "docs/architecture/README.md"
+    write(repository, index, "````md\n```mermaid\nnot executable\n```\n````\n")
+    calls = []
+
+    def reject(root: Path, pages: list[Any]) -> list[str]:
+        calls.append(pages[0].diagrams)
+        return ["bad syntax at README.md:2"]
+
+    monkeypatch.setattr(runner, "check_diagrams", reject)
+    assert runner.main([]) == 0
+    assert calls == []
+    write(repository, index, "# Chart\n```mermaid\ninvalid\n")
+    assert "unclosed Mermaid" in runner.check_references(repository)[0]
+    write(repository, index, "# Chart\n```mermaid\ninvalid\n```\n")
+    assert runner.main(["--plan"]) == 0
+    assert calls == []
+    assert runner.main([]) == 1
+    assert calls == [[(2, "invalid")]]
+    assert "bad syntax" in capsys.readouterr().err
+
+
 def test_cli_full_check_is_available_without_baseline_and_stops_at_failure(
     repository: Path,
     runner: Any,
