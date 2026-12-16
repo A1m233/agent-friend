@@ -7,10 +7,10 @@
 | 现场 | 先查什么 | 哪一步可以继续 |
 | --- | --- | --- |
 | 已有气泡，提交超时或返回 503 | 按[发送路径][persistence]保留原会话、消息 ID 和请求内容。[启动发送][transport]还要核对目标创建身份和请求指纹 | 查到收件就沿 `ownerRunId` 查执行。[找回回执不会重跑失败的执行][py:test_recover_original_receipt_without_replaying_failed_execution]。仍查不清时保留未确认，不能换 ID 重投 |
-| 启动发送遇到 404 | 区分[原会话、新建目标、旧 Bridge][startup-tests]。先查是提交接口还是回执接口返回 404 | 核对回执时，已核实原会话且查无收件才补交原请求。新建目标可能已收件后被删，停止补交。旧服务缺少目标校验接口时可恢复草稿，不能降级发送 |
+| 启动发送遇到 404 | 区分[原会话、新建目标、旧 Bridge][startup-tests]。先查是提交接口还是回执接口返回 404 | [提交请求返回后仍可能在写][py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]。回查确认写入结束、原会话创建身份匹配且查无收件，才补交原请求。新建目标可能已收件后被删，停止补交。旧服务缺少目标校验接口时可恢复草稿，不能降级发送 |
 | 带文件的消息没回，草稿又过期了 | 先查[原输入的收件记录][py:test_input_receipts_survive_lost_ack_and_expired_draft]，再按 `asset_id` 核对[附件原件][attachments] | 已确认的请求可从原记录找回附件身份。草稿过期不能证明消息丢失。回收时若[引用核对][py:reconcile_attachments]被取消或历史损坏，放弃本次清扫 |
-| 停止后还在等，重连后出现另一条回复 | 对照 [Bridge 实例、执行 ID 和事件序号][bridge]，分开查原执行终态和新消息的[实际归属与采纳][semantics] | 停止受理后仍要等结算。[实例不符][py:test_cancel_rejects_a_different_runtime_instance]时停止控制旧目标。事件有缺口或实例更换时，回到持久历史核对 |
-| 重启后原任务没有继续 | 先辨认入口。普通收件查会话日志。登记在[执行请求账本][py:SessionRequestStore.recover]的未结算项按会话和执行查终态，查不到记中断 | 账本恢复不重放排队请求。[显式继续][execution]只接受当前任务最近一次符合条件的中断或可恢复失败。来源已变化、已完成或工具尚未闭合时停止 |
+| 停止后还在等，重连后出现另一条回复 | 对照 [Bridge 实例、执行 ID 和事件序号][bridge]，分开查原执行终态和新消息的[实际归属与采纳][semantics] | 停止受理后仍要等结算。`409 run_finalizing` 表示已进入结算，只查原结果。[实例不符][py:test_cancel_rejects_a_different_runtime_instance]时停止控制旧目标。事件有缺口或实例更换时，回到持久历史核对 |
+| 重启后原任务没有继续 | 先辨认入口。普通收件查会话日志。[执行请求账本][py:SessionRequestStore.recover]按会话和执行查终态，定时请求还须核对原触发。读取失败保留待核对 | 账本恢复不重放排队请求。[显式继续][execution]只接受当前任务最近一次符合条件的中断或可恢复失败。来源已变化、已完成或工具尚未闭合时停止 |
 
 ## 回复中断，已经做过的事会再做吗？
 
@@ -25,7 +25,8 @@
 
 | 现场 | 先查什么 | 可以补什么 |
 | --- | --- | --- |
-| 定时任务重启后没再跑 | 按 `occurrence_id` 查[这一次触发][scheduling]的快照、状态和 `run_id` | [启动恢复][py:ScheduledTaskStore.recover_startup]将 `claimed` 放回待处理队列。`submitted` 和 `running` 按已知终态结算，缺少终态时[记为中断][py:test_claim_is_recoverable_before_submit_but_not_after] |
+| 定时任务已结束，历史还停在已提交 | 按 `occurrence_id` 核对[原触发、执行快照、会话终态与请求回执][scheduling] | 结果明确时只补记录。查询失败或身份冲突时暂缓该任务，保留计划点。[补记不会重发已尝试的通知][py:test_ack_lost_after_commit_is_checked_before_rewrite_and_im_send] |
+| 定时任务重启后没再跑 | 查原触发是否已越过[提交边界][py:test_claim_is_recoverable_before_submit_but_not_after] | [启动恢复][py:ScheduledTaskStore.recover_startup]将未提交的 `claimed` 放回待处理队列。`submitted` 和 `running` 沿用可靠结果，确认旧执行失去所有者且查无终态才记中断，不为补记重跑 |
 | 待办已写进会话，QQ 没收到 | 按触发记录查冻结目标、会话创建时间、固定提醒和后续回复各自的投递记录 | [同 ID 会话已重建][py:test_frozen_reminder_rejects_recreated_session_before_persisting]时拒绝沿用原目标。旧记录缺创建时间时只能核对 ID。[固定提醒投递未知][py:test_im_unknown_is_recorded_without_pet_fallback_or_agent_message]时不能据此追加 QQ 回复 |
 | QQ 回复只出现前半段 | 核对[平台回执][im]确认的文字前缀、消息 ID 和错误是否可恢复 | 前缀匹配且允许恢复时，[最多静态补一次剩余正文][py:recover_reply]。全文已确认便不重发。原帧结果未知时，即使补发成功也保留重复风险 |
 | 主动分享在会话里可见，外发结果不明 | 按 `delivery_id` 分开查[目标会话写入][companionship]和 IM 状态 | 重开投递库时，遗留的 `sending` 转为 `unknown`。[可补来源会话的状态反馈][py:test_uncertain_send_survives_restart_and_reports_once_when_source_idle]，不自动再发给对方 |
@@ -39,9 +40,9 @@
 | 批量删除中途失败 | 查 `operation_id`、冻结目标和逐项进度 | [自动恢复][py:SessionDeletions.recover]补做已删项的关联清理。未删项按原操作续做。旧客户端缺 ID 且无法唯一识别批次时，不能按当前归档列表重选 |
 | 旧会话能看却不能继续对话 | 查[模型历史][context]有无记录、格式版本和最后一份完整提交 | 只有旧业务消息时先建迁移检查点。已有模型历史却无法校验时，[恢复入口][py:restore_rollout]可退到先前已验证的提交。遇到[未知格式且无可用提交][py:test_unknown_rollout_schema_blocks_writable_runtime_without_business_fallback]时阻止可写执行 |
 | QQ 绑定像是消失了 | 区分网关重连记录和[绑定文件][im-state]。后者只有文件不存在才按空处理 | [旧版绑定][im-state-tests]可缺能力缓存与上次交互时间。读失败、结构损坏或版本未知时保留原文件，停止依赖此次读取的改写 |
-| 第二个桌面实例打不开，或重启服务后仍不可用 | 先查[桌面实例归属][instance]，再查[服务主管][desktop]的操作、错误和实际就绪结果 | 开发版与安装版共享实例域，不能同时运行。端口有响应不能证明进程归属。受控重启被拒后，即使主管显示就绪，仍需核实 Bridge 是否接收新工作 |
+| 第二个桌面实例打不开，或重启服务后仍不可用 | 先查[桌面实例归属][instance]，再查[服务主管][desktop]的操作、错误和实际就绪结果 | 开发版与安装版共享实例域，端口有响应不能证明进程归属。Bridge 仅在配置重启明确排空超时后可核验并恢复原实例接收。原实例可用时，新配置仍待应用。身份或恢复结果未确认时保留阻塞状态 |
 | Windows 更新中断 | 按安装根查[安装事务][installer]的提交标记，再核对[活动回执和构建身份][integrity] | 再次安装时，未提交的按快照回滚，已提交的补历史和清理。有多个已建立事务时停止自动恢复。身份不符时不能启动该[安装运行时][packaging] |
-| Windows 数据导入中断 | 查[迁移日志][journal]和最近备份。仅一项未完成时走[启动恢复][migration]，已完成或已回滚的只清理残留 | 日志损坏、版本未知或多项未完成时阻止普通服务启动。旧 v1 若漏记回滚，后续写入可能被备份覆盖。恢复后段已启动 Bridge，不能据此假定所有写入都暂停 |
+| Windows 数据导入中断 | 查[迁移日志][journal]和最近备份。仅一项未完成时走[启动恢复][migration]，已完成或已回滚的只清理残留 | 日志损坏、版本未知或多项未完成时阻止普通服务启动。恢复用的管理实例不接收 Agent 工作，独立桌面写入仍需另查。旧 v1 若漏记回滚，后续写入可能被备份覆盖 |
 
 若仍缺少关键记录，按[诊断证据][diagnostics]核对运行版本、采集范围和缺口。报告中分别写明已确认的动作、结果未知的动作和仍需核对的外部状态。
 
@@ -49,6 +50,7 @@
 [transport]: ../../frontend/src/stores/chatInputTransport.ts
 [py:test_recover_original_receipt_without_replaying_failed_execution]: ../../agent_bridge/tests/test_human_input.py
 [startup-tests]: ../../frontend/src/stores/startupText.test.ts
+[py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]: ../../agent_bridge/tests/test_input_stop.py
 [py:test_input_receipts_survive_lost_ack_and_expired_draft]: ../../agent_bridge/tests/test_human_input.py
 [attachments]: topics/attachments.md
 [py:reconcile_attachments]: ../../agent_bridge/src/agent_bridge/attachment_reconciliation.py
@@ -70,6 +72,7 @@
 [py:test_failed_turns_survive_restart_and_resume_at_most_two]: ../../memory/tests/test_deferred_extraction.py
 [scheduling]: topics/scheduling.md
 [py:ScheduledTaskStore.recover_startup]: ../../agent/src/agent/scheduled_tasks/store.py
+[py:test_ack_lost_after_commit_is_checked_before_rewrite_and_im_send]: ../../agent_bridge/tests/test_scheduled_tracking.py
 [py:test_claim_is_recoverable_before_submit_but_not_after]: ../../agent/tests/test_scheduled_tasks.py
 [py:test_frozen_reminder_rejects_recreated_session_before_persisting]: ../../agent_bridge/tests/test_reminder_delivery.py
 [py:test_im_unknown_is_recorded_without_pet_fallback_or_agent_message]: ../../agent_bridge/tests/test_reminder_delivery.py

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from threading import Event, Thread
 from typing import Any, cast
@@ -254,7 +254,7 @@ def test_closing_encoded_stream_closes_conversation_and_releases_turn_lock() -> 
     assert b"RUN_STARTED" in next(stream)
     assert b"TEXT_MESSAGE_START" in next(stream)
     assert b"partial" in next(stream)
-    cast(Generator[bytes, None, None], stream).close()
+    stream.close()
 
     assert conversation_closed.is_set()
     with coordinator.hold("session-a"):
@@ -530,6 +530,6 @@ def test_closing_run_handle_stream_cancels_abandoned_run() -> None:
     assert b"RUN_STARTED" in next(stream)
     assert b"TEXT_MESSAGE_START" in next(stream)
     assert b"partial" in next(stream)
-    cast(Generator[bytes, None, None], stream).close()
+    stream.close()
     assert handle.token.cancellation is not None
     assert handle.token.cancellation.reason is CancelReason.CONSUMER_ABANDONED

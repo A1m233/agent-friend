@@ -15,7 +15,7 @@ import {
   type ScheduledTask,
   type TaskRun,
 } from "@/services/api/scheduledTasks";
-import { runsApi } from "@/services/api/runs";
+import { useScheduledRunStop } from "./useScheduledRunStop";
 import { subscribePushInvalidation } from "@/services/pushInvalidation";
 import { TaskEditor } from "./TaskEditor";
 import { IMNotificationStatus } from "./IMNotificationStatus";
@@ -72,6 +72,7 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [task, setTask] = useState<ScheduledTask | null>(null);
   const [runs, setRuns] = useState<TaskRun[]>([]);
+  const { stopping, request: requestStop } = useScheduledRunStop(runs);
   const [editing, setEditing] = useState<string | null | false>(false);
   const [editingTask, setEditingTask] = useState<ScheduledTask>();
   const [removeOpen, setRemoveOpen] = useState(false);
@@ -191,6 +192,14 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
       toast.error(friendlyErrorMessage(e), { id: "scheduled-task-operation", duration: 6000 });
     } finally {
       setBusy(false);
+    }
+  }
+  async function stopRun(sessionId: string, runId: string) {
+    try {
+      // Only the occurrence history can report the final result of this execution.
+      if (await requestStop(sessionId, runId)) refresh((n) => n + 1);
+    } catch (error) {
+      toast.error(friendlyErrorMessage(error), { id: "scheduled-task-operation", duration: 6000 });
     }
   }
   const current = task?.id === id ? task : null;
@@ -431,12 +440,8 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
                         <TooltipButton
                           icon={<Square className="size-4" />} tooltip="取消本次执行" aria-label="取消本次执行"
                           variant="outline"
-                          disabled={busy}
-                          onClick={() =>
-                            void mutate(() =>
-                              runsApi.cancel(run.session_id!, run.run_id!),
-                            )
-                          }
+                          disabled={busy || stopping.has(run.run_id)}
+                          onClick={() => void stopRun(run.session_id!, run.run_id!)}
                         />
                       )}
                   </div>

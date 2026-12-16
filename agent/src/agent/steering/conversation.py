@@ -100,6 +100,8 @@ class ConversationInputs:
             self.buffer.check_sampling(self.sample_revision)
             return
         self.pump()
+        if self.stop is not None:
+            self.stop()
 
     def pump(self) -> None:
         self.buffer.receive(self.persist)
@@ -126,16 +128,19 @@ class ConversationInputs:
 
     def apply(self, *, first_only: bool = False) -> tuple[UserInput, ...]:
         self.pump()
-        batch = self.buffer.pending_inputs()
-        if first_only:
-            batch = batch[:1]
-        if not batch:
-            return ()
-        self._record_application(batch, from_buffer=True)
-        return batch
+        with self.buffer.applying(first_only=first_only) as batch:
+            # A stop during receipt I/O leaves a durable, unapplied input. In
+            # particular, don't report a missing first message in this case.
+            if self.stop is not None:
+                self.stop()
+            if batch:
+                self._record_application(batch, from_buffer=True)
+            return batch
 
     def resume(self, batch: tuple[UserInput, ...]) -> None:
         """Only the explicitly selected stopped execution can supply these prior receipts."""
+        if self.stop is not None:
+            self.stop()
         self._record_application(batch, from_buffer=False)
 
     def _record_application(self, batch: tuple[UserInput, ...], *, from_buffer: bool) -> None:

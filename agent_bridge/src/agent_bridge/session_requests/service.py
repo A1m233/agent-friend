@@ -6,8 +6,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -21,20 +20,26 @@ from agent.message_references.validation import validate_reference_sources
 from agent.paths import session_requests_db_path
 from agent.runtime import (
     ConsumerAbandonPolicy,
+    RunCancelResult,
     RunHandle,
     RunPriority,
+    RunSnapshot,
     RunStatus,
     UserEvent,
 )
 from agent.runtime.models import RunOutcome, RunRequest, RunTerminal
-from agent.runtime.steering import InputNotConfirmed, RunControl, RunInputBuffer
+from agent.runtime.steering import InputNotConfirmed, InputTicket, RunControl, RunInputBuffer
 from agent.session_requests import RequestOptions, SessionRequestStore
 from agent.session_requests.errors import InputTargetChanged, SessionRequestError
 from agent.session_requests.target import DesktopInputTarget, require_creation
 from agent.session_requests.user_input import InputReceipt, UserInput
-from agent.sessions import SessionNotFoundError
+from agent.sessions import SessionCorruptError, SessionNotFoundError
 from agent.sessions.events import Event, run_terminal_event
-from agent.sessions.input_receipts import InputAlreadyReceivedError, confirmed_input_event
+from agent.sessions.input_receipts import (
+    InputAlreadyReceivedError,
+    confirm_journal_version,
+    confirmed_input_event,
+)
 from agent.sessions.reading import InputRead
 from agent.sessions.steering import received_user_input
 from agent.skills import SkillSelection, SkillTurnSnapshot
@@ -51,8 +56,8 @@ from ..attachment_inputs import (
     prepare_run_attachment_input,
 )
 from ..errors import map_exception
-from ..session_turns import SessionTurnCoordinator
 from .human import (
+    HumanInputAdmissions,
     HumanRunNotifications,
     OutputListener,
     TerminalListener,
@@ -60,8 +65,11 @@ from .human import (
     receipt_for,
     verified_receipt,
 )
+from .scheduled import confirmed_outcome, matching_snapshot
 
 if TYPE_CHECKING:
+    from agent.scheduled_tasks import ScheduledOccurrence
+
     from ..assembly import BridgeRuntime
     from ..session_bridge import PersistentBootstrap
 
@@ -75,14 +83,11 @@ class SessionRequestService:
             runtime.settings.session_requests_db
             or session_requests_db_path(runtime.settings.sessions_dir.parent)
         )
-        self._lock = threading.RLock()
-        self._handles: dict[str, RunHandle] = {}
         self.human_events = HumanRunNotifications()
-        self._input_admission = SessionTurnCoordinator()
-        self.store.recover(self._terminal)
+        self.input_admission = HumanInputAdmissions()
+        self.store.recover(self._terminal, scheduled_recovery=self._recover_scheduled)
         if runtime.agent_runtime is not None:
-            runtime.agent_runtime.add_run_observer(self.store.observe)
-            runtime.agent_runtime.add_terminal_observer(self._finished)
+            runtime.agent_runtime.add_run_observer(self._observe_request)
 
     def add_output_listener(self, callback: OutputListener) -> None:
         self.human_events.outputs.append(callback)
@@ -90,16 +95,25 @@ class SessionRequestService:
     def add_terminal_listener(self, callback: TerminalListener) -> None:
         self.human_events.terminals.append(callback)
 
+    def _read[T](self, sid: str, lookup: Callable[[], T]) -> T | None:
+        def wait_for_stop() -> bool:
+            engine = self.runtime.agent_runtime
+            return engine is not None and engine.wait_for_stopping_owner(sid, timeout=0.25)
+
+        return read_input_fact(lookup, wait_for_stop)
+
     def _input_event(self, session_id: str, message_id: str) -> Event | None:
-        return read_input_fact(
+        return self._read(
+            session_id,
             lambda: confirmed_input_event(
                 self.runtime.persistent_store,
                 session_id,
                 lambda read: read.event(message_id, active=False),
-            )
+            ),
         )
 
     def lookup_human_input(self, session_id: str, message_id: str) -> InputReceipt | None:
+        self.input_admission.wait_for_write(session_id, message_id)
         event = self._input_event(session_id, message_id)
         return (
             receipt_for(session_id, event)
@@ -108,12 +122,13 @@ class SessionRequestService:
         )
 
     def _source_event(self, session_id: str, source_key: str) -> Event | None:
-        return read_input_fact(
+        return self._read(
+            session_id,
             lambda: confirmed_input_event(
                 self.runtime.persistent_store,
                 session_id,
                 lambda read: read.received_input_by_source(source_key),
-            )
+            ),
         )
 
     def _target_input_event(
@@ -146,11 +161,12 @@ class SessionRequestService:
                     raise InputNotConfirmed("input_creation_not_confirmed") from None
                 return None
 
-        return read_input_fact(check)
+        return self._read(session_id, check)
 
     def lookup_target_input(
         self, session_id: str, message_id: str, text: str, target: DesktopInputTarget
     ) -> InputReceipt | None:
+        self.input_admission.wait_for_write(session_id, message_id)
         message = UserInput(
             message_id, text, source={"desktop_input": target.request}, surface=DESKTOP_CHAT_SURFACE
         )
@@ -214,7 +230,23 @@ class SessionRequestService:
                 return self._target_input_event(sid, message, target)
             return self._input_event(sid, user_event_id)
 
-        with ExitStack() as preparing, self._input_admission.hold(sid):
+        def wait_for_receipt(ticket: InputTicket) -> InputReceipt:
+            try:
+                return ticket.wait()
+            except (InputNotConfirmed, AgentError, OSError) as exc:
+                # A failed index refresh or a stop can race a successful append.
+                if isinstance(exc, InputNotConfirmed) and not ticket.publication_finished:
+                    raise InputNotConfirmed("input_receipt_not_confirmed") from exc
+                existing = existing_event()
+                if existing is not None:
+                    return verified_receipt(sid, existing, message)
+                raise InputNotConfirmed("input_receipt_not_confirmed") from exc
+
+        with ExitStack() as preparing, self.input_admission.hold(sid, message) as pending:
+            if pending is not None:
+                message, known_ticket = pending
+                return wait_for_receipt(known_ticket)
+            submitted_fingerprint = message.fingerprint
             existing = existing_event()
             if existing is not None:
                 if draft_attachments:
@@ -231,10 +263,10 @@ class SessionRequestService:
                 source_event = self._source_event(sid, key)
                 if source_event is not None:
                     return verified_receipt(sid, source_event, message)
-            if not allow_create or read_input_fact(
-                lambda: runtime.persistent_session_manager.exists(sid)
+            if not allow_create or self._read(
+                sid, lambda: runtime.persistent_session_manager.exists(sid)
             ):
-                read_input_fact(lambda: self.validate_target(sid))
+                self._read(sid, lambda: self.validate_target(sid))
             if references:
                 ids = tuple(
                     event_id
@@ -243,8 +275,8 @@ class SessionRequestService:
                     for event_id in (ref.source.message_event_uuid, ref.source.text_block_id)
                     if event_id
                 )
-                events = read_input_fact(
-                    lambda: runtime.persistent_session_manager.reader.events_by_id(sid, ids)
+                events = self._read(
+                    sid, lambda: runtime.persistent_session_manager.reader.events_by_id(sid, ids)
                 )
                 try:
                     references = tuple(validate_reference_sources(references, events or {}))
@@ -276,6 +308,7 @@ class SessionRequestService:
                     message = replace(message, attachments=options.attachments)
             new_target = target is not None and target.created_at is None
             expected = target.created_at if target else None
+            buffer = None
             ticket = None if new_target else agent_runtime.offer_user_input(sid, message)
             if ticket is None:
                 # The previous owner can flush a receipt and retire while admission validates
@@ -283,15 +316,20 @@ class SessionRequestService:
                 existing = existing_event()
                 if existing is not None:
                     return verified_receipt(sid, existing, message)
-                if (
-                    agent_runtime.get_run_snapshot(run_id) is not None
-                    or self.store.get(run_id) is not None
-                    or read_input_fact(
-                        lambda: runtime.persistent_session_manager.reader.input_run_exists(
-                            sid, run_id
+                try:
+                    in_use = (
+                        agent_runtime.get_run_snapshot(run_id) is not None
+                        or self.store.get(run_id) is not None
+                        or self._read(
+                            sid,
+                            lambda: runtime.persistent_session_manager.reader.input_run_exists(
+                                sid, run_id
+                            ),
                         )
                     )
-                ):
+                except sqlite3.Error as exc:
+                    raise InputNotConfirmed("input_receipt_temporarily_unavailable") from exc
+                if in_use:
                     run_id = uuid4().hex
                 buffer = RunInputBuffer(sid, run_id)
                 if new_target:
@@ -305,8 +343,10 @@ class SessionRequestService:
                         raise InputNotConfirmed("input_creation_not_confirmed")
                 ticket = buffer.offer(message)
                 assert ticket is not None
-                if message.attachments:
-                    ticket.release_after_publication(preparing.pop_all().close)
+            self.input_admission.track(sid, submitted_fingerprint, message, ticket)
+            if message.attachments:
+                ticket.release_after_publication(preparing.pop_all().close)
+            if buffer is not None:
                 try:
                     handle = self._start_execution(
                         boot=boot,
@@ -323,44 +363,106 @@ class SessionRequestService:
                         input_target=target,
                         expected_created_at=expected,
                     )
-                    self.human_events.follow(handle, consume=True)
                 except BaseException:
                     buffer.close("runtime_submit_failed")
                     raise
-            elif message.attachments:
-                ticket.release_after_publication(preparing.pop_all().close)
-        try:
-            return ticket.wait()
-        except (InputNotConfirmed, AgentError, OSError) as exc:
-            # A failing index refresh or cancellation can race the successful JSONL append.
-            # A retry must recover that receipt, never enqueue a second execution.
-            existing = existing_event()
-            if existing is not None:
-                return verified_receipt(sid, existing, message)
-            raise InputNotConfirmed("input_receipt_not_confirmed") from exc
+                if not handle.terminal or handle.terminal.reason_code != "duplicate_run_id":
+                    self.human_events.follow(handle, consume=False)
+        return wait_for_receipt(ticket)
 
-    def _terminal(self, session_id: str, run_id: str) -> tuple[str, str] | None:
+    def _terminal(
+        self, session_id: str, run_id: str, *, runtime_instance_id: str | None = None
+    ) -> tuple[str, str] | None:
         try:
-            event = self.runtime.persistent_session_manager.reader.latest(
-                session_id, "run_terminal", run_id=run_id, active=False
-            )
+            with self.runtime.persistent_session_manager.reader.input_snapshot(session_id) as read:
+                event = read.latest("run_terminal", run_id=run_id, active=False)
+                if event is None and read.diagnostics.unhandled_tail_corruption:
+                    raise SessionCorruptError("会话尾部需要恢复，暂时不能确认运行终态")
+                version = read.source_version
         except SessionNotFoundError:
             return None
-        if event is not None:
-            return str(event.payload.get("status", "interrupted")), str(
-                event.payload.get("reason_code", "")
-            )
-        return None
+        if event is None:
+            return None
+        # A flushed terminal following a failed fsync is not yet a durable
+        # result. The original writer can certify its own synced version cheaply.
+        confirm_journal_version(self.runtime.persistent_store, session_id, version)
+        owner = event.meta.get("owner_runtime_instance_id")
+        status = event.payload.get("status")
+        if (
+            (owner and runtime_instance_id and owner != runtime_instance_id)
+            or event.payload.get("run_id", run_id) != run_id
+            or status not in ("completed", "interrupted", "failed")
+        ):
+            raise ValueError("invalid_request_terminal")
+        return str(status), str(event.payload.get("reason_code", ""))
 
-    def _finished(self, snapshot: Any) -> None:
-        # Never take admission lock from the scheduler's callback thread.
-        self._handles.pop(snapshot.run_id, None)
+    def _observe_request(self, snapshot: RunSnapshot) -> None:
+        # Ordinary input lives in the session journal. Even an UPDATE matching
+        # no row would acquire a SQLite write lock on every unrelated change.
+        if snapshot.origin == "session_request":
+            self.store.observe(snapshot)
 
     def terminal_receipt(self, run_id: str) -> tuple[str, str] | None:
         receipt = self.store.get(run_id)
         if receipt and receipt["status"] == "terminal":
             return str(receipt["outcome"]), str(receipt["reason_code"])
         return None
+
+    def _recover_scheduled(self, run_id: str, sid: str, occurrence_id: str) -> None:
+        # Older versions could finish an occurrence before its request receipt.
+        # The tracker only resumes open occurrences after startup recovery.
+        tasks = self.runtime.scheduled_task_store
+        if tasks is None:
+            return
+        occurrence = tasks.get_occurrence(occurrence_id)
+        if (occurrence.session_id, occurrence.run_id) != (sid, run_id):
+            raise ValueError("scheduled_request_identity_conflict")
+        if occurrence.state == "terminal":
+            self.scheduled_terminal(occurrence, restarted=True)
+
+    def scheduled_terminal(
+        self,
+        occurrence: ScheduledOccurrence,
+        *,
+        restarted: bool = False,
+        snapshot: RunSnapshot | None = None,
+        admission_unconfirmed: bool = False,
+    ) -> tuple[str, str] | None:
+        """Confirm this occurrence's result, repairing only its missing receipt.
+
+        The tracker retains a terminal snapshot across retries, even after the
+        runtime evicts it. A conflict or read failure must keep the item pending.
+        """
+        run_id, sid = occurrence.run_id, occurrence.session_id
+        if not run_id or not sid:
+            raise ValueError("missing_run_identity")
+        receipt = self.store.get(run_id)
+        runtime = self.runtime.agent_runtime
+        current = runtime.get_run_snapshot(run_id) if runtime else None
+        observed = matching_snapshot(occurrence, receipt, snapshot, current)
+        recorded = receipt is not None and receipt["status"] == "terminal"
+        if observed is not None and observed.status is not RunStatus.TERMINAL:
+            if restarted or recorded or occurrence.state == "terminal":
+                raise ValueError("scheduled_run_still_active")
+            return None
+        journal = self._terminal(
+            sid, run_id, runtime_instance_id=observed.runtime_instance_id if observed else None
+        )
+        result = confirmed_outcome(occurrence, receipt, observed, journal)
+        if result is None and admission_unconfirmed and receipt is None:
+            # Only the caller that stopped before runtime.submit can establish
+            # rejection by absence. A missing reply after submission cannot.
+            return "rejected", "request_admission_failed"
+        if result is None and restarted and receipt:
+            result = ("interrupted", "bridge_restarted_after_submit")
+        if result is not None and receipt is not None and not recorded:
+            if observed is not None:
+                self.store.observe(observed)
+            else:
+                self.store.settle(run_id, *result)
+            if self.terminal_receipt(run_id) != result:
+                raise ValueError("scheduled_request_terminal_unconfirmed")
+        return result
 
     def validate_target(self, session_id: str) -> None:
         manager = self.runtime.persistent_session_manager
@@ -414,44 +516,44 @@ class SessionRequestService:
             "references": [asdict(ref) for ref in references],
             "skills": [asdict(skill) for skill in skills],
         }
-        with self._lock:
+        # Only the transaction inserting the original receipt may submit. A
+        # separate handle registry races runs that finish before submit returns.
+        try:
             existing = self.store.get(run_id)
-            if existing is not None:
-                self.store.admit(run_id, boot.thread_id, user_event_id, payload)
-                handle = self._handles.get(run_id)
-                if handle is not None:
-                    raise HTTPException(
-                        409, detail={"error": "request_already_accepted", "run_id": run_id}
-                    )
-                raise HTTPException(
-                    409, detail={"error": "request_already_finished", "run_id": run_id}
-                )
-            if not allow_create or runtime.persistent_session_manager.exists(boot.thread_id):
-                self.validate_target(boot.thread_id)
-            self.store.admit(run_id, boot.thread_id, user_event_id, payload)
+            if existing is None:
+                if agent_runtime.get_run_snapshot(run_id) is not None:
+                    raise ValueError("request_id_conflict")
+                if not allow_create or runtime.persistent_session_manager.exists(boot.thread_id):
+                    self.validate_target(boot.thread_id)
+            admitted = self.store.admit(run_id, boot.thread_id, user_event_id, payload)
+        except sqlite3.Error as exc:
+            raise SessionRequestError(
+                "request_admission_unconfirmed", "暂时无法确认执行请求的登记状态。"
+            ) from exc
+        if not admitted:
+            snapshot = agent_runtime.get_run_snapshot(run_id)
+            finished = (existing is not None and existing["status"] == "terminal") or (
+                snapshot is not None and snapshot.status is RunStatus.TERMINAL
+            )
+            error = "request_already_finished" if finished else "request_already_accepted"
+            raise HTTPException(409, detail={"error": error, "run_id": run_id})
 
-            try:
-                handle = self._start_execution(
-                    boot=boot,
-                    run_id=run_id,
-                    user_event_id=user_event_id,
-                    options=options,
-                    source=source,
-                    references=references,
-                    skills=skills,
-                    skill_snapshot=skill_snapshot,
-                    allow_create=allow_create,
-                    latency_started_ms=latency_started_ms,
-                    supersede_background=supersede_background,
-                    detached=detached,
-                )
-            except BaseException:
-                self.store.settle(run_id, "rejected", "runtime_submit_failed")
-                raise
-            if handle.status is not RunStatus.TERMINAL:
-                self._handles[run_id] = handle
-            self.store.observe(handle.snapshot())
-            return handle
+        # From here an exception cannot prove non-submission. The runtime's
+        # observer projects each version, including immediate admission refusals.
+        return self._start_execution(
+            boot=boot,
+            run_id=run_id,
+            user_event_id=user_event_id,
+            options=options,
+            source=source,
+            references=references,
+            skills=skills,
+            skill_snapshot=skill_snapshot,
+            allow_create=allow_create,
+            latency_started_ms=latency_started_ms,
+            supersede_background=supersede_background,
+            detached=detached,
+        )
 
     def _start_execution(
         self,
@@ -686,7 +788,7 @@ class SessionRequestService:
             consumer_abandon_policy=ConsumerAbandonPolicy.DETACH,
             metadata={
                 "protocol": "human_input" if human else "session_request",
-                "detached": detached,
+                "detached": detached or human is not None,
                 **(
                     {"interaction_destination_id": human.interaction_destination_id}
                     if human and human.interaction_destination_id
@@ -703,19 +805,9 @@ class SessionRequestService:
             ),
         )
 
-    def cancel(self, session_id: str, run_id: str) -> Any:
+    def cancel(self, session_id: str, run_id: str) -> tuple[RunCancelResult, RunSnapshot | None]:
         runtime = self.runtime
         assert runtime.agent_runtime is not None
-        result, snapshot = runtime.agent_runtime.cancel_run(
+        return runtime.agent_runtime.cancel_run(
             run_id, expected_session_id=session_id, required_control_scope="desktop_text"
         )
-        if (
-            snapshot is not None
-            and snapshot.session_id == session_id
-            and snapshot.control_scope == "desktop_text"
-        ):
-            if runtime.approval_broker:
-                runtime.approval_broker.cancel_run(session_id, run_id)
-            if runtime.command_runtime:
-                runtime.command_runtime.terminate_run(session_id, run_id)
-        return result, snapshot

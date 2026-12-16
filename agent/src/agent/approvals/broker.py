@@ -201,6 +201,20 @@ class ApprovalBroker:
         return state
 
     def request(self, request: Any, *, timeout_seconds: float, surface: str | None = None) -> Any:
+        from ..tool_runtime.control import ToolInvocationControl
+
+        control = ToolInvocationControl.current()
+        if control is not None:
+            control.check_cancelled()
+        decision = self._request(request, timeout_seconds=timeout_seconds, surface=surface)
+        # The decision can win the broker race while the owning run has already stopped.
+        if control is not None and request.status == "approved":
+            control.check_cancelled()
+        return decision
+
+    def _request(self, request: Any, *, timeout_seconds: float, surface: str | None) -> Any:
+        from ..tool_runtime.control import ToolInvocationControl
+
         if request.requested_lifetime not in ENABLED_APPROVAL_LIFETIMES:
             raise ValueError(f"approval lifetime is not enabled: {request.requested_lifetime}")
         assessment = self._risk_policy.assess(request) if self._risk_policy is not None else None
@@ -208,6 +222,11 @@ class ApprovalBroker:
         immediate = False
         with lock:
             mode_state = self.mode_state(request.session_id, request.run_id)
+            # Serialize registration with cancel_run. It may have drained the pending
+            # set while this worker was assessing risk or resolving the current mode.
+            control = ToolInvocationControl.current()
+            if control is not None:
+                control.check_cancelled()
             request.approval_mode = mode_state.mode
             request.approval_mode_version = mode_state.version
             request.approval_mode_source = (

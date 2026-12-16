@@ -7,16 +7,20 @@ AC-8 / AC-9 / AC-10 由其他途径覆盖（既有测试不退化 / 文件系统
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
+from starlette.types import Message
 from voice_bridge.app import create_app_with_runtime
 from voice_bridge.assembly import VoiceBridgeRuntime
-from voice_bridge.calls import CallRegistry, VoiceCallEventHub
+from voice_bridge.calls import CallBinding, CallRegistry, VoiceCallEventHub
 from voice_bridge.clients import AgentBridgeClient
 from voice_bridge.network import create_http_client
 from voice_bridge.routes import llm_proxy as llm_proxy_module
@@ -307,6 +311,79 @@ class TestAC3StateMachine:
 
 
 class TestAC4LLMProxySessionInject:
+    @pytest.mark.parametrize("failure", ["headers", "first_frame", "body", "waiting"])
+    async def test_downstream_disconnect_closes_open_upstream_response(
+        self, runtime: VoiceBridgeRuntime, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        runtime.call_registry.bind(
+            CallBinding("call", "session", "active", datetime.now(UTC), "room", "bot", "user")
+        )
+        disconnect = asyncio.Event()
+        timeline: list[str] = []
+        frames = (
+            b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"reply"}}]}\n\n',
+        )
+
+        class Upstream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                for index, frame in enumerate(frames):
+                    timeline.append(f"read-{index}")
+                    yield frame
+                disconnect.set()
+                await asyncio.Event().wait()
+
+            async def aclose(self) -> None:
+                timeline.append("closed")
+
+        def client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            timeline.append("open")
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=Upstream())),
+                trust_env=False,
+            )
+
+        monkeypatch.setattr(llm_proxy_module, "create_http_client", client)
+        request_received = False
+
+        async def receive() -> Message:
+            nonlocal request_received
+            if not request_received:
+                request_received = True
+                return {"type": "http.request", "body": b'{"stream":true}'}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                assert message["status"] == 200
+                if failure == "headers":
+                    raise BrokenPipeError
+            elif failure == "first_frame" or (failure == "body" and message["body"] == frames[1]):
+                raise BrokenPipeError
+
+        app = create_app_with_runtime(runtime)
+        scope: Message = {
+            "type": "http",
+            "method": "POST",
+            "path": "/voice/llm/call/v1/chat/completions",
+            "headers": [],
+            "query_string": b"",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+        }
+        async with asyncio.timeout(5):
+            if failure == "waiting":
+                await app(scope, receive, send)
+            else:
+                with pytest.raises(BrokenPipeError):
+                    await app(scope, receive, send)
+        if failure == "headers":
+            assert timeline == []
+        elif failure == "first_frame":
+            assert timeline == ["open", "read-0", "closed"]
+        else:
+            assert timeline == ["open", "read-0", "read-1", "closed"]
+
     @respx.mock
     def test_proxy_injects_session_header_and_streams(
         self,

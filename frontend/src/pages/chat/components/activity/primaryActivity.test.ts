@@ -158,6 +158,13 @@ describe("resolvePrimaryActivity", () => {
     }))).toMatchObject({ kind: "run", phase });
   });
 
+  it("waits for the result without saying cancellation was accepted after finalization began", () => {
+    expect(resolvePrimaryActivity(input({
+      messages: [message([], modelStatus)],
+      runPresentation: presentation({ phase: "stopping", stopPhase: "finalizing", canStop: false }),
+    }))).toMatchObject({ kind: "run", label: "正在确认本轮结果…" });
+  });
+
   it("keeps a pending social-auth tool visible before its request snapshot exists", () => {
     expect(resolvePrimaryActivity(input({
       messages: [message([{ ...authBlock(), status: "running", result: undefined } as MessageBlock], modelStatus)],

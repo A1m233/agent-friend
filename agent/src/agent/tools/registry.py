@@ -167,6 +167,11 @@ class ToolRegistry:
         validation_error = self.validate(name, args)
         if validation_error is not None:
             return validation_error
+        from ..tool_runtime.control import ToolInvocationControl
+
+        control = ToolInvocationControl.current()
+        if control is not None:
+            control.check_cancelled()
         return tool.invoke(args)
 
     def validate(self, name: str, args: dict[str, Any]) -> ToolResult | None:

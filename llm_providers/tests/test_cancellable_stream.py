@@ -88,6 +88,24 @@ class _StallingSource:
         self.closed.set()
 
 
+def test_stop_before_transport_handoff_closes_without_opening() -> None:
+    opens: list[str] = []
+
+    class Source(_StallingSource):
+        async def open(self) -> AsyncIterator[object]:
+            opens.append("sent")
+            return await super().open()
+
+    def check() -> None:
+        raise InterruptedError("stopped")
+
+    source = Source()
+    with pytest.raises(InterruptedError, match="stopped"):
+        open_cancellable_stream(source, check)
+    assert source.closed.wait(1)
+    assert not opens
+
+
 def test_stream_idle_timeout_is_measured_from_last_provider_event() -> None:
     source = _StallingSource()
     stream = open_cancellable_stream(

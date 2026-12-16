@@ -171,6 +171,31 @@ def test_pending_then_denied_never_materializes_output(
     assert not harness.starts
 
 
+@pytest.mark.parametrize("host", [False, True])
+def test_stop_during_approval_does_not_materialize_or_launch(harness: _Harness, host: bool) -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason
+    from agent.tool_runtime.control import (
+        TOOL_INVOCATION_CONTROL_ARG,
+        ToolInvocationCancelled,
+        ToolInvocationControl,
+    )
+
+    token = CancellationToken()
+    workspace = harness.workspaces.plan(SESSION).path
+
+    def stop() -> None:
+        token.cancel(CancelReason.EXPLICIT_REQUEST)
+
+    harness.before_decision = stop
+    control = ToolInvocationControl(token.raise_if_cancelled)
+    injected: dict[str, Any] = {TOOL_INVOCATION_CONTROL_ARG: control}
+    with pytest.raises(ToolInvocationCancelled):
+        harness.invoke(host=host, **injected)
+    assert len(harness.approvals) == 1 and not harness.starts
+    assert not workspace.exists()
+    assert not harness.runtime.snapshots(session_id=SESSION)
+
+
 def test_approved_default_workspace_is_reused_across_turns(harness: _Harness) -> None:
     path = harness.workspaces.plan(SESSION).path
     before = []

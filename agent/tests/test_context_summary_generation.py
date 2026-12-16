@@ -21,12 +21,29 @@ from llm_providers import (
     LLMStreamEvent,
     LLMTextDelta,
     LLMTurnDone,
+    ModelCallControl,
     ModelRequest,
     ModelResponse,
     build_provider_spec,
 )
 
 from .test_context_summarizing import _FakeLLM, _runtime, _turns
+
+
+def test_stop_during_compaction_preparation_blocks_summary_dispatch() -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason, RunCancelled
+
+    class Model(_FakeLLM):
+        def stream(self, request: ModelRequest) -> Iterator[LLMStreamEvent]:
+            pytest.fail("stopped compaction must not start another model request")
+
+    token = CancellationToken()
+    request = ModelRequest(
+        messages=[], control=ModelCallControl(cancel_check=token.raise_if_cancelled)
+    )
+    token.cancel(CancelReason.EXPLICIT_REQUEST)
+    with pytest.raises(RunCancelled):
+        generate_summary(Model(), request)
 
 
 def test_summary_uses_only_validated_final_and_closes_stream() -> None:

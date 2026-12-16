@@ -18,10 +18,33 @@
 
 [桌面表单][task-editor]选已有会话或先创建会话，再把目标 ID 写进任务。[管理工具][task-tool]允许显式指定目标或选择宿主提供的当前会话。`origin_session_id` 记录创建来源，派发使用 `target_session_id`。旧任务缺目标时暂停待确认，缺目标的旧触发记录在领取时拒绝。[目标校验][py:SessionRequestService.validate_target]排除已删除、归档和只读的内心活动会话。归档或删除目标会话，或在派发时发现目标不可用，都会尝试[暂停关联任务][py:ScheduledTaskStore.pause_for_target]。
 
-1. **先查触发记录。** 同一任务已有非终态记录时，仍在补跑期限内的新触发记为 `skipped`，原因是 `task_run_in_progress`。目标有效时，[立即运行][py:ScheduledTaskService.run_now]也可用于暂停或耗尽的任务，同样避免与本任务的未完成触发重叠，不消耗计划次数。[暂停][py:ScheduledTaskService.pause]和[软删除][py:ScheduledTaskService.delete]停止后续计划，保留已生成的记录。[恢复][py:ScheduledTaskService.resume]时重新校验目标，从未来时刻继续，不补暂停期间的执行。
-2. **再查请求回执。** [领取][py:ScheduledTaskStore.claim_pending]绑定快照中的会话并分配或复用 `run_id`。[派发][py:ScheduledTaskRunOrchestrator.dispatch_batch]核验绑定的技能和目标，先记 `submitted`，再以该执行 ID 和由触发 ID 派生的消息 ID 调用[会话请求服务][py:SessionRequestService.submit]。因此 `submitted` 还不能证明请求已接收。不同任务命中同一会话时，按[执行队列][execution]串行处理。查可取消的排队请求用[专用查询][py:SessionRequestStore.pending_scheduled]，近期历史页可能漏掉早先排队的请求。
-3. **用执行终态核对结果。** [跟踪器][py:ScheduledRunTracker]依据执行句柄更新运行中和终态，短执行可以从已提交直接到终态。[任务历史][task-routes]单独展示等待审批的状态。技能激活失败可在提交前结束，请求提交异常记为拒绝，不能拿后续通知推定执行成功。
-4. **重启按提交边界恢复。** [Bridge 启动][app]在跟踪器恢复完成且运行时仍接收工作后启动调度。[恢复入口][py:ScheduledTaskStore.recover_startup]释放未提交的领取，保留原执行身份。对已提交或运行中的记录按执行 ID 查[持久终态回执][py:SessionRequestService.terminal_receipt]，已有结果就沿用，其余记为中断，不自动再跑。运行期间领取过期也只释放尚在 `claimed` 的记录。
+1. **先查触发记录。** [领取][py:ScheduledTaskStore.claim_pending]绑定快照中的会话并分配或复用 `run_id`。驱动按跟踪器的剩余容量领取，停收时[交还本批尚未提交的部分][py:test_quiesce_during_batch_returns_only_unsubmitted_tail_for_resume]。技能激活或目标检查失败可以在提交前结束。只有仍持有同一次领取，才能记录这次失败。
+2. **再查请求回执。** [派发][py:ScheduledTaskRunOrchestrator.dispatch_batch]先记 `submitted`，再以该执行 ID 和消息 ID `scheduled:{occurrence_id}` 调用[会话请求服务][py:SessionRequestService.submit]。因此 `submitted` 不能证明已接收或已开始。只有成功登记原请求的一方可交给运行时。明确拒绝可据实结算，提交结果未知时只核对原请求。不同任务命中同一会话时按[执行队列][execution]串行处理。查可取消的排队请求用[专用查询][py:SessionRequestStore.pending_scheduled]，近期历史页可能漏掉早先排队的请求。
+3. **用执行终态核对结果。** [跟踪器][py:ScheduledRunTracker]按句柄版本记录开始与结束，短执行可以从已提交直接到终态。[任务历史][task-routes]单独展示等待审批的状态。`completed / end_turn` 只能证明这轮对话完成，外部操作是否成功、通知是否送达均需另查。
+
+### 上次已经结束，为什么这次还没开始？
+
+到期或[立即运行][py:ScheduledTaskService.run_now]时，先[核对上次已提交或运行中的触发][py:ScheduledRunTracker.reconcile]。跨库查询放在任务库写事务外，写入前再核对任务修订、计划点及原触发与执行身份。
+
+| 查到的事实 | 如何处理下一次 |
+| --- | --- |
+| 上次已结束，记录还没更新 | 先补记上次的结果，再按计划判断。即使[写锁刚好在下一计划点解除][py:test_two_terminals_survive_sqlite_writer_and_next_plan_point]，也无需重跑上次任务。 |
+| 同一任务确有未完成的触发 | 补跑期限内的新触发记为 `skipped`，原因是 `task_run_in_progress`。立即运行也遵守该规则。 |
+| 无法读取、身份变化或结果冲突 | [暂缓这一项][py:test_one_unreadable_result_defers_only_that_plan_and_never_queues_manual_retry]并保留原计划点，其他任务仍可推进。手动请求返回错误，不在后台补发。 |
+
+目标有效时，暂停或耗尽的任务也可立即运行，不消耗计划次数。[暂停][py:ScheduledTaskService.pause]和[软删除][py:ScheduledTaskService.delete]停止后续计划，保留已生成的记录。[恢复][py:ScheduledTaskService.resume]时重新校验目标，从未来时刻继续，不补暂停期间的执行。
+
+### 结果保存失败或服务重启，能补到哪一步？
+
+**先核实是否提交。** 提交标记写入未确认时，派发器不继续调用运行时。回读仍为 `claimed` 时按原租约处理。只有[确认在提交前中止且核实请求未登记][py:test_pre_submit_read_lock_only_proves_rejection_after_ledger_reopens]，才能根据缺少回执判定拒绝。提交后失联不能据此判定未执行。
+
+**再核实已有结果。** 执行完成、请求回执落盘和触发记录更新可能发生在不同时间。[核对原执行][py:SessionRequestService.scheduled_terminal]时，按触发、会话和执行身份比对快照、会话终态和请求账本。结果或原因冲突时保留待核对。写后失去确认，先回读同一条记录，只补缺失的结果。[写入成功但回执丢失][py:test_ack_lost_after_commit_is_checked_before_rewrite_and_im_send]不会让原任务或已尝试的投递再执行一次。
+
+跟踪器保留待补记的终态快照和原起止时间，释放执行句柄。单项失败后退避重试，按批轮换处理。[跟踪诊断][py:ScheduledRunTracker.diagnostics]记录待确认数量、最早失败时间、错误和下次重试间隔。关停时限时补记，仍有未确认项则报告未完成。重试关停只核对原记录。
+
+[重启恢复][py:ScheduledTaskStore.recover_startup]仅把未提交的 `claimed` 放回待处理队列，保留原执行身份。跟踪器逐项核对 `submitted` 和 `running`，沿用已确认结果。原执行已失去所有者且可靠查无终态时才记为中断。读取失败或证据冲突留待复核，不重新派发。旧数据中若触发已结束、请求回执却未结算，[请求服务][py:SessionRequestService._recover_scheduled]只补记[身份匹配的回执][py:test_legacy_terminal_occurrence_repairs_only_a_matching_receipt]。
+
+[Bridge][app]要等定时恢复流程完成且允许接收工作才启动调度。停收暂停新的领取，已提交的仍可跟踪。
 
 ### 会话里有结果，IM 会收到几条？
 
@@ -81,7 +104,16 @@
 [py:SessionRequestStore.pending_scheduled]: ../../../agent/src/agent/session_requests/store.py
 [py:ScheduledRunTracker]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/runner.py
 [py:ScheduledTaskStore.recover_startup]: ../../../agent/src/agent/scheduled_tasks/store.py
-[py:SessionRequestService.terminal_receipt]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
+[py:SessionRequestService.scheduled_terminal]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
+[py:test_pre_submit_read_lock_only_proves_rejection_after_ledger_reopens]: ../../../agent_bridge/tests/test_session_request_observers.py
+[py:SessionRequestService._recover_scheduled]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
+[py:test_legacy_terminal_occurrence_repairs_only_a_matching_receipt]: ../../../agent_bridge/tests/test_session_request_observers.py
+[py:ScheduledRunTracker.reconcile]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/runner.py
+[py:ScheduledRunTracker.diagnostics]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/runner.py
+[py:test_quiesce_during_batch_returns_only_unsubmitted_tail_for_resume]: ../../../agent_bridge/tests/test_scheduled_tracking.py
+[py:test_two_terminals_survive_sqlite_writer_and_next_plan_point]: ../../../agent_bridge/tests/test_scheduled_tracking.py
+[py:test_one_unreadable_result_defers_only_that_plan_and_never_queues_manual_retry]: ../../../agent_bridge/tests/test_scheduled_tracking.py
+[py:test_ack_lost_after_commit_is_checked_before_rewrite_and_im_send]: ../../../agent_bridge/tests/test_scheduled_tracking.py
 [py:ScheduledIMNotifications.deliver_pending]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/notifications.py
 [py:ScheduledNotificationStore.prepare]: ../../../agent/src/agent/scheduled_tasks/delivery.py
 [py:final_run_text]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/notifications.py

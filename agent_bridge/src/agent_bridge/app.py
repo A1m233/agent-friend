@@ -38,10 +38,15 @@ from runtime_config import (
     settings_kwargs_for_mode,
 )
 
-from .assembly import BridgeRuntime, build_runtime
+from .assembly import BridgeRuntime, build_migration_runtime, build_runtime
 from .attachment_reconciliation import reconcile_attachments
 from .companionship.routes import register_routes as register_companionship_routes
-from .lifecycle import LIFECYCLE_TOKEN_ENV, BridgeLifecycleController, register_lifecycle_routes
+from .lifecycle import (
+    LIFECYCLE_TOKEN_ENV,
+    MIGRATION_ONLY_ENV,
+    BridgeLifecycleController,
+    register_lifecycle_routes,
+)
 from .migration import register_migration_routes
 from .protocols.ag_ui import register_routes as register_ag_ui_routes
 from .protocols.im import register_routes as register_im_routes
@@ -117,6 +122,15 @@ def create_app(*, settings: BridgeSettings | None = None) -> FastAPI:
     logging.getLogger(__name__).info(
         "bridge_startup phase=runtime_config elapsed_ms=%.1f", (perf_counter() - started) * 1000
     )
+    lifecycle_token = os.environ.get(LIFECYCLE_TOKEN_ENV)
+    if os.environ.get(MIGRATION_ONLY_ENV) == "1":
+        if not lifecycle_token:
+            raise ValueError("migration requires a lifecycle token")
+        return create_app_with_runtime(
+            build_migration_runtime(settings, runtime_config=runtime_config),
+            lifecycle_token=lifecycle_token,
+            migration_only=True,
+        )
     inspector_env = os.environ.get("AGENT_FRIEND_MEMORY_INSPECTOR_ENABLED")
     memory_inspector_enabled = (
         inspector_env.lower() == "true"
@@ -135,7 +149,7 @@ def create_app(*, settings: BridgeSettings | None = None) -> FastAPI:
         )
         return create_app_with_runtime(
             runtime,
-            lifecycle_token=os.environ.get(LIFECYCLE_TOKEN_ENV),
+            lifecycle_token=lifecycle_token,
             memory_inspector_enabled=memory_inspector_enabled,
             model_warmup=model_warmup,
         )
@@ -151,12 +165,25 @@ def create_app_with_runtime(
     shutdown_callback: Callable[[], None] | None = None,
     memory_inspector_enabled: bool = True,
     model_warmup: Thread | None = None,
+    migration_only: bool = False,
 ) -> FastAPI:
     """测试 helper：直接传入已经装配好的 :class:`BridgeRuntime`，绕过环境变量加载。
 
     006 起新增。生产用 :func:`create_app`，测试 / 集成场景注入 runtime。
     """
     started = perf_counter()
+    if migration_only and not lifecycle_token:
+        raise ValueError("migration requires a lifecycle token")
+    controller = (
+        BridgeLifecycleController(
+            runtime,
+            token=lifecycle_token,
+            shutdown_callback=shutdown_callback,
+            migration_only=migration_only,
+        )
+        if lifecycle_token
+        else None
+    )
     app = FastAPI(
         title="agent-bridge",
         version="0.1.0",
@@ -164,8 +191,15 @@ def create_app_with_runtime(
             "agent-friend 的 HTTP SSE 出口；M6.2 启用 OpenAI + AG-UI 双协议 + meta REST；"
             "M14.5 起加 push channel + 可选 dev fire-source。"
         ),
-        lifespan=_make_lifespan(runtime, model_warmup=model_warmup),
+        lifespan=_make_lifespan(runtime, model_warmup=model_warmup, controller=controller),
+        openapi_url=None if migration_only else "/openapi.json",
     )
+    if controller is not None:
+        app.state.lifecycle_controller = controller
+        register_lifecycle_routes(app, controller)
+        register_migration_routes(app, runtime, controller)
+        if migration_only:
+            return app
     register_companionship_routes(app, runtime)
     _add_tauri_production_cors(app)
     app.add_middleware(
@@ -206,15 +240,7 @@ def create_app_with_runtime(
 
         register_dev_fire_routes(app, runtime)
 
-    if lifecycle_token:
-        controller = BridgeLifecycleController(
-            runtime,
-            token=lifecycle_token,
-            shutdown_callback=shutdown_callback,
-        )
-        app.state.lifecycle_controller = controller
-        register_lifecycle_routes(app, controller)
-        register_migration_routes(app, runtime, controller)
+    if controller is not None:
         register_runtime_credential_routes(app, controller)
         if runtime.connection_runtime is not None:
             from .model_connections.routes import register_routes as register_connection_routes
@@ -244,11 +270,23 @@ def _warm_model_client() -> None:
         )
 
 
-def _make_lifespan(runtime: BridgeRuntime, *, model_warmup: Thread | None = None):  # type: ignore[no-untyped-def]
+def _make_lifespan(  # type: ignore[no-untyped-def]
+    runtime: BridgeRuntime,
+    *,
+    model_warmup: Thread | None = None,
+    controller: BridgeLifecycleController | None = None,
+):
     """构造 FastAPI lifespan：启动期拉起 AgentRuntime；退出期 stop + drain。"""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if controller is not None and controller.migration_only:
+            try:
+                yield
+            finally:
+                controller.begin_exit()
+                runtime.close()
+            return
         await asyncio.to_thread(
             runtime.persistent_session_manager.deletions.recover, deletion_cleanup_steps(runtime)
         )
@@ -284,8 +322,9 @@ def _make_lifespan(runtime: BridgeRuntime, *, model_warmup: Thread | None = None
         startup_tasks: list[asyncio.Task[None]] = []
 
         def start_dispatch() -> None:
-            # An owner can quiesce the runtime while old occurrences are being
-            # recovered. Leave due work in the ledger for the next accepting runtime.
+            if controller is not None:
+                controller.scheduled_recovery_completed()
+                return
             if runtime.agent_runtime and not runtime.agent_runtime.activity_snapshot().accepting:
                 return
             if runtime.schedule_coordinator is not None:
@@ -323,10 +362,19 @@ def _make_lifespan(runtime: BridgeRuntime, *, model_warmup: Thread | None = None
         try:
             yield
         finally:
+            needs_drain = controller is None or controller.begin_exit()
             reconciliation_stopping.set()
             startup_stopping.set()
             attachment_stopping.set()
             residency_stopping.set()
+            if needs_drain and runtime.agent_runtime is not None:
+                # Direct ASGI shutdown can bypass the supervisor's /shutdown.
+                # Keep the loop available for IM, approvals and final delivery.
+                report = await asyncio.to_thread(runtime.agent_runtime.drain)
+                if report.timed_out:
+                    logging.getLogger(__name__).warning(
+                        "bridge shutdown drain timed out running=%s", report.still_running
+                    )
             # Never stop a worker or close its database beneath a startup recovery.
             await asyncio.gather(*startup_tasks)
             if model_warmup is not None and model_warmup.is_alive():
@@ -339,8 +387,9 @@ def _make_lifespan(runtime: BridgeRuntime, *, model_warmup: Thread | None = None
                 # Cancelling to_thread's asyncio wrapper leaves the actual reader alive.
                 # Finish the current durable operation before closing runtime dependencies.
                 await reconciliation_task
+            stopped = True
             if runtime.schedule_coordinator is not None:
-                runtime.schedule_coordinator.stop(timeout=5.0)
+                stopped = await asyncio.to_thread(runtime.schedule_coordinator.stop, timeout=5.0)
             if runtime.scheduled_run_tracker is not None:
                 notifications = runtime.scheduled_run_tracker.notifications
                 if notifications is not None:
@@ -349,13 +398,24 @@ def _make_lifespan(runtime: BridgeRuntime, *, model_warmup: Thread | None = None
                 await asyncio.to_thread(runtime.session_delivery.stop)
             if runtime.im_runtime is not None:
                 await runtime.im_runtime.stop(timeout=5.0)
-            if runtime.agent_runtime is not None:
-                runtime.agent_runtime.stop(timeout=5.0)
-            if runtime.scheduled_run_tracker is not None:
-                runtime.scheduled_run_tracker.stop(timeout=5.0)
-            if runtime.notification_service is not None:
-                runtime.notification_service.stop(timeout=5.0)
-            runtime.close()
+            if runtime.agent_runtime is not None and not await asyncio.to_thread(
+                runtime.agent_runtime.stop, timeout=5.0
+            ):
+                stopped = False
+            if runtime.scheduled_run_tracker is not None and not await asyncio.to_thread(
+                runtime.scheduled_run_tracker.stop, timeout=5.0
+            ):
+                stopped = False
+            if runtime.notification_service is not None and not await asyncio.to_thread(
+                runtime.notification_service.stop, timeout=5.0
+            ):
+                stopped = False
+            if stopped:
+                runtime.close()
+            else:
+                logging.getLogger(__name__).error(
+                    "bridge shutdown unconfirmed, preserving shared resources"
+                )
 
     return lifespan
 

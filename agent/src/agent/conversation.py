@@ -223,6 +223,7 @@ from .time_provider import SystemTimeProvider, TimeProvider, read_host_time
 from .tool_runtime import (
     ExecutedToolCall,
     ToolBatchExecutor,
+    ToolInvocationControl,
     ToolProgressTracker,
     ToolRunContext,
     ToolRunPolicy,
@@ -2950,6 +2951,29 @@ class Conversation:
             self.publish_execution_snapshot()
         return True
 
+    def confirmed_terminal(self, run_id: str, owner_runtime_instance_id: str) -> Event | None:
+        """Recheck an uncertain append against this exact session and synced journal."""
+        from .sessions.input_receipts import confirm_journal_version
+        from .sessions.reading import session_reader
+
+        sid = self._session.session_id
+        reader = session_reader(self._store)
+        identity = reader.identity(sid)
+        if identity.created_at != self._session.created_at:
+            return None
+        with reader.input_snapshot(sid) as read:
+            if read.source_version != identity.source_version:
+                return None
+            event = read.latest("run_terminal", run_id=run_id, active=False)
+        if (
+            event is None
+            or event.payload.get("run_id") != run_id
+            or event.meta.get("owner_runtime_instance_id") != owner_runtime_instance_id
+        ):
+            return None
+        confirm_journal_version(self._store, sid, identity.source_version)
+        return event
+
     def publish_execution_snapshot(self) -> None:
         """Maintain a disposable snapshot only after the final durable boundary."""
         recorder = self._rollout_recorder
@@ -4397,8 +4421,6 @@ class Conversation:
                     )
                     if request_observer is not None:
                         request_observer(current_messages, request_attempt, request_overrides)
-                    if self._active_tool_run_state is not None:
-                        self._active_tool_run_state.model_calls += 1
                     client = self._active_llm_client()
                     trace_context = (
                         trace_context_builder(request_attempt)
@@ -4432,8 +4454,7 @@ class Conversation:
                     self._stage_pending_rollout_request()
                     self._check_cancel(cancel_check)
                     self._validate_pending_compaction_source()
-                stream = client.stream(
-                    ModelRequest(
+                    request = ModelRequest(
                         messages=current_messages,
                         tools=tools,
                         settings=request_overrides,
@@ -4452,7 +4473,10 @@ class Conversation:
                             transcript_item_domains=self._prompt_item_domains(current_messages),
                         ),
                     )
-                )
+                self._check_cancel(cancel_check)
+                if self._active_tool_run_state is not None:
+                    self._active_tool_run_state.model_calls += 1
+                stream = client.stream(request)
                 for event in self._track_assistant_stream(stream, cancel_check):
                     if isinstance(event, LLMRetryScheduled):
                         retries_used = max(retries_used, event.attempt - 1)
@@ -6451,21 +6475,40 @@ class Conversation:
     ) -> Iterator[ConversationEvent]:
         """Execute a model- or deterministic-router-emitted call list in stable order."""
         runtime.tool_call_items += len(tool_calls)
-        for tc in tool_calls:
-            if not tc.get("bindable", True):
-                continue
-            self._check_cancel(cancel_check)
-            self._append_tool_call_request_event(tc)
-            yield ToolCallRequest(
-                tool_call_id=tc["id"],
-                event_tool_call_id=tc["event_id"],
-                tool_name=tc["name"],
-                args=tc["args"],
-                arguments_json=tc.get("arguments_json", ""),
-                arguments_state=tc.get("arguments_state", "valid_object"),
-                execution_disposition=tc.get("execution_disposition", "execute"),
-                origin=tc.get("origin", "model"),
+        recorded = 0
+        try:
+            for index, tc in enumerate(tool_calls):
+                if not tc.get("bindable", True):
+                    continue
+                self._check_cancel(cancel_check)
+                self._append_tool_call_request_event(tc)
+                recorded = index + 1
+                yield ToolCallRequest(
+                    tool_call_id=tc["id"],
+                    event_tool_call_id=tc["event_id"],
+                    tool_name=tc["name"],
+                    args=tc["args"],
+                    arguments_json=tc.get("arguments_json", ""),
+                    arguments_state=tc.get("arguments_state", "valid_object"),
+                    execution_disposition=tc.get("execution_disposition", "execute"),
+                    origin=tc.get("origin", "model"),
+                )
+        except BaseException as exc:
+            if not isinstance(exc, GeneratorExit) and not getattr(exc, "cancellation", None):
+                raise
+            # The complete assistant item already owns this batch. A stop during
+            # publication still needs a pair for every call, without dispatching any.
+            for tc in tool_calls[recorded:]:
+                if tc.get("bindable", True):
+                    self._append_tool_call_request_event(tc)
+            self._finalize_interrupted_tool_calls(
+                tool_calls,
+                allowed=[],
+                confirmed=[],
+                reason_code=_interruption_reason_code(exc) or type(exc).__name__,
+                duration_seconds=0.0,
             )
+            raise
 
         if self._rollout_recorder is not None:
             self._session_model_history.note_active_events(self._session)
@@ -6509,6 +6552,7 @@ class Conversation:
             allowed=len(allowed),
             rejected=len(tool_calls) - len(executable),
         )
+        collected: list[ExecutedToolCall] = []
         try:
             executed = (
                 self._tool_batch_executor.execute(
@@ -6526,6 +6570,10 @@ class Conversation:
                         )
                     ),
                     cancel_check=(lambda: self._check_cancel(cancel_check)),
+                    # Only the conversation owner can pump incoming messages. Workers
+                    # share the run's stop check, not the input adoption callback.
+                    worker_check=self._inputs.stop if self._inputs is not None else cancel_check,
+                    collected=collected,
                     dispatch=self._inputs.dispatch if self._inputs is not None else None,
                     legacy_hook_invoker=legacy_hooks,
                     pre_hook=self._tool_pre_hook,
@@ -6536,9 +6584,15 @@ class Conversation:
                 else []
             )
         except BaseException as exc:
+            if getattr(exc, "cancellation", None):
+                runtime.total_tool_calls += sum(
+                    item.result.meta.get("error_kind") != "superseded_before_dispatch"
+                    for item in collected
+                )
             self._finalize_interrupted_tool_calls(
                 tool_calls,
                 allowed=allowed,
+                confirmed=collected if getattr(exc, "cancellation", None) else [],
                 reason_code=_interruption_reason_code(exc) or type(exc).__name__,
                 duration_seconds=(monotonic_ms() - batch_started_ms) / 1000,
             )
@@ -6575,6 +6629,9 @@ class Conversation:
             self._finalize_interrupted_tool_calls(
                 tool_calls,
                 allowed=allowed,
+                confirmed=executed
+                if isinstance(exc, GeneratorExit) or getattr(exc, "cancellation", None)
+                else [],
                 reason_code=_interruption_reason_code(exc) or type(exc).__name__,
                 duration_seconds=(monotonic_ms() - batch_started_ms) / 1000,
             )
@@ -7033,7 +7090,12 @@ class Conversation:
                 }
             ),
         )
-        append_to_session(self._store, self._session, event)
+        # A late tool worker must never append a checkpoint to its successor's turn.
+        with serialized_session(self._session.session_id):
+            control = ToolInvocationControl.current()
+            if control is not None:
+                control.check_cancelled()
+            append_to_session(self._store, self._session, event)
         return event
 
     def _append_completed_provider_assistant(
@@ -7256,9 +7318,11 @@ class Conversation:
         tool_calls: list[dict[str, Any]],
         *,
         allowed: list[dict[str, Any]],
+        confirmed: list[ExecutedToolCall],
         reason_code: str,
         duration_seconds: float,
     ) -> None:
+        confirmed_by_id = {item.call["event_id"]: item for item in confirmed}
         allowed_ids = {str(call.get("event_id") or call.get("id") or "") for call in allowed}
         run_id = self._run_id_override or ""
         requests_by_id = {
@@ -7274,6 +7338,12 @@ class Conversation:
             event_id = str(tool_call.get("event_id") or tool_call.get("id") or "")
             request = requests_by_id.get(event_id)
             if request is None or self._tool_result_exists_for_request(request):
+                continue
+            item = confirmed_by_id.get(event_id)
+            if item is not None:
+                self._append_tool_call_result_event(
+                    tool_call, item.result, item.duration_seconds, run_id=run_id
+                )
                 continue
             checkpoint = self._tool_checkpoint_for_request(request)
             may_have_started = event_id in allowed_ids or checkpoint is not None

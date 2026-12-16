@@ -153,15 +153,24 @@ class AutomaticApprovals:
         deadline = time.monotonic() + min(timeout, 60.0)
         result: queue.Queue[ReviewAssessment | Exception] = queue.Queue(maxsize=1)
         stopped = threading.Event()
+        from ..tool_runtime.control import ToolInvocationCancelled, ToolInvocationControl
+
+        control = ToolInvocationControl.current()
 
         def check() -> None:
             if stopped.is_set() or request._event.is_set():
                 raise InterruptedError("review aborted")
+            if control is not None:
+                try:
+                    control.check_cancelled()
+                except ToolInvocationCancelled as exc:
+                    raise InterruptedError("review aborted") from exc
             if time.monotonic() >= deadline:
                 raise TimeoutError("review timed out")
 
         def work() -> None:
             try:
+                check()
                 result.put(self.review(request, action, check, deadline))
             except Exception as error:
                 result.put(error)
@@ -171,6 +180,7 @@ class AutomaticApprovals:
             try:
                 check()
                 assessment = result.get(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
+                check()
             except queue.Empty:
                 continue
             except (InterruptedError, TimeoutError) as error:

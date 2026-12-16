@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import queue
+import logging
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
@@ -18,7 +18,10 @@ from ..system_prompt.surfaces import InteractionSurfaceId
 from .cancellation import CancellationToken, CancelReason
 from .errors import run_failure_reason_code
 from .inbox import AgentEvent
+from .output import RunOutput
 from .steering import RunControl
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -71,6 +74,7 @@ class InteractiveBusyPolicy(StrEnum):
 class RunCancelResult(StrEnum):
     ACCEPTED = "accepted"
     ALREADY_REQUESTED = "already_requested"
+    FINALIZING = "finalizing"
     ALREADY_TERMINAL = "already_terminal"
     NOT_FOUND = "not_found"
     SESSION_MISMATCH = "session_mismatch"
@@ -143,9 +147,6 @@ class RunRequest:
         return self.event.session_id
 
 
-_STREAM_END = object()
-
-
 @dataclass(frozen=True)
 class RunSnapshot:
     run_id: str
@@ -189,6 +190,7 @@ class RunHandle:
         event_queue_size: int = 128,
         primary_consumer: bool = True,
         on_change: RunChangeCallback | None = None,
+        on_cancel: Callable[[RunHandle, CancelReason], bool] | None = None,
     ) -> None:
         self.request = request
         self.token = RunControl()
@@ -199,11 +201,14 @@ class RunHandle:
         self._version = 1
         self._lock = threading.Lock()
         self._terminal_event = threading.Event()
-        self._events: queue.Queue[object] = queue.Queue(maxsize=event_queue_size)
-        self._primary_consumer = primary_consumer
-        self._consumer_attached = primary_consumer
+        self._output = RunOutput(event_queue_size, attached=primary_consumer)
         self._on_change = on_change
-        self._before_finish = request.unbound_terminal_callback
+        self._on_cancel = on_cancel
+        self._changes: deque[RunSnapshot] = deque()
+        self._publishing = False
+        self._before_finish: Callable[[RunTerminal], RunTerminal | None] | None = (
+            request.unbound_terminal_callback
+        )
         self._finishing = False
         self._retained_usage: TurnDone | None = None
 
@@ -214,10 +219,10 @@ class RunHandle:
                 return
             self._retained_usage = usage
             self._version += 1
-            snapshot = self._snapshot_locked()
-        self._publish(snapshot)
+            self._changes.append(self._snapshot_locked())
+        self.publish_changes()
 
-    def set_terminal_callback(self, callback: Callable[[RunTerminal], None]) -> None:
+    def set_terminal_callback(self, callback: Callable[[RunTerminal], RunTerminal | None]) -> None:
         """Bind durable finalization before publishing the unique terminal snapshot."""
         with self._lock:
             if self._finishing or self._terminal is not None:
@@ -242,25 +247,47 @@ class RunHandle:
         with self._lock:
             return self._snapshot_locked()
 
-    def publish_initial(self) -> None:
-        self._publish(self.snapshot())
-
-    def mark_running(self) -> bool:
+    def publish_initial(self, *, defer: bool = False) -> None:
         with self._lock:
-            if self._status is not RunStatus.QUEUED:
+            self._changes.append(self._snapshot_locked())
+        if not defer:
+            self.publish_changes()
+
+    def mark_running(self, *, defer: bool = False) -> bool:
+        with self._lock:
+            if self._status is not RunStatus.QUEUED or self._finishing or self.token.is_cancelled:
                 return False
             self._status = RunStatus.RUNNING
             self._started_at = datetime.now(UTC)
             self._version += 1
-            snapshot = self._snapshot_locked()
-        self._publish(snapshot)
+            self._changes.append(self._snapshot_locked())
+        if not defer:
+            self.publish_changes()
         return True
 
+    def begin_cancel(
+        self, reason: CancelReason
+    ) -> tuple[RunCancelResult, Callable[[], None] | None]:
+        """Decide under the same lock as finish_once. Release attachments outside locks."""
+        with self._lock:
+            if self._terminal is not None:
+                return RunCancelResult.ALREADY_TERMINAL, None
+            if self._finishing:
+                return RunCancelResult.FINALIZING, None
+            if not self.token.cancel(reason):
+                return RunCancelResult.ALREADY_REQUESTED, None
+            inputs = self.request.input_buffer
+            release = inputs.stop_admission(str(reason)) if inputs is not None else None
+        self._output.wake_writer()
+        return RunCancelResult.ACCEPTED, release
+
     def cancel(self, reason: CancelReason = CancelReason.EXPLICIT_REQUEST) -> bool:
-        accepted = self.token.cancel(reason)
-        if accepted and self.request.input_buffer is not None:
-            self.request.input_buffer.close(str(reason))
-        return accepted
+        if self._on_cancel is not None:
+            return self._on_cancel(self, reason)
+        result, release = self.begin_cancel(reason)
+        if release is not None:
+            release()
+        return result is RunCancelResult.ACCEPTED
 
     def mark_input_accepted(self) -> None:
         """Publish only after the user event has been durably appended."""
@@ -269,22 +296,11 @@ class RunHandle:
                 return
             self._input_accepted = True
             self._version += 1
-            snapshot = self._snapshot_locked()
-        self._publish(snapshot)
+            self._changes.append(self._snapshot_locked())
+        self.publish_changes()
 
     def emit(self, event: object, *, timeout: float = 0.1) -> None:
-        """向 primary consumer 发事件；取消时停止等待满队列。"""
-        if not self._consumer_is_attached():
-            return
-        while True:
-            self.token.raise_if_cancelled()
-            if not self._consumer_is_attached():
-                return
-            try:
-                self._events.put(event, timeout=timeout)
-                return
-            except queue.Full:
-                continue
+        self._output.emit(event, self.token, timeout)
 
     def finish_once(
         self,
@@ -303,7 +319,13 @@ class RunHandle:
             if self._status is RunStatus.TERMINAL or self._finishing:
                 return False
             self._finishing = True
+            cancellation = self.token.cancellation
+            if cancellation is not None and outcome is RunOutcome.COMPLETED:
+                outcome = RunOutcome.CANCELLED
+                turn_status = TurnStatus.INTERRUPTED
+                reason_code = str(cancellation.reason)
             inputs = self.request.input_buffer
+            release = None
             if inputs is not None:
                 if outcome is RunOutcome.COMPLETED and not inputs.try_seal():
                     # The worker must reconcile inputs before publishing TurnDone.
@@ -311,7 +333,7 @@ class RunHandle:
                     outcome = RunOutcome.FAILED
                     turn_status = TurnStatus.FAILED
                     reason_code = "unconsumed_user_input"
-                inputs.close(reason_code or outcome.value)
+                release = inputs.stop_admission(reason_code or outcome.value)
             usage = self._retained_usage
             terminal = RunTerminal(
                 outcome=outcome,
@@ -336,9 +358,14 @@ class RunHandle:
             )
             before_finish = self._before_finish
         # Do not hold the handle lock during I/O or listener callbacks.
+        if release is not None:
+            try:
+                release()
+            except Exception:
+                logger.exception("could not release pending input for %s", self.run_id)
         try:
             if before_finish is not None:
-                before_finish(terminal)
+                terminal = before_finish(terminal) or terminal
         except BaseException as exc:
             terminal = replace(
                 terminal,
@@ -350,62 +377,45 @@ class RunHandle:
         with self._lock:
             self._terminal = terminal
             self._before_finish = None
+            self._on_cancel = None
             self._status = RunStatus.TERMINAL
             self._version += 1
             self._terminal_event.set()
-            snapshot = self._snapshot_locked()
-            consumer_attached = self._consumer_attached
-        self._publish(snapshot)
-        if not consumer_attached:
-            return True
-        # terminal sentinel 不能被满队列永久卡住；consumer 会先排空已有事件。
-        while True:
-            try:
-                self._events.put(_STREAM_END, timeout=0.1)
-                break
-            except queue.Full:
-                if not self._consumer_is_attached():
-                    return True
-                if self.token.is_cancelled:
-                    with suppress(queue.Empty):
-                        self._events.get_nowait()
+            self._changes.append(self._snapshot_locked())
+        self._output.close()
+        self.publish_changes()
         return True
 
     def events(self) -> Iterator[object]:
         try:
-            while True:
-                event = self._events.get()
-                if event is _STREAM_END:
-                    return
-                yield event
+            yield from self._output.read(block=True)
         finally:
-            if self.status is not RunStatus.TERMINAL:
-                self.abandon_consumer()
+            self.abandon_consumer()
+
+    def poll_events(self) -> Iterator[object | None]:
+        """Yield None when a network reader should await wait_readable()."""
+        try:
+            yield from self._output.read(block=False)
+        finally:
+            self.abandon_consumer()
+
+    async def wait_readable(self) -> None:
+        await self._output.wait_readable()
+
+    def consumer_stall_seconds(self) -> float | None:
+        return self._output.stall_seconds()
 
     def abandon_consumer(self) -> None:
-        """Apply the request's explicit consumer-abandon policy once."""
-        should_cancel = False
-        with self._lock:
-            if not self._consumer_attached or self._status is RunStatus.TERMINAL:
-                return
-            self._consumer_attached = False
-            should_cancel = self.request.consumer_abandon_policy is ConsumerAbandonPolicy.CANCEL
-        while True:
-            try:
-                self._events.get_nowait()
-            except queue.Empty:
-                break
-        if should_cancel:
+        if (
+            self._output.detach()
+            and self.request.consumer_abandon_policy is ConsumerAbandonPolicy.CANCEL
+        ):
             self.cancel(CancelReason.CONSUMER_ABANDONED)
 
     def wait(self, timeout: float | None = None) -> RunTerminal | None:
         if not self._terminal_event.wait(timeout):
             return None
         return self.terminal
-
-    def _consumer_is_attached(self) -> bool:
-        with self._lock:
-            return self._consumer_attached
 
     def _snapshot_locked(self) -> RunSnapshot:
         terminal = self._terminal
@@ -446,6 +456,22 @@ class RunHandle:
             budget_dimension=usage.budget_dimension if usage is not None else None,
         )
 
-    def _publish(self, snapshot: RunSnapshot) -> None:
-        if self._on_change is not None:
-            self._on_change(snapshot)
+    def publish_changes(self) -> None:
+        """Drain versioned transitions in order, including changes made by a callback."""
+        with self._lock:
+            if self._publishing:
+                return
+            self._publishing = True
+        while True:
+            with self._lock:
+                if not self._changes:
+                    self._publishing = False
+                    return
+                snapshot = self._changes.popleft()
+            if self._on_change is not None:
+                try:
+                    self._on_change(snapshot)
+                except Exception:
+                    logger.exception(
+                        "failed to publish run %s version %s", self.run_id, snapshot.version
+                    )

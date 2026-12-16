@@ -1,7 +1,8 @@
 import type { CancelRunResponse, RunSnapshot } from "@/types/run";
 import { logRunStop, stopErrorCode } from "@/services/runStop/diagnostics";
 
-export type StopRequestPhase = "requesting" | "accepted";
+export type StopRequestPhase = "requesting" | "accepted" | "finalizing";
+export type StopRequestOutcome = "accepted" | "pending" | "finalizing" | "already-terminal";
 interface CancellationIntent {
   runtimeId: string | null;
   sessionId: string;
@@ -11,6 +12,16 @@ interface CancellationIntent {
 
 const STORAGE_KEY = "agent-friend:pending-run-cancellations:v1";
 
+export function isRunFinalizing(error: unknown): boolean {
+  return typeof error === "object" && error !== null
+    && "status" in error && error.status === 409 && "code" in error && error.code === "run_finalizing";
+}
+
+function matches(intent: CancellationIntent, run: RunSnapshot): boolean {
+  return run.run_id === intent.runId && run.session_id === intent.sessionId
+    && (!intent.runtimeId || !run.runtime_instance_id || intent.runtimeId === run.runtime_instance_id);
+}
+
 function windowStorage(): Storage | undefined {
   try { return typeof window === "undefined" ? undefined : window.sessionStorage; }
   catch { return undefined; }
@@ -18,6 +29,7 @@ function windowStorage(): Storage | undefined {
 
 export function createRunCancellation(options: {
   cancel: (sessionId: string, runId: string, runtimeId?: string) => Promise<CancelRunResponse>;
+  lookup: (runId: string) => Promise<RunSnapshot>;
   snapshot: (snapshot: RunSnapshot) => void;
   accepted: (sessionId: string, runId: string) => void;
   changed: (phases: Record<string, StopRequestPhase>) => void;
@@ -25,7 +37,7 @@ export function createRunCancellation(options: {
   storage?: () => Storage | undefined;
 }) {
   const intents = new Map<string, CancellationIntent>();
-  const flights = new Map<string, Promise<"accepted" | "pending">>();
+  const flights = new Map<string, Promise<StopRequestOutcome>>();
   const observedVersions = new Map<string, number>();
   const retryAfterFlight = new Set<string>();
   let runtimeId: string | null = null;
@@ -47,13 +59,33 @@ export function createRunCancellation(options: {
     publish();
   }
 
-  function attempt(intent: CancellationIntent): Promise<"accepted" | "pending"> {
+  function mergeSnapshot(intent: CancellationIntent, run: RunSnapshot): boolean {
+    if (run.version <= (observedVersions.get(intent.runId) ?? -1)) return false;
+    options.snapshot(run);
+    if (run.status !== "terminal") return false;
+    if (intents.get(intent.runId) === intent) forget(intent.runId);
+    return true;
+  }
+
+  async function confirmFinalizing(intent: CancellationIntent): Promise<StopRequestOutcome> {
+    // The server has closed cancellation. Even a lost GET or reload must never replay this POST.
+    intent.phase = "finalizing";
+    publish();
+    try {
+      const run = await options.lookup(intent.runId);
+      if (intents.get(intent.runId) === intent && matches(intent, run) && mergeSnapshot(intent, run)) {
+        return "already-terminal";
+      }
+    } catch { /* Push and reconnect calibration can still confirm the original result. */ }
+    return "finalizing";
+  }
+
+  function attempt(intent: CancellationIntent): Promise<StopRequestOutcome> {
     const pending = flights.get(intent.runId);
     if (pending) return pending;
-    if (intents.get(intent.runId) !== intent || intent.phase === "accepted") {
-      return Promise.resolve("accepted");
-    }
-    const flight = (async (): Promise<"accepted" | "pending"> => {
+    if (intents.get(intent.runId) !== intent) return Promise.resolve("pending");
+    if (intent.phase !== "requesting") return Promise.resolve(intent.phase);
+    const flight = (async (): Promise<StopRequestOutcome> => {
       const started = performance.now();
       const identity = { sessionId: intent.sessionId, runId: intent.runId, runtimeId: intent.runtimeId };
       logRunStop("request_started", identity);
@@ -62,28 +94,29 @@ export function createRunCancellation(options: {
         const durationMs = performance.now() - started;
         if (intents.get(intent.runId) !== intent) {
           logRunStop("request_finished", { ...identity, durationMs, reason: "stale_response" });
-          return "accepted";
+          return response.result === "already_terminal" ? "already-terminal" : "accepted";
         }
         const run = response.run;
-        if (
-          run.run_id !== intent.runId || run.session_id !== intent.sessionId
-          || (intent.runtimeId && run.runtime_instance_id && intent.runtimeId !== run.runtime_instance_id)
-        ) {
+        if (!matches(intent, run)) {
           logRunStop("request_finished", { ...identity, durationMs, reason: "response_identity_mismatch" });
           return "pending";
         }
         logRunStop("request_finished", { ...identity, durationMs, result: response.result, status: run.status });
+        if (response.result === "already_terminal") {
+          if (run.status === "terminal" && mergeSnapshot(intent, run)) return "already-terminal";
+          return confirmFinalizing(intent);
+        }
         intent.phase = "accepted";
         publish();
-        options.snapshot(run);
+        mergeSnapshot(intent, run);
         options.accepted(intent.sessionId, intent.runId);
-        if (run.status === "terminal") forget(intent.runId);
         return "accepted";
       } catch (error) {
         logRunStop("request_finished", {
           ...identity, durationMs: performance.now() - started, reason: stopErrorCode(error),
         });
         if (intents.get(intent.runId) !== intent) return "pending";
+        if (isRunFinalizing(error)) return confirmFinalizing(intent);
         if (error && typeof error === "object" && "code" in error && error.code === "run_runtime_mismatch") {
           forget(intent.runId);
           options.runtimeMismatch?.();
@@ -94,7 +127,7 @@ export function createRunCancellation(options: {
     })().finally(() => {
       if (flights.get(intent.runId) !== flight) return;
       flights.delete(intent.runId);
-      if (retryAfterFlight.delete(intent.runId) && intents.get(intent.runId) === intent) {
+      if (retryAfterFlight.delete(intent.runId) && intents.get(intent.runId) === intent && intent.phase === "requesting") {
         void attempt(intent);
       }
     });
@@ -103,7 +136,7 @@ export function createRunCancellation(options: {
   }
 
   function signalRetry(intent: CancellationIntent) {
-    if (intent.phase === "accepted") return Promise.resolve("accepted" as const);
+    if (intent.phase !== "requesting") return;
     if (flights.has(intent.runId)) retryAfterFlight.add(intent.runId);
     return attempt(intent);
   }
@@ -120,7 +153,7 @@ export function createRunCancellation(options: {
           if (
             typeof row.runId !== "string" || !row.runId || typeof row.sessionId !== "string" || !row.sessionId
             || (row.runtimeId !== null && typeof row.runtimeId !== "string")
-            || (row.phase !== "requesting" && row.phase !== "accepted")
+            || (row.phase !== "requesting" && row.phase !== "accepted" && row.phase !== "finalizing")
           ) continue;
           // Reconstruct the whitelist, never retain unknown fields from storage.
           if (intents.has(row.runId)) continue;
@@ -140,13 +173,13 @@ export function createRunCancellation(options: {
         runtimeId: run.runtime_instance_id ?? runtimeId, phase: "requesting",
       };
       intents.set(run.run_id, intent);
+      observedVersions.set(run.run_id, run.version);
       publish();
       return attempt(intent);
     },
     observe(run: RunSnapshot) {
       const intent = intents.get(run.run_id);
-      if (!intent || intent.sessionId !== run.session_id) return;
-      if (intent.runtimeId && run.runtime_instance_id && intent.runtimeId !== run.runtime_instance_id) return;
+      if (!intent || !matches(intent, run)) return;
       if (run.runtime_instance_id && intent.runtimeId === null) {
         intent.runtimeId = run.runtime_instance_id;
         publish();

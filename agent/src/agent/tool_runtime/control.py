@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from uuid import uuid4
 
 TOOL_INVOCATION_CONTROL_ARG = "__agent_friend_tool_invocation_control"
@@ -15,12 +17,29 @@ class ToolInvocationCancelled(Exception):
 
 
 class ToolInvocationControl:
-    def __init__(self) -> None:
+    """Bind the owning run's stop check to one tool, including its approval waits."""
+
+    _current: ContextVar[ToolInvocationControl | None] = ContextVar("tool_control", default=None)
+
+    def __init__(self, check_run: Callable[[], None] | None = None) -> None:
+        self._check_run = check_run
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
         self._reason = "cancelled"
         self._callbacks: dict[str, Callable[[str], None]] = {}
         self._recovery_wait_seconds = 0.0
+
+    @contextmanager
+    def bind(self) -> Iterator[None]:
+        token = self._current.set(self)
+        try:
+            yield
+        finally:
+            self._current.reset(token)
+
+    @classmethod
+    def current(cls) -> ToolInvocationControl | None:
+        return cls._current.get()
 
     def reserve_recovery_wait(self) -> None:
         """Host-only, one bounded allowance; never reset on repeated recovery."""
@@ -35,6 +54,12 @@ class ToolInvocationControl:
     def check_cancelled(self) -> None:
         if self._cancelled.is_set():
             raise ToolInvocationCancelled(self._reason)
+        if self._check_run is not None:
+            try:
+                self._check_run()
+            except Exception as exc:
+                # Keep tool cleanup on its existing cooperative-cancellation path.
+                raise ToolInvocationCancelled("run_cancelled") from exc
 
     def add_cancel_callback(self, callback: Callable[[str], None]) -> str:
         token = uuid4().hex

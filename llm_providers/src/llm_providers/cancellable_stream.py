@@ -113,6 +113,15 @@ class CancellableAsyncStream:
             daemon=True,
             name=thread_name,
         )
+        # Source construction can take time. Check on the owner thread immediately
+        # before handing off the request. Even a never-opened SDK client needs close().
+        try:
+            self._cancel_check()
+        except BaseException:
+            self._closed.set()
+            self._thread.start()
+            self._thread.join(timeout=1.0)
+            raise
         self._thread.start()
 
     def wait_until_open(self) -> None:

@@ -242,6 +242,32 @@ def test_nonretryable_and_cancelled_calls_do_not_repair_or_execute() -> None:
     assert calls == []
 
 
+@pytest.mark.parametrize("stop_at", ["validate", "submit"])
+def test_run_stop_rechecked_after_permit_and_before_command_submit(stop_at: str) -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason
+
+    token = CancellationToken()
+    control = ToolInvocationControl(token.raise_if_cancelled)
+    recovery = SandboxRecovery(
+        ready=lambda: True, idle=lambda: True, repair=lambda _: None, retryable=lambda _: False
+    )
+    starts: list[str] = []
+
+    def validate() -> None:
+        if stop_at == "validate":
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+
+    def start() -> None:
+        if stop_at == "submit":
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+            recovery.checkpoint()
+        starts.append("submitted")
+
+    with recovery.scope(control, validate), pytest.raises(ToolInvocationCancelled):
+        recovery.run(start)
+    assert not starts
+
+
 def test_revalidation_failure_after_repair_never_runs_business() -> None:
     ready = False
     calls: list[str] = []

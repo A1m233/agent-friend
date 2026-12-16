@@ -227,10 +227,6 @@ class CompanionshipService:
         state = self.store.read()
         runtime = self.runtime.agent_runtime
         if runtime is not None and state["active_run_id"]:
-            if self.runtime.approval_broker is not None:
-                self.runtime.approval_broker.cancel_run(
-                    state["inner_session_id"], state["active_run_id"]
-                )
             runtime.cancel_run(
                 state["active_run_id"],
                 expected_session_id=state["inner_session_id"],

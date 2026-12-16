@@ -145,12 +145,9 @@ pub async fn get_migration_inventory(
     settings_state: State<'_, Arc<std::sync::Mutex<Settings>>>,
 ) -> Result<MigrationInventory, String> {
     ensure_supported_platform()?;
-    ensure_bridge_ready(&app, &supervisor).await?;
+    let bridge_inventory = read_bridge_inventory(&app, &supervisor).await?;
     let settings_modified = settings::migration_snapshot(&settings_state)? != Settings::default();
-    inventory_snapshot(
-        Some(read_bridge_inventory(&supervisor).await?),
-        settings_modified,
-    )
+    inventory_snapshot(Some(bridge_inventory), settings_modified)
 }
 
 #[tauri::command]
@@ -178,9 +175,7 @@ pub async fn export_migration_package(
     let bridge_before = supervisor.snapshot(RuntimeServiceKind::Bridge).await;
     let voice_before = supervisor.snapshot(RuntimeServiceKind::Voice).await;
     if bridge_before.phase != RuntimeServicePhase::Ready {
-        supervisor
-            .start(Some(&app), RuntimeServiceKind::Bridge)
-            .await?;
+        supervisor.start_maintenance(Some(&app)).await?;
     }
     let im_credentials = match supervisor.migration_snapshot_im_credentials().await {
         Ok(value) => value,
@@ -330,11 +325,7 @@ pub async fn preflight_migration_package(
         let _ = fs::remove_dir_all(&root);
         return Err(error);
     }
-    if let Err(error) = ensure_bridge_ready(&app, &supervisor).await {
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
-    }
-    let bridge_inventory = match read_bridge_inventory(&supervisor).await {
+    let bridge_inventory = match read_bridge_inventory(&app, &supervisor).await {
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_dir_all(&root);
@@ -415,11 +406,7 @@ pub async fn preflight_latest_migration_backup(
         let _ = fs::remove_dir_all(&root);
         return Err(error);
     }
-    if let Err(error) = ensure_bridge_ready(&app, &supervisor).await {
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
-    }
-    let bridge_inventory = match read_bridge_inventory(&supervisor).await {
+    let bridge_inventory = match read_bridge_inventory(&app, &supervisor).await {
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_dir_all(&root);
@@ -499,9 +486,7 @@ pub async fn commit_migration_package(
     let bridge_before = supervisor.snapshot(RuntimeServiceKind::Bridge).await;
     let voice_before = supervisor.snapshot(RuntimeServiceKind::Voice).await;
     if bridge_before.phase != RuntimeServicePhase::Ready {
-        supervisor
-            .start(Some(&app), RuntimeServiceKind::Bridge)
-            .await?;
+        supervisor.start_maintenance(Some(&app)).await?;
     }
     let previous_im = match supervisor.migration_snapshot_im_credentials().await {
         Ok(value) => value,
@@ -597,14 +582,15 @@ pub async fn commit_migration_package(
 
     let finalize_result = async {
         journal::write(&journal, "servicesStarting")?;
-        supervisor
-            .start(Some(&app), RuntimeServiceKind::Bridge)
-            .await?;
+        supervisor.start_maintenance(Some(&app)).await?;
         supervisor.migration_rebuild_memory_index().await?;
         supervisor
             .migration_replace_im_credentials(&imported_im)
             .await?;
         journal::write(&journal, "credentialsApplied")?;
+        supervisor
+            .stop(Some(&app), RuntimeServiceKind::Bridge)
+            .await?;
         journal::write(&journal, "completed")?;
         Ok::<(), String>(())
     }
@@ -622,12 +608,13 @@ pub async fn commit_migration_package(
                 Some(&previous_ui),
                 Some(&previous_secrets),
             )?;
-            supervisor
-                .start(Some(&app), RuntimeServiceKind::Bridge)
-                .await?;
+            supervisor.start_maintenance(Some(&app)).await?;
             supervisor.migration_rebuild_memory_index().await?;
             supervisor
                 .migration_replace_im_credentials(&previous_im)
+                .await?;
+            supervisor
+                .stop(Some(&app), RuntimeServiceKind::Bridge)
                 .await?;
             journal::write(&journal, "rolledBack")?;
             Ok::<(), String>(())
@@ -648,13 +635,10 @@ pub async fn commit_migration_package(
         let _ = fs::remove_dir_all(&root);
         return Err(error);
     }
-    if voice_before.phase == RuntimeServicePhase::Ready {
-        if let Err(error) = supervisor
-            .start(Some(&app), RuntimeServiceKind::Voice)
-            .await
-        {
-            log::warn!("migration: voice runtime restore failed after commit: {error}");
-        }
+    if let Err(error) =
+        restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await
+    {
+        log::warn!("migration: runtime restore failed after commit: {error}");
     }
     let commit_result = build_commit_result(&manifest, &imported_secrets, &imported_im);
     match serde_json::to_value(&commit_result)
@@ -772,12 +756,13 @@ pub async fn recover_incomplete_transaction(
     ui_state::migration_replace(app, restored_ui)?;
     runtime_config::migration_replace_managed_secrets(&restored_secrets)?;
     let finalize = async {
-        supervisor
-            .start(Some(app), RuntimeServiceKind::Bridge)
-            .await?;
+        supervisor.start_maintenance(Some(app)).await?;
         supervisor.migration_rebuild_memory_index().await?;
         supervisor
             .migration_replace_im_credentials(&restored_im)
+            .await?;
+        supervisor
+            .stop(Some(app), RuntimeServiceKind::Bridge)
             .await?;
         journal::write(&operation_root.join("journal.json"), "rolledBack")
     }
@@ -896,22 +881,11 @@ fn inventory_snapshot(
     })
 }
 
-async fn ensure_bridge_ready(
+async fn read_bridge_inventory(
     app: &AppHandle,
     supervisor: &RuntimeServiceSupervisor,
-) -> Result<(), String> {
-    if supervisor.snapshot(RuntimeServiceKind::Bridge).await.phase != RuntimeServicePhase::Ready {
-        supervisor
-            .start(Some(app), RuntimeServiceKind::Bridge)
-            .await?;
-    }
-    Ok(())
-}
-
-async fn read_bridge_inventory(
-    supervisor: &RuntimeServiceSupervisor,
 ) -> Result<BridgeMigrationInventory, String> {
-    let value = supervisor.migration_inventory().await?;
+    let value = supervisor.migration_inventory(Some(app)).await?;
     serde_json::from_value(value).map_err(|error| format!("migration_inventory_invalid: {error}"))
 }
 
@@ -1038,7 +1012,7 @@ async fn restore_runtime_state(
             .start(Some(app), RuntimeServiceKind::Bridge)
             .await?;
     } else if supervisor.snapshot(RuntimeServiceKind::Bridge).await.phase
-        == RuntimeServicePhase::Ready
+        != RuntimeServicePhase::Stopped
     {
         supervisor
             .stop(Some(app), RuntimeServiceKind::Bridge)

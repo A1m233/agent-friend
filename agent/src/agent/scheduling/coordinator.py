@@ -33,6 +33,8 @@ class ScheduleCoordinator:
         self._idle_poll_seconds = idle_poll_seconds
         self._condition = threading.Condition()
         self._stopping = False
+        self._paused = False
+        self._woken = False
         self._thread: threading.Thread | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._inflight: set[str] = set()
@@ -42,6 +44,7 @@ class ScheduleCoordinator:
             if self._thread is not None:
                 return
             self._stopping = False
+            self._paused = False
             self._executor = ThreadPoolExecutor(
                 max_workers=len(self._drivers),
                 thread_name_prefix="ScheduleDriver",
@@ -70,7 +73,8 @@ class ScheduleCoordinator:
                 remaining = deadline - time.monotonic()
             stopped = not thread.is_alive() and not self._inflight
         if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+            # Queued calls still need their finally block to release _inflight.
+            executor.shutdown(wait=False)
         if stopped:
             with self._condition:
                 self._thread = None
@@ -79,7 +83,20 @@ class ScheduleCoordinator:
 
     def wake(self) -> None:
         with self._condition:
+            self._woken = True
             self._condition.notify_all()
+
+    def pause(self) -> None:
+        """Suspend new dispatch without waiting for in-flight drivers or their stores."""
+        with self._condition:
+            self._paused = True
+            self._condition.notify_all()
+
+    def resume(self) -> None:
+        with self._condition:
+            if self._paused and not self._stopping:
+                self._paused = False
+                self.wake()
 
     def run_once(self) -> int:
         now = self._now()
@@ -87,6 +104,9 @@ class ScheduleCoordinator:
         for driver in self._drivers:
             wake_at = driver.next_wakeup_at()
             if wake_at is not None and wake_at <= now:
+                with self._condition:
+                    if self._paused or self._stopping:
+                        break
                 processed += driver.run_due(now)
         return processed
 
@@ -108,32 +128,41 @@ class ScheduleCoordinator:
     def _run(self) -> None:
         while True:
             with self._condition:
+                self._condition.wait_for(lambda: self._stopping or not self._paused)
                 if self._stopping:
                     return
                 executor = self._executor
+                self._woken = False
+                idle = [driver for driver in self._drivers if driver.name not in self._inflight]
             if executor is None:  # pragma: no cover - defensive lifecycle race
                 return
             now = self._now()
             due: list[ScheduleDriver] = []
             next_times: list[datetime] = []
+            # Drivers can wait for database locks. Quiesce and stop must be
+            # able to win while a read is outstanding.
+            for driver in idle:
+                try:
+                    wake_at = driver.next_wakeup_at()
+                except Exception:
+                    logger.exception("schedule driver next wake failed: %s", driver.name)
+                    continue
+                if wake_at is None:
+                    continue
+                if wake_at <= now:
+                    due.append(driver)
+                else:
+                    next_times.append(wake_at)
             with self._condition:
-                for driver in self._drivers:
-                    try:
-                        wake_at = driver.next_wakeup_at()
-                    except Exception:
-                        logger.exception("schedule driver next wake failed: %s", driver.name)
-                        continue
-                    if wake_at is None:
-                        continue
-                    if wake_at <= now and driver.name not in self._inflight:
-                        self._inflight.add(driver.name)
-                        due.append(driver)
-                    elif driver.name not in self._inflight:
-                        next_times.append(wake_at)
-                for driver in due:
-                    executor.submit(self._run_driver, driver, now)
                 if self._stopping:
                     return
+                if self._paused:
+                    continue
+                for driver in due:
+                    self._inflight.add(driver.name)
+                    executor.submit(self._run_driver, driver, now)
+                if self._woken:
+                    continue
                 if due:
                     timeout = self._idle_poll_seconds
                 elif next_times:
@@ -150,13 +179,16 @@ class ScheduleCoordinator:
 
     def _run_driver(self, driver: ScheduleDriver, now: datetime) -> None:
         try:
+            with self._condition:
+                if self._paused or self._stopping:
+                    return
             driver.run_due(now)
         except Exception:
             logger.exception("schedule driver iteration failed: %s", driver.name)
         finally:
             with self._condition:
                 self._inflight.discard(driver.name)
-                self._condition.notify_all()
+                self.wake()
 
     def _now(self) -> datetime:
         value = self._clock()

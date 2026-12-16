@@ -13,24 +13,22 @@
 from __future__ import annotations
 
 import asyncio
-import logging
+from functools import partial
 from typing import TYPE_CHECKING
 
 from agent.runtime import PushEnvelope, Subscriber
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from ..protocols.streaming import BridgeStream
 from .protocol import encode_envelope_sse
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
     from fastapi import FastAPI
 
     from ..assembly import BridgeRuntime
-
-
-logger = logging.getLogger(__name__)
 
 
 HEARTBEAT_INTERVAL_SECONDS = 15.0
@@ -42,7 +40,6 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
 
     @router.get("/push/subscribe")
     async def push_subscribe(
-        request: Request,
         kinds: str = Query(
             "agent_turn,user_turn",
             description=(
@@ -65,35 +62,22 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             loop=asyncio.get_running_loop(),
             accept_kinds=accept_kinds,
         )
-        runtime.agent_runtime.listeners.register(sub)
+        listeners = runtime.agent_runtime.listeners
+        listeners.register(sub)
 
-        async def gen() -> AsyncIterator[bytes]:
-            try:
-                # 立刻发一条 heartbeat 让客户端确认连接活
-                yield encode_envelope_sse(_heartbeat())
-                while not sub.disconnected.is_set():
-                    if await request.is_disconnected():
-                        return
-                    try:
-                        env = await asyncio.wait_for(
-                            sub.queue.get(),
-                            timeout=HEARTBEAT_INTERVAL_SECONDS,
-                        )
-                        yield encode_envelope_sse(env)
-                    except TimeoutError:
-                        yield encode_envelope_sse(_heartbeat())
-            finally:
-                if runtime.agent_runtime is not None:
-                    runtime.agent_runtime.listeners.unregister(sub.id)
+        async def gen() -> AsyncGenerator[bytes, None]:
+            yield encode_envelope_sse(_heartbeat())
+            while not sub.disconnected.is_set():
+                try:
+                    env = await asyncio.wait_for(
+                        sub.queue.get(), timeout=HEARTBEAT_INTERVAL_SECONDS
+                    )
+                except TimeoutError:
+                    env = _heartbeat()
+                if not sub.disconnected.is_set():
+                    yield encode_envelope_sse(env)
 
-        return StreamingResponse(
-            gen(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        return BridgeStream(gen(), on_close=partial(listeners.unregister, sub.id))
 
     app.include_router(router)
 

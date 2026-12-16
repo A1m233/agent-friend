@@ -263,8 +263,11 @@ class ScheduledTaskService:
         return result
 
     def run_now(self, task_id: str) -> ScheduledOccurrence:
-        self._validate_target(self.get(task_id).target_session_id)
-        result = self.store.create_manual_occurrence(task_id, now=self._now())
+        task = self.get(task_id)
+        self._validate_target(task.target_session_id)
+        result = self.store.create_manual_occurrence(
+            task_id, now=self._now(), expected_revision=task.revision
+        )
         self._notify_wake()
         return result
 

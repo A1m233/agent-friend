@@ -960,6 +960,11 @@ class ExecCommandTool:
                 executed=False,
                 authorization_requested=True,
             )
+        control = args.get(TOOL_INVOCATION_CONTROL_ARG)
+        recovery_control = (
+            control if isinstance(control, ToolInvocationControl) else ToolInvocationControl()
+        )
+        recovery_control.check_cancelled()
         current_assessment = self._broker.reassess(request)
         if (
             request.risk_assessment is not None
@@ -980,6 +985,7 @@ class ExecCommandTool:
             )
         try:
             self._validate_path_identities(path_identities)
+            recovery_control.check_cancelled()
             if details.workspace_plan is not None and (
                 details.workspace_plan.existing_binding is None
                 or details.filesystem_access != "read_only"
@@ -1058,10 +1064,7 @@ class ExecCommandTool:
         launch_started = time.monotonic()
         read_access_seconds = 0.0
         start_rpc_seconds = 0.0
-        control = args.get(TOOL_INVOCATION_CONTROL_ARG)
-        recovery_control = (
-            control if isinstance(control, ToolInvocationControl) else ToolInvocationControl()
-        )
+        recovery_control.check_cancelled()
 
         def validate_resume() -> None:
             recovery_control.check_cancelled()

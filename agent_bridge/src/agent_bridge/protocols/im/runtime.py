@@ -472,7 +472,7 @@ class IMRuntime:
         credentials: list[ImCredential],
         state: dict[str, Any] | None = None,
     ) -> None:
-        """停止 provider、整体替换凭据，再按新机密文重新启动 provider。"""
+        """替换凭据并保持原启停状态。迁移管理实例不得启动长连接。"""
         was_running = self._event_loop is not None
         await self.stop()
         rollback_state = None
@@ -488,7 +488,8 @@ class IMRuntime:
             if was_running:
                 self.start()
             raise
-        self.start()
+        if was_running:
+            self.start()
 
     # ------------------------------------------------------------------
     # internals

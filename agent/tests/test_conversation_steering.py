@@ -304,3 +304,47 @@ def test_approval_wait_receives_without_retiring_the_original_proposal(tmp_path:
         < texts.index("prepared share")
         < texts.index("while approval pending")
     )
+
+
+def test_stop_at_approval_return_blocks_the_action(tmp_path: Path) -> None:
+    from agent.runtime.cancellation import CancelReason, RunCancelled
+
+    owner = RunControl()
+    model = Model(True)
+    broker = ApprovalBroker()
+    tool = Work(broker)
+    conv, buf = setup_turn(tmp_path, model, tool)
+    decisions: list[str] = []
+
+    def approve(item: dict[str, object]) -> None:
+        if item["status"] != "pending":
+            return
+        (proposal,) = broker.pending()
+        if broker.decide(
+            proposal.request_id,
+            proposal.fully_approved_decision(),
+            session_id="s",
+            run_id="r",
+            expected_version=proposal.version,
+        ):
+            decisions.append(proposal.status)
+        # The decision was recorded but has not yet returned to the tool worker.
+        owner.cancel(CancelReason.EXPLICIT_REQUEST)
+        broker.cancel_run("s", "r")
+
+    broker.add_listener(approve)
+    with pytest.raises(RunCancelled):
+        list(
+            conv.stream(
+                "initial request",
+                user_event_id="first",
+                run_id="r",
+                surface=DESKTOP_CHAT_SURFACE,
+                input_buffer=buf,
+                cancel_check=owner.raise_if_cancelled,
+            )
+        )
+    assert decisions == ["approved"]
+    assert not broker.pending()
+    assert tool.starts == 0
+    assert len(model.requests) == 1

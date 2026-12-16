@@ -83,7 +83,7 @@ import { HOME_DRAFT_KEY, useDraftStore } from "./drafts";
 import { openComposerSession } from "./composerSession";
 import { useRuntimeCredentialStore } from "./runtimeCredentials";
 import { emptySnapshotFence } from "./snapshotFence";
-import { isSessionBusy, sessionActiveRun } from "./runPresentation";
+import { isSessionBusy, sessionActiveRun, sessionRunPresentation } from "./runPresentation";
 import { buildMessagePresentationSegments } from "@/pages/chat/components/toolActivityPresentation";
 
 const mockSubmit = vi.mocked(chatInputsApi.submit);
@@ -922,6 +922,106 @@ describe("conversation store · session approval mode", () => {
 });
 
 describe("conversation store · cancel lifecycle", () => {
+  it("does not let a late settlement read overwrite the original result or stop its successor", async () => {
+    const chat = () => useConversationStore.getState();
+    const lookup = deferred<RunSnapshot>();
+    const run = { ...runSnapshot("old", "s", "running", 2), runtime_instance_id: "owner" };
+    useConversationStore.setState({ currentSessionId: "s" });
+    chat().applyRunSnapshot(run);
+    mockRunCancel.mockRejectedValueOnce({ status: 409, code: "run_finalizing" });
+    mockRunGet.mockReturnValueOnce(lookup.promise);
+    const stopped = chat().stop();
+    await vi.waitFor(() => expect(mockRunGet).toHaveBeenCalledExactlyOnceWith("old"));
+    expect(sessionRunPresentation(chat(), "s")).toMatchObject({
+      stopPhase: "finalizing", canStop: false, busy: true,
+    });
+    await expect(chat().stop()).resolves.toBe("finalizing");
+    const finished = runSnapshot("old", "s", "terminal", 3, "completed");
+    chat().applyRunSnapshot(finished);
+    const successor = runSnapshot("next", "s", "running", 1);
+    chat().applyRunSnapshot(successor);
+    lookup.resolve(runSnapshot("old", "s", "terminal", 4, "cancelled"));
+    await stopped;
+    chat().applyRunSnapshot(runSnapshot("old", "s", "terminal", 5, "cancelled"));
+    expect(mockRunCancel).toHaveBeenCalledExactlyOnceWith("s", "old", "owner");
+    expect(chat().runSnapshots.old).toEqual(finished);
+    expect(sessionRunPresentation(chat(), "s")).toMatchObject({ run: successor, canStop: true });
+    expect(chat().stopRequestsByRun).toEqual({});
+  });
+
+  it("releases a finalizing marker after a fresh calibration no longer lists the old execution", async () => {
+    const chat = () => useConversationStore.getState();
+    const stale = deferred<{ runs: RunSnapshot[] }>();
+    mockRunList.mockReturnValueOnce(stale.promise);
+    useConversationStore.setState({ currentSessionId: "s" });
+    chat().applyRunSnapshot(runSnapshot("old", "s", "running", 2));
+    const pending = chat().calibrateRuns();
+    mockRunCancel.mockRejectedValueOnce({ status: 409, code: "run_finalizing" });
+    mockRunGet.mockRejectedValueOnce({ code: "network" });
+    await expect(chat().stop()).resolves.toBe("finalizing");
+    stale.resolve({ runs: [] });
+    await pending;
+    expect(chat().stopRequestsByRun.old).toBe("finalizing");
+    const successor = runSnapshot("next", "s", "running", 1);
+    mockRunList.mockResolvedValueOnce({ runs: [successor] });
+    await chat().calibrateRuns();
+    expect(chat().runSnapshots.old).toBeUndefined();
+    expect(chat().stopRequestsByRun).toEqual({});
+    expect(sessionActiveRun(chat(), "s")).toEqual(successor);
+    expect(mockRunCancel).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["run_finalizing", false],
+    ["run_finalizing", true],
+    ["already_terminal", false],
+  ] as const)("keeps an open continuation stream intact on %s (failed final read %s)", async (result, failedRead) => {
+    const chat = () => useConversationStore.getState();
+    mockGet.mockResolvedValue({
+      session_id: "s", title: "task", persona: "default", model: "test",
+      recovery: { sourceRunId: "failed", rootRunId: "failed" },
+      events: [
+        { type: "user_message", uuid: "user", ts: "2026-09-16T00:00:00Z", payload: { content: "finish" } },
+        { type: "run_error", uuid: "error", ts: "2026-09-16T00:00:01Z",
+          meta: { run_id: "failed" }, payload: { recoverable: true, message: "failed" } },
+      ],
+    });
+    const release = deferred<void>();
+    mockContinueStream.mockImplementation(async function* () {
+      await release.promise;
+      yield ev({ type: EventType.RUN_FINISHED });
+    });
+    await chat().openSession("s");
+    const continuation = chat().continueToolResult(lastMessage().id);
+    const [, runId, options] = mockContinueStream.mock.calls[0];
+    const terminal = runSnapshot(runId, "s", "terminal", 4, "completed");
+    if (result === "run_finalizing") {
+      mockRunCancel.mockRejectedValueOnce({ status: 409, code: result });
+      mockRunGet.mockResolvedValueOnce(runSnapshot(runId, "s", "running", 3));
+    } else {
+      mockRunCancel.mockResolvedValueOnce({ result: "already_terminal", run: terminal });
+    }
+    try {
+      await expect(chat().stop()).resolves.toBe(result === "run_finalizing" ? "finalizing" : "already-terminal");
+      expect(options?.signal?.aborted).toBe(false);
+      expect(mockRunCancel).toHaveBeenCalledOnce();
+      if (result === "already_terminal") expect(chat().runSnapshots[runId]).toEqual(terminal);
+    } finally {
+      if (failedRead) mockRunGet.mockRejectedValueOnce({ code: "network" });
+      else mockRunGet.mockResolvedValueOnce(terminal);
+      release.resolve();
+      await continuation;
+    }
+    if (failedRead) {
+      expect(sessionRunPresentation(chat(), "s")).toMatchObject({ stopPhase: "finalizing", canStop: false });
+      await expect(chat().stop()).resolves.toBe("finalizing");
+      expect(mockRunCancel).toHaveBeenCalledOnce();
+      chat().applyRunSnapshot(terminal);
+    }
+    expect(chat().runSnapshots[runId]).toEqual(terminal);
+    expect(chat().stopRequestsByRun).toEqual({});
+  });
+
   it("reports the reason and feedback when stop cannot issue a request", async () => {
     const log = vi.spyOn(console, "info").mockImplementation(() => {});
     try {

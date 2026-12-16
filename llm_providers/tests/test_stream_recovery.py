@@ -186,6 +186,32 @@ def test_cancel_during_backoff_does_not_send_next_request(monkeypatch: pytest.Mo
     assert calls == 1
 
 
+def test_stop_at_end_of_backoff_blocks_retry_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = LLMClient(ProviderSpec(model="deepseek/deepseek-chat", api_key="test"))
+    attempts: list[int] = []
+    stopped = False
+
+    def attempt(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        attempts.append(kwargs["diagnostic_attempt"])
+        if len(attempts) == 1:
+            raise LLMNetworkError("disconnected")
+        yield LLMTurnDone()
+
+    def wait(*args: Any, **kwargs: Any) -> None:
+        nonlocal stopped
+        stopped = True
+
+    def check() -> None:
+        if stopped:
+            raise InterruptedError("stopped")
+
+    monkeypatch.setattr(client, "_stream_once", attempt)
+    monkeypatch.setattr(client, "_wait_before_retry", wait)
+    with pytest.raises(InterruptedError, match="stopped"):
+        list(client._stream_with_network_retries(client.spec, [], cancel_check=check))
+    assert attempts == [1]
+
+
 def test_long_server_cooldown_does_not_retry_early(monkeypatch: pytest.MonkeyPatch) -> None:
     client = LLMClient(ProviderSpec(model="deepseek/deepseek-chat", api_key="test"))
     calls = 0

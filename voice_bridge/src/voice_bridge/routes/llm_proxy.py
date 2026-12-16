@@ -9,10 +9,13 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from runtime_config.streaming import send_stream
+from starlette.types import Receive, Scope, Send
 
 from ..assembly import VoiceBridgeRuntime
 from ..errors import UnknownCallError
@@ -25,6 +28,20 @@ logger = logging.getLogger(__name__)
 _HOP_BY_HOP_HEADERS = frozenset(
     {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
 )
+
+
+class _VoiceStream(StreamingResponse):
+    def __init__(self, body: AsyncGenerator[bytes, None]) -> None:
+        super().__init__(body, media_type="text/event-stream")
+        self._body = body
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Explicitly leave both upstream HTTP contexts when the client goes
+        # away, including while suspended at a yield on the first write.
+        async with aclosing(self._body):
+            await send_stream(self.stream_response, receive, send, route="voice_llm_proxy")
+        if self.background is not None:
+            await self.background()
 
 
 def register_llm_proxy_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None:
@@ -70,7 +87,7 @@ def register_llm_proxy_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None
             bytes=len(body),
         )
 
-        async def stream() -> AsyncIterator[bytes]:
+        async def stream() -> AsyncGenerator[bytes, None]:
             observer = SseTextObserver()
             first_byte_seen = False
             last_chunk_ms = inbound_ms
@@ -169,6 +186,6 @@ def register_llm_proxy_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None
                 elapsed_ms=last_chunk_ms - inbound_ms,
             )
 
-        return StreamingResponse(stream(), media_type="text/event-stream")
+        return _VoiceStream(stream())
 
     app.include_router(router)

@@ -349,6 +349,7 @@ class SandboxRecovery:
                 self._local.action_depth = 1
                 caller.control.check_cancelled()
                 caller.validate()
+                caller.control.check_cancelled()
                 result = action()
                 if caller.operation:
                     self._record("recovery_resume", "ok", caller.operation)
@@ -381,6 +382,9 @@ class SandboxRecovery:
         return min(requested, getattr(self._local, "setup_timeout", requested), remaining)
 
     def checkpoint(self) -> None:
+        caller = getattr(self._local, "caller", None)
+        if caller is not None:
+            caller.control.check_cancelled()
         check = getattr(self._local, "check", None)
         if check is not None:
             check()

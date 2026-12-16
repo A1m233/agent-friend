@@ -4,34 +4,107 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 
 from agent.conversation_events import ConversationEvent
 from agent.message_references import parse_quoted_text_references
 from agent.runtime import RunHandle, RunOutcome
-from agent.runtime.steering import InputNotConfirmed
+from agent.runtime.steering import InputNotConfirmed, InputTicket
 from agent.session_requests.user_input import InputReceipt, UserInput
 from agent.sessions import SessionCorruptError, SessionNotFoundError, SessionPersistError
 from agent.sessions.events import Event
 
+from ..session_turns import SessionTurnCoordinator
+
 logger = logging.getLogger(__name__)
 type OutputListener = Callable[[str, str, ConversationEvent], None]
 type TerminalListener = Callable[[str, str, RunOutcome, str], None]
+_RECEIPT_WAIT_SECONDS = 10.0
 
 
-def read_input_fact[T](lookup: Callable[[], T]) -> T | None:
+class HumanInputAdmissions:
+    """Coordinate retries until the writer returns, independently of the HTTP waiter."""
+
+    def __init__(self) -> None:
+        self._sessions = SessionTurnCoordinator()
+        self._condition = threading.Condition()
+        self._submitting: Counter[tuple[str, str]] = Counter()
+        self._pending: dict[tuple[str, str], tuple[str, UserInput, InputTicket]] = {}
+
+    @contextmanager
+    def submitting(self, key: tuple[str, str]) -> Iterator[None]:
+        """Cover validation before a desktop submission has a ticket."""
+        with self._condition:
+            self._submitting[key] += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._submitting[key] -= 1
+                if not self._submitting[key]:
+                    del self._submitting[key]
+                    self._condition.notify_all()
+
+    @contextmanager
+    def hold(self, sid: str, message: UserInput) -> Iterator[tuple[UserInput, InputTicket] | None]:
+        key = (sid, message.message_id)
+        with self._sessions.hold(sid):
+            with self._condition:
+                pending = self._pending.get(key)
+            if pending is None:
+                yield None
+                return
+            fingerprint, normalized, ticket = pending
+            if fingerprint != message.fingerprint:
+                raise ValueError("user_input_id_conflict")
+        # A matching retry can wait on the same ticket without serializing
+        # unrelated messages or consuming the original attachment drafts again.
+        yield normalized, ticket
+
+    def track(self, sid: str, fingerprint: str, message: UserInput, ticket: InputTicket) -> None:
+        key = (sid, message.message_id)
+        with self._condition:
+            self._pending[key] = (fingerprint, message, ticket)
+
+        def retire() -> None:
+            with self._condition:
+                del self._pending[key]
+                self._condition.notify_all()
+
+        ticket.release_after_publication(retire)
+
+    def wait_for_write(self, sid: str, message_id: str) -> None:
+        key = (sid, message_id)
+        with self._condition:
+            if not self._condition.wait_for(
+                lambda: key not in self._submitting and key not in self._pending,
+                timeout=_RECEIPT_WAIT_SECONDS,
+            ):
+                raise InputNotConfirmed("input_receipt_temporarily_unavailable")
+
+
+def read_input_fact[T](lookup: Callable[[], T], wait_for_stop: Callable[[], bool]) -> T | None:
     """Retry short, version-checked reads when a live writer advances the index."""
     for attempt in range(3):
         try:
             return lookup()
         except SessionNotFoundError:
             return None
+        except PermissionError as error:
+            # On Windows even a read of the immutable first line can race
+            # the old owner's exclusive append. Never bypass a persistent ACL.
+            if attempt != 0 or not wait_for_stop():
+                raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error
         except ValueError as error:
             if str(error) != "history_changed":
                 raise
             if attempt == 2:
                 raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error
+            if attempt == 0:
+                wait_for_stop()
         except (SessionPersistError, SessionCorruptError, OSError) as error:
             # The index owner already bounded its busy retry; a failed fsync is uncertain.
             raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error
@@ -79,8 +152,11 @@ class HumanRunNotifications:
         self.terminals: list[TerminalListener] = []
 
     def publish(self, session_id: str, run_id: str, event: ConversationEvent) -> None:
-        for listener in self.outputs:
-            listener(session_id, run_id, event)
+        for listener in tuple(self.outputs):
+            try:
+                listener(session_id, run_id, event)
+            except Exception:
+                logger.exception("human run output listener failed for %s", run_id)
 
     def observe(
         self, session_id: str, run_id: str, events: Iterator[ConversationEvent]
@@ -95,13 +171,16 @@ class HumanRunNotifications:
                 close()
 
     def follow(self, handle: RunHandle, *, consume: bool) -> None:
+        if not consume and not self.terminals:
+            return
+
         def drain() -> None:
             if consume:
                 for _ in handle.events():
                     pass  # Short HTTP receipts have no streaming consumer.
             terminal = handle.wait()  # A continuation already has its own SSE consumer.
             assert terminal is not None
-            for listener in self.terminals:
+            for listener in tuple(self.terminals):
                 try:
                     listener(
                         handle.request.session_id,
@@ -114,6 +193,13 @@ class HumanRunNotifications:
                         "human run terminal listener failed for %s", handle.request.run_id
                     )
 
-        threading.Thread(
-            target=drain, name=f"human-run-{handle.request.run_id}", daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=drain, name=f"human-run-{handle.request.run_id}", daemon=True
+            ).start()
+        except RuntimeError:
+            # The owner has already been admitted. Failure to attach a listener
+            # cannot revoke its input or authorize a second submission.
+            if consume:
+                handle.abandon_consumer()
+            logger.exception("human run listener unavailable for %s", handle.request.run_id)

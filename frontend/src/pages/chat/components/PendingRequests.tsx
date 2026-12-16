@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Button } from "@/components/ui";
 import { http, friendlyErrorMessage } from "@/services/http";
-import { runsApi } from "@/services/api/runs";
+import { useScheduledRunStop } from "@/pages/scheduled-tasks/useScheduledRunStop";
 import type { PushEnvelope } from "@/types/push";
 import { isTauri } from "@/utils/tauri";
 import { openScheduledTask } from "@/pages/scheduled-tasks/navigation";
@@ -25,8 +25,7 @@ export function PendingRequests({ sessionId }: { sessionId: string | null }) {
 function SessionPendingRequests({ sessionId }: { sessionId: string }) {
   const [items, setItems] = useState<Receipt[]>([]);
   const [error, setError] = useState("");
-  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(() => new Set());
-  const pendingCancels = useRef(new Set<string>());
+  const { stopping, request } = useScheduledRunStop(items);
   const controller = useRef<{ refresh(): void; cancelled(id: string): void } | null>(null);
   useEffect(() => {
     let active = true;
@@ -103,18 +102,15 @@ function SessionPendingRequests({ sessionId }: { sessionId: string }) {
   }, [sessionId]);
   async function cancel(id: string) {
     const owner = controller.current;
-    if (!owner || pendingCancels.current.has(id)) return;
-    pendingCancels.current.add(id);
-    setCancelling(new Set(pendingCancels.current));
+    if (!owner) return;
     setError("");
     try {
-      await runsApi.cancel(sessionId, id);
-      if (controller.current === owner) owner.cancelled(id);
+      const result = await request(sessionId, id);
+      if (controller.current !== owner || !result) return;
+      if (result === "finalizing") owner.refresh();
+      else owner.cancelled(id);
     } catch (cause) {
       if (controller.current === owner) { setError(friendlyErrorMessage(cause)); owner.refresh(); }
-    } finally {
-      pendingCancels.current.delete(id);
-      if (controller.current === owner) setCancelling(new Set(pendingCancels.current));
     }
   }
   if (!items.length) return null;
@@ -152,7 +148,7 @@ function SessionPendingRequests({ sessionId }: { sessionId: string }) {
           <Button
             variant="ghost"
             size="sm"
-            disabled={cancelling.has(item.run_id)}
+            disabled={stopping.has(item.run_id)}
             onClick={() => void cancel(item.run_id)}
           >
             取消

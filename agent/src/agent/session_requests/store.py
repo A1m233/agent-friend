@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
-import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -15,6 +15,8 @@ from agent.attachments.reference_index import ReferenceSource
 
 from ..paths import session_requests_db_path
 from ..runtime.models import RunSnapshot
+
+logger = logging.getLogger(__name__)
 
 _REQUEST_REFS = ReferenceSource(
     "session_requests", "run_id", "input_json", "$.options", "{p}status!='terminal'", ("status",)
@@ -29,7 +31,6 @@ class SessionRequestStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or session_requests_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
         self._pending_scheduled_index_ready = False
         with self._connect() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS session_requests (
@@ -40,6 +41,10 @@ class SessionRequestStore:
                 started_at TEXT, finished_at TEXT)""")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS request_session ON session_requests(session_id, created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS request_unfinished ON session_requests(run_id) "
+                "WHERE status!='terminal'"
             )
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(session_requests)")}
             if "effective_options_json" not in columns:
@@ -53,7 +58,7 @@ class SessionRequestStore:
         self, session_id: str, message_id: str, fingerprint: str
     ) -> datetime | None:
         """Never create the same desktop draft twice, including after hard deletion."""
-        with self._connect() as conn:
+        with self._connect(timeout=0.05) as conn:
             created = datetime.now(UTC)
             inserted = conn.execute(
                 "INSERT OR IGNORE INTO desktop_input_creations VALUES (?,?,?,?)",
@@ -72,7 +77,7 @@ class SessionRequestStore:
             return None
 
     def input_creation(self, session_id: str, message_id: str, fingerprint: str) -> datetime | None:
-        with self._connect() as conn:
+        with self._connect(timeout=0.05) as conn:
             row = conn.execute(
                 "SELECT message_id,fingerprint,created_at FROM desktop_input_creations WHERE session_id=?",
                 (session_id,),
@@ -86,21 +91,22 @@ class SessionRequestStore:
         return datetime.fromisoformat(row["created_at"])
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        with self._lock:
-            conn = sqlite3.connect(self.path, timeout=10)
-            conn.row_factory = sqlite3.Row
-            try:
-                with conn:
-                    yield conn
-            finally:
-                conn.close()
+    def _connect(self, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
+        # No connection is shared. Let SQLite arbitrate the guarded updates:
+        # a busy writer must not keep every observer and reader behind it.
+        conn = sqlite3.connect(self.path, timeout=timeout)
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def admit(
         self, run_id: str, session_id: str, user_event_id: str, payload: dict[str, Any]
     ) -> bool:
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        with self._connect() as conn:
+        with self._connect(timeout=0.05) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM session_requests WHERE run_id=?", (run_id,)
@@ -127,11 +133,11 @@ class SessionRequestStore:
             return True
 
     def observe(self, snapshot: RunSnapshot) -> None:
-        with self._connect() as conn:
+        with self._connect(timeout=0.05) as conn:
             conn.execute(
                 """UPDATE session_requests SET status=?,outcome=?,reason_code=?,version=?,
                 input_accepted=MAX(input_accepted,?),started_at=COALESCE(started_at,?),finished_at=?
-                WHERE run_id=? AND status!='terminal' AND version<?""",
+                WHERE run_id=? AND session_id=? AND status!='terminal' AND version<?""",
                 (
                     snapshot.status.value,
                     "interrupted"
@@ -145,26 +151,27 @@ class SessionRequestStore:
                     snapshot.started_at.isoformat() if snapshot.started_at else None,
                     snapshot.finished_at.isoformat() if snapshot.finished_at else None,
                     snapshot.run_id,
+                    snapshot.session_id,
                     snapshot.version,
                 ),
             )
 
     def settle(self, run_id: str, outcome: str, reason: str = "") -> None:
-        with self._connect() as conn:
+        with self._connect(timeout=0.05) as conn:
             conn.execute(
                 "UPDATE session_requests SET status='terminal',outcome=?,reason_code=?,finished_at=? WHERE run_id=? AND status!='terminal'",
                 (outcome, reason, datetime.now(UTC).isoformat(), run_id),
             )
 
     def get(self, run_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._connect(timeout=0.05) as conn:
             row = conn.execute(
                 "SELECT * FROM session_requests WHERE run_id=?", (run_id,)
             ).fetchone()
         return self._decode(row) if row else None
 
     def record_effective_options(self, run_id: str, options: dict[str, Any]) -> None:
-        with self._connect() as conn:
+        with self._connect(timeout=0.05) as conn:
             conn.execute(
                 "UPDATE session_requests SET effective_options_json=? WHERE run_id=? AND status!='terminal'",
                 (json.dumps(options, ensure_ascii=False), run_id),
@@ -196,15 +203,35 @@ class SessionRequestStore:
             ).fetchall()
         return [self._decode(row) for row in reversed(rows)]
 
-    def recover(self, terminal: Callable[[str, str], tuple[str, str] | None]) -> None:
+    def recover(
+        self,
+        terminal: Callable[[str, str], tuple[str, str] | None],
+        *,
+        scheduled_recovery: Callable[[str, str, str], None] | None = None,
+    ) -> None:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM session_requests WHERE status!='terminal'"
+                "SELECT session_id,run_id,CASE WHEN json_valid(input_json) THEN "
+                "json_extract(input_json,'$.source') ELSE 'invalid' END AS source "
+                "FROM session_requests WHERE status!='terminal'"
             ).fetchall()
         for row in rows:
-            known = terminal(row["session_id"], row["run_id"])
-            outcome, reason = known or ("interrupted", "runtime_restarted")
-            self.settle(row["run_id"], outcome, reason)
+            try:
+                # Only the scheduled owner can check the matching occurrence.
+                # Leave open occurrences for the tracker after launch recovery.
+                source = json.loads(row["source"]) if row["source"] else {}
+                if source.get("kind") == "scheduled_task":
+                    if scheduled_recovery is not None:
+                        scheduled_recovery(
+                            row["run_id"], row["session_id"], source["occurrence_id"]
+                        )
+                    continue
+                known = terminal(row["session_id"], row["run_id"])
+                outcome, reason = known or ("interrupted", "runtime_restarted")
+                self.settle(row["run_id"], outcome, reason)
+            except Exception:
+                # A failed read does not prove the original execution had no result.
+                logger.exception("Request recovery unconfirmed run=%s", row["run_id"])
 
     def referenced_assets(
         self, candidates: set[str] | None = None, *, check: Callable[[], None] = lambda: None

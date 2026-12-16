@@ -178,6 +178,7 @@ function messageRunLabel(
   presentation: SessionRunPresentation,
 ): string | undefined {
   if (presentation.phase === "stopping") {
+    if (presentation.stopPhase === "finalizing") return "正在确认本轮结果…";
     if (presentation.stopPhase === "requesting") return "正在请求停止，等待服务确认…";
     return "正在取消当前任务，任务尚未结束…";
   }

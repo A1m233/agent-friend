@@ -69,6 +69,7 @@ from ..attachment_inputs import (
 )
 from ..errors import build_openai_error_envelope, map_exception
 from ..protocols.ag_ui.encoders import encode_stream
+from ..protocols.streaming import run_stream_response
 from ..session_deletion import register_delete_routes
 from ..session_turns import SessionTurnCoordinator
 from .runs import DESKTOP_TEXT_CONTROL_SCOPE
@@ -711,7 +712,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 control_scope=DESKTOP_TEXT_CONTROL_SCOPE,
             )
 
-        return StreamingResponse(
+        return run_stream_response(
+            handle,
             encode_stream(
                 _conversation_for_edit,
                 text,
@@ -726,12 +728,9 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 surface=DESKTOP_CHAT_SURFACE,
                 turn_coordinator=runtime.turn_coordinator,
                 run_handle=handle,
+                polling=True,
             ),
             media_type=EventEncoder(accept=accept).get_content_type(),
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
         )
 
     @router.post("/sessions/{session_id}/continue-tool-result")
@@ -890,7 +889,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     finished_at=datetime.now(UTC),
                 )
 
-        return StreamingResponse(
+        return run_stream_response(
+            handle,
             encode_stream(
                 _conversation_for_continue,
                 "",
@@ -903,9 +903,9 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 surface=DESKTOP_CHAT_SURFACE,
                 turn_coordinator=runtime.turn_coordinator,
                 run_handle=handle,
+                polling=True,
             ),
             media_type=EventEncoder(accept=accept).get_content_type(),
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     register_delete_routes(router, runtime, title_edits)
