@@ -65,10 +65,12 @@ def _result(request, call):
     }
 
 
-def test_only_fixed_actions_once_per_phase_and_after_observed_recovery(probe):
-    restored = False
+def test_only_fixed_actions_once_per_phase_and_after_observed_execution(probe):
+    first_completed = False
     peer = probe.provider.Scenario(
-        uuid4().hex, Path("cmd.exe"), lambda kind, retry: restored == retry
+        uuid4().hex,
+        Path("cmd.exe"),
+        lambda phase: first_completed == (not phase.endswith("_first")),
     )
     assert peer.respond(_request(peer, "exec_retry")) == ("suppressed", None)
     for phase in ("host_first", "exec_first", "host_retry", "exec_retry"):
@@ -76,7 +78,7 @@ def test_only_fixed_actions_once_per_phase_and_after_observed_recovery(probe):
         request = _request(peer, phase)
         if phase == "host_retry":
             assert peer.respond(request) == ("suppressed", None)
-            restored = True
+            first_completed = True
         assert peer.respond({**request, "tools": []}) == ("suppressed", None)
         assert peer.respond({**request, "stream": False}) == ("auxiliary", None)
         assert peer.respond({**request, "model": "other"}) == ("auxiliary", None)
@@ -88,7 +90,7 @@ def test_only_fixed_actions_once_per_phase_and_after_observed_recovery(probe):
         assert call["function"]["name"] == (
             "exec_command" if kind == "exec" else "host_process_start"
         )
-        name = peer.counters[kind]
+        name = peer.counters[phase]
         assert args["argv"] == [
             "cmd.exe",
             "/D",
@@ -105,9 +107,9 @@ def test_only_fixed_actions_once_per_phase_and_after_observed_recovery(probe):
         assert peer.respond(_result(request, call)) == (phase + "_result", None)
         assert peer.respond(request) == ("suppressed", None)
     request = _request(peer, "python_healthy")
-    restored = False
+    first_completed = False
     assert peer.respond(request) == ("suppressed", None)
-    restored = True
+    first_completed = True
     invalid = _request(peer, "python_healthy")
     invalid["messages"][0]["content"] += " extra"
     assert peer.respond(invalid) == ("auxiliary", None)
@@ -121,8 +123,8 @@ def test_only_fixed_actions_once_per_phase_and_after_observed_recovery(probe):
     assert args["argv"][:4] == ["python", "-I", "-B", "-c"]
     assert len(args["argv"]) == 5
     assert args["access"] == {"filesystem": "read_write", "network": "disabled"}
-    assert len(set(peer.counters.values())) == 3
-    assert peer.counters["python"] in args["argv"][4]
+    assert len(set(peer.counters.values())) == 5
+    assert peer.counters["python_healthy"] in args["argv"][4]
     assert "import pypdf" in args["argv"][4] and "'ab'" in args["argv"][4]
     compile(args["argv"][4], "<fixed managed Python probe>", "exec")
     assert peer.respond(_result(request, peer.calls["exec_retry"])) == ("suppressed", None)

@@ -1,4 +1,4 @@
-"""Facts returned by a read-only workspace inspection."""
+"""Workspace identities and access failures."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from typing import Literal
 
-FailureKind = Literal["access_denied", "changed", "unsafe_path", "scan_limit", "io_error"]
+FailureKind = Literal["access_denied", "changed", "unsafe_path", "io_error"]
 
 
 @dataclass(frozen=True)
@@ -63,14 +63,3 @@ class AccessFailure:
     relative_path: str | None
     winerror: int | None = None
     errno: int | None = None
-
-
-@dataclass(frozen=True)
-class Usage:
-    """Totals include the proposed addition; incomplete totals are lower bounds."""
-
-    status: Literal["compliant", "exceeded", "unknown"]
-    files: int
-    bytes: int
-    failure: AccessFailure | None = None
-    limit_exceeded: bool = False

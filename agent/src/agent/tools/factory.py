@@ -188,7 +188,6 @@ def make_default_registry(
                 attachment_store,
                 workspace_manager.workspaces_root,
                 workspace_manager=workspace_manager,
-                workspace_recovery=workspace_recovery,
             )
             tools.append(SessionFilesTool(session_files))
             from .builtin.image_gen.tool import ImagegenTool

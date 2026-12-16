@@ -9,11 +9,8 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager
-from functools import partial
 from pathlib import Path
 from threading import Event
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -40,11 +37,10 @@ from agent.command_runtime.tools import (
     COMMAND_SURFACE_ARG,
     COMMAND_TOOL_CALL_ID_ARG,
 )
-from agent.session_workspaces import manager, usage
+from agent.session_workspaces import manager
 from agent.session_workspaces.coordination import WorkspaceConflict
 from agent.session_workspaces.manager import WorkspaceManager
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
-from agent.session_workspaces.usage import scan_usage
 from agent.tool_runtime import ToolRunContext
 from agent.tools import ToolResult
 
@@ -188,58 +184,32 @@ def test_approved_default_workspace_is_reused_across_turns(harness: _Harness) ->
     assert (path / "preserved").read_text(encoding="utf-8") == "one"
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="writer registration uses a Windows Job")
-@pytest.mark.parametrize("host", [False, True])
-@pytest.mark.parametrize("scan_seconds", [3.0, 4.0])
-def test_one_scan_budget_spans_approval_and_writer_registration(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch, host: bool, scan_seconds: float
-) -> None:
-    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
-    elapsed = 0.0
-    attempts = []
-    scandir = os.scandir
-
-    def slow_scan(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-        nonlocal elapsed
-        if path == scope.path and not harness.starts:
-            elapsed += scan_seconds
-            attempts.append(len(harness.approvals))
-        return scandir(path)
-
-    def wait_for_user() -> None:
-        nonlocal elapsed
-        elapsed += 120.0
-
-    harness.before_decision = wait_for_user
-    monkeypatch.setattr(usage, "time", SimpleNamespace(monotonic=lambda: elapsed))
-    monkeypatch.setattr(os, "scandir", slow_scan)
-    result = harness.invoke(host=host)
-    assert attempts == [0, 1, 1]
-    assert len(harness.approvals) == 1
-    if scan_seconds == 3.0:
-        assert not result.is_error and harness.starts == [scope.path]
-    else:
-        assert result.is_error and not harness.starts
-        assert json.loads(result.text)["error"] == "session_workspace_usage_unavailable"
-        assert not harness.workspaces.store.unbounded_host_uses()
-        assert not harness.workspaces.store.snapshot(scope.key, scope.binding).uses
-
-
-@pytest.mark.parametrize("location", ["cwd", "additional"])
-def test_explicit_write_checks_other_assets_in_the_same_quota_domain(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, location: str
+@pytest.mark.parametrize("entry", ["exec", "host", "screenshot", "cwd", "additional"])
+def test_dispatch_does_not_enumerate_history(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry: str
 ) -> None:
     scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
     sub = scope.path / "new-task"
     sub.mkdir()
-    (scope.path / "previous").write_bytes(b"over-budget")
-    monkeypatch.setattr(
-        "agent.session_workspaces.manager.scan_usage", partial(scan_usage, max_bytes=1)
-    )
+    denied = scope.path / "old-deps"
+    denied.mkdir()
+    witness = denied / "user-file"
+    witness.write_bytes(b"unrelated")
+    enumerated = []
+    original = os.scandir
+
+    def observe(path: Any = ".") -> Any:
+        if isinstance(path, (str, Path)) and Path(path) in (scope.path, denied):
+            enumerated.append(path)
+            if Path(path) == denied:
+                raise PermissionError(errno.EACCES, "fixture denied")
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", observe)
     external = tmp_path / "external"
     external.mkdir()
     kwargs: dict[str, Any] = {"workdir": str(sub)}
-    if location == "additional":
+    if entry == "additional":
         kwargs = {
             "workdir": str(external),
             "access": {
@@ -248,85 +218,7 @@ def test_explicit_write_checks_other_assets_in_the_same_quota_domain(
                 "additional_roots": [{"path": str(sub), "access": "read_write"}],
             },
         }
-    denied = harness.invoke(**kwargs)
-    assert json.loads(denied.text)["error"] == "session_workspace_quota_exceeded"
-    assert not harness.approvals and not harness.starts
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="the recovery entry must actually be available")
-def test_access_failure_registers_bound_fault_and_returns_confirmed_contract(
-    harness: _Harness,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
-    blocked = scope.path / "fixture/private"
-    blocked.mkdir(parents=True)
-    scandir = os.scandir
-
-    def limited(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-        if path == blocked:
-            raise PermissionError(13, "access denied")
-        return scandir(path)
-
-    monkeypatch.setattr(os, "scandir", limited)
-    assert harness.recovery.available
-    call = "call_workspace_fixture_191"
-    rejected = harness.invoke(call_id=call)
-    # Exact tool result approved for the bound access-denial case in requirement 191.
-    fixture = Path(__file__).with_name("fixtures") / "workspace_access_denied_bound.json"
-    expected = json.loads(fixture.read_bytes())
-    assert rejected.is_error and json.loads(rejected.text) == expected
-    assert json.loads(rejected.text)["process_status"] == "not_started"
-    journal = json.loads(
-        (harness.workspaces.state_directory / "workspace-recoveries.json").read_bytes()
-    )
-    (fault,) = journal["faults"].values()
-    assert fault["scope_key"] == scope.key and fault["binding"]["file_id"] == scope.binding.file_id
-    assert (
-        fault["first_failure"]["relative_path"] == "fixture/private" and not journal["operations"]
-    )
-    assert not harness.starts and not harness.approvals
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="workspace recovery requires Windows")
-@pytest.mark.parametrize(
-    ("entry", "fail_scan"),
-    [
-        ("exec", 1),
-        ("exec", 2),
-        ("exec", 3),
-        ("host", 1),
-        ("host", 2),
-        ("host", 3),
-        ("screenshot", 1),
-        ("screenshot", 2),
-        ("screenshot", 3),
-        ("screenshot", 4),
-    ],
-)
-def test_failed_scan_persists_its_own_bound_observation_before_dispatch(
-    harness: _Harness,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    entry: str,
-    fail_scan: int,
-) -> None:
-    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
-    blocked = scope.path / "private"
-    blocked.mkdir()
-    scandir = os.scandir
-    inspections = 0
-
-    def deny_once(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-        nonlocal inspections
-        if path == blocked:
-            inspections += 1
-            if inspections == fail_scan:
-                raise PermissionError(13, "fixture denied", str(path))
-        return scandir(path)
-
-    monkeypatch.setattr(os, "scandir", deny_once)
-    extra: dict[str, Any] = {}
+    extra = kwargs if entry in {"cwd", "additional"} else {}
     if entry == "screenshot":
         package = tmp_path / "screenshot"
         script = "scripts/take_screenshot.ps1"
@@ -334,35 +226,50 @@ def test_failed_scan_persists_its_own_bound_observation_before_dispatch(
         (package / script).write_text("# fixture", encoding="utf-8")
         skill = _activation(package, skill_id="builtin/screenshot", source="builtin")
         extra = {
-            "argv": [sys.executable, script],
+            "argv": [sys.executable, script, "fake:buffered"],
             "skill": {"entry": script, "workdir": "."},
             COMMAND_SKILL_SNAPSHOT_ARG: _turn_snapshot(skill),
         }
     result = harness.invoke(host=entry == "host", **extra)
-    assert result.is_error and inspections == fail_scan
-    assert len(harness.approvals) == int(fail_scan != 1)
-    payload = json.loads(result.text)
-    assert payload["process_status"] == "not_started"
-    assert payload["semantic_status"] == "not_evaluated"
-    assert payload["stage"] == (
-        "workspace_preflight"
-        if fail_scan == 1
-        else "workspace_registration"
-        if fail_scan == (4 if entry == "screenshot" else 3)
-        else "workspace_recheck"
+    assert not result.is_error, result.text
+    assert len(harness.approvals) == len(harness.starts) == 1
+    if entry in {"exec", "host"}:
+        assert harness.starts == [scope.path]
+    assert witness.read_bytes() == b"unrelated"
+    assert not enumerated
+    assert not (harness.workspaces.state_directory / "workspace-recoveries.json").exists()
+
+
+@pytest.mark.parametrize("during_approval", [False, True])
+@pytest.mark.parametrize("access", ["read_only", "read_write"])
+def test_file_grant_rejects_hard_link_even_if_file_identity_is_unchanged(
+    harness: _Harness, tmp_path: Path, during_approval: bool, access: str
+) -> None:
+    scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
+    target = scope.path / "grant"
+    target.write_bytes(b"asset")
+    outside = tmp_path / "external"
+
+    def link() -> None:
+        os.link(target, outside)
+
+    if during_approval:
+        harness.before_decision = link
+    else:
+        try:
+            link()
+        except OSError as exc:
+            pytest.skip(f"hard links unavailable: {exc}")
+    result = harness.invoke(
+        access={
+            "filesystem": "read_only",
+            "additional_roots": [{"path": str(target), "access": access}],
+        }
     )
-    assert payload["workspace"] == {
-        "reason": "access_denied",
-        "relative_path": "private",
-        "recovery_state": "requires_confirmation",
-    }
-    assert not harness.starts
-    assert not harness.workspaces.store.unbounded_host_uses()
+    assert result.is_error and not harness.starts
+    assert len(harness.approvals) == int(during_approval)
+    assert outside.read_bytes() == b"asset"
     assert not harness.workspaces.store.snapshot(scope.key, scope.binding).uses
-    (fault,) = harness.recovery.maintenance_failures({SESSION: "desktop"})
-    assert fault["session_id"] == SESSION and fault["tool_call_id"] == "call"
-    assert fault["source"] == ("screenshot" if entry == "screenshot" else "command")
-    assert fault["operation"] is None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Job evidence")
@@ -403,7 +310,7 @@ def test_denied_root_binding_never_authorizes_repair_or_starts_a_process(
     assert payload["process_status"] == "not_started" and payload["stage"] == stage
     assert payload["workspace"] == {"reason": "access_denied"}
     assert "private binding details" not in result.text and scope.key not in result.text
-    assert not harness.recovery.maintenance_failures({SESSION: "desktop"})
+    assert not (harness.workspaces.state_directory / "workspace-recoveries.json").exists()
     assert not harness.workspaces.store.unbounded_host_uses()
     assert not harness.workspaces.store.snapshot(scope.key, scope.binding).uses
 
@@ -612,9 +519,9 @@ def test_without_owned_job_evidence_commands_leave_materialization_and_cleanup_a
             s.execution_result == "exited" and s.resource_state == "unverified"
             for s in harness.runtime.snapshots(session_id=SESSION)
         )
-        with harness.workspaces.materialization(scope, added_bytes=2, added_files=1):
+        with harness.workspaces.materialization(scope):
             (scope.path / "attachment").write_bytes(b"ok")
-        assert harness.workspaces.inspect(scope).bytes == 2
+        assert (scope.path / "attachment").read_bytes() == b"ok"
         assert harness.workspaces.begin_cleanup(scope, "delete-session").status == "running"
     finally:
         harness.close()
@@ -712,7 +619,7 @@ def test_preparation_io_failure_is_sanitized_and_never_starts(
         (package / script).write_text("# fixture", encoding="utf-8")
         skill = _activation(package, skill_id="builtin/screenshot", source="builtin")
         extra = {
-            "argv": [sys.executable, script],
+            "argv": [sys.executable, script, "fake:buffered"],
             "skill": {"entry": script, "workdir": "."},
             COMMAND_SKILL_SNAPSHOT_ARG: _turn_snapshot(skill),
         }
@@ -723,15 +630,15 @@ def test_preparation_io_failure_is_sanitized_and_never_starts(
         raise OSError(code, "private detail", private)
 
     def fail_mkdir(path: Path, *args: Any, **kwargs: Any) -> None:
-        if (
-            (stage == "run_temp" and path.name == "temp")
-            or (stage == "skill_snapshot" and path.name.startswith(".staging-"))
-            or (stage == "screenshot_output" and path.name.startswith("screenshot-"))
+        if (stage == "run_temp" and path.name == "temp") or (
+            stage == "skill_snapshot" and path.name.startswith(".staging-")
         ):
             raise OSError(code, "private detail", private)
         mkdir(path, *args, **kwargs)
 
-    if stage == "skill_update_receipt":
+    if stage == "screenshot_output":
+        monkeypatch.setattr(tools, "create_screenshot_output", fail_receipt)
+    elif stage == "skill_update_receipt":
         monkeypatch.setattr(tools, "prepare_update_receipt", fail_receipt)
     else:
         monkeypatch.setattr(Path, "mkdir", fail_mkdir)

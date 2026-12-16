@@ -12,16 +12,16 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
-from agent.command_runtime import CommandRuntime
+from agent.command_runtime import CommandProcessSnapshot, CommandRuntime
 from agent.command_runtime.runtime import sandbox_context
 from agent.session_workspaces import native
 from agent.session_workspaces.manager import WorkspaceManager, WorkspaceScope
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
 
-# Use the private-staging/ordinary-child move from workspace_probe/production_fixture.py.
-# The packaged Python creates the files. Only the frozen product can grant host access.
+# Move private leaves to an enumerable parent so the host can identify one by
+# name without being able to read it. A separately denied directory exercises
+# the grant for traversal during authorized deletion.
 _CREATE_FIXTURE = """
 import pathlib, tempfile
 root = pathlib.Path.cwd()
@@ -32,6 +32,15 @@ artifact = staging / "artifact"
 artifact.mkdir()
 (artifact / "selected.bin").write_bytes(b"AF managed workspace selected\\n")
 (artifact / "other.bin").write_bytes(b"AF managed workspace other\\n")
+for name in ("selected.bin", "other.bin"):
+    leaf = artifact / name
+    before = leaf.stat()
+    target = root / name
+    leaf.rename(target)
+    after = target.stat()
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+        raise RuntimeError("fixture file identity changed")
+(artifact / "cleanup.bin").write_bytes(b"AF private cleanup fixture\\n")
 before = artifact.stat()
 private = root / "private"
 artifact.rename(private)
@@ -64,72 +73,102 @@ def _require_worker(capability: str, result: dict[str, Any]) -> None:
         raise RuntimeError(f"frozen workspace {capability} worker failed: {result}")
 
 
-def _confirmed_count(
-    service: WorkspaceRecoveryService, session_id: str, scope: WorkspaceScope
-) -> dict[str, Any]:
-    """Use the same protected observation and confirmation as the settings entry."""
-    if not service.note_failure(session_id, "doctor-denied", scope):
-        raise RuntimeError("frozen workspace fault was not registered")
-    observations = service.maintenance_failures({session_id: None})
+def _verify_reopen(
+    service: WorkspaceRecoveryService, scope: WorkspaceScope, operation: str, worker_id: str
+) -> None:
+    """Bind the completed read to the same root and worker after restarting the service."""
+    snapshot = service.manager.store.snapshot(scope.key, scope.binding)
+    receipt = snapshot.receipt
     if (
-        len(observations) != 1
-        or observations[0].get("tool_call_id") != "doctor-denied"
-        or observations[0]["resolved"]
-        or observations[0]["operation"] is not None
+        not receipt
+        or receipt.operation_id != operation
+        or receipt.kind != "maintenance"
+        or receipt.status != "verified"
+        or snapshot.uses
+        or service.manager.store.pending_intents(scope.key)
     ):
-        raise RuntimeError("frozen workspace preflight observation did not survive discovery")
-    key = str(uuid4())
-    fault = observations[0]["fault_id"]
-    operation = service.start_registered(session_id, fault, key)["operation_id"]
-    if service.start_registered(session_id, fault, key)["operation_id"] != operation:
-        raise RuntimeError("frozen workspace confirmation launched a duplicate operation")
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        result = service.get(session_id, operation)
-        if result is None or result["status"] != "running":
-            break
-        time.sleep(0.1)
-    else:
-        raise RuntimeError("frozen workspace count timed out")
-    if (
-        not result
-        or result.get("status") != "verified"
-        or result.get("usage_status") != "compliant"
-        or result.get("operation_id") != operation
-        or result.get("session_id") != session_id
-    ):
-        raise RuntimeError(f"frozen workspace confirmation failed: {result}")
-    # The public snapshot intentionally omits privileged worker diagnostics. Bind
-    # the private count receipt before the next capability replaces this audit.
-    receipts = [
+        raise RuntimeError("frozen workspace did not recover the completed read after reopen")
+    audits = [
         json.loads(path.read_bytes())
         for path in service.manager.store.directory.glob("workspace-maintenance-*.json")
     ]
     if (
-        len(receipts) != 1
-        or receipts[0].get("operation_id") != operation
-        or receipts[0].get("scope_key") != scope.key
-        or receipts[0].get("binding") != asdict(scope.binding)
-        or receipts[0].get("capability") != "count"
+        len(audits) != 1
+        or audits[0].get("operation_id") != operation
+        or audits[0].get("worker_process_id") != worker_id
+        or audits[0].get("scope_key") != scope.key
+        or audits[0].get("binding") != asdict(scope.binding)
+        or audits[0].get("capability") != "read"
     ):
-        raise RuntimeError("missing or mismatched frozen workspace count receipt")
-    return receipts[0]
+        raise RuntimeError("missing or mismatched frozen workspace read receipt")
+    _require_worker("read", audits[0])
 
 
-def _verify_reopen(service: WorkspaceRecoveryService, session_id: str, operation: str) -> None:
-    rows = service.maintenance_failures({session_id: None})
-    result = service.get(session_id, operation)
+def _require_private_directory(scope: WorkspaceScope) -> None:
+    # Use the same rights the cleanup service checks before an enumeration grant.
+    # A missing branch, inaccessible root or sharing violation is not evidence.
+    with native.pin_root(scope.path, expected=scope.binding) as root:
+        native.named_binding(root, "private", directory=True)
+        try:
+            with native.pin_relative(root, "private", directory=True, access="list"):
+                raise RuntimeError("frozen workspace unexpectedly listed the private directory")
+        except PermissionError as error:
+            winerror = getattr(error, "winerror", None)
+            if winerror == 5 or (winerror is None and error.errno == errno.EACCES):
+                return
+            raise
+
+
+def _verify_workers(
+    workers: tuple[CommandProcessSnapshot, ...],
+    scope: WorkspaceScope,
+    read: dict[str, Any],
+    grant: dict[str, Any],
+) -> dict[str, str]:
+    """Match the observed processes to the stages actually required by this ACL."""
     if (
-        len(rows) != 1
-        or not rows[0]["resolved"]
-        or (rows[0]["operation"] or {}).get("operation_id") != operation
-        or service.maintenance_session(operation) != session_id
-        or not result
-        or result.get("operation_id") != operation
-        or result.get("status") != "verified"
-        or result.get("usage_status") != "compliant"
+        grant.get("receipt") != f"delete:{scope.key}"
+        or grant.get("binding") != asdict(scope.binding)
+        or grant.get("status") != "verified"
     ):
-        raise RuntimeError("frozen workspace did not recover the completed operation after reopen")
+        raise RuntimeError("frozen workspace cleanup receipt does not match the original scope")
+    # The directory was not enumerable at deletion. Recheck DELETE afterwards:
+    # existing rights can make a second grant unnecessary.
+    stages = grant["stages"]
+    if [stage["capability"] for stage in stages] not in (["count"], ["count", "delete"]):
+        raise RuntimeError("unexpected frozen workspace cleanup stages")
+    ids = {"read": read["worker_process_id"]}
+    for stage in stages:
+        capability = stage["capability"]
+        _require_worker(capability, stage)
+        ids[capability] = stage["worker_process_id"]
+    by_pid = {worker.process_id: worker for worker in workers}
+    if len(ids) != len(workers) or set(ids.values()) != set(by_pid) or len(by_pid) != len(ids):
+        raise RuntimeError("frozen workspace worker identities do not match the receipts")
+    cleanup_ids = set()
+    for capability, pid in ids.items():
+        worker = by_pid[pid]
+        if (
+            worker.tool_name != "workspace_maintenance"
+            or worker.run_id != worker.tool_call_id
+            or worker.execution_result != "exited"
+            or worker.resource_state != "closed"
+            or worker.exit_code != 0
+            or worker.sandbox_type != "windowsRestrictedToken"
+        ):
+            raise RuntimeError("restricted workspace worker lacks confirmed resource closure")
+        if capability == "read":
+            if worker.run_id != read["operation_id"]:
+                raise RuntimeError("frozen workspace read operation changed")
+        else:
+            if not worker.run_id.startswith("clean_") or not worker.run_id.endswith(
+                "_" + capability
+            ):
+                raise RuntimeError("wrong cleanup capability for the observed process")
+            cleanup_ids.add(worker.run_id.removesuffix("_" + capability))
+    if len(cleanup_ids) != 1:
+        raise RuntimeError("frozen workspace cleanup workers belong to different operations")
+    return ids
 
 
 def run_workspace_smoke(
@@ -212,30 +251,20 @@ def _verify_workspace(
         or created.stdout_tail.strip() != b"created-private-pair"
     ):
         raise RuntimeError(f"restricted workspace fixture failed: {created.to_dict()}")
-    before = manager.inspect(scope)
-    if before.status != "unknown" or not before.failure or before.failure.kind != "access_denied":
-        raise RuntimeError(f"workspace fixture did not reproduce the host access denial: {before}")
-
+    _require_private_directory(scope)
     service = WorkspaceRecoveryService(manager, runtime)
     try:
-        count = _confirmed_count(service, session_id, scope)
-        _require_worker("count", count)
-        if (count["usage_status"], count["files"], count["bytes"]) != ("compliant", 2, 57):
-            raise RuntimeError(f"frozen workspace did not account for both files: {count}")
-        service.close()
-        manager = WorkspaceManager(data_root / "command-workspaces", data_root / "state")
-        service = WorkspaceRecoveryService(manager, runtime)
-        _verify_reopen(service, session_id, count["operation_id"])
-        selected = scope.path / "private" / "selected.bin"
+        manager.preflight(scope)
+        _require_private_directory(scope)
+        if runtime.snapshots(session_id=scope.key):
+            raise RuntimeError("workspace admission launched a maintenance worker")
+        selected = scope.path / "selected.bin"
         other = selected.with_name("other.bin")
         _require_access_denied(selected)
         _require_access_denied(other)
-        location = "private/selected.bin"
-        with (
-            native.pin_root(scope.path, expected=scope.binding) as root,
-            native.pin_relative(root, "private", directory=True) as parent,
-        ):
-            selected_id = native.named_binding(parent, selected.name, directory=False)
+        location = selected.name
+        with native.pin_root(scope.path, expected=scope.binding) as root:
+            selected_id = native.named_binding(root, selected.name, directory=False)
         read = service.repair(
             scope,
             capability="read",
@@ -243,6 +272,12 @@ def _verify_workspace(
             expected_selected={location: selected_id},
         )
         _require_worker("read", read)
+        service.close()
+        manager = WorkspaceManager(data_root / "command-workspaces", data_root / "state")
+        service = WorkspaceRecoveryService(manager, runtime)
+        _verify_reopen(service, scope, read["operation_id"], read["worker_process_id"])
+        manager.preflight(scope)
+        _require_private_directory(scope)
         if selected.read_bytes() != b"AF managed workspace selected\n":
             raise RuntimeError("frozen workspace selected content mismatch")
         _require_access_denied(other)
@@ -259,7 +294,7 @@ def _verify_workspace(
         if (
             not cleanup
             or cleanup["status"] != "complete"
-            or cleanup["removed_count"] != 4
+            or cleanup["removed_count"] != 5
             or cleanup.get("grant_status") != "verified"
             or cleanup.get("first_native_error") != 5
             or scope.path.exists()
@@ -267,26 +302,10 @@ def _verify_workspace(
             raise RuntimeError(f"frozen workspace cleanup did not settle: {cleanup}")
     finally:
         service.close()
-    worker_ids = {"count": count["worker_process_id"], "read": read["worker_process_id"]}
-    workers = runtime.snapshots(session_id=scope.key)
-    delete_workers = [w for w in workers if w.run_id.endswith("_delete")]
-    if len(workers) != 3 or len(delete_workers) != 1:
-        raise RuntimeError("expected one count, read and delete worker for the bound workspace")
-    worker_ids["delete"] = delete_workers[0].process_id
-    if not any(
-        w.process_id == worker_ids["count"] and w.run_id == w.tool_call_id == count["operation_id"]
-        for w in workers
-    ):
-        raise RuntimeError("frozen workspace count worker does not match the confirmed operation")
-    if {w.process_id for w in workers} != set(worker_ids.values()) or any(
-        w.tool_name != "workspace_maintenance"
-        or w.execution_result != "exited"
-        or w.resource_state != "closed"
-        or w.exit_code != 0
-        or w.sandbox_type != "windowsRestrictedToken"
-        for w in workers
-    ):
-        raise RuntimeError("restricted workspace workers lack confirmed resource closure")
+    (grant_path,) = manager.store.directory.glob("workspace-cleanup-grant-*.json")
+    worker_ids = _verify_workers(
+        runtime.snapshots(session_id=scope.key), scope, read, json.loads(grant_path.read_bytes())
+    )
     with Path(sys.executable).open("rb") as launcher:
         digest = hashlib.file_digest(launcher, "sha256").hexdigest()
     return {
@@ -294,9 +313,9 @@ def _verify_workspace(
         "stagedExeSha256": digest,
         "creatorSandbox": created.sandbox_type,
         "creatorResources": created.resource_state,
-        "initialHostFailure": before.failure.kind,
-        "confirmedOperation": {"operationId": count["operation_id"], "serviceReopen": "verified"},
-        "count": {"files": count["files"], "bytes": count["bytes"], "contentAccess": "denied"},
+        "initialHostFailure": "access_denied",
+        "readOperation": {"operationId": read["operation_id"], "serviceReopen": "verified"},
+        "privateDirectory": "denied_until_cleanup",
         "read": {"selectedContent": "verified", "unselectedContent": "denied"},
         "workers": {
             kind: {"processId": pid, "resourceState": "closed"} for kind, pid in worker_ids.items()

@@ -13,13 +13,14 @@ if TYPE_CHECKING:
     from agent.session_workspaces.types import RootBinding
 
 MATCH = "AF191_OK"
+PHASES = ("host_first", "exec_first", "host_retry", "exec_retry", "python_healthy")
 
 
 def counter_names(nonce: str) -> dict[str, str]:
     value = UUID(nonce)
     if value.version != 4 or value.hex != nonce:
         raise ValueError("invalid fixture")
-    return {kind: f"af191-{kind}-{nonce}.txt" for kind in ("host", "exec", "python")}
+    return {phase: f"af191-{phase}-{nonce}.txt" for phase in PHASES}
 
 
 class DesktopCounters(AbstractContextManager):
@@ -42,36 +43,36 @@ class DesktopCounters(AbstractContextManager):
             raise ValueError("counter scope changed")
         pinned._open_handle()
 
-    def prepare(self, pinned: native.PinnedObject, kind: str) -> None:
+    def prepare(self, pinned: native.PinnedObject, phase: str) -> None:
         from agent.session_workspaces import native
 
         with self._lock:
             self._check_scope(pinned)
-            if kind not in self.names or kind in self._prepared:
+            if phase not in self.names or phase in self._prepared:
                 raise ValueError("unexpected counter preparation")
-            name = self.names[kind]
+            name = self.names[phase]
             with (self.scope / name).open("xb"):
                 # Retain a shared-read/write handle across dispatch. Windows refuses replacement.
                 self._pins.enter_context(native.pin_relative(pinned, name, directory=False))
-            self._prepared.add(kind)
+            self._prepared.add(phase)
 
     def counts(self, pinned: native.PinnedObject) -> dict[str, int]:
         with self._lock:
             self._check_scope(pinned)
             counts = {}
-            for kind, name in self.names.items():
+            for phase, name in self.names.items():
                 path = self.scope / name
-                if kind not in self._prepared:
+                if phase not in self._prepared:
                     try:
                         path.lstat()
                     except FileNotFoundError:
-                        counts[kind] = 0
+                        counts[phase] = 0
                         continue
                     raise ValueError("unexpected existing counter")
-                expected = MATCH.encode("ascii") + (b"\n" if kind == "python" else b"\r\n")
+                expected = MATCH.encode("ascii") + (b"\n" if phase == "python_healthy" else b"\r\n")
                 with path.open("rb") as stream:
                     content = stream.read(len(expected) + 1)
                 if content not in (b"", expected):
                     raise ValueError("invalid counter or repeated execution")
-                counts[kind] = int(content == expected)
+                counts[phase] = int(content == expected)
             return counts

@@ -118,6 +118,11 @@ class ExecServerClient:
             return bytes(self._stderr_tail).decode("utf-8", errors="replace")
 
     @property
+    def has_pending_requests(self) -> bool:
+        with self._state_lock:
+            return bool(self._pending)
+
+    @property
     def disconnected(self) -> bool:
         return self._closed.is_set()
 

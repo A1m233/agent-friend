@@ -56,6 +56,21 @@ def test_root_replacement_preserved(tmp_path: Path) -> None:
     assert (root / "replacement").exists() and moved.is_dir()
 
 
+def test_root_cannot_inherit_a_new_parent_after_logical_deletion(tmp_path: Path) -> None:
+    root, binding = _workspace(tmp_path)
+    (root / "keep").touch()
+    with native.pin_root(root.parent) as parent:
+        original = parent.binding
+    old = tmp_path / "old"
+    root.parent.rename(old)
+    root.parent.mkdir()
+    (old / root.name).rename(root)
+    result = safe_cleanup.remove_workspace(root, binding, expected_parent=original)
+    assert result.status == "failed" and result.removed_count == 0
+    assert result.failure and result.failure.code == "workspace_object_changed"
+    assert (root / "keep").is_file()
+
+
 def test_entire_tree_validated_before_removing_safe_siblings(tmp_path: Path) -> None:
     root, binding = _workspace(tmp_path)
     (root / "normal").touch()
@@ -185,14 +200,51 @@ def test_partial_removal_can_resume_against_original_root(
     assert retry.status == "complete" and retry.removed_count == 3
 
 
-def test_preflight_budget_cannot_delete_first_batch(
+def test_command_resource_preflight_budget_cannot_delete_first_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root, binding = _workspace(tmp_path)
+    root = tmp_path / "temp"
+    root.mkdir()
+    with native.pin_root(root) as item, native.pin_root(tmp_path) as parent:
+        binding, parent_binding = item.binding, parent.binding
     (root / "a").touch()
     (root / "b").touch()
     monkeypatch.setattr(safe_cleanup, "MAX_ENTRIES", 2)
-    result = safe_cleanup.remove_workspace(root, binding)
+    result = safe_cleanup.remove_command_resource(root, binding, parent=parent_binding)
     assert result.status == "failed" and result.removed_count == 0
     assert result.failure and result.failure.code == "workspace_cleanup_limit"
     assert sorted(p.name for p in root.iterdir()) == ["a", "b"]
+
+
+def test_large_workspace_reclaims_all_batches_and_pins_parent_until_done(tmp_path: Path) -> None:
+    root, binding = _workspace(tmp_path)
+    nested = root / "nested"
+    nested.mkdir()
+    for index in range(4096):
+        (nested / str(index)).touch()
+    (root / "another").mkdir()
+    (root / "another" / "file").touch()
+    observed: list[str] = []
+
+    def record_pending(pending: dict[str, object], removed: int) -> bool:
+        assert removed == len(observed)
+        if removed == 0:
+            with pytest.raises(OSError):
+                root.rename(tmp_path / "moved")
+        if pending.get("version") == 2:
+            children = pending["children"]
+            assert isinstance(children, list) and len(children) <= 64
+            parent = Path(str(pending["parent_path"]))
+            observed.extend((parent / row["name"]).as_posix() for row in children)
+        else:
+            observed.append(str(pending["path"]))
+        return True
+
+    result = safe_cleanup.remove_workspace(root, binding, record_pending=record_pending)
+    assert result.status == "complete" and result.removed_count == 4100
+    assert len(set(observed)) == 4100 and observed[-1] == "."
+    assert observed.index("nested") > max(
+        i for i, name in enumerate(observed) if name.startswith("nested/")
+    )
+    assert observed.index("another") > observed.index("another/file")
+    assert not root.exists()

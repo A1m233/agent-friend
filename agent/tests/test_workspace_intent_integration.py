@@ -19,9 +19,8 @@ from agent.session_workspaces.coordination import (
     WorkspaceConflict,
     workspace_owner,
 )
-from agent.session_workspaces.manager import WorkspaceManager, WorkspaceScope, WorkspaceUnavailable
+from agent.session_workspaces.manager import WorkspaceManager, WorkspaceScope
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
-from agent.session_workspaces.usage import MAX_SESSION_WORKSPACE_FILE_BYTES
 from agent.sessions import JsonlSessionStore, Session
 
 pytestmark = pytest.mark.skipif(
@@ -248,9 +247,10 @@ def test_interrupted_read_does_not_block_normal_writes_after_settled_resources(
                 write_target = independent
             else:
                 write_target = target
-                assert reopened.preflight(target).bytes == (3 if state == "changed_file" else 5)
-            with pytest.raises(WorkspaceUnavailable, match="quota_exceeded"):
-                reopened.preflight(write_target, added_bytes=2**40)
+                assert target.path.joinpath("image.dat").stat().st_size == (
+                    3 if state == "changed_file" else 5
+                )
+            reopened.preflight(write_target)
             reopened.use(write_target, "normal-write", "sandbox", ["."])
             reopened.finish_use(write_target, "normal-write", "closed")
             recovery.track_process([independent], "other-host", "host")
@@ -417,68 +417,30 @@ def test_cleanup_replacement_distinguishes_object_loss_from_in_flight_dispositio
             service.release_unstarted([independent], "other-host")
 
 
-def test_failed_count_with_closed_worker_returns_writes_to_actual_usage_gate(
+def test_unrelated_writes_never_request_count_for_a_private_subdirectory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with _instance(tmp_path, "count-runtime", monkeypatch) as (manager, runtime, service):
+    with _instance(tmp_path, "count-runtime", monkeypatch) as (manager, _, service):
         scope = manager.ensure(manager.plan("count-failure"))
         private = scope.path / "private"
         private.mkdir()
         file = private / "data"
-        file.write_bytes(b"count me")
+        file.write_bytes(b"untouched")
         scan = os.scandir
-        calls: list[str] = []
 
         def deny_selected_directory(path: Any) -> Any:
             if path == private:
-                raise PermissionError("unreadable directory")
+                pytest.fail("an unrelated write must not enumerate the private directory")
             return scan(path)
 
-        def failed_count(
-            target: WorkspaceScope, capability: str, selected: tuple[str, ...], op: str
-        ) -> dict[str, Any]:
-            assert target == scope and capability == "count" and not selected
-            calls.append(op)
-            manager.store.mark_count_dispatch(
-                scope.key, scope.binding, op, runtime.instance_id, "failed-worker"
-            )
-            runtime._lifecycle.begin(
-                "failed-worker", scope="sandbox", session_id=scope.key, run_id=op, tool_call_id=op
-            )
-            runtime._lifecycle.change(
-                "failed-worker",
-                phase="finished",
-                execution_result="exited",
-                resource_state="closed",
-                resource_evidence="observed_exit_owned_scope_empty",
-                exit_code=1,
-            )
-            return {
-                "status": "failed",
-                "phase": "worker_exited",
-                "error_code": "workspace_unknown_owner",
-                "worker_execution": "exited",
-                "worker_exit_code": 1,
-                "worker_process_id": "failed-worker",
-            }
-
-        monkeypatch.setattr(service, "_worker", failed_count)
-        with monkeypatch.context() as denied:
-            denied.setattr(os, "scandir", deny_selected_directory)
-            result = service.repair(scope, operation_id="count-failed")
-            assert result["worker_execution"] == "exited" and result["status"] == "failed"
-            with pytest.raises(WorkspaceUnavailable, match="usage_unavailable") as blocked:
-                manager.preflight(scope)
-            assert (
-                blocked.value.usage.failure and blocked.value.usage.failure.kind == "access_denied"
-            )
-        assert manager.preflight(scope).bytes == len(b"count me")
-        with manager.materialization(scope, added_files=1, added_bytes=1):
+        monkeypatch.setattr(service, "_worker", _unexpected)
+        monkeypatch.setattr(os, "scandir", deny_selected_directory)
+        manager.preflight(scope)
+        with manager.materialization(scope):
             (scope.path / "after").write_bytes(b"x")
-        with file.open("r+b") as stream:
-            stream.truncate(MAX_SESSION_WORKSPACE_FILE_BYTES + 1)
-        with pytest.raises(WorkspaceUnavailable, match="quota_exceeded") as over:
-            manager.use(scope, "next", "sandbox", ["."])
-        assert over.value.usage.bytes == MAX_SESSION_WORKSPACE_FILE_BYTES + 2
-        assert calls == ["count-failed"]
+        manager.use(scope, "next", "sandbox", ["."])
+        manager.finish_use(scope, "next", "closed")
+        assert file.read_bytes() == b"untouched"
+        assert not manager.store.count_attempts()
+        assert not manager.store.pending_intents()

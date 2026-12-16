@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -35,12 +36,25 @@ from runtime_config import DesktopSettingsReader
 from ..presence import PresenceRegistry
 from .debug import DEBUG_EVENT_PREFIX
 from .generation import NotificationGenerator
-from .workspace import WORKSPACE_EVENT_PREFIX, WORKSPACE_NOTICE
 
 logger = logging.getLogger(__name__)
 
 _PROJECTION_BATCH = 32
 _EXTERNAL_CHECK_SECONDS = 30.0
+_LEGACY_WORKSPACE_PREFIX = "workspace:"
+
+
+def _is_workspace_notice(item: NotificationRecord) -> bool:
+    # Old maintenance episodes used a SHA-256 identifier. Preserve actual
+    # approvals and run results even if a legacy producer used a similar key.
+    fact = item.fact
+    return (
+        fact.kind == "needs_action"
+        and fact.approval_id is None
+        and fact.run_id is None
+        and bool(fact.session_id)
+        and re.fullmatch(_LEGACY_WORKSPACE_PREFIX + "[a-f0-9]{64}", fact.event_key) is not None
+    )
 
 
 def _run_context(
@@ -80,7 +94,6 @@ class NotificationService:
         todos: TodoStore | None = None,
         approvals: ApprovalBroker | None = None,
         session_metadata_store: SessionMetadataStore | None = None,
-        workspace_episodes: Callable[[], dict[str, str]] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.store, self.sessions, self.presence = store, sessions, presence
@@ -94,84 +107,33 @@ class NotificationService:
         self._locked_pending = False
         self._threads: list[threading.Thread] = []
         self._projection_lock = threading.Lock()
-        self._workspace_episodes = workspace_episodes
-        self._workspace_lock = threading.Lock()
-        self._workspace_dirty = threading.Event()
-        self._workspace_dirty.set()
-        self._workspace_active: dict[str, str] | None = None
-        self._workspace_next_check = 0.0
 
     def _changed(self) -> None:
         with self._wake:
             self._change_number += 1
             self._wake.notify_all()
 
-    def on_workspace_failure(self, session_id: str, episode_id: str) -> None:
-        # The command thread only signals. The protected journal, read off-thread,
-        # is authoritative even when the process stopped before this callback.
-        self._workspace_dirty.set()
-        self._changed()
+    def _retire_workspace_notices(self) -> None:
+        # Use the ledger's indexed lookup once on startup, without opening any workspace.
+        for item in self.store.for_event_prefix(_LEGACY_WORKSPACE_PREFIX):
+            self._retire_workspace_notice(item)
 
-    def _sync_workspace(self, *, force: bool = False) -> bool:
-        if self._workspace_episodes is None:
-            return True
-        if not self._workspace_lock.acquire(blocking=force):
-            return False
-        try:
-            if (
-                not force
-                and not self._workspace_dirty.is_set()
-                and time.monotonic() < self._workspace_next_check
-            ):
-                return True
-            self._workspace_dirty.clear()
-            self._workspace_next_check = time.monotonic() + 15
-            active = self._workspace_episodes()
-            if not active:
-                # A different Bridge may be writing to the same profile.
-                self._workspace_next_check = time.monotonic() + 60
-            if active == self._workspace_active:
-                return True
-            items = {
-                item.fact.event_key.removeprefix(WORKSPACE_EVENT_PREFIX): item
-                for item in self.store.for_event_prefix(WORKSPACE_EVENT_PREFIX)
-            }
-            for episode, item in items.items():
-                if active.get(episode) == item.fact.session_id:
-                    continue
-                if item.delivery["status"] == "presented":
-                    self.dismiss(item.notification_id, version=item.version)
-                elif item.delivery["status"] not in {"dismissed", "invalidated"}:
-                    self._publish(self.store.suppress(item.notification_id))
-            for episode, session_id in active.items():
-                if episode in items:
-                    continue
-                # No session title, messages, approval or persona generation: this
-                # is a host maintenance notice, including for private background work.
-                self.accept(
-                    NotificationFact(
-                        event_key=WORKSPACE_EVENT_PREFIX + episode,
-                        kind="needs_action",
-                        title="会话工作区",
-                        persona_id=BUILTIN_DEFAULT_PERSONA_ID,
-                        session_id=session_id,
-                        created_at=self.clock(),
-                    ),
-                    provided_text=WORKSPACE_NOTICE,
-                )
-            self._workspace_active = active
-            return True
-        except Exception:
-            # A failed read must never be interpreted as a successful recovery.
-            logger.warning("workspace notice reconciliation unavailable", exc_info=True)
-            return False
-        finally:
-            self._workspace_lock.release()
+    def _retire_workspace_notice(self, item: NotificationRecord) -> NotificationRecord:
+        status = item.delivery["status"]
+        if not _is_workspace_notice(item) or status in {"dismissed", "invalidated"}:
+            return item
+        if status != "presented":
+            # Another window may have presented it since the read.
+            item = self.store.suppress(item.notification_id)
+            if item.delivery["status"] != "presented":
+                return self._publish(item)
+        return self.dismiss(item.notification_id, version=item.version)
 
     def start(self) -> None:
         if self._threads:
             return
         self._stopping.clear()
+        self._retire_workspace_notices()
         for item in self.store.recover_generation():
             self._publish(item)
         self._threads = [
@@ -256,10 +218,7 @@ class NotificationService:
         if fact.kind == "needs_action":
             if not settings.get("notificationNeedsActionEnabled", True):
                 return False
-            if fact.event_key.startswith(WORKSPACE_EVENT_PREFIX):
-                if self._workspace_episodes is None or fact.approval_id or not fact.session_id:
-                    return False
-            elif self.approvals is None or not any(
+            if self.approvals is None or not any(
                 request.request_id == fact.approval_id for request in self.approvals.pending()
             ):
                 return False
@@ -282,6 +241,7 @@ class NotificationService:
         return True
 
     def _revalidate(self, item: NotificationRecord) -> NotificationRecord:
+        item = self._retire_workspace_notice(item)
         if item.delivery["status"] in {"presented", "dismissed", "invalidated"}:
             return item
         if not self._valid(item):
@@ -291,20 +251,19 @@ class NotificationService:
 
     def snapshot(self) -> list[dict[str, Any]]:
         # Include tombstones so a delayed push/snapshot cannot resurrect an old bubble.
-        self._sync_workspace()
         return [self._revalidate(item).to_wire() for item in self.store.list()]
 
     def snapshot_since(self, token: str | None) -> dict[str, Any]:
-        self._sync_workspace()
         # Validity also depends on the clock, approval status, settings and foreground session.
-        # Only pending or prepared delivery can change here. State transitions enter the same
-        # durable revision stream as concurrent writes and as events missed during reconnect.
+        # Validate open deliveries before obtaining the cursor. State transitions
+        # enter the same durable revision stream as events missed during reconnect.
         for item in self.store.open_deliveries():
             self._revalidate(item)
         cursor, changed = self.store.snapshot_since(token)
         return {
             "cursor": cursor,
-            "notifications": [item.to_wire() for item in changed],
+            # A mixed-version peer can publish a legacy receipt after startup.
+            "notifications": [self._retire_workspace_notice(item).to_wire() for item in changed],
         }
 
     def invalidate_session(self, session_id: str) -> None:
@@ -312,15 +271,10 @@ class NotificationService:
             self._publish(self.store.suppress(notification_id))
 
     def _check_presentation(self, notification_id: str) -> NotificationRecord:
-        item = self.store.get(notification_id)
-        if item.fact.event_key.startswith(WORKSPACE_EVENT_PREFIX):
-            if not self._sync_workspace(force=True):
-                raise NotificationConflict("workspace maintenance status is unavailable")
-            item = self.store.get(notification_id)
-            episode = item.fact.event_key.removeprefix(WORKSPACE_EVENT_PREFIX)
-            if (self._workspace_active or {}).get(episode) != item.fact.session_id:
-                raise NotificationConflict("workspace maintenance is no longer required")
-        return self._revalidate(item)
+        item = self._revalidate(self.store.get(notification_id))
+        if _is_workspace_notice(item):
+            raise NotificationConflict("workspace count notifications are retired")
+        return item
 
     def prepare(self, notification_id: str, *, version: int, window_id: str) -> NotificationRecord:
         self._check_presentation(notification_id)
@@ -342,9 +296,7 @@ class NotificationService:
             text=text,
             truncated=truncated,
             now=self.clock(),
-            needs_memory_store=not item.fact.event_key.startswith(
-                (DEBUG_EVENT_PREFIX, WORKSPACE_EVENT_PREFIX)
-            ),
+            needs_memory_store=not item.fact.event_key.startswith(DEBUG_EVENT_PREFIX),
         )
         self._publish(result)
         self._changed()
@@ -367,7 +319,6 @@ class NotificationService:
     def run_once(self) -> bool:
         if self._stopping.is_set():
             return False
-        self._sync_workspace()
         more = self._project_memory()
         if self._locked():
             self._locked_pending = self.store.has_pending_generation()
@@ -434,8 +385,6 @@ class NotificationService:
     def _wait_seconds(self) -> float:
         now = time.monotonic()
         timeout = _EXTERNAL_CHECK_SECONDS
-        if self._workspace_episodes is not None and self._workspace_next_check:
-            timeout = min(timeout, max(0, self._workspace_next_check - now))
         if self._memory_retry_at is not None:
             timeout = min(timeout, max(0, self._memory_retry_at - now))
         if self._locked_pending:
@@ -463,7 +412,7 @@ class NotificationService:
                 if index == _PROJECTION_BATCH:
                     more = True
                     break
-                if item.fact.event_key.startswith((DEBUG_EVENT_PREFIX, WORKSPACE_EVENT_PREFIX)):
+                if item.fact.event_key.startswith(DEBUG_EVENT_PREFIX) or _is_workspace_notice(item):
                     self.store.mark_memory(item.notification_id, "discarded")
                     continue
                 if self.memory is None:

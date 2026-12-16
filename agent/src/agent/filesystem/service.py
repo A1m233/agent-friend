@@ -365,7 +365,7 @@ class FilesystemService:
     ) -> tuple[bytes, str]:
         try:
             resolved = self.resolve(ledger, scope_id, relative_path, "read_image")
-            return self._read_resolved_image(resolved, max_bytes)
+            return self._read_resolved_image(ledger, resolved, max_bytes)
         except PermissionError as exc:
             failure: PermissionError | FilesystemError = exc
         except FilesystemError as exc:
@@ -429,7 +429,7 @@ class FilesystemService:
                     )
                     if result["status"] == "verified":
                         break
-                    # A post-exit count can acquire the fence just after our snapshot.
+                    # Another maintenance operation can acquire the fence after our snapshot.
                     # Only a rejected admission is safe to retry.
                     if (
                         result.get("phase") != "admission"
@@ -444,7 +444,7 @@ class FilesystemService:
                     resolved = self.resolve(ledger, scope_id, relative_path, "read_image")
                     if resolved != requested:
                         raise FilesystemError("file_changed", "授权目标在打开前发生变化。")
-                    return self._read_resolved_image(resolved, max_bytes)
+                    return self._read_resolved_image(ledger, resolved, max_bytes)
         except (OSError, native.NativeWorkspaceError, WorkspaceConflict, WorkspaceUnavailable):
             raise failure from None
 
@@ -452,7 +452,7 @@ class FilesystemService:
     def _await_image_scope(
         recovery: WorkspaceRecoveryService, scope: WorkspaceScope, session_id: str, deadline: float
     ) -> bool:
-        """Let the current session's exited writers and their post-exit counts settle."""
+        """Let the current session's exited writers and legacy post-exit work settle."""
         while True:
             state = recovery.manager.store.snapshot(scope.key, scope.binding)
             receipt = state.receipt
@@ -476,9 +476,30 @@ class FilesystemService:
                 return False
             time.sleep(0.05)
 
-    def _read_resolved_image(self, resolved: ResolvedPath, max_bytes: int) -> tuple[bytes, str]:
+    def _read_resolved_image(
+        self, ledger: FilesystemAuthorizationLedger, resolved: ResolvedPath, max_bytes: int
+    ) -> tuple[bytes, str]:
+        capability = resolved.capability
+        managed = capability.managed_screenshot or (
+            self._workspace_recovery is not None
+            and resolved.path.is_relative_to(self._workspace_recovery.manager.workspaces_root)
+        )
+
+        def check_source(info: os.stat_result) -> None:
+            if not managed:
+                return
+            if (
+                info.st_nlink != 1
+                or stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise FilesystemError("link_not_allowed", "目录树中包含链接。")
+            if ledger.scope(capability.scope_id) != capability:
+                raise FilesystemError("file_changed", "授权目标在打开前发生变化。")
+
         try:
-            before = resolved.path.stat()
+            before = resolved.path.lstat()
+            check_source(before)
             if not stat.S_ISREG(before.st_mode):
                 raise FilesystemError("not_a_file", "图片路径必须是普通文件。")
             if before.st_size > max_bytes:
@@ -487,15 +508,18 @@ class FilesystemService:
             fd = os.open(resolved.path, flags)
             with os.fdopen(fd, "rb") as source:
                 opened = os.fstat(source.fileno())
+                check_source(opened)
                 self._revalidate(resolved)
                 if not os.path.samestat(before, opened):
                     raise FilesystemError("file_changed", "授权目标在打开前发生变化。")
                 data = source.read(max_bytes + 1)
                 after = os.fstat(source.fileno())
                 self._revalidate(resolved)
-                current = resolved.path.stat()
+                current = resolved.path.lstat()
+                check_source(current)
                 if (
-                    not os.path.samestat(opened, current)
+                    (managed and after.st_nlink != 1)
+                    or not os.path.samestat(opened, current)
                     or (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
                     or (current.st_size, current.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
                 ):

@@ -6,6 +6,8 @@ import json
 import os
 import struct
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -16,6 +18,29 @@ def bootstrap(monkeypatch):
     for path in (scripts, scripts / "package", scripts / "command-runtime"):
         monkeypatch.syspath_prepend(str(path))
     return importlib.import_module("admin_probe.bootstrap")
+
+
+def test_count_fixture_cannot_issue_a_ticket_or_request_elevation(bootstrap, tmp_path, monkeypatch):
+    from admin_probe import scenario
+    from agent.session_workspaces import native
+
+    nonce = uuid4().hex
+    data = tmp_path / bootstrap.PROFILE.data_namespace
+    state = data / "workspace-state"
+    requests = state / "admin-requests"
+    fixtures = state / "admin-qualification"
+    requests.mkdir(parents=True)
+    fixtures.mkdir()
+    scenario.write_new(fixtures / f"{nonce}.json", {"capability": "count"})
+    monkeypatch.setattr(native, "current_identity", lambda: SimpleNamespace(sid="fixture"))
+    monkeypatch.setattr(scenario, "ancestry", lambda *args, **kwargs: {})
+    monkeypatch.setattr(scenario, "require_qualified", lambda *args: None)
+    monkeypatch.setattr(
+        scenario.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("unexpected process")
+    )
+    with pytest.raises(ValueError, match="admin recovery is retired"):
+        scenario.launch(tmp_path / "absent", data, nonce, "applied", {})
+    assert not list(requests.iterdir())
 
 
 def ace(mask: int, parts: tuple[int, ...], *, flags: int = 0, kind: int = 0) -> bytes:

@@ -119,6 +119,24 @@ struct Admission {
     _ticket_file: File,
 }
 
+fn ticket_for_claim(bytes: &[u8], request: &str) -> Check<Ticket> {
+    let ticket: Ticket =
+        serde_json::from_slice(bytes).map_err(|_| "workspace_admin_invalid_ticket")?;
+    if ticket.schema_version != 1
+        || ticket.request_id != request
+        || ticket.attempt == 0
+        || !identifier(&ticket.operation_id)
+    {
+        return Err("workspace_admin_invalid_ticket");
+    }
+    // Never claim a leftover accounting ticket. An unclaimed ticket will
+    // expire through the existing Bridge journal without starting a worker.
+    if ticket.scope.capability == consent::Capability::Count {
+        return Err("workspace_admin_ineligible");
+    }
+    Ok(ticket)
+}
+
 impl Admission {
     fn claim(
         request: &str,
@@ -147,15 +165,7 @@ impl Admission {
         if bytes.len() > 65536 {
             return Err("workspace_admin_invalid_ticket");
         }
-        let ticket: Ticket =
-            serde_json::from_slice(&bytes).map_err(|_| "workspace_admin_invalid_ticket")?;
-        if ticket.schema_version != 1
-            || ticket.request_id != request
-            || ticket.attempt == 0
-            || !identifier(&ticket.operation_id)
-        {
-            return Err("workspace_admin_invalid_ticket");
-        }
+        let ticket = ticket_for_claim(&bytes, request)?;
         ticket_remaining_ms(&ticket, now_ms()?)?;
         if !requester_live() {
             return Err("workspace_admin_requester_closed");
@@ -645,6 +655,29 @@ mod state_pin_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_ticket_cannot_be_claimed_for_a_new_launch() {
+        let id = "a".repeat(32);
+        let mut ticket = json!({
+            "schema_version": 1, "request_id": id, "operation_id": "op",
+            "attempt": 1, "expires_at_ms": 200_000, "session_id": "session",
+            "session_key": format!("session-{:x}", Sha256::digest(b"session")),
+            "root_binding": {"volume": 1, "file_id": "1".repeat(32)},
+            "capability": "count", "selected": []
+        });
+        assert_eq!(
+            ticket_for_claim(&serde_json::to_vec(&ticket).unwrap(), &id).err(),
+            Some("workspace_admin_ineligible")
+        );
+        ticket["capability"] = json!("delete");
+        assert!(ticket_for_claim(&serde_json::to_vec(&ticket).unwrap(), &id).is_ok());
+        ticket["capability"] = json!("read");
+        ticket["selected"] = json!([{
+            "relative_path": "file.png", "binding": {"volume": 1, "file_id": "2".repeat(32)}
+        }]);
+        assert!(ticket_for_claim(&serde_json::to_vec(&ticket).unwrap(), &id).is_ok());
+    }
 
     #[test]
     fn disconnection_revokes_each_new_permit_and_preserves_completed_effects() {

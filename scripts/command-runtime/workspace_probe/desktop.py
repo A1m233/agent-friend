@@ -15,6 +15,7 @@ from uuid import uuid4
 from .desktop_provider import MATCH, TITLE, Scenario, serve
 from .desktop_runtime import STARTUP_LIMIT, Desktop, DesktopFailure
 from .identity_guard import _event_name
+from .production import _denied
 from .worker import Native, require
 
 CONTROLS = ("status", "seed", "restart", "stop")
@@ -183,7 +184,6 @@ def _controller(
     import psutil
     from admin_probe.scenario import write_new
     from agent.session_workspaces import native
-    from agent.session_workspaces.usage import scan_usage
     from windows_shell_paths import shell_folder
 
     from .desktop_counter import DesktopCounters
@@ -192,23 +192,24 @@ def _controller(
     cmd = shell_folder(37) / "cmd.exe"
     require(cmd.is_file(), "system command interpreter missing")
 
-    def ready(kind: str, recovered: bool) -> bool:
+    def ready(phase: str) -> bool:
         # Never reenter the Bridge while it is waiting on this provider.
         if not seeded or not guard.is_running() or not desktop.bridge_ready():
             return False
         with native.pin_root(scope, expected=binding) as pinned:
-            if os.path.lexists(scope / peer.counters[kind]):
+            if os.path.lexists(scope / peer.counters[phase]) or not _denied(
+                scope / "private", directory=True
+            ):
                 return False
-            usage = scan_usage(scope)
-            if recovered:
-                if usage.status != "compliant" or (
-                    kind == "python"
-                    and counters.counts(pinned) != {"host": 1, "exec": 1, "python": 0}
-                ):
-                    return False
-                counters.prepare(pinned, kind)
-                return True
-            return bool(usage.failure and usage.failure.kind == "access_denied")
+            observed = counters.counts(pinned)
+            if phase.endswith("_retry") and not (observed["host_first"] and observed["exec_first"]):
+                return False
+            if phase == "python_healthy" and not all(
+                count for name, count in observed.items() if name != phase
+            ):
+                return False
+            counters.prepare(pinned, phase)
+            return True
 
     peer = Scenario(nonce, cmd, ready)
 
@@ -216,7 +217,7 @@ def _controller(
         snapshot = peer.snapshot()
         with native.pin_root(scope, expected=binding) as pinned:
             observed = counters.counts(pinned)
-            usage = scan_usage(scope)
+            still_private = _denied(scope / "private", directory=True)
         python = None
         if "python_healthy" in snapshot["settled"]:
             from agent import JsonlSessionStore
@@ -224,16 +225,12 @@ def _controller(
             with native.pin_root(data / "sessions"):
                 session = JsonlSessionStore(data / "sessions").load(sid)
                 python = _python_evidence(session, peer.calls["python_healthy"])
-            python["verified"] = (
-                python["verified"]
-                and observed == {"host": 1, "exec": 1, "python": 1}
-                and usage.status == "compliant"
-            )
+            python["verified"] = python["verified"] and all(observed.values()) and still_private
         return {
             "status": "running",
             **desktop.status(),
             "guardAlive": guard.is_running(),
-            "usage": usage.status,
+            "privateDirectoryDenied": still_private,
             "counts": observed,
             "managedPython": python,
             "provider": snapshot,
@@ -287,9 +284,8 @@ def _controller(
                             native.pin_root(scope, expected=binding),
                             native.pin_root(data / "sessions"),
                         ):
-                            usage = scan_usage(scope)
                             require(
-                                usage.failure and usage.failure.kind == "access_denied",
+                                _denied(scope / "private", directory=True),
                                 "expected initial access fault",
                             )
                             _create_session(data / "sessions", sid, model_id)
@@ -341,7 +337,6 @@ def _run(args: argparse.Namespace) -> bool:
     from agent.command_runtime.lifecycle.windows import protect_directory
     from agent.session_workspaces import native
     from agent.session_workspaces.types import RootBinding
-    from agent.session_workspaces.usage import scan_usage
 
     nonce = args.fixture_id
     sid, scope = workspace(data, nonce)
@@ -382,11 +377,7 @@ def _run(args: argparse.Namespace) -> bool:
         _check_receipt(receipt, nonce, sid, facts)
         binding = RootBinding(**receipt["root_binding"])
         with native.pin_root(scope, expected=binding):
-            usage = scan_usage(scope)
-            require(
-                usage.failure and usage.failure.kind == "access_denied",
-                "expected initial access fault",
-            )
+            require(_denied(scope / "private", directory=True), "expected initial access fault")
         plan = {
             "build": facts["build_id"],
             "shell": facts["shell_sha256"],

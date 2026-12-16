@@ -27,7 +27,7 @@ pub(super) struct Scope {
     session_id: String,
     session_key: String,
     root_binding: Binding,
-    capability: Capability,
+    pub(super) capability: Capability,
     selected: Vec<Target>,
 }
 

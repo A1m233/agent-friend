@@ -52,6 +52,22 @@ describe("commandExitedLabel", () => {
 });
 
 describe("parseCommandToolResult", () => {
+  it("keeps the process identity and exit evidence inside a failed termination receipt", () => {
+    expect(parseCommandToolResult(JSON.stringify({
+      status: "failed",
+      error: "process_termination_unconfirmed",
+      process: {
+        status: "stopping", process_id: "proc_waiting", execution_result: "exited",
+        resource_state: "unverified", exit_code: -1,
+      },
+    }))).toMatchObject({
+      error: "process_termination_unconfirmed",
+      processId: "proc_waiting",
+      executionResult: "exited",
+      resourceState: "unverified",
+    });
+  });
+
   it("restores terminal process facts from the persisted tool result", () => {
     expect(parseCommandToolResult(JSON.stringify({
       status: "exited",

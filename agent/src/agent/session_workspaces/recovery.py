@@ -28,13 +28,11 @@ from .coordination import Receipt, WorkspaceConflict, WorkspaceStore
 from .count_journal import CountJournal
 from .count_reconciliation import count_owner, reconciled_count, worker_released
 from .intent_reconciliation import reconcile_intent
-from .maintenance_index import busy_admission, episode_keys, mark_verified, resolved_episodes
-from .manager import WorkspaceManager, WorkspaceScope, WorkspaceUnavailable, workspace_name
-from .types import AccessFailure, RootBinding, relative_location
+from .manager import WorkspaceManager, WorkspaceScope, workspace_name
+from .types import RootBinding, relative_location
 
 if TYPE_CHECKING:
     from ..command_runtime import CommandProcessSnapshot, CommandRuntime
-    from .usage import ScanBudget
 
 log = logging.getLogger(__name__)
 _PUBLIC = {
@@ -46,7 +44,6 @@ _PUBLIC = {
     "error_code",
     "usage_status",
     "admin_request_id",
-    "admin_recovery_available",
 }
 _OP = re.compile(r"[A-Za-z0-9_.-]{1,96}")
 _MAX_STATE_BYTES = 4 * 1024 * 1024
@@ -61,50 +58,6 @@ def _key(*values: str) -> str:
 
 def _public(operation: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in operation.items() if k in _PUBLIC}
-
-
-def _ordinary_attempts(data: dict[str, Any], episode: set[str]) -> int:
-    return sum(
-        op["fault_key"] in episode
-        and not busy_admission(op)
-        and not (op["phase"] == "admin_complete" and op["status"] == "cancelled")
-        for op in data["operations"].values()
-    )
-
-
-def _admin_retry_candidate(op: dict[str, Any]) -> bool:
-    if op["phase"] != "admin_complete" or not op.get("admin_request_id"):
-        return False
-    return (
-        op["status"] == "cancelled"
-        or (op["status"] == "failed" and op.get("error_code") == "workspace_admin_ticket_expired")
-        or (
-            op["status"] == "partial"
-            and op.get("error_code")
-            in {"workspace_admin_outcome_unknown", "workspace_admin_host_verification_failed"}
-        )
-    )
-
-
-def _latest_operation(data: dict[str, Any], episode: set[str]) -> dict[str, Any] | None:
-    return max(
-        (op for op in data["operations"].values() if op["fault_key"] in episode),
-        key=lambda op: op["created"],
-        default=None,
-    )
-
-
-def _confirmation_projection(
-    data: dict[str, Any], op: dict[str, Any], result: dict[str, Any]
-) -> dict[str, Any]:
-    projection = _public(result)
-    if projection.get("error_code") == "workspace_count_reconciled_access_denied":
-        episode = episode_keys(data, op["fault_key"])
-        tries = _ordinary_attempts(data, episode)
-        projection["error_code"] = (
-            "workspace_count_retry_available" if tries < 2 else "workspace_count_retry_exhausted"
-        )
-    return projection
 
 
 def _error(code: str, *, status: str = "failed", phase: str = "preparing") -> dict[str, Any]:
@@ -217,7 +170,8 @@ class _Journal:
         self.path = directory / "workspace-recoveries.json"
 
     @contextmanager
-    def record(self) -> Iterator[dict[str, Any]]:
+    def locked(self) -> Iterator[None]:
+        """Serialize legacy projection and grant publication across versions."""
         lock = portalocker.Lock(
             self.root / "workspace-recoveries.lock",
             mode="a+b",
@@ -226,43 +180,48 @@ class _Journal:
         )
         try:
             with lock:
-                try:
-                    with self.path.open("rb") as stream:
-                        raw = stream.read(_MAX_STATE_BYTES + 1)
-                except FileNotFoundError:
-                    raw = b""
-                    record = {"version": 1, "faults": {}, "requests": {}, "operations": {}}
-                else:
-                    if not raw or len(raw) > _MAX_STATE_BYTES:
-                        raise WorkspaceConflict("workspace_recovery_state_invalid")
-                    record = json.loads(raw)
-                    if (
-                        not isinstance(record, dict)
-                        or record.get("version") != 1
-                        or any(
-                            not isinstance(record.get(k), dict)
-                            for k in ("faults", "requests", "operations")
-                        )
-                    ):
-                        raise WorkspaceConflict("workspace_recovery_state_invalid")
-                previous = json.dumps(record, separators=(",", ":"), sort_keys=True)
-                yield record
-                next_state = json.dumps(record, separators=(",", ":"), sort_keys=True)
-                if previous != next_state:
-                    encoded = next_state.encode()
-                    if len(encoded) > _MAX_STATE_BYTES:
-                        raise WorkspaceConflict("workspace_recovery_state_full")
-                    stage = self.root / f".workspace-recovery-{uuid4().hex}.tmp"
-                    try:
-                        with stage.open("xb") as stream:
-                            stream.write(encoded)
-                            stream.flush()
-                            os.fsync(stream.fileno())
-                        os.replace(stage, self.path)
-                    finally:
-                        stage.unlink(missing_ok=True)
+                yield
         except (portalocker.LockException, OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise WorkspaceConflict("workspace_recovery_state_unavailable") from exc
+
+    @contextmanager
+    def record(self) -> Iterator[dict[str, Any]]:
+        with self.locked():
+            try:
+                with self.path.open("rb") as stream:
+                    raw = stream.read(_MAX_STATE_BYTES + 1)
+            except FileNotFoundError:
+                raw = b""
+                record = {"version": 1, "faults": {}, "requests": {}, "operations": {}}
+            else:
+                if not raw or len(raw) > _MAX_STATE_BYTES:
+                    raise WorkspaceConflict("workspace_recovery_state_invalid")
+                record = json.loads(raw)
+                if (
+                    not isinstance(record, dict)
+                    or record.get("version") != 1
+                    or any(
+                        not isinstance(record.get(k), dict)
+                        for k in ("faults", "requests", "operations")
+                    )
+                ):
+                    raise WorkspaceConflict("workspace_recovery_state_invalid")
+            previous = json.dumps(record, separators=(",", ":"), sort_keys=True)
+            yield record
+            next_state = json.dumps(record, separators=(",", ":"), sort_keys=True)
+            if previous != next_state:
+                encoded = next_state.encode()
+                if len(encoded) > _MAX_STATE_BYTES:
+                    raise WorkspaceConflict("workspace_recovery_state_full")
+                stage = self.root / f".workspace-recovery-{uuid4().hex}.tmp"
+                try:
+                    with stage.open("xb") as stream:
+                        stream.write(encoded)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(stage, self.path)
+                finally:
+                    stage.unlink(missing_ok=True)
 
     def owner(self, operation: str) -> portalocker.Lock:
         if not re.fullmatch(r"wrec_[a-f0-9]{32}", operation):
@@ -274,60 +233,6 @@ class _Journal:
             flags=portalocker.LOCK_EX | portalocker.LOCK_NB,
         )
 
-    def reconcile_owner(self, op: dict[str, Any]) -> None:
-        if op["status"] != "running" or op.get("count_protocol") == 1:
-            return
-        try:
-            with self.owner(op["operation_id"]):
-                op.update(
-                    status="blocked",
-                    phase="requires_reconciliation",
-                    error_code="workspace_recovery_outcome_unknown",
-                    version=op["version"] + 1,
-                )
-        except portalocker.LockException:
-            pass  # An owner is still executing. Its process, not its PID, holds the file lock.
-
-    def prune(self, state: dict[str, Any], *, preserve_fault: str | None = None) -> None:
-        mark_verified(state)
-        operations = state["operations"]
-        faults = state["faults"]
-        # Evict old settled confirmations together with their triggering fault.
-        # An evicted historical tool event alone can never authorize another repair.
-        while len(operations) >= 256 or len(faults) >= 1024 or len(state["requests"]) >= 1024:
-            protected = {op for _, op in self.store.pending_admin_counts()} if self.store else set()
-            candidates = [
-                (op["created"], oid)
-                for oid, op in operations.items()
-                if oid not in protected
-                and op["fault_key"] != preserve_fault
-                and op["status"] != "running"
-                and op["phase"] not in {"requires_reconciliation", "admin_reconciliation"}
-            ]
-            if candidates:
-                _, oid = min(candidates)
-                fkey = operations[oid]["fault_key"]
-                del operations[oid]
-                for key in [k for k, val in state["requests"].items() if val["op"] == oid]:
-                    del state["requests"][key]
-                if not any(op["fault_key"] == fkey for op in operations.values()):
-                    faults.pop(fkey, None)
-                if not re.fullmatch(r"wrec_[a-f0-9]{32}", oid):
-                    raise WorkspaceConflict("workspace_recovery_state_invalid")
-                with suppress(PermissionError):
-                    (self.root / f".recovery-{oid}.lock").unlink(missing_ok=True)
-                continue
-            unused = [
-                (f["created"], k)
-                for k, f in faults.items()
-                if k != preserve_fault
-                and not any(op["fault_key"] == k for op in operations.values())
-            ]
-            if len(faults) >= 1024 and unused:
-                del faults[min(unused)[1]]
-                continue
-            raise WorkspaceConflict("workspace_recovery_state_full")
-
 
 class WorkspaceRecoveryService:
     # The runtime can prove descendant closure from its owned Windows Job.
@@ -337,56 +242,81 @@ class WorkspaceRecoveryService:
     def __init__(self, manager: WorkspaceManager, runtime: CommandRuntime | None) -> None:
         self.manager = manager
         self.runtime = runtime
-        self._journal = (
-            _Journal(manager.store.directory, manager.store) if manager.state_available else None
-        )
+        self._journal: _Journal | None = None
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="workspace-recovery")
         self._lock = threading.RLock()
         self._closed = False
         self._startup_reconciliation_error: str | None = None
-        self._failure_listener: Callable[[str, str], None] | None = None
         self._uses: dict[str, tuple[tuple[WorkspaceScope, ...], bool, ExitStack]] = {}
         # Preserve live pin handles when process/start or process/wait was ambiguous.
         self._uncertain: dict[str, ExitStack] = {}
         self._worker_closed: dict[str, threading.Event] = {}
         self._admin = AdminCountRecovery(self)
-        try:
-            if self._admin.supported() and manager.store.pending_admin_counts():
-                self._admin.ensure_monitor()
-        except WorkspaceConflict:
-            log.warning("workspace administrator receipts unavailable")
         if self._tracks_owned_jobs and runtime is not None:
             runtime.add_evidence_listener(self._observe)
-            if manager.state_available:
-                try:
-                    manager.store.reconcile_command_uses(runtime.prior_command_records())
-                    pending = manager.store.count_attempts()
-                    if pending:
-                        self._executor.submit(
-                            self._reconcile_counts, tuple(a.operation_id for a in pending)
-                        )
-                    if manager.store.pending_intents():
-                        self._executor.submit(self._reconcile_intents)
-                except WorkspaceConflict as exc:
-                    # The durable writer records remain until a later verified
-                    # reconciliation. Assembly of unrelated chat must still work.
-                    if exc.code == "workspace_state_unavailable":
-                        self._startup_reconciliation_error = exc.code
-                    log.warning("workspace command-use reconciliation unavailable")
+        manager.attach_recovery(self._prepare_store)
+
+    def _prepare_store(self, store: WorkspaceStore) -> Callable[[], None]:
+        """Apply the same ownership checks at startup and after a transient outage."""
+        pending: tuple[str, ...] = ()
+        intents = False
+        if not self._closed and self._tracks_owned_jobs and self.runtime is not None:
+            try:
+                store.reconcile_command_uses(self.runtime.prior_command_records())
+                pending = tuple(a.operation_id for a in store.count_attempts())
+                intents = bool(store.pending_intents())
+            except WorkspaceConflict as exc:
+                if exc.state_reason == "busy" or not self.manager.state_available:
+                    # Do not publish a reopened store until its old reservations
+                    # have been checked. Never guess an unavailable owner's state.
+                    raise
+                if exc.code == "workspace_state_unavailable":
+                    self._startup_reconciliation_error = exc.code
+                log.warning("workspace command-use reconciliation unavailable")
+        self._journal = _Journal(store.directory, store)
+
+        def activate() -> None:
+            with self._lock:
+                if self._closed:
+                    return
+                if pending:
+                    self._executor.submit(self._reconcile_counts, pending)
+                if intents:
+                    self._executor.submit(self._reconcile_intents)
+            try:
+                if self._admin.supported() and store.pending_admin_counts():
+                    self._admin.ensure_monitor()
+            except WorkspaceConflict:
+                log.warning("workspace administrator receipts unavailable")
+
+        return activate
 
     @property
     def available(self) -> bool:
         return bool(
             self._tracks_owned_jobs
             and not self._closed
-            and self._journal is not None
             and self.runtime is not None
             and self.runtime.available
             and self.runtime.windows_sandbox_ready
+            and self._has_journal()
         )
 
+    def _has_journal(self) -> bool:
+        try:
+            self._index()
+        except WorkspaceConflict:
+            return False
+        return True
+
     def _index(self) -> _Journal:
-        if self._journal is None:
+        # The manager also attaches this service when it reopens.
+        store = self.manager.store
+        if (
+            self._journal is None
+            or self._journal.store is None
+            or self._journal.store.database_identity != store.database_identity
+        ):
             raise WorkspaceConflict("workspace_state_unavailable")
         return self._journal
 
@@ -424,190 +354,11 @@ class WorkspaceRecoveryService:
             except (WorkspaceConflict, OSError, ValueError):
                 log.warning("interrupted workspace count still needs reconciliation")
 
-    def set_failure_listener(self, callback: Callable[[str, str], None] | None) -> None:
-        self._failure_listener = callback
-
-    def unresolved_episodes(self) -> dict[str, str]:
-        """Used for durable notification reconciliation, without reading transcripts."""
-        if not self._tracks_owned_jobs:
-            return {}
-        with self._index().record() as data:
-            resolved = resolved_episodes(data)
-            result: dict[str, str] = {}
-            for key, fault in data["faults"].items():
-                episode = fault.get("episode_id", key)
-                sid = fault.get("session_id")
-                if sid and episode not in resolved and workspace_name(sid) == fault["scope_key"]:
-                    result[episode] = sid
-            return result
-
-    def note_failure(
-        self,
-        session_id: str,
-        tool_call_id: str,
-        scope: WorkspaceScope,
-        *,
-        source: Literal["command", "attachment", "screenshot"] = "command",
-        failure: AccessFailure | None = None,
-        budget: ScanBudget | None = None,
-    ) -> bool:
-        """Record the host's preflight observation even if the worker is currently offline."""
-        try:
-            if (
-                not self._tracks_owned_jobs
-                or self._closed
-                or scope.key != workspace_name(session_id)
-            ):
-                return False
-            with self.manager._pinned(scope):
-                self.manager.store.snapshot(scope.key, scope.binding)
-            if failure is None:
-                failure = self.manager.inspect(scope, budget=budget).failure
-            if not failure or failure.kind != "access_denied":
-                return False
-            return (
-                self._bind_failure(
-                    _key(session_id, tool_call_id), scope, failure, source, session_id, tool_call_id
-                )
-                and self.available
-            )
-        except (WorkspaceConflict, WorkspaceUnavailable, OSError, ValueError):
-            # Keep the original access fault. Only advertise a confirmation
-            # when its authority has actually reached protected storage.
-            return False
-
-    def note_workspace_failure(
-        self,
-        session_id: str,
-        *,
-        source: Literal["attachment", "screenshot"],
-        failure: AccessFailure | None = None,
-        binding: RootBinding | None = None,
-        budget: ScanBudget | None = None,
-    ) -> bool:
-        """Register a host-owned failure with no corresponding command tool call."""
-        try:
-            if not self._tracks_owned_jobs or self._closed:
-                return False
-            with self.manager.bound_scope(session_id) as scope:
-                if failure is None and binding is None:
-                    failure = self.manager.inspect(scope, budget=budget).failure
-                elif scope.binding != binding:
-                    return False
-                if not failure or failure.kind != "access_denied":
-                    return False
-                return (
-                    self._bind_failure(
-                        _key(session_id, uuid4().hex), scope, failure, source, session_id
-                    )
-                    and self.available
-                )
-        except (WorkspaceConflict, WorkspaceUnavailable, OSError, ValueError):
-            return False
-
-    def _bind_failure(
-        self,
-        identifier: str,
-        scope: WorkspaceScope,
-        failure: AccessFailure,
-        source: str,
-        session_id: str | None,
-        tool_call_id: str | None = None,
-    ) -> bool:
-        if session_id is not None and scope.key != workspace_name(session_id):
-            return False
-        index = self._index()
-        with index.record() as data:
-            existing = data["faults"].get(identifier)
-            if existing is not None:
-                return bool(
-                    existing["binding"] == asdict(scope.binding)
-                    and existing["scope_key"] == scope.key
-                )
-            resolved = resolved_episodes(data)
-            episode = identifier
-            for key, fault in data["faults"].items():
-                prior = fault.get("episode_id", key)
-                if (
-                    prior in resolved
-                    or fault["scope_key"] != scope.key
-                    or fault["binding"] != asdict(scope.binding)
-                ):
-                    continue
-                episode = prior
-                if tool_call_id is None and fault.get("source") == source:
-                    return True
-            index.prune(data)
-            data["faults"][identifier] = {
-                "binding": asdict(scope.binding),
-                "scope_key": scope.key,
-                "created": time.time(),
-                "first_failure": asdict(failure),
-                "source": source,
-                "session_id": session_id,
-                "episode_id": episode,
-                **({"tool_call_id": tool_call_id} if tool_call_id is not None else {}),
-            }
-        listener = self._failure_listener
-        if listener is not None and session_id:
-            try:
-                listener(session_id, episode)
-            except Exception:
-                log.warning("workspace failure notification unavailable", exc_info=True)
-        return True
-
-    def start(self, session_id: str, tool_call_id: str, request_key: str) -> dict[str, Any]:
-        return self.start_registered(session_id, _key(session_id, tool_call_id), request_key)
-
-    def maintenance_failures(self, sessions: Mapping[str, str | None]) -> list[dict[str, Any]]:
-        """Project protected observations against the host's live session catalog.
-
-        Version 1 stores the session's hashed scope, including for old failures with
-        no reversible call identifier. No transcript or client-provided path is needed.
-        Listing must not start workers or re-scan every workspace.
-        """
+    def require_reconciled_store(self) -> None:
+        """Reopen a transiently unavailable store before projecting maintenance state."""
+        self._index()
         if self._startup_reconciliation_error:
             raise WorkspaceConflict(self._startup_reconciliation_error)
-        owners = {workspace_name(sid): sid for sid in sessions}
-        with self._index().record() as data:
-            resolved = resolved_episodes(data)
-            latest: dict[str, dict[str, Any]] = {}
-            for op in data["operations"].values():
-                fault_key = op["fault_key"]
-                key = data["faults"].get(fault_key, {}).get("episode_id", fault_key)
-                if key not in latest or op["created"] > latest[key]["created"]:
-                    latest[key] = op
-            results: list[dict[str, Any]] = []
-            for key, fault in data["faults"].items():
-                sid = owners.get(fault["scope_key"])
-                if sid is None or fault["first_failure"]["kind"] != "access_denied":
-                    continue
-                source = fault.get("source", "legacy")
-                if source not in {"command", "attachment", "screenshot", "post_exit", "legacy"}:
-                    raise WorkspaceConflict("workspace_recovery_state_invalid")
-                episode = fault.get("episode_id", key)
-                op = latest.get(episode)
-                if op and (
-                    op["session_id"] != sid
-                    or op["scope_key"] != fault["scope_key"]
-                    or op["binding"] != fault["binding"]
-                ):
-                    raise WorkspaceConflict("workspace_confirmation_mismatch")
-                item = {
-                    "fault_id": key,
-                    "episode_id": episode,
-                    "resolved": episode in resolved,
-                    "session_id": sid,
-                    "source": source,
-                    "origin_kind": sessions[sid],
-                    "created": fault["created"],
-                    "operation": _public(op) if op else None,
-                }
-                call = fault.get("tool_call_id")
-                if call and _key(sid, call) == key:
-                    item["tool_call_id"] = call
-                results.append(item)
-        return sorted(results, key=lambda item: item["created"], reverse=True)
 
     def maintenance_session(self, operation_id: str) -> str:
         """Resolve an operation only through its retained private observation."""
@@ -626,217 +377,6 @@ class WorkspaceRecoveryService:
                 raise WorkspaceConflict("workspace_confirmation_mismatch")
             return sid
 
-    def inspect_existing(self, session_id: str) -> dict[str, Any]:
-        """Inspect one existing root selected from the host's catalog, without creating it."""
-        plan = self.manager.plan(session_id)
-        if plan.existing_binding is None:
-            # Distinguish never-created roots from a missing, previously bound object.
-            self.manager.preflight(plan)
-            return {"session_id": session_id, "status": "absent", "reason": None}
-        with self.manager.bound_scope(session_id) as scope:
-            usage = self.manager.inspect(scope)
-            if usage.failure and usage.failure.kind == "access_denied" and self._tracks_owned_jobs:
-                self._bind_failure(
-                    _key(session_id, uuid4().hex), scope, usage.failure, "legacy", session_id
-                )
-            elif usage.status != "unknown":
-                self._resolve_access(scope)
-            return {
-                "session_id": session_id,
-                "status": usage.status,
-                "reason": usage.failure.kind if usage.failure else None,
-            }
-
-    def _resolve_access(self, scope: WorkspaceScope) -> None:
-        with self._index().record() as data:
-            for fault in data["faults"].values():
-                if fault["scope_key"] == scope.key and fault["binding"] == asdict(scope.binding):
-                    fault["resolved"] = True
-
-    def start_registered(self, session_id: str, fault_id: str, request_key: str) -> dict[str, Any]:
-        snapshot = self._start(session_id, fault_id, request_key)
-        if snapshot["status"] in {"failed", "partial"} and self._admin.supported():
-            return self.get(session_id, snapshot["operation_id"]) or snapshot
-        return snapshot
-
-    def prepare_admin(self, session_id: str, operation_id: str, request_key: str) -> dict[str, Any]:
-        return self._admin.prepare(session_id, operation_id, request_key)
-
-    def _check_admin_retry(self, op: dict[str, Any]) -> Literal["ready", "inactive", "blocked"]:
-        scope = WorkspaceScope(
-            op["scope_key"],
-            self.manager.workspaces_root / op["scope_key"],
-            RootBinding(**op["binding"]),
-        )
-        record = self.manager.store.admin_count(scope.key, op["operation_id"])
-        if (
-            not record
-            or not record["settled"]
-            or record["request_id"] != op["admin_request_id"]
-            or any(
-                record["projection"].get(k) != op.get(k)
-                for k in ("status", "phase", "version", "error_code")
-            )
-        ):
-            return "blocked"
-        if (
-            self.manager.store.snapshot(scope.key, scope.binding).uses
-            or self.manager.store.unbounded_host_uses()
-        ):
-            return "blocked"
-        # This read is outside the shared journal lock. Admission rechecks the physical
-        # binding and all live reservations under its own lock before any worker runs.
-        usage = self.manager.inspect(scope)
-        if not usage.failure or usage.failure.kind != "access_denied":
-            return "inactive"
-        return "ready"
-
-    def _start(self, session_id: str, fault_key: str, request_key: str) -> dict[str, Any]:
-        if not self.available:
-            raise WorkspaceConflict("workspace_recovery_unavailable")
-        index = self._index()
-        key = _key(session_id, request_key)
-        # Reopen a lost response against the same operation. Host reinspection
-        # can take time and must not hold the shared confirmation journal lock.
-        with index.record() as data:
-            episode = episode_keys(data, fault_key)
-            previous = _latest_operation(data, episode)
-            retry = (
-                previous
-                if previous
-                and previous["session_id"] == session_id
-                and key not in data["requests"]
-                and _admin_retry_candidate(previous)
-                else None
-            )
-            related = [
-                op["operation_id"]
-                for op in data["operations"].values()
-                if op["fault_key"] in episode
-                and (
-                    op["status"] == "running"
-                    or op["phase"] in {"requires_reconciliation", "admin_reconciliation"}
-                    or (
-                        op["phase"] != "admin_complete"
-                        and self._admin.supported()
-                        and self.manager.store.admin_count(op["scope_key"], op["operation_id"])
-                    )
-                )
-            ]
-        for oid in related:
-            self.get(session_id, oid)
-        admin_retry = self._check_admin_retry(retry) if retry is not None else None
-        owner = None
-        try:
-            with index.record() as data:
-                prior = data["requests"].get(key)
-                if prior is not None:
-                    if prior["fault"] != fault_key:
-                        raise WorkspaceConflict("workspace_confirmation_mismatch")
-                    operation = data["operations"][prior["op"]]
-                    index.reconcile_owner(operation)
-                    return _public(operation)
-                fault = data["faults"].get(fault_key)
-                if (
-                    not fault
-                    or fault["scope_key"] != workspace_name(session_id)
-                    or fault["first_failure"]["kind"] != "access_denied"
-                ):
-                    raise WorkspaceConflict("workspace_failure_not_registered")
-                scope = WorkspaceScope(
-                    fault["scope_key"],
-                    self.manager.workspaces_root / fault["scope_key"],
-                    RootBinding(**fault["binding"]),
-                )
-                episode = episode_keys(data, fault_key)
-                prior_attempts = _ordinary_attempts(data, episode)
-                latest = _latest_operation(data, episode)
-                if latest and (
-                    latest["scope_key"] != scope.key
-                    or latest["session_id"] != session_id
-                    or latest["binding"] != fault["binding"]
-                ):
-                    raise WorkspaceConflict("workspace_confirmation_mismatch")
-                reuse = None
-                for op in data["operations"].values():
-                    if op["scope_key"] != scope.key or op["binding"] != fault["binding"]:
-                        continue
-                    index.reconcile_owner(op)
-                    if op["status"] == "running" or op["phase"] in {
-                        "requires_reconciliation",
-                        "admin_reconciliation",
-                    }:
-                        reuse = op
-                        break
-                if reuse is None and latest is not None:
-                    # A successor published since this click satisfies its confirmation,
-                    # including when the successor has already reached a terminal state.
-                    same = (
-                        previous is not None and previous["operation_id"] == latest["operation_id"]
-                    )
-                    if retry is not None and same and retry["version"] == latest["version"]:
-                        if admin_retry == "inactive":
-                            raise WorkspaceConflict("workspace_failure_no_longer_active")
-                        if latest["status"] != "cancelled" and prior_attempts >= 2:
-                            raise WorkspaceConflict("workspace_count_retry_exhausted")
-                        retryable = admin_retry == "ready"
-                    elif busy_admission(latest):
-                        retryable = prior_attempts < 2 and not (
-                            self.manager.store.snapshot(scope.key, scope.binding).uses
-                            or self.manager.store.unbounded_host_uses()
-                        )
-                    else:
-                        retryable = (
-                            prior_attempts < 2
-                            and latest.get("error_code") == "workspace_count_retry_available"
-                        )
-                    if not same or not retryable:
-                        reuse = latest
-                if reuse is not None:
-                    if len(data["requests"]) >= 1024:
-                        raise WorkspaceConflict("workspace_recovery_state_full")
-                    data["requests"][key] = {"fault": fault_key, "op": reuse["operation_id"]}
-                    return _public(reuse)
-                if fault.get("resolved"):
-                    raise WorkspaceConflict("workspace_failure_no_longer_active")
-                index.prune(data, preserve_fault=fault_key)
-                op_id = "wrec_" + uuid4().hex
-                owner = index.owner(op_id)
-                owner.acquire()
-                operation = {
-                    "operation_id": op_id,
-                    "session_id": session_id,
-                    "status": "running",
-                    "phase": "queued",
-                    "version": 1,
-                    "scope_key": scope.key,
-                    "binding": fault["binding"],
-                    "fault_key": fault_key,
-                    "created": time.time(),
-                    "count_protocol": 1,
-                }
-                data["operations"][op_id] = operation
-                data["requests"][key] = {"fault": fault_key, "op": op_id}
-            self._executor.submit(self._confirmed_repair, operation["operation_id"], scope, owner)
-            owner = None
-            return _public(operation)
-        finally:
-            if owner is not None:
-                owner.release()
-
-    def _confirmed_repair(self, op_id: str, scope: WorkspaceScope, owner: portalocker.Lock) -> None:
-        try:
-            index = self._index()
-            result = self.repair(scope, operation_id=op_id, public_count=True)
-            with index.record() as state:
-                op = state["operations"][op_id]
-                op.update(_confirmation_projection(state, op, result), version=op["version"] + 1)
-            self.manager.store.acknowledge_count(op_id)
-        except Exception:
-            log.exception("workspace recovery could not persist its terminal observation")
-        finally:
-            owner.release()
-
     def get(self, session_id: str, operation_id: str) -> dict[str, Any] | None:
         index = self._index()
         with index.record() as data:
@@ -849,7 +389,9 @@ class WorkspaceRecoveryService:
                 self.manager.workspaces_root / workspace_name(session_id),
                 RootBinding(**op["binding"]),
             )
-        if modern and (op.get("admin_request_id") or self._admin.supported()):
+        # An older process may have committed the administrator reservation
+        # before updating this index. Always prefer that durable receipt.
+        if modern:
             admin = self._admin.get(op)
             if admin is not None:
                 return admin
@@ -858,8 +400,6 @@ class WorkspaceRecoveryService:
         snapshot = _public(op)
         if modern and op["status"] != "running" and op["phase"] != "requires_reconciliation":
             self.manager.store.acknowledge_count(operation_id)
-            if self._admin.eligible(op):
-                snapshot["admin_recovery_available"] = True
         return snapshot
 
     def _reconcile_count_for_read(
@@ -889,7 +429,7 @@ class WorkspaceRecoveryService:
                         result = {
                             "status": "failed",
                             "phase": "count_not_dispatched",
-                            "error_code": "workspace_count_reconciled_access_denied",
+                            "error_code": "workspace_count_not_dispatched",
                         }
                     if result is None:
                         result = _error(
@@ -897,18 +437,17 @@ class WorkspaceRecoveryService:
                             status="blocked",
                             phase="requires_reconciliation",
                         )
-                    result = _confirmation_projection(data, op, result)
+                    result = _public(result)
                     if any(op.get(k) != v for k, v in result.items()):
                         op.pop("error_code", None)
+                        op.pop("usage_status", None)
                         op.update(result, version=op["version"] + 1)
         except portalocker.LockException:
             with index.record() as data:
                 op = data["operations"][operation_id]
         return op
 
-    def track_process(
-        self, scopes: ScopeInput, process_id: str, domain: str, *, budget: ScanBudget | None = None
-    ) -> None:
+    def track_process(self, scopes: ScopeInput, process_id: str, domain: str) -> None:
         if not self._tracks_owned_jobs:
             return
         if self.runtime is None:
@@ -931,9 +470,7 @@ class WorkspaceRecoveryService:
                     global_host = True
                 for scope, roots in values:
                     pins.enter_context(self.manager._pinned(scope))
-                    self.manager.use(
-                        scope, process_id, domain, roots, runtime_instance_id=owner, budget=budget
-                    )
+                    self.manager.use(scope, process_id, domain, roots, runtime_instance_id=owner)
                     registered.append(scope)
                 self._uses[process_id] = (tuple(registered), global_host, pins)
             except Exception:
@@ -943,13 +480,11 @@ class WorkspaceRecoveryService:
                 )  # failed registration precedes process/start
                 raise
 
-    def _finish(
-        self, process_id: str, state: Literal["closed", "not_created"]
-    ) -> tuple[WorkspaceScope, ...]:
+    def _finish(self, process_id: str, state: Literal["closed", "not_created"]) -> None:
         with self._lock:
             registration = self._uses.get(process_id)
             if registration is None:
-                return ()
+                return
             scopes, host, pins = registration
             for scope in scopes:
                 self.manager.finish_use(scope, process_id, state)
@@ -957,7 +492,6 @@ class WorkspaceRecoveryService:
                 self.manager.store.finish_host_use(process_id, resource_state=state)
             pins.close()
             self._uses.pop(process_id, None)
-            return scopes
 
     def release_unstarted(self, scopes: ScopeInput, process_id: str) -> None:
         with self._lock:
@@ -970,16 +504,7 @@ class WorkspaceRecoveryService:
         if process.phase != "finished":
             return
         if process.resource_state == "closed":
-            scopes = self._finish(process.process_id, "closed")
-            # Cancellation, crash and even an unknown business result may have produced
-            # files. The owned job's closure, not the command's success, permits inspection.
-            if scopes and process.execution_result != "not_started":
-                with self._lock:
-                    if not self._closed:
-                        for scope in scopes:
-                            self._executor.submit(
-                                self._post_exit, scope, process.process_id, process.session_id
-                            )
+            self._finish(process.process_id, "closed")
         elif process.execution_result == "not_started" and process.resource_state == "not_created":
             self._finish(process.process_id, "not_created")
         if process.resource_state == "closed" or (
@@ -995,7 +520,6 @@ class WorkspaceRecoveryService:
             if process.tool_name == "workspace_maintenance":
                 with self._lock:
                     if not self._closed:
-                        self._executor.submit(self._reconcile_counts, (process.run_id,))
                         self._executor.submit(self._reconcile_intents, process.session_id)
 
     def close(self) -> None:
@@ -1003,49 +527,6 @@ class WorkspaceRecoveryService:
         with self._lock:
             self._closed = True
             self._executor.shutdown(wait=False)
-
-    def _post_exit(self, scope: WorkspaceScope, process_id: str, session_id: str) -> None:
-        operation = "post_" + _key(process_id, scope.key)[:32]
-        try:
-            usage = self.manager.inspect(scope)
-            observation: dict[str, Any] = {
-                "operation_id": operation,
-                "business_process_id": process_id,
-                "binding": asdict(scope.binding),
-                "usage_status": usage.status,
-                "files": usage.files,
-                "bytes": usage.bytes,
-                "failure": asdict(usage.failure) if usage.failure else None,
-            }
-            if (
-                usage.status == "unknown"
-                and usage.failure
-                and usage.failure.kind == "access_denied"
-            ):
-                result = self.repair(scope, capability="count", operation_id=operation)
-                observation["maintenance"] = _public(result)
-                if result["status"] != "verified":
-                    self._bind_failure(
-                        _key(operation, scope.key),
-                        scope,
-                        usage.failure,
-                        "post_exit",
-                        session_id
-                        if session_id and workspace_name(session_id) == scope.key
-                        else None,
-                    )
-                else:
-                    self._resolve_access(scope)
-            elif usage.status != "unknown" and self._index().path.exists():
-                self._resolve_access(scope)
-            # Keep post-command artifact health apart from both the business
-            # execution snapshot and the active maintenance receipt.
-            target = self._index().root / f"workspace-artifacts-{_key(scope.key)}.json"
-            self._atomic_record(target, observation)
-        except Exception:
-            log.exception(
-                "workspace artifact inspection could not settle", extra={"process_id": process_id}
-            )
 
     def _audit(self, operation: str, scope: WorkspaceScope, outcome: dict[str, Any]) -> None:
         # The coordination receipt is authoritative. Keep the latest object-level
@@ -1245,10 +726,6 @@ class WorkspaceRecoveryService:
                     "worker_process_id": proc_id,
                 },
             )
-            if capability == "count":
-                self.manager.store.mark_count_dispatch(
-                    scope.key, scope.binding, op, runtime.instance_id, proc_id
-                )
             self.manager.store.mark_intent_dispatch(
                 scope.key, capability, op, runtime.instance_id, proc_id
             )
@@ -1465,13 +942,6 @@ class WorkspaceRecoveryService:
                         try:
                             inspected.verify()
                         except (ValueError, OSError) as error:
-                            usage = self.manager.inspect(scope)
-                            facts.update(
-                                usage_status=usage.status,
-                                files=usage.files,
-                                bytes=usage.bytes,
-                                failure=asdict(usage.failure) if usage.failure else None,
-                            )
                             return (
                                 _error(
                                     _error_code(error), status="partial", phase="host_verification"
@@ -1518,24 +988,6 @@ class WorkspaceRecoveryService:
         selected: tuple[str, ...],
         expected_selected: Mapping[str, RootBinding] | None = None,
     ) -> dict[str, Any]:
-        if capability == "count":
-            usage = self.manager.inspect(scope)
-            if usage.status == "unknown":
-                return _error(
-                    "workspace_host_verification_failed",
-                    status="partial",
-                    phase="host_verification",
-                ) | {
-                    "usage_status": "unknown",
-                    "failure": asdict(usage.failure) if usage.failure else None,
-                }
-            return {
-                "status": "verified",
-                "phase": "complete",
-                "usage_status": usage.status,
-                "files": usage.files,
-                "bytes": usage.bytes,
-            }
         if sys.platform != "win32":
             raise WorkspaceConflict("workspace_native_unsupported")
         if capability == "read":
@@ -1555,13 +1007,16 @@ class WorkspaceRecoveryService:
                             raise WorkspaceConflict("workspace_object_changed")
                         stream.read(1)
         else:
-            # Verify DELETE and directory traversal on each object without setting a disposition.
+            # The historical "count" grant is now exclusive to cleanup. Check
+            # directory traversal without requesting file contents or measuring
+            # usage. The delete phase verifies each handle before any removal.
             from .safe_cleanup import MAX_DEPTH, MAX_ENTRIES, MAX_SECONDS, _entries
 
+            access: native.Access = "list" if capability == "count" else "remove"
             deadline, count = time.monotonic() + MAX_SECONDS, 1
             with ExitStack() as pins, native.pin_root(scope.path.parent) as parent:
                 root = pins.enter_context(
-                    native.pin_relative(parent, scope.path.name, directory=True, access="remove")
+                    native.pin_relative(parent, scope.path.name, directory=True, access=access)
                 )
                 if root.binding != scope.binding:
                     raise WorkspaceConflict("workspace_object_changed")
@@ -1572,9 +1027,12 @@ class WorkspaceRecoveryService:
                         count += 1
                         if count > MAX_ENTRIES or depth >= MAX_DEPTH:
                             raise WorkspaceConflict("workspace_maintenance_limit")
+                        if capability == "count" and not is_directory:
+                            native.verify_file_attributes(directory, name, identity)
+                            continue
                         item = pins.enter_context(
                             native.pin_relative(
-                                directory, name, directory=is_directory, access="remove"
+                                directory, name, directory=is_directory, access=access
                             )
                         )
                         if item.binding != identity:
@@ -1587,81 +1045,20 @@ class WorkspaceRecoveryService:
         self,
         scope: WorkspaceScope,
         *,
-        capability: native.Capability = "count",
+        capability: native.Capability,
         selected: Iterable[str] = (),
         expected_selected: Mapping[str, RootBinding] | None = None,
         operation_id: str | None = None,
-        public_count: bool = False,
     ) -> dict[str, Any]:
+        """Recover only explicitly selected reads. Cleanup has its own authorization."""
         op = operation_id or "wrec_" + uuid4().hex
-        count_runtime = (
-            self.runtime.instance_id
-            if capability == "count" and self.runtime and self.available
-            else None
-        )
-        try:
-            with ExitStack() as ownership:
-                if self.manager.state_available and self.manager.store.pending_intents(scope.key):
-                    self.reconcile_read(scope.key)
-                if count_runtime is not None or (capability == "read" and self.available):
-                    owner = count_owner(self.manager.store.directory, scope.key)
-                    owner.acquire()
-                    ownership.callback(owner.release)
-                result = self._repair(
-                    scope,
-                    capability,
-                    selected,
-                    expected_selected,
-                    op,
-                    count_runtime=count_runtime,
-                    public_count=public_count,
-                )
-            if capability == "read" and result.get("phase") == "requires_reconciliation":
-                self.reconcile_read(scope.key)
-            if (
-                self.runtime is not None
-                and count_runtime is not None
-                and not public_count
-                and result.get("phase") == "requires_reconciliation"
-            ):
-                # A delayed Job notification may have run while the owner held
-                # the lock. Consult its final durable evidence after release.
-                settled = reconciled_count(self.manager, self.runtime, op)
-                if settled is not None:
-                    return {
-                        "worker_execution": result.get("worker_execution"),
-                        **settled,
-                        "operation_id": op,
-                    }
-            return result
-        except portalocker.LockException:
-            return _error(
-                "workspace_maintenance_in_progress", status="blocked", phase="admission"
-            ) | {"operation_id": op}
-
-    def _repair(
-        self,
-        scope: WorkspaceScope,
-        capability: native.Capability,
-        selected: Iterable[str],
-        expected_selected: Mapping[str, RootBinding] | None,
-        op: str,
-        *,
-        count_runtime: str | None,
-        public_count: bool,
-    ) -> dict[str, Any]:
-        paths = tuple(relative_location(path) for path in selected)
-        if (
-            not _OP.fullmatch(op)
-            or capability not in ("count", "read", "delete")
-            or (capability == "read") != bool(paths)
-            or len(paths) > 4096
-        ):
-            raise ValueError("invalid internal workspace maintenance request")
-        if capability == "delete":
+        if capability != "read":
             return _error(
                 "workspace_cleanup_authorization_required", status="blocked", phase="admission"
             ) | {"operation_id": op}
+        paths = tuple(relative_location(path) for path in selected)
+        if not _OP.fullmatch(op) or not paths or len(paths) > 4096:
+            raise ValueError("invalid internal workspace maintenance request")
         expected = dict(expected_selected or {})
         if set(expected) != set(paths) or any(
             not isinstance(binding, RootBinding) or binding.volume != scope.binding.volume
@@ -1670,8 +1067,29 @@ class WorkspaceRecoveryService:
             return _error(
                 "workspace_selection_identity_required", status="blocked", phase="admission"
             ) | {"operation_id": op}
-        if not self.available:
+        if not self.available or self.runtime is None:
             return _error("workspace_recovery_unavailable", status="blocked") | {"operation_id": op}
+        try:
+            if self.manager.store.pending_intents(scope.key):
+                self.reconcile_read(scope.key)
+            with count_owner(self.manager.store.directory, scope.key):
+                result = self._repair_read(scope, paths, expected, op, self.runtime)
+            if result.get("phase") == "requires_reconciliation":
+                self.reconcile_read(scope.key)
+            return result
+        except portalocker.LockException:
+            return _error(
+                "workspace_maintenance_in_progress", status="blocked", phase="admission"
+            ) | {"operation_id": op}
+
+    def _repair_read(
+        self,
+        scope: WorkspaceScope,
+        paths: tuple[str, ...],
+        expected: Mapping[str, RootBinding],
+        op: str,
+        runtime: CommandRuntime,
+    ) -> dict[str, Any]:
         self.manager._validate_path(scope.key, scope.path)
         try:
             with self.manager._pinned(scope):
@@ -1680,19 +1098,15 @@ class WorkspaceRecoveryService:
                     scope.binding,
                     op,
                     kind="maintenance",
-                    count_runtime=count_runtime,
-                    public_count=public_count,
                     intent=(
                         "read",
                         {
                             "binding": asdict(scope.binding),
                             "selected": {k: asdict(v) for k, v in expected.items()},
                             "workers": {},
-                            "runtime_id": self.runtime.instance_id,
+                            "runtime_id": runtime.instance_id,
                         },
-                    )
-                    if capability == "read" and self.runtime
-                    else None,
+                    ),
                 )
         except (OSError, ValueError, RuntimeError) as error:
             return _error(_error_code(error), status="blocked", phase="admission") | {
@@ -1700,47 +1114,16 @@ class WorkspaceRecoveryService:
             }
         result: dict[str, Any] = {}
         try:
-            if public_count and count_runtime is not None:
-                with self._index().record() as state:
-                    accepted = state["operations"][op]
-                    accepted.update(phase="repairing", version=accepted["version"] + 1)
-            self._audit(op, scope, {"phase": "preflight", "capability": capability})
-            # A healthy, completely known scope needs no worker action.
-            if capability == "count":
-                before = self.manager.inspect(scope)
-                if before.status != "unknown":
-                    result = {
-                        "status": "verified",
-                        "phase": "complete",
-                        "usage_status": before.status,
-                        "files": before.files,
-                        "bytes": before.bytes,
-                        "worker_execution": "not_started",
-                        "changed": [],
-                    }
-                elif not before.failure or before.failure.kind != "access_denied":
-                    result = _error(
-                        "workspace_not_repairable", status="blocked", phase="preflight"
-                    ) | {"usage_status": "unknown", "worker_execution": "not_started"}
-            else:
-                with suppress(PermissionError):
-                    result = self._verify(scope, capability, paths, expected) | {
-                        "worker_execution": "not_started",
-                        "changed": [],
-                    }
+            self._audit(op, scope, {"phase": "preflight", "capability": "read"})
+            with suppress(PermissionError):
+                result = self._verify(scope, "read", paths, expected) | {
+                    "worker_execution": "not_started",
+                    "changed": [],
+                }
             if not result:
-                result = (
-                    self._worker(scope, capability, paths, op, expected)
-                    if expected
-                    else self._worker(scope, capability, paths, op)
-                )
+                result = self._worker(scope, "read", paths, op, expected)
                 if result["status"] == "verified":
-                    verification = (
-                        self._verify(scope, capability, paths, expected)
-                        if expected
-                        else self._verify(scope, capability, paths)
-                    )
-                    result.update(verification)
+                    result.update(self._verify(scope, "read", paths, expected))
         except Exception as error:
             result.update(
                 _error(
@@ -1753,15 +1136,8 @@ class WorkspaceRecoveryService:
             )
         result["operation_id"] = op
         if result["phase"] != "requires_reconciliation":
-            if count_runtime:
-                (count,) = self.manager.store.count_attempts(op)
-                worker = count.worker_id
-                owner = count.runtime_id
-            elif capability == "read" and self.runtime is not None:
-                (intent,) = self.manager.store.pending_intents(scope.key)
-                owner, worker = intent.data["workers"].get(op, (None, None))
-            else:
-                owner, worker = "", None
+            (intent,) = self.manager.store.pending_intents(scope.key)
+            owner, worker = intent.data["workers"].get(op, (None, None))
             if worker is not None and not (
                 (
                     result.get("worker_process_id") == worker
@@ -1773,14 +1149,14 @@ class WorkspaceRecoveryService:
                         )
                     )
                 )
-                or (self.runtime and worker_released(self.runtime, scope.key, op, owner, worker))
+                or worker_released(runtime, scope.key, op, owner, worker)
             ):
                 result.update(
                     status="blocked",
                     phase="requires_reconciliation",
                     error_code=result.get("error_code") or "workspace_worker_outcome_unknown",
                 )
-        self._audit(op, scope, {"capability": capability, **result})
+        self._audit(op, scope, {"capability": "read", **result})
         if result["phase"] == "requires_reconciliation":
             return result
         terminal = {
@@ -1789,13 +1165,6 @@ class WorkspaceRecoveryService:
             "failed": "failed",
             "blocked": "failed",
         }[result["status"]]
-        projection = _public(result)
-        if public_count and result["status"] != "verified":
-            usage = self.manager.inspect(scope)
-            if usage.failure and usage.failure.kind == "access_denied":
-                # The private receipt retains the original worker failure. The UI may
-                # offer its existing single new confirmation for a continuing access fault.
-                projection["error_code"] = "workspace_count_reconciled_access_denied"
         self.manager.store.finish_maintenance(
             scope.key,
             scope.binding,
@@ -1803,10 +1172,9 @@ class WorkspaceRecoveryService:
             attempt=receipt.attempt,
             status=cast(Literal["verified", "partial", "failed"], terminal),
             error=result.get("error_code"),
-            count_projection=projection if count_runtime is not None else None,
             resources_settled=True,
         )
-        return (result | projection) if public_count else result
+        return result
 
     def grant_for_cleanup(self, scope: WorkspaceScope, receipt: Receipt) -> dict[str, Any]:
         """Use the existing user-authorized cleanup receipt. The caller owns physical deletion."""
@@ -1826,7 +1194,7 @@ class WorkspaceRecoveryService:
             "phase": "checking",
         }
         try:
-            with self.manager._pinned(scope), index.record():
+            with self.manager._pinned(scope), index.locked():
                 self.manager.store.validate_running_cleanup(scope.key, scope.binding, receipt)
                 if ticket.exists():
                     with ticket.open("rb") as stream:
@@ -1867,19 +1235,11 @@ class WorkspaceRecoveryService:
                 self.manager.store.validate_running_cleanup(scope.key, scope.binding, receipt)
                 try:
                     check = self._verify(scope, access, ())
-                except PermissionError:
-                    check = {"status": "blocked", "failure": {"kind": "access_denied"}}
-                if check.get("status") != "verified":
-                    # A physical fault other than access denial does not establish
-                    # a need for additional rights.
-                    if (
-                        access == "count"
-                        and (check.get("failure") or {}).get("kind") != "access_denied"
-                    ):
-                        outcome = _error(
-                            "workspace_not_repairable", status="blocked", phase="preflight"
-                        )
-                        break
+                except PermissionError as exc:
+                    # Windows sharing violations can surface as PermissionError.
+                    # Only an access denial justifies requesting additional rights.
+                    if getattr(exc, "winerror", None) not in (None, 5):
+                        raise
                     op = f"clean_{identity[:32]}_{access}"
                     applied = self._worker(scope, access, (), op)
                     fact = {
@@ -1906,15 +1266,9 @@ class WorkspaceRecoveryService:
                 if check.get("status") != "verified":
                     outcome = check
                     break
-                if access == "count":
-                    claim["usage_status"] = check.get("usage_status")
             else:
                 self.manager.store.validate_running_cleanup(scope.key, scope.binding, receipt)
-                outcome = {
-                    "status": "verified",
-                    "phase": "complete",
-                    "usage_status": claim["usage_status"],
-                }
+                outcome = {"status": "verified", "phase": "complete"}
         except (OSError, ValueError, RuntimeError) as error:
             outcome = _error(
                 _error_code(error),
@@ -1928,11 +1282,7 @@ class WorkspaceRecoveryService:
             and outcome["phase"] != "requires_reconciliation"
         ):
             outcome["status"] = "partial"
-        summary = {
-            k: outcome[k] for k in ("status", "phase", "error_code", "usage_status") if k in outcome
-        }
-        if "usage_status" in claim:
-            summary.setdefault("usage_status", claim["usage_status"])
+        summary = {k: outcome[k] for k in ("status", "phase", "error_code") if k in outcome}
         summary["changed_count"] = changed
         # The coordinator must retain its original running fence for an unknown
         # worker. This narrower record never completes or replays a deletion.

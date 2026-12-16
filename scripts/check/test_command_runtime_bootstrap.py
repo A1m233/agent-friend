@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import subprocess
 import sys
 import threading
@@ -34,6 +35,47 @@ def test_workspace_probe_case_does_not_enable_other_commands() -> None:
     assert error.value.code == 2
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows workspace probe startup")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "artifact",
+        "safety",
+        "descendant",
+        "production",
+        "workflow",
+        "reliability",
+        "reliability-capture",
+    ],
+)
+def test_workspace_probe_archives_inputs_and_imports_before_backend_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Exercise the actual entry point. Never launch a backend or use a real home."""
+    monkeypatch.syspath_prepend(str(MODULE_PATH.parent))
+    probe = importlib.import_module("workspace_probe.probe")
+    monkeypatch.setattr(probe, "_host_elevated", lambda: False)
+    monkeypatch.setattr(probe, "_host_sid", lambda: "fixture")
+    monkeypatch.setattr(probe, "tempfile", SimpleNamespace(mkdtemp=lambda **kw: str(tmp_path)))
+    monkeypatch.setattr("agent.paths.sessions_dir", lambda: tmp_path / "sessions")
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    reached = []
+
+    def offline(binary, **kwargs):
+        reached.append(binary)
+        return SimpleNamespace(windows_sandbox_ready=False, close=lambda: None)
+
+    monkeypatch.setattr("agent.command_runtime.CommandRuntime", offline)
+    binary = tmp_path / "offline.exe"
+    binary.write_bytes(b"not an executable")
+    result = probe.run(binary, tmp_path / "report.json", case=case)
+    assert reached == [binary], result.get("error")
+    assert result["status"] == "failed"
+    assert result["error"]["message"] == "existing sandbox is not ready; no setup attempted"
+    assert result["worker_sha256"] in result["source_files"].values()
+    assert result["commands"] == [] and not result["provisioning_attempted"]
+
+
 def test_workspace_workflow_archives_recovery_sources_using_repository_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -58,7 +100,8 @@ def test_workspace_workflow_archives_recovery_sources_using_repository_paths(
         "agent/src/agent/command_runtime/recovery.py",
         "agent/src/agent/command_runtime/workspace.py",
         "agent/src/agent/session_workspaces/recovery.py",
-        "agent/src/agent/session_workspaces/maintenance_index.py",
+        "agent/src/agent/session_workspaces/coordination.py",
+        "agent/src/agent/session_workspaces/intent_reconciliation.py",
         "agent/src/agent/command_runtime/lifecycle/boot.py",
         "agent_bridge/src/agent_bridge/routes/workspace_maintenance.py",
         "scripts/command-runtime/workspace_probe/reliability.py",

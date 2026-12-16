@@ -1,4 +1,4 @@
-"""A crashed count may be verified without relaunching either command."""
+"""Settle legacy owner and worker facts independently of retired usage checks."""
 
 from __future__ import annotations
 
@@ -16,11 +16,8 @@ from agent.command_runtime import CommandRuntime
 from agent.command_runtime.lifecycle import store as lifecycle
 from agent.command_runtime.lifecycle.store import LifecycleStore
 from agent.session_workspaces.count_reconciliation import count_owner
-from agent.session_workspaces.manager import WorkspaceManager, WorkspaceScope, WorkspaceUnavailable
+from agent.session_workspaces.manager import WorkspaceManager, WorkspaceScope
 from agent.session_workspaces.recovery import WorkspaceRecoveryService, _Journal, _key
-from agent.session_workspaces.types import AccessFailure, Usage
-
-DENIED = Usage("unknown", 0, 0, AccessFailure("access_denied", "private"))
 
 
 class OfflineService(WorkspaceRecoveryService):
@@ -31,77 +28,15 @@ class OfflineService(WorkspaceRecoveryService):
         return True
 
 
-def _deny_private(scope: WorkspaceScope, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Both recovery's read-only inspection and write admission must see the same failure.
-    private = scope.path / "private"
-    private.mkdir()
-    scan = os.scandir
+def _forbid_inspection(scope: WorkspaceScope, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = os.scandir
 
-    def deny_private(path: Path) -> Any:
-        if path == private:
-            raise PermissionError(13, "fixture cannot enumerate this directory")
-        return scan(path)
+    def check(path: Any) -> Any:
+        if isinstance(path, (str, Path)) and Path(path).is_relative_to(scope.path):
+            pytest.fail("Settling a legacy operation cannot enumerate the workspace")
+        return original(path)
 
-    monkeypatch.setattr(os, "scandir", deny_private)
-
-
-def _assert_denied(manager: WorkspaceManager, scope: WorkspaceScope) -> None:
-    with pytest.raises(WorkspaceUnavailable, match="usage_unavailable") as caught:
-        manager.preflight(scope)
-    assert caught.value.scope == scope
-    failure = caught.value.usage.failure
-    assert failure and failure.kind == "access_denied" and failure.relative_path == "private"
-
-
-def test_closed_failed_count_preserves_original_error_and_permits_independent_quota_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager, scope = _setup(tmp_path)
-    runtime = _reopen(tmp_path)
-    service = OfflineService(manager, runtime)
-    calls = []
-
-    def failed(
-        _scope: WorkspaceScope, capability: str, selection: tuple[str, ...], op: str
-    ) -> dict[str, str]:
-        calls.append(op)
-        worker = "proc_" + uuid4().hex
-        manager.store.mark_count_dispatch(scope.key, scope.binding, op, runtime.instance_id, worker)
-        runtime._lifecycle.begin(worker, session_id=scope.key, run_id=op, tool_call_id=op)
-        runtime._lifecycle.change(
-            worker, phase="finished", execution_result="exited", resource_state="closed"
-        )
-        return {
-            "status": "failed",
-            "phase": "worker_exited",
-            "error_code": "workspace_unknown_owner",
-        }
-
-    monkeypatch.setattr(service, "_worker", failed)
-    try:
-        with monkeypatch.context() as denied:
-            _deny_private(scope, denied)
-            assert service.note_failure("test-session", "call", scope)
-            initial = service.start("test-session", "call", "first")
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                current = service.get("test-session", initial["operation_id"])
-                if current and current["status"] != "running":
-                    break
-                time.sleep(0.02)
-            assert current and current["error_code"] == "workspace_count_retry_available"
-            receipt = manager.store.snapshot(scope.key, scope.binding).receipt
-            assert receipt and receipt.last_error == "workspace_unknown_owner"
-            assert service.start("test-session", "call", "first") == current
-            _assert_denied(manager, scope)
-        assert manager.preflight(scope).status == "compliant"
-        next_click = service.start("test-session", "call", "confirmed")
-        assert next_click["operation_id"] != initial["operation_id"]
-        assert calls == [initial["operation_id"]]
-        service._executor.shutdown(wait=True)
-    finally:
-        service.close()
-        runtime.close()
+    monkeypatch.setattr(os, "scandir", check)
 
 
 def _setup(root: Path) -> tuple[WorkspaceManager, WorkspaceScope]:
@@ -116,23 +51,24 @@ def _interrupted(
     dispatch: bool = True,
     public: bool = True,
     admitted: bool = True,
+    sid: str = "test-session",
 ) -> tuple[str, str]:
     op = ("wrec_" if public else "post_") + uuid4().hex
     proc = "proc_" + uuid4().hex
     if public:
         index = _Journal(manager.store.directory)
-        fk = _key("test-session", "call")
+        fk = _key(sid, "call")
         with index.record() as journal:
             journal["faults"][fk] = {
                 "scope_key": scope.key,
                 "binding": asdict(scope.binding),
-                "first_failure": asdict(DENIED.failure) if DENIED.failure else {},
+                "first_failure": {"kind": "access_denied", "relative_path": "private"},
                 "created": time.time(),
             }
             journal["operations"][op] = {
                 "operation_id": op,
                 "scope_key": scope.key,
-                "session_id": "test-session",
+                "session_id": sid,
                 "fault_key": fk,
                 "status": "running",
                 "phase": "repairing" if admitted else "queued",
@@ -141,7 +77,7 @@ def _interrupted(
                 "created": time.time(),
                 "count_protocol": 1,
             }
-            journal["requests"][_key("test-session", "old-request")] = {"op": op, "fault": fk}
+            journal["requests"][_key(sid, op)] = {"op": op, "fault": fk}
     if admitted:
         manager.store.begin_maintenance(
             scope.key,
@@ -154,6 +90,34 @@ def _interrupted(
         if dispatch:
             manager.store.mark_count_dispatch(scope.key, scope.binding, op, "original", proc)
     return op, proc
+
+
+def _settled_legacy_count(
+    manager: WorkspaceManager,
+    scope: WorkspaceScope,
+    sid: str,
+    error: str,
+    displayed_error: str,
+) -> str:
+    """Seed a pre-upgrade receipt without calling any retired product entry point."""
+    op, _ = _interrupted(manager, scope, sid=sid)
+    receipt = manager.store.snapshot(scope.key, scope.binding).receipt
+    assert receipt and receipt.operation_id == op
+    projection = {"status": "failed", "phase": "worker_exited", "error_code": displayed_error}
+    manager.store.finish_maintenance(
+        scope.key,
+        scope.binding,
+        op,
+        attempt=receipt.attempt,
+        status="failed",
+        error=error,
+        resources_settled=True,
+        count_projection=projection,
+    )
+    with _Journal(manager.store.directory).record() as journal:
+        journal["operations"][op].update(projection, version=2)
+    manager.store.acknowledge_count(op)
+    return op
 
 
 def _lifecycle(root: Path, scope: WorkspaceScope, op: str, proc: str, state: str) -> None:
@@ -172,6 +136,17 @@ def _lifecycle(root: Path, scope: WorkspaceScope, op: str, proc: str, state: str
             executor_instance_id="original-executor",
             uptime_ms=1,
         )
+        if state == "not_started":
+            store.change(
+                proc,
+                phase="finished",
+                start_disposition="not_submitted",
+                dispatch_sealed=True,
+                resource_state="not_created",
+                resource_evidence="not_submitted",
+                execution_result="not_started",
+            )
+            return
         store.change(
             proc,
             phase="finished",
@@ -267,7 +242,7 @@ def test_interrupted_count_survives_journal_upgrade_until_boot_change(
             assert record.execution_result == "unknown" and record.boot_observation == "boot-A"
             assert json.loads(state.read_bytes())["schemaVersion"] == 2
             current = service.get("test-session", op)
-            assert current and service.start("test-session", "call", "old-request") == current
+            assert current and service.get("test-session", op) == current
             receipt = manager.store.snapshot(scope.key, scope.binding).receipt
             if owner != "after-reboot":
                 assert current["phase"] == "requires_reconciliation"
@@ -277,11 +252,11 @@ def test_interrupted_count_survives_journal_upgrade_until_boot_change(
                     "legacy_unknown" if schema == 1 else "may_have_started"
                 )
             else:
-                assert (current["status"], current["usage_status"]) == ("verified", "compliant")
-                assert receipt and receipt.status == "verified"
+                assert current["status"] == "partial" and "usage_status" not in current
+                assert receipt and receipt.status == "partial"
                 assert record.resource_evidence == "system_restarted"
                 assert not manager.store.count_attempts(op)
-                assert manager.preflight(scope).status == "compliant"
+                manager.preflight(scope)
         finally:
             service.close()
             runtime.close()
@@ -291,6 +266,7 @@ def test_interrupted_count_survives_journal_upgrade_until_boot_change(
     "state",
     [
         "closed",
+        "not_started",
         "unknown",
         "wrong_owner",
         "wrong_domain",
@@ -299,7 +275,7 @@ def test_interrupted_count_survives_journal_upgrade_until_boot_change(
         "missing",
     ],
 )
-def test_only_exact_settled_worker_allows_host_verification(
+def test_only_exact_settled_worker_releases_fence_without_scanning_or_claiming_success(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     state: str,
@@ -307,6 +283,7 @@ def test_only_exact_settled_worker_allows_host_verification(
     manager, scope = _setup(tmp_path)
     op, proc = _interrupted(manager, scope)
     _lifecycle(tmp_path, scope, op, proc, state)
+    _forbid_inspection(scope, monkeypatch)
     runtime = _reopen(tmp_path)
     monkeypatch.setattr(runtime, "start_process", _forbid_launch)
     monkeypatch.setattr(OfflineService, "_worker", _forbid_launch)
@@ -320,15 +297,22 @@ def test_only_exact_settled_worker_allows_host_verification(
             time.sleep(0.02)
             response = service.get("test-session", op)
             assert response
-        if state == "closed":
-            assert (response["status"], response["usage_status"]) == ("verified", "compliant")
+        if state == "not_started":
+            assert response["status"] == "failed" and "usage_status" not in response
+            assert response["error_code"] == "workspace_count_not_dispatched"
+            manager.store.begin_host_use("new-host")
+        elif state == "closed":
+            assert response["status"] == "partial" and "usage_status" not in response
+            assert response["error_code"] == "workspace_recovery_outcome_unknown"
+            assert not response.get("admin_recovery_available")
+            manager.store.begin_host_use("new-host")
             assert service.get("test-session", op) == response
         else:
             assert response["phase"] == "requires_reconciliation"
             receipt = manager.store.snapshot(scope.key, scope.binding).receipt
             assert receipt and receipt.status == "running"
         assert service.get("other-session", op) is None
-        assert service.start("test-session", "call", "old-request")["operation_id"] == op
+        assert service.get("test-session", op) == response
     finally:
         service.close()
         runtime.close()
@@ -337,18 +321,22 @@ def test_only_exact_settled_worker_allows_host_verification(
 def test_verified_overquota_and_sql_projection_survive_interrupted_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent.session_workspaces.count_reconciliation import reconciled_count
-
     manager, scope = _setup(tmp_path)
-    op, proc = _interrupted(manager, scope)
-    _lifecycle(tmp_path, scope, op, proc, "closed")
+    op, _ = _interrupted(manager, scope)
     runtime = _reopen(tmp_path)
     monkeypatch.setattr(runtime, "start_process", _forbid_launch)
-    monkeypatch.setattr(manager, "inspect", lambda *a, **kw: Usage("exceeded", 2000, 10))
-    # SQL has finished this attempt, then a different operation replaces the root's receipt
-    # before the interrupted UI journal has published the result.
-    result = reconciled_count(manager, runtime, op, public_scope=scope)
-    assert result and result["usage_status"] == "exceeded"
+    _forbid_inspection(scope, monkeypatch)
+    # Preserve the SQL outcome already published by a previous version, even if
+    # a different operation replaced the root's receipt before journal publication.
+    manager.store.finish_maintenance(
+        scope.key,
+        scope.binding,
+        op,
+        attempt=1,
+        status="verified",
+        resources_settled=True,
+        count_projection={"status": "verified", "phase": "complete", "usage_status": "exceeded"},
+    )
     next_op = manager.store.begin_maintenance(
         scope.key, scope.binding, "replacement-ticket", kind="maintenance"
     )
@@ -360,63 +348,6 @@ def test_verified_overquota_and_sql_projection_survive_interrupted_publication(
         )
         assert manager.store.snapshot(scope.key, scope.binding).receipt == next_op
         assert not manager.store.count_attempts(op)
-    finally:
-        service.close()
-        runtime.close()
-
-
-def test_partial_count_allows_a_new_confirmation_once_but_writes_still_require_accounting(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manager, scope = _setup(tmp_path)
-    op, proc = _interrupted(manager, scope)
-    _lifecycle(tmp_path, scope, op, proc, "closed")
-    runtime = _reopen(tmp_path)
-    monkeypatch.setattr(runtime, "start_process", _forbid_launch)
-    _deny_private(scope, monkeypatch)
-    service = OfflineService(manager, runtime)
-    calls = []
-
-    def next_worker(
-        s: WorkspaceScope, capability: str, selected: tuple[str, ...], oid: str
-    ) -> dict[str, str]:
-        calls.append(oid)
-        second = "proc_" + uuid4().hex
-        manager.store.mark_count_dispatch(s.key, s.binding, oid, runtime.instance_id, second)
-        runtime._lifecycle.begin(
-            second, scope="sandbox", session_id=s.key, run_id=oid, tool_call_id=oid
-        )
-        runtime._lifecycle.change(
-            second, phase="finished", resource_state="closed", execution_result="unknown"
-        )
-        return {
-            "status": "blocked",
-            "phase": "requires_reconciliation",
-            "error_code": "workspace_worker_outcome_unknown",
-        }
-
-    monkeypatch.setattr(service, "_worker", next_worker)
-    try:
-        for _ in range(50):
-            initial = service.get("test-session", op)
-            if initial and initial.get("error_code") == "workspace_count_retry_available":
-                break
-            time.sleep(0.02)
-        assert initial and initial["error_code"] == "workspace_count_retry_available"
-        _assert_denied(manager, scope)
-        assert service.start("test-session", "call", "old-request") == initial
-        assert not calls
-        second = service.start("test-session", "call", "confirmed-again")["operation_id"]
-        assert second != op
-        for _ in range(100):
-            final = service.get("test-session", second)
-            if final and final.get("error_code") == "workspace_count_retry_exhausted":
-                break
-            time.sleep(0.02)
-        assert final and final["error_code"] == "workspace_count_retry_exhausted"
-        assert service.start("test-session", "call", "third") == final
-        assert calls == [second]
     finally:
         service.close()
         runtime.close()
@@ -444,7 +375,8 @@ def test_automatic_count_is_reconciled_on_startup_only_after_owner_release(
             time.sleep(0.02)
         assert not manager.store.count_attempts(op)
         receipt = manager.store.snapshot(scope.key, scope.binding).receipt
-        assert receipt and receipt.status == "verified"
+        assert receipt and receipt.status == "failed"
+        assert receipt.last_error == "workspace_count_not_dispatched"
     finally:
         service.close()
         runtime.close()
@@ -473,11 +405,11 @@ def test_unadmitted_count_needs_owner_release_and_pre_dispatch_phase(
         if phase == "queued":
             assert (terminal["phase"], terminal["error_code"]) == (
                 "count_not_dispatched",
-                "workspace_count_retry_available",
+                "workspace_count_not_dispatched",
             )
         else:
             assert terminal["phase"] == "requires_reconciliation"
-        assert service.start("test-session", "call", "old-request") == terminal
+        assert service.get("test-session", op) == terminal
     finally:
         service.close()
         runtime.close()

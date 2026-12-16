@@ -89,17 +89,17 @@ def test_results_go_to_all_bound_targets_once_and_keep_run_identity(tmp_path: Pa
 
 
 @pytest.mark.parametrize(
-    "tool,run,status,expected",
+    "tool,run,status",
     [
-        ("exec_command", "current", "not_started", True),
-        ("host_process_start", "current", "not_started", True),
-        ("host_process_start", "other", "not_started", False),
-        ("exec_command", "current", "unknown", False),
-        ("unrelated", "current", "not_started", False),
+        ("exec_command", "current", "not_started"),
+        ("host_process_start", "current", "not_started"),
+        ("host_process_start", "other", "not_started"),
+        ("exec_command", "current", "unknown"),
+        ("unrelated", "current", "not_started"),
     ],
 )
-def test_workspace_notice_belongs_to_this_run_without_changing_its_outcome(
-    tmp_path: Path, tool: str, run: str, status: str, expected: bool
+def test_scheduled_reply_does_not_link_to_retired_workspace_recovery(
+    tmp_path: Path, tool: str, run: str, status: str
 ) -> None:
     store, _, _, occurrence, sessions, im, worker = setup(tmp_path)
     code = "session_workspace_usage_unavailable"
@@ -132,7 +132,7 @@ def test_workspace_notice_belongs_to_this_run_without_changing_its_outcome(
     for call in im.send_proactive.call_args_list:
         message = call.args[1]
         assert "本轮回复" in message and "PRIVATE" not in message
-        assert message.count("设置 → 系统权限 → 会话工作区") == int(expected)
+        assert "设置 → 系统权限 → 会话工作区" not in message
     assert store.get_occurrence(occurrence.id).outcome is ScheduledOccurrenceOutcome.COMPLETED
 
 

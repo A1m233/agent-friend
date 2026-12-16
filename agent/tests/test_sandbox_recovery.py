@@ -368,7 +368,11 @@ def test_runtime_only_retries_confirmed_unstarted_command(
         return {"sandboxType": "windowsRestrictedToken"}
 
     monkeypatch.setattr(
-        runtime, "_ensure_client", lambda: SimpleNamespace(request=request, stderr_tail="")
+        runtime,
+        "_ensure_client",
+        lambda operation=None: SimpleNamespace(
+            instance_id="fixture", request=request, stderr_tail=""
+        ),
     )
     args: dict[str, Any] = dict(
         argv=("fixture",),

@@ -111,7 +111,6 @@ def _smoke_workspace_maintenance() -> dict[str, Any]:
         return {"status": "not_applicable"}
     from agent.session_workspaces import native
     from agent.session_workspaces.safe_cleanup import remove_workspace
-    from agent.session_workspaces.usage import scan_usage
 
     actor = native.current_identity()
     if actor.elevated:
@@ -200,9 +199,12 @@ def _smoke_workspace_maintenance() -> dict[str, Any]:
                     or baseline.control != after.control
                 ):
                     raise RuntimeError("frozen workspace object grant was not verified")
-            usage = scan_usage(root)
-            if (usage.status, usage.files, usage.bytes) != ("compliant", 1, 7):
-                raise RuntimeError("frozen workspace accounting failed")
+            # The historical count grant is used for cleanup traversal only.
+            with native.pin_relative(workspace, "private", directory=True) as parent:
+                child = native.named_binding(parent, "body.bin", directory=False)
+                with native.pin_relative(parent, "body.bin", directory=False) as file:
+                    if file.binding != child or file.path.stat().st_size != 7:
+                        raise RuntimeError("frozen workspace child identity mismatch")
         cleanup = remove_workspace(root, binding)
         if cleanup.status != "complete" or cleanup.removed_count != 3:
             raise RuntimeError("frozen workspace fixture cleanup failed")
@@ -212,7 +214,7 @@ def _smoke_workspace_maintenance() -> dict[str, Any]:
         "standalone_dispatch": "ordinary_identity_rejected",
         "raw_descriptor": True,
         "count_grant_idempotent": True,
-        "usage_complete": True,
+        "enumeration_verified": True,
         "bound_cleanup": True,
     }
 

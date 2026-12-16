@@ -1,144 +1,16 @@
 from __future__ import annotations
 
 import multiprocessing
-import os
 from collections.abc import Iterator
-from contextlib import AbstractContextManager
 from multiprocessing.synchronize import Event
 from pathlib import Path
 
 import pytest
 from agent.session_workspaces.coordination import WorkspaceConflict, WorkspaceStore
 from agent.session_workspaces.types import RootBinding
-from agent.session_workspaces.usage import scan_usage
 
 BINDING = RootBinding(123, "01" * 16)
 REPLACEMENT = RootBinding(123, "02" * 16)
-
-
-def test_usage_counts_replacement_and_preserves_all_three_quota_boundaries(tmp_path: Path) -> None:
-    old = tmp_path / "old"
-    old.write_bytes(b"12345")
-    (tmp_path / "other").write_bytes(b"123")
-    within = scan_usage(tmp_path, replacing=old, added_bytes=4, added_files=1, max_bytes=7)
-    assert (within.status, within.files, within.bytes) == ("compliant", 2, 7)
-    assert scan_usage(tmp_path, max_bytes=7).status == "exceeded"
-    assert scan_usage(tmp_path, max_files=1).status == "exceeded"
-    assert scan_usage(tmp_path, max_file_bytes=4).status == "exceeded"
-
-
-def test_exceeded_usage_requires_complete_scan_and_retains_partial_facts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "oversized").write_bytes(b"12345")
-    nested = tmp_path / "private"
-    nested.mkdir()
-    (nested / "more").write_bytes(b"12")
-    usage = scan_usage(tmp_path, max_file_bytes=4)
-    assert (usage.status, usage.limit_exceeded, usage.files, usage.bytes) == (
-        "exceeded",
-        True,
-        2,
-        7,
-    )
-    bounded = scan_usage(tmp_path, max_file_bytes=4, max_entries=2)
-    assert bounded.status == "unknown" and bounded.limit_exceeded
-    assert bounded.failure and bounded.failure.kind == "scan_limit"
-
-    original = os.scandir
-
-    def denied(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-        if path == nested:
-            raise PermissionError(13, "fixture cannot enumerate this directory")
-        return original(path)
-
-    monkeypatch.setattr(os, "scandir", denied)
-    incomplete = scan_usage(tmp_path, max_file_bytes=4)
-    assert (incomplete.status, incomplete.limit_exceeded, incomplete.files, incomplete.bytes) == (
-        "unknown",
-        True,
-        1,
-        5,
-    )
-    assert incomplete.failure and incomplete.failure.kind == "access_denied"
-    assert incomplete.failure.relative_path == "private"
-
-
-def test_inaccessible_descendant_is_unknown_and_reports_only_relative_location(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sub = tmp_path / "private"
-    sub.mkdir()
-    original = os.scandir
-
-    def denied(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-        if path == sub:
-            raise PermissionError(13, "blocked", str(sub))
-        return original(path)
-
-    monkeypatch.setattr(os, "scandir", denied)
-    result = scan_usage(tmp_path)
-    assert result.status == "unknown"
-    assert result.failure is not None
-    assert (result.failure.kind, result.failure.relative_path, result.failure.errno) == (
-        "access_denied",
-        "private",
-        13,
-    )
-
-
-def test_disappearing_child_is_recounted_after_a_complete_rescan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sub = tmp_path / "working"
-    sub.mkdir()
-    (sub / "data").touch()
-    bounded = scan_usage(tmp_path, max_entries=1)
-    assert bounded.failure and bounded.failure.kind == "scan_limit"
-    original = os.scandir
-
-    def changed(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-        if path == sub:
-            (sub / "data").unlink()
-            sub.rmdir()
-        return original(path)
-
-    monkeypatch.setattr(os, "scandir", changed)
-    recovered = scan_usage(tmp_path)
-    assert (recovered.status, recovered.files, recovered.bytes) == ("compliant", 0, 0)
-    assert not sub.exists()
-
-
-def test_usage_rejects_hard_link_even_when_replacing(tmp_path: Path) -> None:
-    root = tmp_path / "session"
-    root.mkdir()
-    original = tmp_path / "original"
-    original.write_bytes(b"protected")
-    link = root / "replace"
-    try:
-        os.link(original, link)
-    except OSError as exc:
-        pytest.skip(f"hard links unavailable: {exc}")
-    result = scan_usage(root, replacing=link, added_bytes=1, added_files=1)
-    assert result.status == "unknown"
-    assert result.failure and result.failure.kind == "unsafe_path"
-    assert original.read_bytes() == b"protected"
-
-
-def test_usage_rejects_directory_link_at_or_below_root(tmp_path: Path) -> None:
-    root = tmp_path / "root"
-    root.mkdir()
-    foreign = tmp_path / "other"
-    foreign.mkdir()
-    link = root / "link"
-    try:
-        link.symlink_to(foreign, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"symlinks unavailable: {exc}")
-    for examined in (root, link):
-        result = scan_usage(examined)
-        assert result.status == "unknown"
-        assert result.failure and result.failure.kind == "unsafe_path"
 
 
 def test_unknown_resource_blocks_maintenance_after_reopen_but_other_session_is_independent(
@@ -243,21 +115,19 @@ def test_registry_does_not_persist_out_of_scope_roots(tmp_path: Path, bad_root: 
     assert not store.snapshot("s", BINDING).uses
 
 
-def test_admission_checks_scope_before_scan_and_does_not_record_failed_scan(tmp_path: Path) -> None:
+def test_maintenance_prevents_writer_registration_and_preserves_original_use(
+    tmp_path: Path,
+) -> None:
     store = WorkspaceStore(tmp_path / "state")
-    calls = []
-
-    def denied() -> None:
-        calls.append("checked")
-        raise PermissionError("denied")
-
-    with pytest.raises(PermissionError):
-        store.begin_use("s", BINDING, "p", domain="host", roots=["."], check=denied)
-    assert calls == ["checked"] and not store.snapshot("s", BINDING).uses
+    store.begin_use("s", BINDING, "p", domain="host", roots=["."])
+    with pytest.raises(WorkspaceConflict, match="workspace_use_already_registered"):
+        store.begin_use("s", BINDING, "p", domain="host", roots=["other"])
+    assert store.snapshot("s", BINDING).uses[0].roots == (".",)
+    store.finish_use("s", BINDING, "p", resource_state="closed")
     store.begin_maintenance("s", BINDING, "repair", kind="maintenance")
     with pytest.raises(WorkspaceConflict, match="workspace_maintenance_pending"):
-        store.begin_use("s", BINDING, "p", domain="host", roots=["."], check=denied)
-    assert calls == ["checked"]
+        store.begin_use("s", BINDING, "p", domain="host", roots=["."])
+    assert not store.snapshot("s", BINDING).uses
 
 
 def test_unbounded_host_admission_and_maintenance_are_mutually_exclusive(tmp_path: Path) -> None:

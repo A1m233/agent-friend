@@ -12,6 +12,7 @@ import json
 import math
 import re
 import sqlite3
+import stat
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
@@ -29,12 +30,64 @@ if TYPE_CHECKING:
 ResourceState = Literal["active", "unverified", "closed", "not_created"]
 MaintenanceKind = Literal["maintenance", "cleanup"]
 MaintenanceResult = Literal["verified", "partial", "failed", "cancelled"]
+StateFailure = Literal[
+    "busy", "incompatible", "corrupt", "access_denied", "identity_changed", "unavailable"
+]
+DatabaseIdentity = tuple[int, int, int, int]
+MAX_INTENT_BYTES = 64 * 1024
 
 
 class WorkspaceConflict(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        state_reason: StateFailure | None = None,
+        database_identity: DatabaseIdentity | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
+        # Only the maintenance catalog may expose an allowlisted state reason.
+        # Tools and other routes use code. Storage identity stays private.
+        self.state_reason = state_reason
+        self.database_identity = database_identity
+
+
+def _sqlite_failure(error: sqlite3.Error) -> StateFailure:
+    # SQLite can return an extended code, e.g. SQLITE_BUSY_SNAPSHOT.
+    code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "busy"
+    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return "corrupt"
+    if code in (sqlite3.SQLITE_PERM, sqlite3.SQLITE_AUTH, sqlite3.SQLITE_READONLY):
+        return "access_denied"
+    return "unavailable"
+
+
+def _database_identity(path: Path) -> DatabaseIdentity:
+    try:
+        parent = path.parent.lstat()
+        database = path.lstat()
+    except FileNotFoundError as exc:
+        raise WorkspaceConflict(
+            "workspace_state_unavailable", state_reason="identity_changed"
+        ) from exc
+    except OSError as exc:
+        raise WorkspaceConflict(
+            "workspace_state_unavailable",
+            state_reason="access_denied" if isinstance(exc, PermissionError) else "unavailable",
+        ) from exc
+    if (
+        not stat.S_ISDIR(parent.st_mode)
+        or not stat.S_ISREG(database.st_mode)
+        or any(
+            not item.st_ino or getattr(item, "st_file_attributes", 0) & 0x400
+            for item in (parent, database)
+        )
+    ):
+        raise WorkspaceConflict("workspace_state_unavailable", state_reason="identity_changed")
+    return parent.st_dev, parent.st_ino, database.st_dev, database.st_ino
 
 
 @dataclass(frozen=True)
@@ -251,18 +304,30 @@ def workspace_owner(directory: Path, scope_key: str) -> portalocker.Lock:
 
 
 class WorkspaceStore:
-    def __init__(self, state_dir: Path, *, timeout_seconds: float = 5.0) -> None:
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        timeout_seconds: float = 5.0,
+        reopen: DatabaseIdentity | None = None,
+    ) -> None:
         from ..command_runtime.lifecycle.windows import protect_directory
 
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("invalid workspace lock timeout")
         self.directory = state_dir.absolute()
         self.timeout_seconds = timeout_seconds
+        self._path = self.directory / "workspaces.db"
+        self._identity = reopen
+        if reopen is not None and _database_identity(self._path) != reopen:
+            raise WorkspaceConflict("workspace_state_unavailable", state_reason="identity_changed")
         protect_directory(self.directory)
-        with self._db() as db:
+        with self._db(initial=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
-                raise WorkspaceConflict("workspace_store_incompatible")
+                raise WorkspaceConflict("workspace_store_incompatible", state_reason="incompatible")
+            if not version and reopen is not None:
+                raise WorkspaceConflict("workspace_state_unavailable", state_reason="corrupt")
             if not version:
                 db.execute(
                     "CREATE TABLE bindings (key TEXT PRIMARY KEY, session_id TEXT NOT NULL,"
@@ -360,6 +425,12 @@ class WorkspaceStore:
                     )
                 db.execute("PRAGMA user_version=8")
 
+    @property
+    def database_identity(self) -> DatabaseIdentity:
+        # An initialized store has opened and checked its database at least once.
+        assert self._identity is not None
+        return self._identity
+
     def admin_count(self, session_key: str, operation: str) -> dict[str, Any] | None:
         with self._db(read=True) as db:
             row = db.execute(
@@ -444,20 +515,37 @@ class WorkspaceStore:
             return current
 
     @contextmanager
-    def _db(self, *, read: bool = False) -> Iterator[sqlite3.Connection]:
+    def _db(self, *, read: bool = False, initial: bool = False) -> Iterator[sqlite3.Connection]:
+        # Only first creation may create a file. A reopen must never turn a lost
+        # database (including a disappearance between checking and opening) into
+        # an empty, writable workspace ledger.
+        timeout = self.timeout_seconds
+        if initial and self._identity is not None:
+            timeout = min(timeout, 0.2)
+        mode = "rwc" if initial and self._identity is None else "rw"
         try:
             with (
                 closing(
-                    sqlite3.connect(self.directory / "workspaces.db", timeout=self.timeout_seconds)
+                    sqlite3.connect(f"{self._path.as_uri()}?mode={mode}", uri=True, timeout=timeout)
                 ) as db,
                 db,
             ):
+                identity = _database_identity(self._path)
+                if self._identity is not None and identity != self._identity:
+                    raise WorkspaceConflict(
+                        "workspace_state_unavailable", state_reason="identity_changed"
+                    )
+                self._identity = identity
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("BEGIN" if read else "BEGIN IMMEDIATE")
                 yield db
         except sqlite3.Error as exc:
-            raise WorkspaceConflict("workspace_state_unavailable") from exc
+            raise WorkspaceConflict(
+                "workspace_state_unavailable",
+                state_reason=_sqlite_failure(exc),
+                database_identity=self._identity,
+            ) from exc
 
     @contextmanager
     def _lock(self, key: str) -> Iterator[None]:
@@ -654,7 +742,6 @@ class WorkspaceStore:
         domain: str,
         roots: Iterable[str],
         runtime_instance_id: str | None = None,
-        check: Callable[[], None] | None = None,
     ) -> None:
         key = _session_key(session_id)
         _identifier(operation_id)
@@ -664,23 +751,18 @@ class WorkspaceStore:
         locations = sorted({relative_location(root) for root in roots})
         if not locations or len(locations) > 128:
             raise ValueError("invalid workspace-relative roots")
-        with self._lock(key):
-            with self._db(read=True) as db:
-                self._bind(db, key, session_id, binding, create=False)
-                self._admit_write(db, key)
-                if db.execute(
-                    "SELECT 1 FROM uses WHERE key=? AND operation_id=?", (key, operation_id)
-                ).fetchone():
-                    raise WorkspaceConflict("workspace_use_already_registered")
-            if check is not None:
-                check()  # never hold the database write lock during a filesystem scan
-            with self._db() as db:
-                self._bind(db, key, session_id, binding, create=True)
-                db.execute(
-                    "INSERT INTO uses (key,operation_id,domain,roots,state,runtime_instance_id) "
-                    "VALUES (?,?,?,?, 'active',?)",
-                    (key, operation_id, domain, json.dumps(locations), runtime_instance_id),
-                )
+        with self._lock(key), self._db() as db:
+            self._bind(db, key, session_id, binding, create=True)
+            self._admit_write(db, key)
+            if db.execute(
+                "SELECT 1 FROM uses WHERE key=? AND operation_id=?", (key, operation_id)
+            ).fetchone():
+                raise WorkspaceConflict("workspace_use_already_registered")
+            db.execute(
+                "INSERT INTO uses (key,operation_id,domain,roots,state,runtime_instance_id) "
+                "VALUES (?,?,?,?, 'active',?)",
+                (key, operation_id, domain, json.dumps(locations), runtime_instance_id),
+            )
 
     def finish_use(
         self,
@@ -706,7 +788,7 @@ class WorkspaceStore:
 
     @contextmanager
     def materialization(self, session_id: str, binding: RootBinding) -> Iterator[None]:
-        """Hold only through bounded quota check + publication; never across a command/approval."""
+        """Hold only through publication; never across a command/approval."""
         key = _session_key(session_id)
         with self._lock(key):
             with self._db() as db:
@@ -833,7 +915,7 @@ class WorkspaceStore:
         if kind not in {"read", "cleanup", "absent"}:
             raise ValueError("unexpected intent")
         encoded = json.dumps(data)
-        if len(encoded) > 64 * 1024:
+        if len(encoded) > MAX_INTENT_BYTES:
             raise WorkspaceConflict("workspace_maintenance_limit")
         db.execute(
             "INSERT OR REPLACE INTO operation_intents (session_key,operation_id,attempt,kind,data) "

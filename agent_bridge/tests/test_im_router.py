@@ -713,7 +713,7 @@ async def test_tool_call_events_not_in_outbound(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["host_process_start", "exec_command", "session_files"])
-async def test_workspace_guidance_is_once_per_im_reply_without_private_fields(
+async def test_old_workspace_errors_do_not_inject_im_recovery_instructions(
     router: IMRouter, session_bridge: MagicMock, tool: str
 ) -> None:
     code = (
@@ -743,14 +743,13 @@ async def test_workspace_guidance_is_once_per_im_reply_without_private_fields(
     provider = StubBoundProvider()
     await router.handle_inbound("qq", _make_event(), provider)
     (item,) = provider.sent
-    assert item.text.startswith("请检查目录。")
-    assert item.text.count("设置 → 系统权限 → 会话工作区") == 1
+    assert item.text == "请检查目录。"
     assert "PRIVATE" not in item.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_segment", ["desktop-segment", "im-segment"])
-async def test_shared_im_workspace_notice_is_bound_to_current_segment(
+async def test_shared_im_reply_never_replays_workspace_recovery_guidance(
     session_bridge: MagicMock, tmp_path: Path, failed_segment: str
 ) -> None:
     from agent_bridge.protocols.im.state import IMBindingKey, IMStateStore
@@ -815,10 +814,7 @@ async def test_shared_im_workspace_notice_is_bound_to_current_segment(
         while not provider.sent:
             await asyncio.sleep(0.001)
     (outbound,) = provider.sent
-    assert outbound.text.startswith("回复正文")
-    assert outbound.text.count("设置 → 系统权限 → 会话工作区") == int(
-        failed_segment == "im-segment"
-    )
+    assert outbound.text == "回复正文"
     session_bridge.bind_persistent.assert_not_called()
 
 

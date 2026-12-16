@@ -107,7 +107,7 @@ def _check(case: str, result: dict, final: dict) -> None:
         == ("owned_scope_closed" if execution == "unknown" else "observed_exit_owned_scope_empty")
         and not final["scope"]
         and not final["host"]
-        and final["artifact"],
+        and not final["artifact"],
         "closure_or_business_mismatch",
     )
     if status == "exited":
@@ -378,27 +378,26 @@ def run_step(
     require(wire.ack.is_set(), "missing_ack")
     step.update(processId=wire.process_id, sandboxType=wire.sandbox_type, dispatches=wire.starts)
     require(wire.sandbox_type == ("none" if host else "windowsRestrictedToken"), "wrong_identity")
-    _wait(lambda: facts()["artifact"], "missing_post_exit", 20)
+
+    def released() -> bool:
+        row = facts()
+        return row["resource_state"] == "closed" and not row["scope"] and not row["host"]
+
+    _wait(released, "writer_not_released", 20)
     final = step["final"] = facts()
     _check(case, result, final)
-    artifact = _artifact(manager, scope, wire.process_id)
-    usage = manager.inspect(scope)
+    manager.preflight(scope)
     pid = _ready_pid(scope.path)
     require(pid is not None, "missing_final_ready_marker")
-    # Primary leaves its one-byte start and private PID marker. Cleanup also signals release
-    # before the healthy rerun; cancel, timeout and server loss settle without that signal.
-    expected_files = (
-        2 + int(mode not in {"cancel", "timeout", "server-loss"}) + int(mode == "healthy")
-    )
-    expected_bytes = 1 + len(str(pid)) + int(mode == "healthy")
-    require(
-        artifact is not None
-        and artifact["usage_status"] == usage.status == "compliant"
-        and (artifact["files"], artifact["bytes"]) == (usage.files, usage.bytes)
-        and (usage.files, usage.bytes) == (expected_files, expected_bytes),
-        "artifact_count_mismatch",
-    )
-    step["usage"] = {"files": usage.files, "bytes": usage.bytes}
+    # Check this fixed fixture's outputs, never a host-produced usage summary.
+    expected = {"starts": 1, f"ready-{pid}": len(str(pid))}
+    if mode not in {"cancel", "timeout", "server-loss"}:
+        expected["release"] = 0
+    if mode == "healthy":
+        expected["healthy"] = 1
+    observed_files = {p.name: p.lstat().st_size for p in scope.path.iterdir()}
+    require(observed_files == expected, "fixture_outputs_changed")
+    step["fixtureFiles"] = observed_files
     require(
         step["approvals"] == wire.starts == 1
         and (scope.path / "starts").read_bytes() == b"1"

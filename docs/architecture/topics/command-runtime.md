@@ -36,7 +36,11 @@ Windows 上，[工作区占用登记][py:WorkspaceRecoveryService.track_process]
 | 资源是否已释放 | [终态处理][py:CommandRuntime._finish]单列 `resource_state` 与证据。`exited` 可以和资源未核实同时出现。Windows 上取消或超时后，若仍需确认资源关闭，状态可停留在 `stopping`。 |
 | 重连后卡片消失说明什么 | [桌面状态][desktop]按版本合并推送与快照。权威快照缺项或运行结束时会撤下剩余控制，将仍活动的本地进程标为失联。实际清理进度仍由运行时核对。 |
 
-回归覆盖[输出限制、句柄归属及停止竞态][process-tests]和[旧快照晚于推送返回][desktop-tests]。
+Windows 上，[执行器分配][py:ExecutorPool.acquire]分别限制宿主和沙箱并发。一个尚未结清的派发独占一条连接和所属 Job。另一条命令的常驻后代只影响它自己的资源确认，仍然可能阻止全局独占维护。域内名额用尽时新命令在派发前失败，老命令的输入、查询和终止仍沿原连接执行。连接复用须等上一操作结清且没有待回执的请求。
+
+[资源核对][py:CommandRuntime._observe_executor_resources]按原操作和执行器身份检查主进程退出、输出关闭和作业内剩余进程。确认完成后才解除相应的工作区和托管环境占用。若终止时还没收到启动确认，[迟到回执][py:CommandRuntime._start_completed]只能用来核对原请求或继续停止该进程。[命令卡片][notice]区分记录时的未确认和同一进程后来确认的释放。两者都无法证明外部设备空闲。
+
+回归覆盖[输出限制和句柄归属][process-tests]、[跨会话干扰及迟到回执][isolation]、[容量和控制][capacity]、[收尾与重试竞态][races]、[旧快照晚于推送返回][desktop-tests]和[定时中断后从 IM 续行][daily-recovery]。
 
 ## 重开后能恢复什么
 
@@ -94,3 +98,11 @@ Windows 上，[工作区占用登记][py:WorkspaceRecoveryService.track_process]
 [py:LifecycleStore.reopen_unstarted]: ../../../agent/src/agent/command_runtime/lifecycle/store.py
 [py:test_runtime_only_retries_confirmed_unstarted_command]: ../../../agent/tests/test_sandbox_recovery.py
 [repair-tests]: ../../../agent/tests/test_sandbox_recovery_operations.py
+[py:ExecutorPool.acquire]: ../../../agent/src/agent/command_runtime/executors.py
+[py:CommandRuntime._observe_executor_resources]: ../../../agent/src/agent/command_runtime/runtime.py
+[py:CommandRuntime._start_completed]: ../../../agent/src/agent/command_runtime/runtime.py
+[notice]: ../../../frontend/src/pages/chat/components/commandRuntimePresentation.ts
+[isolation]: ../../../agent/tests/test_command_executor_isolation.py
+[capacity]: ../../../agent/tests/test_command_executor_capacity.py
+[races]: ../../../agent/tests/test_command_executor_races.py
+[daily-recovery]: ../../../agent_bridge/tests/test_scheduled_command_qq_recovery.py

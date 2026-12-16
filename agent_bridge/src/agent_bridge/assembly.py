@@ -430,7 +430,6 @@ def _make_persistent_session_manager(
             attachment_store,
             workspaces.workspaces_root,
             workspace_manager=workspaces,
-            workspace_recovery=workspace_recovery,
         )
         if attachment_store
         else None,
@@ -907,9 +906,7 @@ def _assemble_runtime(
         todos=todo_store,
         approvals=approval_broker,
         session_metadata_store=session_metadata_store,
-        workspace_episodes=workspace_recovery.unresolved_episodes,
     )
-    workspace_recovery.set_failure_listener(notification_service.on_workspace_failure)
     agent_runtime.add_terminal_observer(notification_service.on_terminal)
     agent_runtime.listeners.manage_ambient_notifications()
     transaction_reconciler.add_recovered_turn_observer(notification_service.on_recovered)

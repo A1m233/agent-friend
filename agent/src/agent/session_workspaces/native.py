@@ -399,6 +399,22 @@ def named_binding(parent: PinnedObject, name: str, *, directory: bool) -> RootBi
     raise FileNotFoundError(name)
 
 
+def verify_file_attributes(parent: PinnedObject, name: str, expected: RootBinding) -> None:
+    """Probe only the attribute right needed before cleanup of a listed file.
+
+    A metadata-only open does not exclude replacement. Do not return this as
+    a pin. The caller must open and validate a fresh DELETE handle for removal.
+    """
+    if not parent.directory or relative_location(name) == "." or "/" in name:
+        raise NativeWorkspaceError("workspace_unsafe_path")
+    handle = _open_child(parent, name, _ATTR, 3, synchronous=False)
+    try:
+        if _binding(handle, False) != expected:
+            raise NativeWorkspaceError("workspace_object_changed")
+    finally:
+        _win().close(handle)
+
+
 def _open_child(
     parent: PinnedObject, name: str, rights: int, share: int, *, synchronous: bool
 ) -> int:

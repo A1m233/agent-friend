@@ -145,14 +145,24 @@ describe("PetBubble controlled rows", () => {
     },
   );
 
-  it("opens system permissions for a host workspace incident without opening its read-only chat", async () => {
-    await mount(notification("workspace", {
+  it("discards stale counting notices without hiding new replies or preparing old deliveries", async () => {
+    const old = notification("workspace", {
       kind: "needs_action", eventKey: `workspace:${"a".repeat(64)}`, sessionId: "inner",
       navigation: { sessionId: "inner" }, title: "会话工作区",
-    }));
-    await clickOperation("workspace", "去处理");
-    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("open_settings", { request: { target: "permissions" } });
-    expect(mocks.dismiss).toHaveBeenCalledOnce();
+    });
+    await mount(old,
+      { ...old, notificationId: "pending", delivery: { ...old.delivery, status: "pending" } },
+      { ...old, notificationId: "prepared", delivery: { ...old.delivery, status: "prepared" } },
+      notification("reply"));
+    expect(activeIds()).toEqual(["reply"]);
+    expect(useNotificationStore.getState().unsettledCount).toBe(0);
+    expect(getNotificationRecord(old.notificationId)?.version).toBe(old.version);
+    await act(async () => useNotificationStore.setState({ ownedAttempts: { prepared: old.delivery.attempt } }));
+    await recordNotificationPresented("prepared", "已停用的提醒", false);
+    expect(mocks.prepare).not.toHaveBeenCalled();
+    expect(mocks.presented).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(mocks.dismiss).not.toHaveBeenCalled();
   });
 
   it("keeps ordinary approvals on their chat route even with similar text or keys", async () => {

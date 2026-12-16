@@ -1,4 +1,4 @@
-"""Process-scoped command runtime using one product-owned exec-server connection."""
+"""Process-scoped command runtime using product-owned exec-server connections."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from ..tool_runtime.control import ToolInvocationCancelled, ToolInvocationContro
 from .diagnostics import CommandDiagnostics, classify_setup_error
 from .elevation import sanitize_elevation_result
 from .exec_server import ExecServerClient, ExecServerError, ExecServerRequest, ExecServerResponse
+from .executors import DuplicateOperationError, ExecutorCapacityError, ExecutorPool
 from .lifecycle.diagnostics import snapshot as lifecycle_diagnostics
 from .lifecycle.helpers import run_windows_helper
 from .lifecycle.store import LifecycleRecord, LifecycleStore, LifecycleUnavailable
@@ -517,7 +518,8 @@ class CommandRuntime:
         )
         self._client: ExecServerClient | None = None
         self._host_client: ExecServerClient | None = None
-        self._clients: dict[str, ExecServerClient] = {}
+        self._executors = ExecutorPool()
+        self._observation_lock = threading.Lock()
         self._processes: dict[str, _ProcessState] = {}
         self._pending_preparations: dict[str, tuple[ExecServerClient, ExecServerRequest]] = {}
         self._listeners: list[Callable[[dict[str, object]], None]] = []
@@ -835,6 +837,15 @@ class CommandRuntime:
                     reconciliation_required=False,
                 )
                 self._publish_state(state)
+        self._query_dispatched_commands(states)
+        self._observe_executor_resources()
+        with self._observation_lock:
+            self._retire_failed_executors()
+        with self._lock:
+            if self._lifecycle.error or self._lifecycle.blockers():
+                raise RecoveryBlocked(self._recovery_blockers())
+
+    def _query_dispatched_commands(self, states: list[_ProcessState]) -> None:
         # Query the original executor only. Missing/starting is not evidence of
         # non-execution; an actual start/exit can refine the old operation.
         for state in states:
@@ -875,38 +886,34 @@ class CommandRuntime:
                 with state.condition:
                     state.snapshot.exit_code = observed["exitCode"]
                 if observed.get("closed") is True:
+                    state.root_closed = True
                     self._finish(state, "exited", "queried_root_exit")
                 self._publish_state(state)
-        self._observe_executor_resources()
-        self._retire_failed_executors()
-        with self._lock:
-            if self._lifecycle.error or self._lifecycle.blockers():
-                raise RecoveryBlocked(self._recovery_blockers())
 
     def _retire_failed_executors(self) -> None:
-        for executor_id, client in tuple(self._clients.items()):
+        # Serialized with observation so a job cannot be returned and borrowed
+        # again between checking the stop evidence and closing its connection.
+        for client, operation in self._executors.assigned():
             self._recovery.checkpoint()
-            records = [
-                r
-                for r in self._lifecycle.records(scope="sandbox")
-                if r.executor_instance_id == executor_id
-                and r.resource_state in {"active", "unverified"}
-            ]
-            if not records or any(
-                r.kind != "command" or not (r.reconciliation_required or r.stop_reason)
-                for r in records
+            record = self._lifecycle.get(operation)
+            if (
+                record is None
+                or record.scope != "sandbox"
+                or record.executor_instance_id != client.instance_id
+                or record.resource_state not in {"active", "unverified"}
+                or record.kind != "command"
+                or not (
+                    record.stop_reason or (record.reconciliation_required and client.disconnected)
+                )
             ):
                 continue
-            if not client.disconnected and not all(r.stop_reason for r in records):
-                continue
-            # Only acknowledged business work can be reclaimed through this Job.
-            # Unknown preparation/elevation retains an independent blocker.
-            if any(
-                (state := self._processes.get(r.operation_id)) is None
+            state = self._processes.get(operation)
+            if (
+                state is None
+                or state.client is not client
                 or state.start_request is None
-                or (reply := state.start_request.response) is None
-                or classify_reply("process/start", reply) != "start_acknowledged"
-                for r in records
+                or classify_reply("process/start", state.start_request.response)
+                != "start_acknowledged"
             ):
                 continue
             self._recovery.phase("stopping")
@@ -919,19 +926,17 @@ class CommandRuntime:
             with self._lock:
                 if self._client is client:
                     self._client = None
-            for record in records:
-                self._lifecycle.change(
-                    record.operation_id,
-                    phase="finished",
-                    resource_state="closed",
-                    resource_evidence="failed_executor_owned_scope_closed",
-                    reconciliation_required=False,
-                )
-                state = self._processes.get(record.operation_id)
-                if state is not None:
-                    if not state.snapshot.terminal():
-                        self._finish(state, "runtime_lost", "executor_closed_result_unknown")
-                    self._publish_state(state)
+            self._lifecycle.change(
+                operation,
+                phase="finished",
+                resource_state="closed",
+                resource_evidence="failed_executor_owned_scope_closed",
+                reconciliation_required=False,
+            )
+            if not state.snapshot.terminal():
+                self._finish(state, "runtime_lost", "executor_closed_result_unknown")
+            self._publish_state(state)
+            self._executors.release(client, operation)
 
     def _start_completed(self, state: _ProcessState, request: ExecServerRequest) -> None:
         # Persist local facts before the RPC waiter wakes. Never perform RPC on
@@ -939,9 +944,27 @@ class CommandRuntime:
         with self._lock:
             if state.start_request is not request:
                 return  # A rejected setup attempt cannot settle a later dispatch.
+            previous = self._lifecycle.get(state.snapshot.process_id)
             self._persist_start_reply(state)
         record = self._lifecycle.get(state.snapshot.process_id)
         if self._closed or record is None:
+            return
+        if (
+            previous
+            and previous.reconciliation_required
+            and record.start_disposition == "rejected_before_start"
+        ):
+            # Only the late response can settle a timed-out dispatch. A normal
+            # rejection must leave the registered preparation eligible for retry.
+            self._finish(
+                state,
+                "runtime_lost",
+                "process_start_rejected",
+                require_unobserved=True,
+                confirmed_not_started=True,
+            )
+            self._publish_state(state)
+            self._schedule_resource_observation()
             return
         if state.snapshot.terminal():
             self._publish_state(state)
@@ -950,6 +973,10 @@ class CommandRuntime:
 
         def settle() -> None:
             with suppress(RecoveryUnavailable, LifecycleUnavailable, CommandRuntimeError):
+                if record.scope == "host":
+                    self._query_dispatched_commands([state])
+                    self._observe_executor_resources()
+                    return
                 self._reconcile_sandbox_starts()
             self.refresh_sandbox_capability()
 
@@ -1045,46 +1072,52 @@ class CommandRuntime:
             return not_started, rejected
 
     def _observe_executor_resources(self) -> None:
-        """An idle owned Job can retire observed roots, never a pending UAC/refresh."""
-        for executor_id, client in tuple(self._clients.items()):
-            records = [
-                r
-                for r in self._lifecycle.records()
-                if r.executor_instance_id == executor_id
-                and r.resource_state in {"active", "unverified"}
-            ]
-            if not records or any(
-                r.phase not in {"finished", "stopping"} or r.execution_result != "exited"
-                for r in records
-            ):
-                continue
-            try:
-                idle = client.owned_scope_idle()
-            except OSError:
-                continue
-            if not idle:
-                # Preserve legitimate background descendants. No service-wide kill.
-                continue
-            for record in records:
+        """Only the Job assigned to the specific dispatch can prove its closure."""
+        with self._observation_lock:
+            for client, operation in self._executors.assigned():
+                record = self._lifecycle.get(operation)
+                if not record or record.executor_instance_id != client.instance_id:
+                    continue
+                if record.phase not in {"finished", "stopping"}:
+                    continue
+                state = self._processes.get(operation)
+                if state is not None:
+                    # _finish commits the journal before publishing the snapshot.
+                    # Its caller will signal us once the evidence listeners return.
+                    with state.condition:
+                        if state.finalizing:
+                            continue
+                if record.resource_state in {"closed", "not_created"}:
+                    if (
+                        record.phase == "finished"
+                        and not record.reconciliation_required
+                        and (state is None or state.snapshot.terminal())
+                    ):
+                        self._executors.release(client, operation)
+                    continue
+                if record.execution_result != "exited" or state is None or not state.root_closed:
+                    continue
+                try:
+                    if not client.owned_scope_idle():
+                        continue
+                except OSError:
+                    continue
                 self._lifecycle.change(
-                    record.operation_id,
+                    operation,
                     resource_state="closed",
                     resource_evidence="observed_exit_owned_scope_empty",
                     reconciliation_required=False,
                 )
-                state = self._processes.get(record.operation_id)
-                if state is not None:
-                    if (
-                        state.root_closed
-                        and not state.snapshot.terminal()
-                        and state.termination_reason
-                    ):
-                        self._finish(
-                            state,
-                            "timed_out" if state.termination_reason == "timeout" else "cancelled",
-                            state.termination_reason,
-                        )
-                    self._publish_state(state)
+                if not state.snapshot.terminal() and state.termination_reason:
+                    self._finish(
+                        state,
+                        "timed_out" if state.termination_reason == "timeout" else "cancelled",
+                        state.termination_reason,
+                    )
+                self._publish_state(state)
+                if state.snapshot.terminal():
+                    self._executors.release(client, operation)
+        self._executors.reap()
 
     def _schedule_resource_observation(self) -> None:
         if os.name != "nt" or self._closed:
@@ -1109,10 +1142,12 @@ class CommandRuntime:
                         self._observe_executor_resources()
                     with self._lock:
                         pending = any(
-                            state.root_closed
+                            state is not None
+                            and state.root_closed
                             and state.snapshot.execution_result == "exited"
                             and state.snapshot.resource_state == "unverified"
-                            for state in self._processes.values()
+                            for _, operation in self._executors.assigned()
+                            for state in (self._processes.get(operation),)
                         )
                     # Descendants can outlive the root by minutes without producing
                     # another executor event. Check the owned Job until closure.
@@ -1576,13 +1611,22 @@ class CommandRuntime:
             else {},
         }
 
-    def _handle_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _handle_server_request(
+        self, method: str, params: dict[str, Any], *, source: ExecServerClient | None = None
+    ) -> dict[str, Any]:
         process_id = params.get("processId")
         with self._lock:
             allowed = (
                 method == "network/policyRequest"
                 and isinstance(process_id, str)
                 and process_id in self._network_grants
+                and (
+                    source is None
+                    or (
+                        (state := self._processes.get(process_id)) is not None
+                        and state.client is source
+                    )
+                )
                 and set(params) == {"processId", "request"}
                 and valid_network_request(params.get("request"))
             )
@@ -1902,11 +1946,6 @@ class CommandRuntime:
             check_inherited_proxy(env)
         if process_id is not None:
             self.check_process_cancelled(process_id)
-        client = (
-            self._ensure_host_client()
-            if sandbox is None and os.name == "nt"
-            else self._ensure_client()
-        )
         process_id = process_id or f"proc_{uuid4().hex}"
         if not process_id.startswith("proc_"):
             raise CommandRuntimeError("invalid_process_id", "process id must use the proc_ prefix")
@@ -1924,6 +1963,11 @@ class CommandRuntime:
                 raise CommandRuntimeError(
                     "duplicate_process_id", "process id is already registered"
                 )
+        client = (
+            self._ensure_host_client(process_id)
+            if sandbox is None and os.name == "nt"
+            else self._ensure_client(process_id)
+        )
         snapshot = (
             pending_state.snapshot
             if pending_state is not None
@@ -1965,6 +2009,7 @@ class CommandRuntime:
                 executor_instance_id=getattr(client, "instance_id", "fixture"),
             )
         except LifecycleUnavailable as exc:
+            self._executors.release(client, process_id)
             raise CommandRuntimeError("command_lifecycle_unavailable", str(exc)) from exc
         snapshot.status = "starting"
         snapshot.phase = "starting"
@@ -1992,13 +2037,14 @@ class CommandRuntime:
             if params.get("managedNetwork")
             else "none"
         )
-        with state.condition, self._lock:
+        with self._lock, state.condition:
             if (
                 params.get("networkProxy")
                 and network_enabled
                 and state.termination_reason is None
                 and not state.snapshot.terminal()
-                and self._client is client
+                and state.client is client
+                and not self._closed
             ):
                 self._network_grants.add(process_id)
         self._diagnostics.record("start", "requested", operation=process_id, proxy=proxy)
@@ -2019,6 +2065,7 @@ class CommandRuntime:
                     state.start_request = request
                     state.snapshot.execution_result = "unknown"
                     request.completed = lambda: self._start_completed(state, request)
+                self._executors.submitted(client, process_id)
 
         def check_start() -> None:
             self._recovery.checkpoint()
@@ -2054,6 +2101,8 @@ class CommandRuntime:
                             state.snapshot.status = "preparing"
                             state.snapshot.execution_result = "not_started"
                             state.snapshot.resource_state = "not_created"
+            if not_started:
+                self._executors.release(client, process_id)
             stderr = client.stderr_tail.strip()
             detail = f"{exc}; exec-server stderr: {stderr}" if stderr else str(exc)
             self._record_sandbox_failure("start", str(exc), operation=process_id)
@@ -2100,23 +2149,28 @@ class CommandRuntime:
             )
         if evidence is not None:
             self._sandbox_evidence.finish(evidence)
-        with state.condition:
-            if not state.snapshot.terminal():
+        with self._lock, state.condition:
+            record = self._lifecycle.get(process_id)
+            if (
+                not state.snapshot.terminal()
+                and not state.finalizing
+                and not state.termination_reason
+                and record is not None
+                and record.phase == "starting"
+            ):
                 state.snapshot.status = "running"
                 state.snapshot.phase = "running"
+                self._lifecycle.change(
+                    process_id,
+                    phase="running",
+                    start_disposition="acknowledged",
+                    dispatch_sealed=True,
+                    execution_result="unknown",
+                    resource_state="active",
+                    resource_evidence="start_acknowledged",
+                )
             state.snapshot.sandbox_type = sandbox_type if isinstance(sandbox_type, str) else "none"
             state.snapshot.version += 1
-        record = self._lifecycle.get(process_id)
-        if record is not None and record.phase != "finished":
-            self._lifecycle.change(
-                process_id,
-                phase="running",
-                start_disposition="acknowledged",
-                dispatch_sealed=True,
-                execution_result="unknown",
-                resource_state="active",
-                resource_evidence="start_acknowledged",
-            )
         self._diagnostics.record("start", "ok", operation=process_id, proxy=proxy)
         self._publish_state(state)
         self.check_process_cancelled(process_id)
@@ -2173,7 +2227,11 @@ class CommandRuntime:
             tool_call_id=parent.tool_call_id if parent else "",
             phase="preparing",
         )
-        client = self._ensure_client()
+        try:
+            client = self._ensure_client(preparation_id)
+        except CommandRuntimeError:
+            self._lifecycle.change(preparation_id, phase="finished", resource_state="not_created")
+            raise
         handle: ExecServerRequest | None = None
 
         def submitted(request: ExecServerRequest) -> None:
@@ -2188,6 +2246,7 @@ class CommandRuntime:
                     executor_instance_id=client.instance_id,
                 )
                 self._pending_preparations[preparation_id] = (client, request)
+                self._executors.submitted(client, preparation_id)
                 handle = request
                 request.completed = lambda: self._preparation_completed(
                     preparation_id, client, request
@@ -2217,6 +2276,7 @@ class CommandRuntime:
             )
             if finished:
                 self._pending_preparations.pop(preparation_id, None)
+                self._executors.release(client, preparation_id)
             if outcome != "metadata_not_found":
                 self._record_sandbox_failure("visibility", str(exc), operation=operation_id)
             if evidence is not None:
@@ -2248,6 +2308,7 @@ class CommandRuntime:
             reconciliation_required=False,
         )
         self._pending_preparations.pop(preparation_id, None)
+        self._executors.release(client, preparation_id)
         check_cancelled()
         if not result["isDirectory"]:
             raise CommandRuntimeError(
@@ -2293,6 +2354,7 @@ class CommandRuntime:
                 else None,
             )
             self._pending_preparations.pop(operation_id, None)
+            self._schedule_resource_observation()
 
     def wait(
         self,
@@ -2365,23 +2427,24 @@ class CommandRuntime:
             )
         state = self._owned_state(process_id, session_id=session_id, run_id=run_id)
         normalized_reason = reason.strip() or "cancelled"
-        with self._lock:
-            self._network_grants.discard(process_id)
+        # Start acknowledgement takes the runtime lock before the process condition.
+        # Claim stopping in the same order, without overwriting a concurrent natural exit.
         should_request = False
-        with state.condition:
+        with self._lock, state.condition:
+            self._network_grants.discard(process_id)
             if state.snapshot.terminal():
                 return self._copy_snapshot(state.snapshot)
-            if state.termination_rpc_status is None:
+            if not state.finalizing and state.termination_rpc_status is None:
                 state.termination_reason = state.termination_reason or normalized_reason
                 state.termination_rpc_status = "requesting"
                 state.termination_error = None
+                self._lifecycle.change(
+                    process_id, phase="stopping", stop_reason=state.termination_reason
+                )
+                state.snapshot.status = "stopping"
                 should_request = True
-            with self._lock:
-                self._network_grants.discard(process_id)
-        self._lifecycle.change(process_id, phase="stopping", stop_reason=state.termination_reason)
-        with state.condition:
-            state.snapshot.status = "stopping"
-        self._publish_state(state)
+        if should_request:
+            self._publish_state(state)
         if state.client is None:
             # Preparation owns the cancellation token even before process/start.
             should_request = False
@@ -2479,6 +2542,7 @@ class CommandRuntime:
             if self._closed:
                 return
             self._closed = True
+            self._executors.close_admission()
             for record in self._lifecycle.records():
                 if (
                     record.runtime_instance_id == self._runtime_instance_id
@@ -2491,15 +2555,16 @@ class CommandRuntime:
         if observer is not None and observer is not threading.current_thread():
             observer.join(timeout=2)
         self._recovery.close()
+        clients = self._executors.closing_clients()
         with self._lock:
             self._network_grants.clear()
             states = tuple(self._processes.values())
-            clients = tuple(self._clients.values())
             self._client = None
             self._host_client = None
         for operation_id, (client, request) in tuple(self._pending_preparations.items()):
             with suppress(LifecycleUnavailable):
                 self._preparation_completed(operation_id, client, request)
+        closed: set[str] = set()
         for client in clients:
             try:
                 client.close()
@@ -2507,24 +2572,26 @@ class CommandRuntime:
                 logger.warning("Command executor cleanup unconfirmed", exc_info=True)
                 continue
             if client.resources_closed:
-                for record in self._lifecycle.records():
-                    # Pending native setup can escape through elevation; never
-                    # substitute an empty outer Job for its missing completion.
-                    if (
-                        record.executor_instance_id == client.instance_id
-                        and record.kind == "command"
-                        and (
-                            record.execution_result == "exited"
-                            or record.start_disposition == "acknowledged"
-                        )
-                    ):
-                        with suppress(LifecycleUnavailable):
-                            self._lifecycle.change(
-                                record.operation_id,
-                                resource_state="closed",
-                                resource_evidence="owned_scope_closed",
-                                reconciliation_required=False,
-                            )
+                closed.add(client.instance_id)
+        # Reconcile all confirmed Jobs in one pass. Pending native setup can
+        # escape through elevation and always requires its own completion.
+        for record in self._lifecycle.records() if closed else ():
+            if (
+                record.executor_instance_id in closed
+                and record.kind == "command"
+                and record.resource_state != "closed"
+                and (
+                    record.execution_result == "exited"
+                    or record.start_disposition == "acknowledged"
+                )
+            ):
+                with suppress(LifecycleUnavailable):
+                    self._lifecycle.change(
+                        record.operation_id,
+                        resource_state="closed",
+                        resource_evidence="owned_scope_closed",
+                        reconciliation_required=False,
+                    )
         for state in states:
             if not state.snapshot.terminal():
                 self._finish(state, "runtime_lost", "runtime_closed")
@@ -2533,65 +2600,82 @@ class CommandRuntime:
         self._diagnostics.flush()
         self._lifecycle.close()
 
-    def _ensure_client(self) -> ExecServerClient:
-        return self._ensure_domain_client("sandbox")
+    def _ensure_client(self, operation: str | None = None) -> ExecServerClient:
+        return self._ensure_domain_client("sandbox", operation)
 
-    def _ensure_host_client(self) -> ExecServerClient:
-        return self._ensure_domain_client("host")
+    def _ensure_host_client(self, operation: str | None = None) -> ExecServerClient:
+        return self._ensure_domain_client("host", operation)
 
-    def _ensure_domain_client(self, domain: str) -> ExecServerClient:
+    def _ensure_domain_client(self, domain: str, operation: str | None) -> ExecServerClient:
+        try:
+            client = self._executors.acquire(
+                domain, operation if os.name == "nt" else None, self._open_client
+            )
+        except DuplicateOperationError as exc:
+            raise CommandRuntimeError(
+                "duplicate_process_id", "process id is already registered"
+            ) from exc
+        except ExecutorCapacityError as exc:
+            if self._closed:
+                raise CommandRuntimeError(
+                    "command_runtime_closed", "command runtime is closed"
+                ) from exc
+            logger.warning("No idle command executor in %s domain", domain)
+            self._diagnostics.record("start", "failed", operation=operation or "")
+            raise CommandRuntimeError("process_start_failed", str(exc)) from exc
         with self._lock:
             if self._closed:
                 raise CommandRuntimeError("command_runtime_closed", "command runtime is closed")
-            attribute = "_client" if domain == "sandbox" else "_host_client"
-            existing = getattr(self, attribute)
-            if existing is not None:
-                return cast(ExecServerClient, existing)
-            executable = self._codex_executable
-            if self._exec_server_command is None and (
-                executable is None or not executable.is_file()
-            ):
-                raise CommandRuntimeError(
-                    "command_runtime_unavailable", "product Codex executable is unavailable"
-                )
-            assert executable is not None or self._exec_server_command is not None
-            if os.name == "nt" and self._exec_server_command is None:
-                self._prepare_host_home()
+            if domain == "host":
+                self._host_client = client
             else:
-                self._codex_home.mkdir(parents=True, exist_ok=True)
-            env = self._exec_server_env()
-            command = self._exec_server_command or [
-                str(executable),
-                "exec-server",
-                "--strict-config",
-                "--listen",
-                "stdio",
-                "--concurrent-requests",
-                "2",
-            ]
-            client = ExecServerClient(
-                command,
-                env=env,
-                notification=lambda method, params: self._handle_notification(
-                    method, params, source=client
-                ),
-                server_request=self._handle_server_request,
-                stderr_observer=self._observe_exec_stderr,
-                max_ordinary_requests=1,
+                self._client = client
+        return client
+
+    def _open_client(self) -> ExecServerClient:
+        executable = self._codex_executable
+        if self._exec_server_command is None and (executable is None or not executable.is_file()):
+            raise CommandRuntimeError(
+                "command_runtime_unavailable", "product Codex executable is unavailable"
             )
-            evidence = self._sandbox_evidence.begin("connection") if os.name == "nt" else None
-            try:
-                client.start()
-            except ExecServerError as exc:
-                client.close()
-                if evidence is not None:
-                    self._sandbox_evidence.finish(evidence, str(exc))
-                raise CommandRuntimeError("exec_server_start_failed", str(exc)) from exc
+        assert executable is not None or self._exec_server_command is not None
+        if os.name == "nt" and self._exec_server_command is None:
+            self._prepare_host_home()
+        else:
+            self._codex_home.mkdir(parents=True, exist_ok=True)
+        env = self._exec_server_env()
+        command = self._exec_server_command or [
+            str(executable),
+            "exec-server",
+            "--strict-config",
+            "--listen",
+            "stdio",
+            "--concurrent-requests",
+            "2",
+        ]
+        client = ExecServerClient(
+            command,
+            env=env,
+            notification=lambda method, params: self._handle_notification(
+                method, params, source=client
+            ),
+            server_request=lambda method, params: self._handle_server_request(
+                method, params, source=client
+            ),
+            stderr_observer=self._observe_exec_stderr,
+            max_ordinary_requests=1,
+        )
+        evidence = self._sandbox_evidence.begin("connection") if os.name == "nt" else None
+        try:
+            client.start()
+        except ExecServerError as exc:
+            client.close()
             if evidence is not None:
-                self._sandbox_evidence.finish(evidence)
-            setattr(self, attribute, client)
-            self._clients[client.instance_id] = client
-            return client
+                self._sandbox_evidence.finish(evidence, str(exc))
+            raise CommandRuntimeError("exec_server_start_failed", str(exc)) from exc
+        if evidence is not None:
+            self._sandbox_evidence.finish(evidence)
+        return client
 
     def _observe_exec_stderr(self, line: str) -> None:
         prefix = "CODEX_NETWORK_POLICY_VIOLATION "
@@ -2660,12 +2744,6 @@ class CommandRuntime:
     ) -> None:
         if method == "connection/lost":
             with self._lock:
-                if (
-                    source is not None
-                    and source is not self._client
-                    and source is not self._host_client
-                ):
-                    return
                 states = tuple(
                     state
                     for state in self._processes.values()
@@ -2710,13 +2788,27 @@ class CommandRuntime:
                 if process_state.root_closed:
                     return
                 process_state.root_closed = True
+                late_exit = (
+                    process_state.snapshot.terminal()
+                    and process_state.snapshot.exit_code is not None
+                )
                 termination_reason = (
                     process_state.termination_reason
                     if process_state.termination_rpc_status in {"requesting", "accepted"}
                     else None
                 )
                 sandbox_denied = process_state.snapshot.sandbox_denied
-            if termination_reason is not None:
+            if late_exit:
+                # The original stop may have returned not-found while starting.
+                # Preserve the published terminal status and refine its facts.
+                self._lifecycle.change(
+                    process_id,
+                    execution_result="exited",
+                    exit_code=process_state.snapshot.exit_code,
+                    resource_evidence="root_closed",
+                )
+                self._publish_state(process_state)
+            elif termination_reason is not None:
                 status: CommandProcessStatus = (
                     "timed_out" if termination_reason == "timeout" else "cancelled"
                 )

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -34,65 +33,35 @@ def _get(client: Any, url: str) -> dict[str, Any]:
     return response.json()
 
 
-def _observations(client: Any, session: str) -> dict[str, dict[str, Any]]:
-    listing = _get(client, BASE)
-    failures = listing["failures"]
-    if not listing["available"] or any(row["session_id"] != session for row in failures):
-        raise RuntimeError("maintenance observations unavailable or attributed to another session")
-    by_call = {row.get("tool_call_id") or row["source"]: row for row in failures}
-    expected = {"blocked-write", "blocked-host", "attachment"}
-    if (
-        set(by_call) != expected
-        or len(failures) != len(expected)
-        or len({row["episode_id"] for row in failures}) != 1
-        or len({row["fault_id"] for row in failures}) != len(expected)
-    ):
-        raise RuntimeError("missing or duplicate command/host/attachment observations")
-    return by_call
-
-
-def confirm(store: Any, service: Any, session: str) -> dict[str, Any]:
-    """Start through the host fault, replay its idempotency key and poll the same operation."""
+def verify_available(store: Any, service: Any, session: str) -> dict[str, Any]:
+    """Require open admission even with a permanently inaccessible, unrelated branch."""
     with _client(store, service) as client:
-        rows = _observations(client, session)
-        if any(row["resolved"] or row["operation"] for row in rows.values()):
-            raise RuntimeError("an unconfirmed fault already has a recovery outcome")
-        url = f"{BASE}/failures/{rows['blocked-host']['fault_id']}/recoveries"
-        request = {"request_key": str(uuid4())}
-        if client.post(url, json={**request, "path": "private"}).status_code != 422:
-            raise RuntimeError("maintenance endpoint accepted a caller-supplied path")
-        first = client.post(url, json=request)
-        duplicate = client.post(url, json=request)
-        if (first.status_code, duplicate.status_code) != (202, 202):
-            raise RuntimeError("maintenance confirmation or idempotent replay was refused")
-        operation = first.json()["operation_id"]
-        if duplicate.json()["operation_id"] != operation:
-            raise RuntimeError("lost confirmation response caused a second operation")
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            result = _get(client, f"{BASE}/operations/{operation}")
-            if result["session_id"] != session or result["operation_id"] != operation:
-                raise RuntimeError("maintenance result belongs to another operation")
-            if result["status"] != "running":
-                return result
-            time.sleep(0.15)
-    raise RuntimeError("workspace maintenance did not reach a terminal state within 60 seconds")
-
-
-def verify_reopened(store: Any, service: Any, session: str, operation: str) -> dict[str, Any]:
-    with _client(store, service) as client:
-        rows = _observations(client, session)
-        if not all(
-            row["resolved"] and (row["operation"] or {}).get("operation_id") == operation
-            for row in rows.values()
-        ):
-            raise RuntimeError("reopened maintenance index lost a fault or its resolved operation")
-        result = _get(client, f"{BASE}/operations/{operation}")
+        listing = _get(client, BASE)
         if (
-            result.get("session_id") != session
-            or result.get("operation_id") != operation
-            or result.get("status") != "verified"
-            or result.get("usage_status") != "compliant"
+            not listing["available"]
+            or not any(row["session_id"] == session for row in listing["sessions"])
+            or listing["failures"]
+            or listing["blockers"]
+            or listing["cleanups"]
         ):
-            raise RuntimeError("reopened recovery lost the verified count")
-        return {"operation_id": operation, "resolved_observations": len(rows), "status": "verified"}
+            raise RuntimeError("unexpected workspace maintenance state")
+        request = {"request_key": str(uuid4())}
+        old_fault = f"{BASE}/failures/{uuid4().hex}/recoveries"
+        if client.post(old_fault, json={**request, "path": "private"}).status_code != 422:
+            raise RuntimeError("maintenance endpoint accepted a caller-supplied path")
+        for url in (old_fault, f"{BASE}/operations/wrec_{uuid4().hex}/admin-request"):
+            for _ in range(2):
+                response = client.post(url, json=request)
+                if response.status_code != 410 or response.json() != {
+                    "detail": {"error": "workspace_count_retired"}
+                }:
+                    raise RuntimeError("old client could still request count maintenance")
+        if _get(client, BASE) != listing:
+            raise RuntimeError("retired recovery request changed maintenance state")
+    manager = service.manager
+    with manager.bound_scope(session) as scope:
+        manager.preflight(scope)
+        snapshot = manager.store.snapshot(scope.key, scope.binding)
+        if snapshot.uses or snapshot.receipt or manager.store.pending_intents(scope.key):
+            raise RuntimeError("unexpected use or maintenance for an unrelated private directory")
+    return {"session": session, "countRequests": "retired", "admission": "verified"}

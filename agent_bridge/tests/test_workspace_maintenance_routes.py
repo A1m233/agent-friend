@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import sqlite3
 import threading
-import time
 from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+from agent.session_workspaces.coordination import WorkspaceConflict
 from agent.session_workspaces.manager import WorkspaceManager
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
-from agent.session_workspaces.types import AccessFailure, Usage
 from agent.sessions.manager import SessionManager
 from agent.sessions.store import session_cleanup_guard
 from agent_bridge.routes.workspace_recovery import register_workspace_routes
@@ -24,8 +27,6 @@ from fastapi.testclient import TestClient
 from agent import JsonlSessionStore, Session
 
 BASE = "/v1/workspace-maintenance"
-DENIED = Usage("unknown", 0, 0, AccessFailure("access_denied", "private/dir", 5, 13))
-OK = Usage("compliant", 1, 4)
 
 
 class Recovery(WorkspaceRecoveryService):
@@ -74,108 +75,143 @@ def fixture(tmp_path: Path) -> Iterator[tuple[TestClient, SimpleNamespace, Recov
         service.close()
 
 
-def test_background_failure_survives_restart_without_conversation_write_authority(
-    fixture: Any, monkeypatch: pytest.MonkeyPatch
+def test_maintenance_reports_incompatible_store_without_changing_it(fixture: Any) -> None:
+    client, runtime, service = fixture
+    database = service.manager.state_directory / "workspaces.db"
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA user_version=999")
+    before = database.read_bytes()
+    runtime.workspace_recovery = Recovery(WorkspaceManager(service.manager.workspaces_root), None)
+    try:
+        response = client.get(BASE)
+        assert response.status_code == 503
+        assert response.json()["detail"] == {
+            "error": "workspace_state_unavailable",
+            "state_reason": "incompatible",
+            "message": "当前版本的 AF 无法识别工作区管理数据。请保留原文件，使用兼容版本的 AF 打开。",
+        }
+        assert database.read_bytes() == before
+    finally:
+        runtime.workspace_recovery.close()
+
+
+@pytest.mark.parametrize(
+    ("reason", "action"),
+    [
+        ("busy", "稍后刷新"),
+        ("corrupt", "导出诊断包"),
+        ("access_denied", "权限"),
+        ("identity_changed", "核对应用数据目录"),
+        ("unavailable", None),
+        ("private/path", None),
+        (None, None),
+    ],
+)
+def test_only_catalog_reports_known_state_reasons(
+    fixture: Any, monkeypatch: pytest.MonkeyPatch, reason: str | None, action: str | None
 ) -> None:
+    client, _, _ = fixture
+
+    def unavailable(_manager: object) -> None:
+        raise WorkspaceConflict(
+            "workspace_state_unavailable",
+            state_reason=cast(Any, reason),
+            database_identity=(1, 2, 3, 4),
+        )
+
+    monkeypatch.setattr("agent_bridge.routes.workspace_maintenance.resource_blockers", unavailable)
+    monkeypatch.setattr("agent_bridge.routes.workspace_maintenance.recheck_resources", unavailable)
+    response = client.get(BASE)
+    assert response.status_code == 503
+    expected = {"error": "workspace_state_unavailable"}
+    detail = response.json()["detail"]
+    if reason and action:
+        assert action in detail.pop("message")
+        expected["state_reason"] = reason
+    assert detail == expected
+    reply = client.post(BASE + "/recheck", json={})
+    assert reply.status_code == 503
+    assert reply.json()["detail"] == {"error": "workspace_state_unavailable"}
+
+
+def test_retired_maintenance_actions_leave_old_receipts_readable(fixture: Any) -> None:
     client, runtime, service = fixture
     manager = service.manager
     scope = manager.ensure(manager.plan("inner"))
-    notifications = []
-    service.set_failure_listener(lambda sid, episode: notifications.append((sid, episode)))
-    assert service.note_failure("inner", "c1", scope, failure=DENIED.failure)
-    assert service.note_workspace_failure(
-        "inner", source="attachment", binding=scope.binding, failure=DENIED.failure
-    )
-    assert service.note_failure("inner", "c2", scope, source="screenshot", failure=DENIED.failure)
-    assert len(set(notifications)) == 1
-    episode = notifications[0][1]
-    assert service.unresolved_episodes() == {episode: "inner"}
-    snapshot = client.get(BASE)
-    assert snapshot.status_code == 200 and "private/dir" not in snapshot.text
-    data = snapshot.json()
-    assert {f["source"] for f in data["failures"]} == {"command", "attachment", "screenshot"}
-    assert all(f["origin_kind"] == "inner_world" for f in data["failures"])
-    assert {s["session_id"] for s in data["sessions"]} == {"inner", "normal"}
-    key = {"request_key": str(uuid4())}
-    assert (
-        client.post(
-            "/v1/sessions/inner/workspace-recoveries", json={**key, "tool_call_id": "c1"}
-        ).status_code
-        == 409
-    )
-    paths = [BASE + "/failures/" + f["fault_id"] + "/recoveries" for f in data["failures"]]
-    assert client.post(paths[0], json={**key, "path": "arbitrary"}).status_code == 422
-    assert client.post(BASE + "/failures/forged/recoveries", json=key).status_code == 404
-    monkeypatch.setattr(manager, "inspect", lambda *a, **kw: OK)
-    response = client.post(paths[0], json=key)
-    assert response.status_code == 202, response.text
-    oid = response.json()["operation_id"]
-    url = BASE + "/operations/" + oid
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if client.get(url).json()["status"] == "verified":
-            break
-        time.sleep(0.02)
-    assert client.get(url).json()["status"] == "verified"
-    assert client.post(paths[1], json={"request_key": str(uuid4())}).json()["operation_id"] == oid
-    assert client.post(url + "/admin-request", json={**key, "selected": ["x"]}).status_code == 422
+    fault, operation = "a" * 64, "wrec_" + uuid4().hex
+    bound = {"scope_key": scope.key, "binding": asdict(scope.binding), "created": 1.0}
+    with service._index().record() as journal:
+        journal["faults"][fault] = {
+            **bound,
+            "first_failure": {"kind": "access_denied", "relative_path": "private/dir"},
+            "source": "post_exit",
+            "episode_id": fault,
+        }
+        journal["operations"][operation] = {
+            **bound,
+            "session_id": "inner",
+            "fault_key": fault,
+            "operation_id": operation,
+            "status": "failed",
+            "phase": "complete",
+            "version": 2,
+            "error_code": "workspace_count_retry_exhausted",
+        }
     service.close()
     reopened = Recovery(WorkspaceManager(manager.workspaces_root), None)
     runtime.workspace_recovery = reopened
     try:
-        restored = client.get(BASE).json()["failures"]
-        assert len(restored) == 3 and all(f["resolved"] for f in restored)
-        assert all(f["operation"]["operation_id"] == oid for f in restored)
-        assert not reopened.unresolved_episodes()
-        assert client.post(paths[0], json=key).json()["operation_id"] == oid
-        assert client.get(url).json()["status"] == "verified"
-        assert reopened.note_failure("inner", "c3", scope, failure=DENIED.failure)
-        episodes = reopened.unresolved_episodes()
-        assert len(episodes) == 1 and episode not in episodes
+        before = reopened._index().path.read_bytes()
+        snapshot = client.get(BASE)
+        assert snapshot.status_code == 200 and "private/dir" not in snapshot.text
+        data = snapshot.json()
+        assert data["failures"] == []
+        assert {s["session_id"] for s in data["sessions"]} == {"inner", "normal"}
+        url = BASE + "/operations/" + operation
+        assert client.get(url + "0").status_code == 404
+        old = client.get(url)
+        assert old.status_code == 200 and "private/dir" not in old.text
+        assert old.json()["status"] == "failed"
+        assert old.json()["operation_id"] == operation
+        assert not old.json().get("admin_recovery_available")
+        for path in (BASE + "/failures/" + fault + "/recoveries", url + "/admin-request"):
+            key = {"request_key": str(uuid4())}
+            assert client.post(path, json={**key, "path": "arbitrary"}).status_code == 422
+            for _ in range(2):
+                reply = client.post(path, json=key)
+                assert reply.status_code == 410
+                assert reply.json()["detail"] == {"error": "workspace_count_retired"}
+        assert reopened._index().path.read_bytes() == before
     finally:
         reopened.close()
 
 
-def test_legacy_observations_use_catalog_and_recheck_only_the_selected_root(
+def test_recheck_only_observes_resources_and_does_not_walk_the_selected_root(
     fixture: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, runtime, service = fixture
+    client, _, service = fixture
     manager = service.manager
     scope = manager.ensure(manager.plan("normal"))
-    assert service.note_failure("normal", "old", scope, failure=DENIED.failure)
-    with service._index().record() as state:
-        record = next(iter(state["faults"].values()))
-        for field in ("source", "session_id", "episode_id", "tool_call_id"):
-            record.pop(field)
-    result = client.get(BASE).json()["failures"]
-    assert len(result) == 1 and result[0]["source"] == "legacy"
-    assert result[0]["session_id"] == "normal" and "tool_call_id" not in result[0]
+    manager.store.begin_use(scope.key, scope.binding, "proc1", domain="sandbox", roots=["."])
+    original = os.scandir
+
+    def deny(path: Any = ".") -> Any:
+        if not isinstance(path, int) and Path(path) == scope.path:
+            pytest.fail("maintenance must not scan unrelated workspace contents")
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", deny)
     check = BASE + "/recheck"
     assert client.post(check, json={"session_id": "other"}).status_code == 404
-    assert (
-        client.post(check, json={"session_id": "inner"}).json()["inspection"]["status"] == "absent"
-    )
+    (blocker,) = client.get(BASE).json()["blockers"]
+    assert blocker["kind"] == "writer" and blocker["session_id"] == "normal"
+    for body in ({}, {"session_id": "inner"}, {"session_id": "normal"}):
+        reply = client.post(check, json=body)
+        assert reply.status_code == 200
+        assert reply.json() == {"blockers": [blocker]}
     assert not manager.plan("inner").path.exists()
-    assert (
-        client.post(check, json={"session_id": "normal"}).json()["inspection"]["status"]
-        == "compliant"
-    )
-    assert client.get(BASE).json()["failures"][0]["resolved"]
-    monkeypatch.setattr(manager, "inspect", lambda *a, **kw: DENIED)
-    assert (
-        client.post(check, json={"session_id": "normal"}).json()["inspection"]["reason"]
-        == "access_denied"
-    )
-    assert len(service.unresolved_episodes()) == 1
-    runtime.persistent_store.delete("normal")
-    assert client.get(BASE).json()["failures"] == []
-    assert (
-        client.post(
-            BASE + "/failures/" + result[0]["fault_id"] + "/recoveries",
-            json={"request_key": str(uuid4())},
-        ).status_code
-        == 404
-    )
+    manager.store.finish_use(scope.key, scope.binding, "proc1", resource_state="closed")
+    assert client.post(check, json={}).json() == {"blockers": []}
 
 
 @pytest.mark.parametrize("deleted", [False, True])
@@ -214,7 +250,8 @@ def test_retained_cleanup_requires_the_matching_decision_and_an_idle_session(
     assert result.json()["status"] == ("complete" if deleted else "retained")
     assert store.exists("normal") is not deleted and asset.exists() is not deleted
     if not deleted:
-        assert manager.preflight(scope).status == "compliant"
+        manager.preflight(scope)
+        assert manager.ensure(manager.plan("normal")) == scope
     assert client.post(url, json={"action": chosen}).status_code == 409
     assert client.get(BASE).json()["cleanups"] == []
 
@@ -239,21 +276,15 @@ def test_cleanup_guard_prevents_same_id_recreation_across_store_instances(tmp_pa
     assert done.is_set() and store.exists("normal")
 
 
-def test_lost_or_replaced_root_never_becomes_an_empty_healthy_workspace(fixture: Any) -> None:
+def test_recheck_does_not_claim_replaced_or_missing_roots_are_compliant(fixture: Any) -> None:
     client, _, service = fixture
     manager = service.manager
     scope = manager.ensure(manager.plan("normal"))
-    assert service.note_failure("normal", "call", scope, failure=DENIED.failure)
     original = scope.path.with_name("preserved")
     scope.path.rename(original)
-    for expected in ("workspace_root_missing", "workspace_root_changed"):
-        response = client.post(BASE + "/recheck", json={"session_id": "normal"})
-        assert response.status_code == 409, response.text
-        assert response.json()["detail"]["error"] == expected
-        assert service.unresolved_episodes()
-        if expected == "workspace_root_missing":
+    for exists in (False, True):
+        if exists:
             scope.path.mkdir()
-    assert not service.note_workspace_failure(
-        "normal", source="attachment", binding=scope.binding, failure=DENIED.failure
-    )
-    assert original.exists() and scope.path.exists()
+        response = client.post(BASE + "/recheck", json={"session_id": "normal"})
+        assert response.status_code == 200 and response.json() == {"blockers": []}
+        assert scope.path.exists() is exists and original.exists()

@@ -194,7 +194,7 @@ def _exercise(root: Path, *, prepare: bool) -> dict[str, Any]:
             "recheck" if prepare else "restart_system",
         )
         with manager.bound_scope("B") as b:
-            _require(manager.preflight(b).status == "compliant", "independent_preflight")
+            manager.preflight(b)
             try:
                 manager.store.begin_maintenance(b.key, b.binding, "must-block", kind="maintenance")
             except WorkspaceConflict as exc:
@@ -212,7 +212,9 @@ def _exercise(root: Path, *, prepare: bool) -> dict[str, Any]:
                 receipt = manager.store.begin_maintenance(
                     b.key, b.binding, "independent", kind="maintenance"
                 )
-                _require(manager.inspect(b).status == "compliant", "inspection_failed")
+                _require(
+                    manager.store.snapshot(b.key, b.binding).receipt == receipt, "receipt_changed"
+                )
                 manager.store.finish_maintenance(
                     b.key,
                     b.binding,
@@ -222,11 +224,12 @@ def _exercise(root: Path, *, prepare: bool) -> dict[str, Any]:
                 )
             with (
                 manager.bound_scope("A") as a,
-                manager.materialization(a, added_bytes=2, added_files=1),
+                manager.materialization(a),
                 (a.path / "next").open("xb") as stream,
             ):
                 stream.write(b"ok")
-            _require(manager.preflight(a).bytes == 2, "next_write_unverified")
+            manager.preflight(a)
+            _require((a.path / "next").read_bytes() == b"ok", "next_write_unverified")
         records = runtime._lifecycle.records()
         _require(
             len(records) == 1

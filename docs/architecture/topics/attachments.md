@@ -23,7 +23,7 @@
 
 ## 模型拿到了文件名、正文还是画面？
 
-普通输入在首次模型请求前[逐件准备附件][py:SessionFileInputs.prepare]，插话在采纳时准备。[创建只读副本][py:SessionFileService.prepare]先核对当前会话的活动引用，再校验原件大小和摘要。原件损坏时即使有同名文件或旧副本也会失败。普通输入准备失败时保留已保存的消息，停止本次模型调用。见[准备失败与投影回归][file-tests]和[工作区的副本与配额][workspace]。
+普通输入在首次模型请求前[逐件准备附件][py:SessionFileInputs.prepare]，插话在采纳时准备。[创建只读副本][py:SessionFileService.prepare]先核对当前会话的活动引用，再校验原件大小和摘要。原件损坏时即使有同名文件或旧副本也会失败。普通输入准备失败时保留已保存的消息，停止本次模型调用。见[准备失败与投影回归][file-tests]和[工作区的副本与发布保护][workspace]。
 
 [消息投影][py:project_file_message]给出来源、名称、类型、大小和摘要。匹配当前准备结果时附上 `file_ref`、来源消息和相对路径。历史文件可用 `session_files list` 找回引用，再用 `prepare` 恢复副本。正文要看工具实际读了哪些页或片段。会话压缩不改变文件归属，见[跨轮、重开、失活与同名文件][session-file-tests]。
 

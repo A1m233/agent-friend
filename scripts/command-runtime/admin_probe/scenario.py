@@ -54,6 +54,25 @@ def denied(path: Path) -> bool:
     return False
 
 
+def _verify_private_pair(scope: Path) -> None:
+    """Check only the named synthetic leaves and their sizes, without reading either."""
+    from agent.session_workspaces import native
+
+    private = scope / "private"
+    with (
+        native.pin_root(scope) as root,
+        native.pin_relative(root, "private", directory=True) as directory,
+    ):
+        expected = {"selected.bin": len(SELECTED), "other.bin": len(OTHER)}
+        if {p.name for p in private.iterdir()} != set(expected):
+            raise ValueError("unexpected private fixture contents")
+        for name, size in expected.items():
+            identity = native.named_binding(directory, name, directory=False)
+            with native.pin_relative(directory, name, directory=False) as leaf:
+                if leaf.binding != identity or leaf.path.lstat().st_size != size:
+                    raise ValueError("private fixture identity or size changed")
+
+
 def host_environment(system32: Path) -> dict[str, str]:
     allowed = {
         "SYSTEMROOT",
@@ -86,7 +105,6 @@ def prepare(executable: Path, data: Path, capability: str, facts: dict[str, Any]
     from agent.command_runtime.runtime import sandbox_context
     from agent.paths import sessions_dir
     from agent.session_workspaces import native
-    from agent.session_workspaces.usage import scan_usage
     from workspace_probe.probe import _child_env
 
     nonce = uuid4().hex
@@ -165,23 +183,17 @@ def prepare(executable: Path, data: Path, capability: str, facts: dict[str, Any]
         ):
             raise ValueError(f"fixture creation did not close cleanly: {proc.stderr_tail[-256:]!r}")
         output = json.loads(proc.stdout_tail)
-        usage = scan_usage(scope)
         files_denied = all(denied(scope / "private" / f) for f in ("selected.bin", "other.bin"))
-        if (
-            not output["restricted"]
-            or output["elevated"]
-            or not files_denied
-            or (
-                capability == "count"
-                and (not usage.failure or usage.failure.kind != "access_denied")
-            )
-            or (
-                capability != "count"
-                and (usage.status, usage.files, usage.bytes)
-                != ("compliant", 2, len(SELECTED) + len(OTHER))
-            )
-        ):
+        if not output["restricted"] or output["elevated"] or not files_denied:
             raise ValueError("ordinary user does not observe the required initial access fault")
+        if capability == "count":
+            # This is an input to the desktop probe only. No permission change is requested.
+            from workspace_probe.production import _denied
+
+            if not _denied(scope / "private", directory=True):
+                raise ValueError("expected a private directory for the desktop probe")
+        else:
+            _verify_private_pair(scope)
         if capability == "delete":
             try:
                 with native.pin_relative(
@@ -202,7 +214,7 @@ def prepare(executable: Path, data: Path, capability: str, facts: dict[str, Any]
         write_new(state / "admin-qualification" / f"{nonce}.json", evidence)
         facts.update(
             fixture=evidence,
-            initial_usage=asdict(usage),
+            initial_enumeration_denied=capability == "count",
             fixture_worker=proc.process_id,
             worker_resource_state=proc.resource_state,
             status="fixture_prepared",
@@ -239,7 +251,6 @@ def launch(image: Path, data: Path, nonce: str, expected: str, facts: dict[str, 
     from agent.session_workspaces import admin_journal, admin_resources, native
     from agent.session_workspaces.safe_cleanup import remove_workspace
     from agent.session_workspaces.types import RootBinding
-    from agent.session_workspaces.usage import scan_usage
     from windows_shell_paths import shell_folder
 
     from .process_witness import RecoveryProcesses
@@ -256,13 +267,14 @@ def launch(image: Path, data: Path, nonce: str, expected: str, facts: dict[str, 
         )
         record = bounded_json(state / "admin-qualification" / f"{nonce}.json")
         cap = record["capability"]
+        if cap == "count":
+            raise ValueError("count is a desktop denial fixture only; admin recovery is retired")
         if (
             record["fixture_id"],
             record["session_id"],
             record["source_build"],
             record["source_shell"],
         ) != (nonce, sid, facts["build_id"], facts["shell_sha256"]) or cap not in {
-            "count",
             "read",
             "delete",
         }:
@@ -401,9 +413,7 @@ def launch(image: Path, data: Path, nonce: str, expected: str, facts: dict[str, 
             raise ValueError("actual native host images were not observed")
         if not phases.count("changed") or phases.count("before_change") != phases.count("changed"):
             raise ValueError("native operation did not persist matching per-object changes")
-        usage = scan_usage(scope)
-        if (usage.status, usage.files, usage.bytes) != ("compliant", 2, len(SELECTED) + len(OTHER)):
-            raise ValueError("ordinary host could not verify full fixture usage")
+        _verify_private_pair(scope)
         if cap == "read":
             if (scope / selected).read_bytes() != SELECTED or not denied(
                 scope / "private/other.bin"
@@ -415,4 +425,4 @@ def launch(image: Path, data: Path, nonce: str, expected: str, facts: dict[str, 
             result = remove_workspace(scope, bound)
             if result.status != "complete" or result.removed_count != 4 or scope.exists():
                 raise ValueError("bound host cleanup failed")
-        facts.update(status="native_operation_verified", ordinary_host_usage=asdict(usage))
+        facts.update(status="native_operation_verified", fixture_metadata_verified=True)

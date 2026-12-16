@@ -26,7 +26,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useCommandRuntimeStore.getState().clear();
   vi.spyOn(workspaceMaintenanceApi, "list").mockResolvedValue({
-    available: false, failures: [], sessions: [], cleanups: [], blockers: [],
+    sessions: [], cleanups: [], blockers: [],
   });
   vi.spyOn(commandRuntimeApi, "status").mockResolvedValue(repairRequired);
   container = document.createElement("div");

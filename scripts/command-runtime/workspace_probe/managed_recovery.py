@@ -6,7 +6,6 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +34,6 @@ from agent.tool_runtime.control import (
 )
 from lifecycle_probe.host import ProbeFailure, _wait, require
 
-from .failure_commands import _artifact
 from .probe import _child_env
 
 SESSION = "managed-recovery"
@@ -324,16 +322,20 @@ def run(
                 return matches[0] if matches[0].resource_state == "closed" else None
 
             settled = _wait(closed, "managed_close", 45)
-            measured = _wait(partial(_artifact, workspaces, scope, process_id), "managed_usage", 45)
+            _wait(
+                lambda: not workspaces.store.snapshot(scope.key, scope.binding).uses,
+                "managed_writer_release",
+                45,
+            )
+            workspaces.preflight(scope)
             require(
-                measured["usage_status"] == "compliant"
-                and (measured["files"], measured["bytes"]) == (1, 3 * index)
-                and len(facts["dispatches"]) == index
+                len(facts["dispatches"]) == index
                 and facts["dispatches"][-1] == process_id
-                and not workspaces.store.snapshot(scope.key, scope.binding).uses
+                and not list(workspaces.store.directory.glob("workspace-artifacts-*.json"))
+                and list(scope.path.iterdir()) == [counter]
                 and counter.read_bytes() == b"OK\n" * index
                 and guard.is_running(),
-                "managed_count_or_usage",
+                "managed_dispatch_or_publication",
             )
             facts["commands"].append(
                 {
@@ -345,7 +347,7 @@ def run(
                     "revision": restored.revision,
                     "exit_code": payload["exit_code"],
                     "sandbox_type": payload["sandbox_type"],
-                    "usage": measured["usage_status"],
+                    "writerReleased": True,
                 }
             )
             manager.release_run(SESSION, run_id)
