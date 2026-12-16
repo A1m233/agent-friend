@@ -7,7 +7,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import portalocker
 
@@ -17,6 +17,7 @@ from .coordination import CleanupObservation, WorkspaceConflict, WorkspaceIntent
 from .count_reconciliation import worker_released
 from .manager import WorkspaceScope, WorkspaceUnavailable, _missing, _pin_directory, workspace_name
 from .resource_reconciliation import ResourceBlocker, recheck_resources, resource_blockers
+from .safe_cleanup import MAX_PENDING_CHILDREN, PENDING_SIBLINGS
 from .types import RootBinding, relative_location
 
 if TYPE_CHECKING:
@@ -150,7 +151,9 @@ def _settle_read(service: WorkspaceRecoveryService, attempt: WorkspaceIntent) ->
     )
 
 
-def _same_object_in_parent(path: Path, binding: RootBinding, expected_parent: RootBinding) -> bool:
+def _originals_in_parent(
+    directory: Path, bindings: set[RootBinding], expected_parent: RootBinding
+) -> bool:
     deadline = time.monotonic() + 5
 
     def check() -> None:
@@ -159,16 +162,17 @@ def _same_object_in_parent(path: Path, binding: RootBinding, expected_parent: Ro
 
     if os.name == "nt":
         with (
-            native.pin_root(path.parent, expected=expected_parent) as parent,
+            native.pin_root(directory, expected=expected_parent) as parent,
             native.pin_relative(parent, ".", directory=True, access="list") as listing,
         ):
-            for index, (_, _, found) in enumerate(native.directory_entries(listing, check)):
-                if index >= 4096:
-                    raise WorkspaceConflict("workspace_scan_limit")
-                if found == binding:
+            # A pending disposition may have more siblings than a cleanup
+            # batch. Only a complete, time-bounded walk proves absence.
+            for _, _, found in native.directory_entries(listing, check):
+                if found in bindings:
                     return True
+            check()
     else:
-        with _pin_directory(path.parent, expected_parent) as anchor:
+        with _pin_directory(directory, expected_parent) as anchor:
             assert anchor.fd is not None
             with os.scandir(anchor.fd) as entries:
                 for index, entry in enumerate(entries):
@@ -178,10 +182,69 @@ def _same_object_in_parent(path: Path, binding: RootBinding, expected_parent: Ro
                     stat = entry.stat(follow_symlinks=False)
                     if (
                         RootBinding(stat.st_dev, stat.st_ino.to_bytes(16, "little").hex())
-                        == binding
+                        in bindings
                     ):
                         return True
     return False
+
+
+def _children_settled(pins: ExitStack, root: native.PinnedObject, pending: dict[str, Any]) -> bool:
+    """Hold every surviving original. Look for all missing identities in one pass."""
+    if "version" in pending:
+        parent_path = pending.get("parent_path")
+        children = pending.get("children")
+        if (
+            type(pending["version"]) is not int
+            or pending["version"] != 2
+            or pending["path"] != PENDING_SIBLINGS
+            or pending["directory"] is not True
+            or RootBinding(**pending["binding"]) != root.binding
+            or not isinstance(parent_path, str)
+            or not isinstance(children, list)
+            or not 2 <= len(children) <= MAX_PENDING_CHILDREN
+            or type(pending.get("child_count")) is not int
+            or pending["child_count"] != len(children)
+        ):
+            return False
+    else:
+        relative = Path(relative_location(pending["path"]))
+        parent_path = relative.parent.as_posix()
+        children = [dict(pending, name=relative.name)]
+    parent = pins.enter_context(native.pin_relative(root, parent_path, directory=True))
+    if parent.binding != RootBinding(**pending["parent"]):
+        return False
+    seen = {root.binding, parent.binding}
+    names: set[str] = set()
+    missing: set[RootBinding] = set()
+    for child in children:
+        if not isinstance(child, dict):
+            return False
+        name, identity = child.get("name"), child.get("binding")
+        if (
+            not isinstance(name, str)
+            or "/" in name
+            or relative_location(name) == "."
+            or name in names
+            or type(child.get("directory")) is not bool
+            or not isinstance(identity, dict)
+            or identity.keys() != {"volume", "file_id"}
+        ):
+            return False
+        binding = RootBinding(**identity)
+        if binding in seen or binding.volume != parent.binding.volume:
+            return False
+        names.add(name)
+        seen.add(binding)
+        try:
+            current = pins.enter_context(
+                native.pin_relative(parent, name, directory=child["directory"])
+            )
+        except FileNotFoundError:
+            missing.add(binding)
+        else:
+            if current.binding != binding:
+                return False
+    return not missing or not _originals_in_parent(parent.path, missing, parent.binding)
 
 
 def _settle_cleanup(service: WorkspaceRecoveryService, attempt: WorkspaceIntent) -> None:
@@ -221,7 +284,7 @@ def _settle_cleanup(service: WorkspaceRecoveryService, attempt: WorkspaceIntent)
             return
         if present:
             pins.enter_context(_pin_directory(path, binding))
-        elif _same_object_in_parent(path, binding, anchor.binding):
+        elif _originals_in_parent(path.parent, {binding}, anchor.binding):
             raise WorkspaceConflict("workspace_object_changed")
         prior, old_error = manager.store.cleanup_observation(
             key, attempt.operation_id, attempt.attempt
@@ -230,8 +293,9 @@ def _settle_cleanup(service: WorkspaceRecoveryService, attempt: WorkspaceIntent)
         if prior and prior.pending and not pending:
             return
         if pending:
-            relative = relative_location(pending["path"])
-            if relative == ".":
+            if "version" not in pending and ("children" in pending or "parent_path" in pending):
+                return
+            if "version" not in pending and pending["path"] == ".":
                 if (
                     RootBinding(**pending["binding"]) != binding
                     or RootBinding(**pending["parent"]) != anchor.binding
@@ -241,26 +305,8 @@ def _settle_cleanup(service: WorkspaceRecoveryService, attempt: WorkspaceIntent)
                 if not present:
                     return
                 root = pins.enter_context(native.pin_root(path, expected=binding))
-                parent = pins.enter_context(
-                    native.pin_relative(root, Path(relative).parent.as_posix(), directory=True)
-                )
-                if parent.binding != RootBinding(**pending["parent"]):
+                if not _children_settled(pins, root, pending):
                     return
-                try:
-                    current = pins.enter_context(
-                        native.pin_relative(
-                            parent, Path(relative).name, directory=pending["directory"]
-                        )
-                    )
-                except FileNotFoundError:
-                    if _same_object_in_parent(
-                        path / relative, RootBinding(**pending["binding"]), parent.binding
-                    ):
-                        return
-                    # The original parent's entry is absent; its removal count is not inferred.
-                else:
-                    if current.binding != RootBinding(**pending["binding"]):
-                        return
         logical_unknown = data["phase"] == "logical"
         removed = None if pending else data.get("removed_count", 0)
         status: Literal["verified", "failed", "partial"]

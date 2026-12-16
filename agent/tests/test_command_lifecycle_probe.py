@@ -4,6 +4,7 @@ import importlib
 import os
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -165,6 +166,89 @@ def test_host_probe_does_not_conflate_cleanup_and_business_success(
             host.check_result(case, tool, {**final, **change})
     with pytest.raises(host.ProbeFailure):
         host.check_result(case, {**tool, "is_error": not tool["is_error"]}, final)
+
+
+@pytest.fixture
+def isolation_targets() -> list[dict[str, Any]]:
+    def step(index: int, *, timeout: bool = False) -> dict[str, Any]:
+        status = "timed_out" if timeout else "exited"
+        process = dict(
+            status=status,
+            phase="finished",
+            execution_result="exited",
+            exit_code=-1 if timeout else 0,
+        )
+        released = dict(
+            **process,
+            host=False,
+            scope=False,
+            resource_state="closed",
+            resource_evidence="observed_exit_owned_scope_empty",
+        )
+        return {
+            "case": "host-timeout" if timeout else "host-healthy",
+            "tool": dict(
+                **process,
+                process_id=f"proc_{index}",
+                process_status=status,
+                sandbox_type="none",
+                is_error=timeout,
+            ),
+            "before_release": released.copy(),
+            "final": released.copy(),
+        }
+
+    return [step(i) for i in range(12)] + [step(12, timeout=True)]
+
+
+def test_both_isolation_cases_require_twelve_commands_and_a_distinct_timeout(
+    probe: ModuleType, isolation_targets: list[dict[str, Any]]
+) -> None:
+    host = importlib.import_module("lifecycle_probe.host")
+    assert {"host-isolation-control", "host-isolation-descendant"} <= set(host.HOST_CASES)
+    host.check_independent_results(isolation_targets)
+    with pytest.raises(host.ProbeFailure, match="missing_isolation_targets"):
+        host.check_independent_results(isolation_targets[:-1])
+    isolation_targets[8]["tool"]["process_id"] = isolation_targets[0]["tool"]["process_id"]
+    with pytest.raises(host.ProbeFailure, match="duplicate_process"):
+        host.check_independent_results(isolation_targets)
+
+
+def test_releasing_peer_must_not_hide_stalled_commands(
+    probe: ModuleType, isolation_targets: list[dict[str, Any]]
+) -> None:
+    host = importlib.import_module("lifecycle_probe.host")
+    for target in isolation_targets[:-1]:
+        target["before_release"].update(
+            resource_state="unverified", resource_evidence="root_closed", host=True, scope=True
+        )
+    timeout = isolation_targets[-1]
+    timeout["before_release"].update(
+        status="stopping",
+        phase="stopping",
+        resource_state="unverified",
+        resource_evidence="closure_unconfirmed",
+        host=True,
+        scope=True,
+    )
+    timeout["tool"].update(status="failed", error="process_termination_unconfirmed")
+    with pytest.raises(host.ProbeFailure, match="command_isolation_failed"):
+        host.check_independent_results(isolation_targets)
+    assert all(t["failure"].startswith("before_release:") for t in isolation_targets)
+    assert timeout["final"]["status"] == "timed_out"
+
+
+@pytest.mark.parametrize("phase", ["before_release", "final"])
+@pytest.mark.parametrize("guard", ["host", "scope"])
+def test_single_unreleased_guard_fails_isolation(
+    probe: ModuleType, isolation_targets: list[dict[str, Any]], phase: str, guard: str
+) -> None:
+    host = importlib.import_module("lifecycle_probe.host")
+    isolation_targets[7][phase][guard] = True
+    with pytest.raises(host.ProbeFailure, match="command_isolation_failed"):
+        host.check_independent_results(isolation_targets)
+    assert isolation_targets[7]["failure"] == f"{phase}:reservation_not_released"
+    assert sum(t["status"] == "failed" for t in isolation_targets) == 1
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native Job qualification")

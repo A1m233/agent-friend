@@ -8,18 +8,23 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from agent.approvals import ApprovalBroker
 from agent.command_runtime import (
     CommandApprovalDecision,
+    CommandProcessSnapshot,
     CommandRuntime,
+    CommandRuntimeError,
     ExecCommandTool,
     HostProcessStartTool,
     PendingCommandApproval,
 )
+from agent.command_runtime.exec_server import ExecServerClient
 from agent.command_runtime.tools import (
+    COMMAND_EXECUTION_CHECKPOINT_ARG,
     COMMAND_RUN_CONTEXT_ARG,
     COMMAND_RUN_ID_ARG,
     COMMAND_SESSION_ID_ARG,
@@ -386,6 +391,161 @@ def test_process_environment_is_kept_after_run_until_resources_are_closed(
             environment_manager.delete_session("session-a")
     tool._release_finished_environment(dataclasses.replace(snapshot, resource_state="closed"))
     environment_manager.delete_session("session-a")
+
+
+@pytest.fixture
+def approved_python(
+    runtime: CommandRuntime, environment_manager: ExecutionEnvironmentManager, tmp_path: Path
+) -> ExecCommandTool:
+    broker = ApprovalBroker()
+
+    def approve(event: dict[str, object]) -> None:
+        if event["status"] == "pending":
+            broker.decide(str(event["request_id"]), CommandApprovalDecision(allow=True))
+
+    broker.add_listener(approve)
+    return ExecCommandTool(
+        runtime,
+        broker,
+        execution_environment_manager=environment_manager,
+        session_workspaces_root=tmp_path / "workspaces",
+    )
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["unconfirmed-sandbox", "cancel-sent"])
+def test_failed_dispatch_keeps_environment_until_resource_evidence(
+    runtime: CommandRuntime,
+    environment_manager: ExecutionEnvironmentManager,
+    approved_python: ExecCommandTool,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    # A failed start confirmation does not establish whether descendants still use Python.
+    monkeypatch.setattr(ExecServerClient, "owned_scope_idle", lambda _: False)
+    control = ToolInvocationControl()
+    write = ExecServerClient._write
+    starts: list[ExecServerClient] = []
+
+    def send(client: ExecServerClient, message: dict[str, Any]) -> None:
+        write(client, message)
+        if message.get("method") == "process/start":
+            starts.append(client)
+            if cancel:
+                control.cancel("cancel after dispatch")
+
+    monkeypatch.setattr(ExecServerClient, "_write", send)
+    command = "fake:delayed-rejection" if cancel else "fake:none-sandbox"
+    args = _args(["python", "-c", command])
+    args[TOOL_INVOCATION_CONTROL_ARG] = control
+    if cancel:
+        with pytest.raises(ToolInvocationCancelled):
+            approved_python.invoke(args)
+    else:
+        result = approved_python.invoke(args)
+        assert result.is_error
+        assert json.loads(result.text)["error"] == "sandbox_visibility_unavailable"
+    assert len(starts) == 1
+    (snapshot,) = runtime.snapshots()
+    assert snapshot.resource_state == "unverified"
+    environment_manager.release_run("session-a", "run-a")
+    with pytest.raises(RuntimeError, match="active execution environment"):
+        environment_manager.delete_session("session-a")
+
+    if cancel:
+        # The executor eventually certifies the original request was rejected before launch.
+        settled = threading.Event()
+
+        def observe(process: CommandProcessSnapshot) -> None:
+            if (
+                process.terminal()
+                and process.execution_result == "not_started"
+                and process.resource_state in {"not_created", "closed"}
+            ):
+                settled.set()
+
+        runtime.add_evidence_listener(observe)
+        starts[0].notify("fixture/release-rejections", {})
+        assert settled.wait(3)
+    elif sys.platform == "win32":
+        runtime.close()
+        assert starts[0].resources_closed
+    else:
+        # The POSIX fixture has no native Job closure proof.
+        approved_python._release_finished_environment(
+            dataclasses.replace(snapshot, resource_state="closed")
+        )
+    environment_manager.delete_session("session-a")
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_unsubmitted_python_releases_environment(
+    runtime: CommandRuntime,
+    environment_manager: ExecutionEnvironmentManager,
+    approved_python: ExecCommandTool,
+    monkeypatch: pytest.MonkeyPatch,
+    registered: bool,
+) -> None:
+    args = _args(["python", "-c", "fake:buffered"])
+    if registered:
+        control = ToolInvocationControl()
+        args[TOOL_INVOCATION_CONTROL_ARG] = control
+        args[COMMAND_EXECUTION_CHECKPOINT_ARG] = lambda *_: control.cancel("before dispatch")
+        with pytest.raises(ToolInvocationCancelled):
+            approved_python.invoke(args)
+        (snapshot,) = runtime.snapshots()
+        assert snapshot.execution_result == "not_started"
+        assert snapshot.resource_state == "not_created"
+    else:
+
+        def unavailable(**_kwargs: object) -> None:
+            raise CommandRuntimeError("command_lifecycle_unavailable", "registration failed")
+
+        monkeypatch.setattr(runtime, "register_preparing_process", unavailable)
+        result = approved_python.invoke(args)
+        assert result.is_error and not runtime.snapshots()
+    environment_manager.release_run("session-a", "run-a")
+    environment_manager.delete_session("session-a")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows read access preparation")
+@pytest.mark.parametrize("helper_closed", [True, False])
+def test_python_preparation_failure_respects_helper_closure(
+    runtime: CommandRuntime,
+    environment_manager: ExecutionEnvironmentManager,
+    approved_python: ExecCommandTool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    helper_closed: bool,
+) -> None:
+    from agent.command_runtime.lifecycle.helpers import HelperCleanupUnconfirmed
+    from agent.execution_environment import windows_read_access
+
+    native = Mock(root=tmp_path / "native")
+    native.root.mkdir()
+    native.resolve.return_value = None
+    monkeypatch.setattr(approved_python, "_native_tools", native)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        error = ManagedEnvironmentError("managed_environment_read_access_failed", "failed")
+        if not helper_closed:
+            raise error from HelperCleanupUnconfirmed("unconfirmed")
+        raise error
+
+    monkeypatch.setattr(windows_read_access, "prepare_read_access", fail)
+    result = approved_python.invoke(_args(["python", "-c", "fake:buffered"]))
+    assert result.is_error
+    assert json.loads(result.text)["error"] == "managed_environment_read_access_failed"
+    (snapshot,) = runtime.snapshots()
+    assert snapshot.execution_result == "not_started"
+    environment_manager.release_run("session-a", "run-a")
+    if helper_closed:
+        assert snapshot.resource_state == "closed"
+        environment_manager.delete_session("session-a")
+    else:
+        assert snapshot.resource_state == "unverified"
+        with pytest.raises(RuntimeError, match="active execution environment"):
+            environment_manager.delete_session("session-a")
 
 
 def _skill_turn(package: Path) -> SkillTurnSnapshot:

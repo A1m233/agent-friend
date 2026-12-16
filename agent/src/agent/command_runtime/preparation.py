@@ -58,19 +58,10 @@ def storage_error(stage: StorageStage, error: OSError) -> PreparationError:
 def workspace_error(
     stage: WorkspaceStage,
     exc: WorkspaceUnavailable | WorkspaceConflict,
-    *,
-    bound_path: str | None = None,
 ) -> PreparationError:
     reason = workspace_failure_reason(exc)
     workspace = {"reason": reason}
-    if bound_path is not None and reason == "access_denied":
-        workspace.update(relative_path=bound_path, recovery_state="requires_confirmation")
-        message = (
-            "会话工作目录有不可读取的产物，本次命令未启动。请用户到桌面端“设置 → 系统权限 → 会话工作区”"
-            "核对并恢复访问。恢复不会执行命令，待用户确认继续后再发起。"
-        )
-    else:
-        message = "本次命令未启动。" + WORKSPACE_ACTIONS.get(
-            reason, "无法确认工作区可安全写入。请用户核对工作区状态，暂勿重试。"
-        )
+    message = "本次命令未启动。" + WORKSPACE_ACTIONS.get(
+        reason, "无法确认工作区可安全写入。请用户核对工作区状态，暂勿重试。"
+    )
     return PreparationError(stage, exc.code, message, workspace=workspace)

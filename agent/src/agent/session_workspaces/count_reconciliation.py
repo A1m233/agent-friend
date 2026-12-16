@@ -1,20 +1,19 @@
-"""Read-only host verification of a count attempt whose original owner is gone."""
+"""Retire interrupted legacy counts from ownership and lifecycle evidence only."""
 
 from __future__ import annotations
 
-from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 import portalocker
 
-from .coordination import CountAttempt, WorkspaceConflict, workspace_owner
-from .manager import WorkspaceManager, WorkspaceScope, WorkspaceUnavailable
-from .types import AccessFailure, Usage
+from .coordination import WorkspaceConflict, workspace_owner
+from .manager import WorkspaceManager, WorkspaceScope
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from ..command_runtime import CommandRuntime
+    from ..command_runtime.lifecycle.store import LifecycleRecord
 
 
 def count_owner(directory: Path, scope_key: str) -> portalocker.Lock:
@@ -46,66 +45,65 @@ def reconciled_count(
             current = store.count_attempts(operation)
             if not current:
                 return None
+            if (
+                current[0].session_key != attempt.session_key
+                or current[0].binding != attempt.binding
+                or current[0].attempt != attempt.attempt
+                or current[0].public != attempt.public
+            ):
+                return None
             attempt = current[0]
             if attempt.projection is not None:
                 return attempt.projection
-            if not _released(runtime, attempt):
-                return None
-            scope = WorkspaceScope(
-                attempt.session_key, manager.workspaces_root / attempt.session_key, attempt.binding
-            )
-            with ExitStack() as pins:
-                try:
-                    pins.enter_context(manager._pinned(scope))
-                except (OSError, WorkspaceConflict, WorkspaceUnavailable):
-                    # A missing/replaced/inaccessible root must not inherit a
-                    # verified result or authorize a retry against the new object.
-                    usage = Usage("unknown", 0, 0, AccessFailure("changed", "."))
-                else:
-                    usage = manager.inspect(scope)
-                result = {"phase": "count_reconciled", "usage_status": usage.status}
-                error = None
-                if usage.status == "unknown":
-                    error = (
-                        "workspace_count_reconciled_access_denied"
-                        if usage.failure and usage.failure.kind == "access_denied"
-                        else "workspace_count_verification_failed"
-                    )
-                    result.update(status="failed", error_code=error)
-                else:
-                    result.update(status="verified")
-                store.finish_maintenance(
-                    scope.key,
-                    scope.binding,
-                    operation,
-                    attempt=attempt.attempt,
-                    status="failed" if error else "verified",
-                    error=error,
-                    count_projection=result,
-                    resources_settled=True,
+            # The owner commits the worker ID before submission. An ID alone
+            # never proves launch, and a reboot proves closure only.
+            may_have_run = attempt.worker_id is not None
+            if attempt.worker_id is not None:
+                record = _settled_worker(
+                    runtime, attempt.session_key, operation, attempt.runtime_id, attempt.worker_id
                 )
-                return result
+                if record is None and not attempt.worker_restarted:
+                    return None
+                may_have_run = record is None or record.execution_result != "not_started"
+            # Closure tells us nothing about an ACL change or access from the host.
+            # Preserve any previously published SQL result above. For interrupted
+            # attempts, record only what can be proven without touching user files.
+            error = (
+                "workspace_recovery_outcome_unknown"
+                if may_have_run
+                else "workspace_count_not_dispatched"
+            )
+            result = {
+                "status": "partial" if may_have_run else "failed",
+                "phase": "count_reconciled" if may_have_run else "count_not_dispatched",
+                "error_code": error,
+            }
+            store.finish_maintenance(
+                attempt.session_key,
+                attempt.binding,
+                operation,
+                attempt=attempt.attempt,
+                status="partial" if may_have_run else "failed",
+                error=error,
+                count_projection=result,
+                resources_settled=True,
+            )
+            return result
     except (portalocker.LockException, WorkspaceConflict):
         return None
-
-
-def _released(runtime: CommandRuntime, attempt: CountAttempt) -> bool:
-    if attempt.worker_restarted:
-        return True
-    if attempt.worker_id is None:
-        # The owner lock covers the whole count. A worker cannot be submitted
-        # without first committing its process ID to this exact attempt.
-        return True
-    return worker_released(
-        runtime, attempt.session_key, attempt.operation_id, attempt.runtime_id, attempt.worker_id
-    )
 
 
 def worker_released(
     runtime: CommandRuntime, session_key: str, op: str, runtime_id: str, worker_id: str
 ) -> bool:
+    return _settled_worker(runtime, session_key, op, runtime_id, worker_id) is not None
+
+
+def _settled_worker(
+    runtime: CommandRuntime, session_key: str, op: str, runtime_id: str, worker_id: str
+) -> LifecycleRecord | None:
     record = runtime.command_resource_record(worker_id)
-    return bool(
+    if (
         record
         and record.runtime_instance_id == runtime_id
         and record.operation_id == worker_id
@@ -119,4 +117,6 @@ def worker_released(
             record.resource_state == "closed"
             or (record.resource_state == "not_created" and record.execution_result == "not_started")
         )
-    )
+    ):
+        return record
+    return None

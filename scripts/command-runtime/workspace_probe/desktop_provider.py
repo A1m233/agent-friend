@@ -74,21 +74,18 @@ def _offered(tools: Any, name: str) -> bool:
 class Scenario:
     """At most one dispatch per exact user phase, even across shell restarts."""
 
-    def __init__(self, nonce: str, cmd: Path, ready: Callable[[str, bool], bool]):
+    def __init__(self, nonce: str, cmd: Path, ready: Callable[[str], bool]):
         self.counters = counter_names(nonce)
         self.model = "af191-" + nonce
         self.key = secrets.token_hex(24)
         self.ready = ready
         self.prompts = {
-            f"{kind}_{phase}": f"AF191 {nonce} {kind} {phase}"
-            for phase in ("first", "retry")
-            for kind in ("host", "exec")
+            phase: f"AF191 {nonce} {phase.replace('_', ' ')}" for phase in self.counters
         }
-        self.prompts["python_healthy"] = f"AF191 {nonce} python healthy"
         self.calls = {}
         for phase in self.prompts:
             kind = phase.split("_")[0]
-            name = self.counters[kind]
+            name = self.counters[phase]
             args: dict[str, Any] = {
                 "argv": [
                     str(cmd),
@@ -203,7 +200,7 @@ class Scenario:
             or not _offered(request.get("tools"), TOOLS[kind])
             or (action == "retry" and not {"host_first", "exec_first"} <= self.settled)
             or (kind == "python" and not {"host_retry", "exec_retry"} <= self.settled)
-            or not self.ready(kind, action != "first")
+            or not self.ready(phase)
         ):
             return "suppressed", None
         self.issued.add(phase)

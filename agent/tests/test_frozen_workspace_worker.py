@@ -13,9 +13,9 @@ import pytest
 from agent.command_runtime import CommandProcessSnapshot, CommandRuntime
 from agent.command_runtime.lifecycle.helpers import HelperCleanupUnconfirmed
 from agent.execution_environment.models import ManagedEnvironmentError
+from agent.session_workspaces import native
 from agent.session_workspaces.manager import WorkspaceManager
 from agent.session_workspaces.recovery import WorkspaceRecoveryService, _public
-from agent.session_workspaces.types import AccessFailure, Usage
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows frozen worker")
 
@@ -56,11 +56,16 @@ def test_frozen_worker_prepares_only_product_bundle_and_retains_real_resource_fa
         raising=False,
     )
     monkeypatch.setitem(sys.modules, "agent_friend_build_identity", identity)
-    monkeypatch.setattr(
-        manager,
-        "inspect",
-        lambda *a, **k: Usage("unknown", 0, 0, AccessFailure("access_denied", "private", 5, 13)),
-    )
+    selected = scope.path / "private"
+    selected.write_bytes(b"selected")
+    with native.pin_root(scope.path) as root:
+        identity_binding = native.named_binding(root, selected.name, directory=False)
+
+    def deny_read(*args: Any, **kwargs: Any) -> None:
+        assert args[1] == "read" and args[2] == (selected.name,)
+        raise PermissionError
+
+    monkeypatch.setattr(service, "_verify", deny_read)
     calls: list[str] = []
     op = "test-frozen"
     ticket = None
@@ -77,9 +82,10 @@ def test_frozen_worker_prepares_only_product_bundle_and_retains_real_resource_fa
         calls.append("prepare")
         check_cancelled()
         assert list(roots) == [bundle]
-        (attempt,) = manager.store.count_attempts(op)
-        assert attempt.worker_id and attempt.runtime_id == runtime.instance_id
-        command = runtime.command_resource_record(attempt.worker_id)
+        (attempt,) = manager.store.pending_intents(scope.key)
+        owner, worker = attempt.data["workers"][op]
+        assert worker and owner == runtime.instance_id
+        command = runtime.command_resource_record(worker)
         assert command and command.phase == "preparing" and command.session_id == scope.key
         (child,) = [r for r in runtime._lifecycle.records() if r.kind == "prepare"]
         assert child.parent_operation_id == command.operation_id
@@ -95,8 +101,8 @@ def test_frozen_worker_prepares_only_product_bundle_and_retains_real_resource_fa
         ticket = values
         assert values["argv"][:3] == (str(image), "workspace-maintenance", "--request")
         assert json.loads(Path(values["argv"][3]).read_bytes())["operation_id"] == op
-        (attempt,) = manager.store.count_attempts(op)
-        assert values["process_id"] == attempt.worker_id
+        (attempt,) = manager.store.pending_intents(scope.key)
+        assert values["process_id"] == attempt.data["workers"][op][1]
         runtime._lifecycle.change(
             values["process_id"],
             phase="finished",
@@ -128,7 +134,13 @@ def test_frozen_worker_prepares_only_product_bundle_and_retains_real_resource_fa
     monkeypatch.setattr(runtime, "start_process", start)
     monkeypatch.setattr(runtime, "wait", wait)
     try:
-        result = service.repair(scope, operation_id=op)
+        result = service.repair(
+            scope,
+            capability="read",
+            selected=[selected.name],
+            expected_selected={selected.name: identity_binding},
+            operation_id=op,
+        )
         if case in {"unrelated_sibling", "backend_busy"}:
             assert not calls
             assert result["error_code"] == (
@@ -181,8 +193,8 @@ def test_frozen_worker_prepares_only_product_bundle_and_retains_real_resource_fa
                 assert record.operation_id not in service._uncertain
                 receipt = manager.store.snapshot(scope.key, scope.binding).receipt
                 assert receipt and receipt.status == "failed"
-                assert receipt.last_error == "workspace_count_reconciled_access_denied"
-                assert not manager.store.count_attempts(op)
+                assert receipt.last_error == "workspace_access_denied"
+                assert not manager.store.pending_intents(scope.key)
                 assert calls == ["prepare"]
             else:
                 assert result["error_code"] == "managed_environment_read_access_failed"

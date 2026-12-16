@@ -8,10 +8,11 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import uuid4
@@ -35,8 +36,7 @@ from ..session_workspaces.manager import (
     WorkspaceScope,
     WorkspaceUnavailable,
 )
-from ..session_workspaces.types import AccessFailure, Usage
-from ..session_workspaces.usage import ScanBudget
+from ..session_workspaces.types import AccessFailure
 from ..sessions.tool_execution_evidence import ToolExecutionEvidenceStore
 from ..skills.models import SkillTurnSnapshot
 from ..skills.update_receipts import (
@@ -73,17 +73,12 @@ from .runtime import (
 )
 from .screenshot_output import (
     SCREENSHOT_OUTPUT_ENV,
+    create_screenshot_output,
     screenshot_output_scope,
     validate_screenshot_roots,
 )
 from .skill_snapshot import SkillExecutionSnapshot, prepare_skill_snapshot
-from .workspace import (
-    MAX_SESSION_WORKSPACE_BYTES,
-    MAX_SESSION_WORKSPACE_FILE_BYTES,
-    MAX_SESSION_WORKSPACE_FILES,
-    check_workspace_budget,
-    reject_linked_path,
-)
+from .workspace import reject_linked_path
 
 if TYPE_CHECKING:
     from ..session_workspaces.recovery import WorkspaceRecoveryService
@@ -267,8 +262,8 @@ def _command_runtime_error_result(
     if isinstance(exc, PreparationError):
         return _result(exc.payload, error=True, executed=False)
     if exc.code == "process_start_failed":
-        # CommandRuntime emits this code only after _record_start_failure
-        # sealed an unsent request or an authoritative pre-start rejection.
+        # Admission failed before dispatch, or the original request is
+        # confirmed unsent or rejected before execution.
         return _result(
             {
                 "status": "failed",
@@ -783,7 +778,14 @@ class ExecCommandTool:
         if (
             manager is not None
             and snapshot.terminal()
-            and snapshot.resource_state in {"closed", "not_created"}
+            and snapshot.phase == "finished"
+            and (
+                snapshot.resource_state == "closed"
+                or (
+                    snapshot.execution_result == "not_started"
+                    and snapshot.resource_state == "not_created"
+                )
+            )
         ):
             manager.release_process(snapshot.process_id)
 
@@ -849,7 +851,6 @@ class ExecCommandTool:
             return _command_runtime_error_result(exc, fallback_status=fallback_status)
 
         operation_id: str | None = None
-        scan_budget = ScanBudget()
         try:
             approval_reason = _optional_command_reason(args.get("reason"))
             context = self._context(args)
@@ -865,7 +866,6 @@ class ExecCommandTool:
                 execution=execution,
                 session_id=session_id,
                 run_id=run_id,
-                scan_budget=scan_budget,
             )
             approval_reason = approval_reason or _default_command_reason(details)
         except ManagedEnvironmentError as exc:
@@ -986,20 +986,18 @@ class ExecCommandTool:
                 or details.workspace_directories
             ):
                 self._workspaces.ensure(details.workspace_plan)
+            screenshot_identity = None
             for directory in details.workspace_directories:
                 scope = self._workspaces.scope_for_path(directory)
                 if scope is None:
                     raise WorkspaceConflict("workspace_scope_mismatch")
-                with self._workspaces.materialization(scope, budget=scan_budget):
+                with self._workspaces.materialization(scope):
                     try:
-                        reject_linked_path(directory)
-                        directory.mkdir(parents=True, exist_ok=False)
+                        screenshot_identity = create_screenshot_output(scope, directory)
                     except OSError as exc:
                         raise storage_error("screenshot_output", exc) from exc
                     except ValueError as exc:
-                        raise WorkspaceUnavailable(
-                            Usage("unknown", 0, 0, AccessFailure("unsafe_path", None))
-                        ) from exc
+                        raise WorkspaceUnavailable(AccessFailure("unsafe_path", None)) from exc
             workspace_scopes = self._workspace_scopes(
                 workdir,
                 roots,
@@ -1008,22 +1006,18 @@ class ExecCommandTool:
                 unrestricted=details.execution == "host_user",
             )
             for scope in workspace_scopes:
-                self._workspaces.preflight(scope, budget=scan_budget)
+                self._workspaces.preflight(scope)
             path_identities = tuple(
                 (path, self._path_identity(path)) for path in {workdir, *[p for p, _ in roots]}
             )
+            for path, identity in path_identities:
+                if path in details.workspace_directories and identity != screenshot_identity:
+                    raise WorkspaceConflict("workspace_root_changed")
         except CommandRuntimeError as exc:
             return failure_result(exc, fallback_status="failed")
         except (WorkspaceUnavailable, WorkspaceConflict) as exc:
-            bound_path = self._note_workspace_failure(
-                exc,
-                session_id,
-                tool_call_id,
-                scan_budget,
-                screenshot=bool(details.workspace_directories),
-            )
             return failure_result(
-                workspace_error("workspace_recheck", exc, bound_path=bound_path),
+                workspace_error("workspace_recheck", exc),
                 fallback_status="failed",
             )
         except (OSError, ValueError):
@@ -1110,18 +1104,29 @@ class ExecCommandTool:
             )
 
         try:
-            if environment_manager is not None:
-                environment_manager.retain_process(session_id, process_id)
-            self._runtime.register_preparing_process(
-                process_id=process_id,
-                session_id=session_id,
-                run_id=run_id,
-                tool_call_id=tool_call_id,
-                mode=details.mode,
-                sandboxed=sandbox is not None,
-                tool_name=self.name,
-                evidence_ref=evidence_ref,
-            )
+            with ExitStack() as rollback:
+                if environment_manager is not None:
+                    environment_manager.retain_process(session_id, process_id)
+                    rollback.callback(environment_manager.release_process, process_id)
+                self._runtime.register_preparing_process(
+                    process_id=process_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    tool_call_id=tool_call_id,
+                    mode=details.mode,
+                    sandboxed=sandbox is not None,
+                    tool_name=self.name,
+                    evidence_ref=evidence_ref,
+                )
+                # After registration only lifecycle evidence can release the environment.
+                # Cancellation and start errors can both occur after dispatch.
+                rollback.pop_all()
+        except ManagedEnvironmentError as exc:
+            return _managed_environment_error_result(exc)
+        except CommandRuntimeError as exc:
+            return failure_result(exc, fallback_status="failed")
+
+        try:
             context.register_command_handle(process_id, stop_preparing)
             early_cancel_token = recovery_control.add_cancel_callback(stop_preparing)
 
@@ -1151,7 +1156,6 @@ class ExecCommandTool:
                     ),
                     process_id,
                     "host" if details.execution == "host_user" else "sandbox",
-                    budget=scan_budget,
                 )
 
             checkpoint = args.get(COMMAND_EXECUTION_CHECKPOINT_ARG)
@@ -1230,17 +1234,8 @@ class ExecCommandTool:
             self._runtime.finish_unstarted_process(process_id, cancelled=False)
             if self._workspace_recovery is not None:
                 self._workspace_recovery.release_unstarted(workspace_scopes, process_id)
-            if environment_manager is not None:
-                environment_manager.release_process(process_id)
-            bound_path = self._note_workspace_failure(
-                exc,
-                session_id,
-                tool_call_id,
-                scan_budget,
-                screenshot=bool(details.workspace_directories),
-            )
             return failure_result(
-                workspace_error("workspace_registration", exc, bound_path=bound_path),
+                workspace_error("workspace_registration", exc),
                 fallback_status="failed",
             )
         except CommandRuntimeError as exc:
@@ -1253,18 +1248,12 @@ class ExecCommandTool:
                 context.register_command_handle(uncertain_id, terminate_uncertain)
             else:
                 self._runtime.finish_unstarted_process(process_id, cancelled=False)
-                if environment_manager is not None:
-                    environment_manager.release_process(process_id)
             return failure_result(exc, fallback_status="failed")
         except ManagedEnvironmentError as exc:
             self._runtime.finish_unstarted_process(process_id, cancelled=False)
-            if environment_manager is not None:
-                environment_manager.release_process(process_id)
             return _managed_environment_error_result(exc)
         except ToolInvocationCancelled:
             self._runtime.finish_unstarted_process(process_id, cancelled=True)
-            if environment_manager is not None:
-                environment_manager.release_process(process_id)
             raise
         finally:
             if early_cancel_token is not None:
@@ -1309,7 +1298,7 @@ class ExecCommandTool:
                     "launch_seconds": round(time.monotonic() - launch_started, 3),
                     **self._host_path_evidence(details),
                     **self._execution_environment_evidence(details),
-                    **screenshot_output_scope(details, context),
+                    **screenshot_output_scope(details, context, expected=screenshot_identity),
                 }
             )
         runtime_error: CommandRuntimeError | None = None
@@ -1386,7 +1375,9 @@ class ExecCommandTool:
         result_payload.update(self._host_path_evidence(details))
         result_error = snapshot.status not in {"exited"} or snapshot.exit_code != 0
         if not result_error:
-            result_payload.update(screenshot_output_scope(details, context))
+            result_payload.update(
+                screenshot_output_scope(details, context, expected=screenshot_identity)
+            )
         execution_environment = details.execution_environment
         if (
             not result_error
@@ -1535,7 +1526,6 @@ class ExecCommandTool:
         execution: CommandExecution = "sandboxed",
         session_id: str,
         run_id: str,
-        scan_budget: ScanBudget | None = None,
     ) -> tuple[
         CommandApprovalDetails,
         Path,
@@ -1818,34 +1808,19 @@ class ExecCommandTool:
             planned=workspace_plan,
             unrestricted=execution == "host_user",
         )
-        scan_budget = scan_budget or ScanBudget()
-        tool_call_id = str(args.get(COMMAND_TOOL_CALL_ID_ARG) or "")
-        # A plan for an existing workspace covers its whole quota domain, including
-        # nested output roots. Keep the stricter parent binding check and scan once.
+        # A plan also pins the original parent, including when the root is not yet created.
         checked_plan = None
         if workspace_plan is not None and (
             filesystem in {"read_write", "unrestricted"} or screenshot_output is not None
         ):
-            self._workspace_preflight(
-                workspace_plan,
-                session_id,
-                tool_call_id,
-                scan_budget,
-                screenshot=screenshot_output is not None,
-            )
+            self._workspaces.preflight(workspace_plan)
             checked_plan = workspace_plan
         for scope in workspace_scopes:
             if checked_plan is not None and scope.path == checked_plan.path:
                 if scope.binding != checked_plan.existing_binding:
                     raise WorkspaceConflict("workspace_root_changed")
                 continue
-            self._workspace_preflight(
-                scope,
-                session_id,
-                tool_call_id,
-                scan_budget,
-                screenshot=screenshot_output is not None,
-            )
+            self._workspaces.preflight(scope)
         derived_paths: set[Path] = {path for path, _writable in derived_roots}
         internal_paths: set[Path] = (
             {*managed.read_only_roots, *managed.writable_roots} if managed is not None else set()
@@ -2090,73 +2065,6 @@ class ExecCommandTool:
                 scopes[scope.key] = scope
         return tuple(scopes.values())
 
-    def _workspace_preflight(
-        self,
-        target: WorkspacePlan | WorkspaceScope,
-        session_id: str,
-        tool_call_id: str,
-        budget: ScanBudget,
-        *,
-        screenshot: bool,
-    ) -> None:
-        try:
-            self._workspaces.preflight(target, budget=budget)
-        except (WorkspaceUnavailable, WorkspaceConflict) as exc:
-            bound_path = self._note_workspace_failure(
-                exc, session_id, tool_call_id, budget, screenshot=screenshot
-            )
-            raise workspace_error("workspace_preflight", exc, bound_path=bound_path) from exc
-
-    def _note_workspace_failure(
-        self,
-        exc: WorkspaceUnavailable | WorkspaceConflict,
-        session_id: str,
-        tool_call_id: str,
-        budget: ScanBudget,
-        *,
-        screenshot: bool,
-    ) -> str | None:
-        # A command may have several writable roots. Only the scanner knows
-        # which bound object actually failed. Never guess from the command cwd.
-        if not isinstance(exc, WorkspaceUnavailable) or exc.scope is None:
-            return None
-        failure = exc.usage.failure
-        recovery = self._workspace_recovery
-        if (
-            failure is not None
-            and failure.kind == "access_denied"
-            and recovery is not None
-            and recovery.note_failure(
-                session_id,
-                tool_call_id,
-                exc.scope,
-                source="screenshot" if screenshot else "command",
-                failure=failure,
-                budget=budget,
-            )
-        ):
-            return failure.relative_path or "."
-        return None
-
-    @staticmethod
-    def _check_session_workspace_budget(workdir: Path) -> None:
-        try:
-            check_workspace_budget(
-                workdir,
-                max_file_bytes=MAX_SESSION_WORKSPACE_FILE_BYTES,
-                max_bytes=MAX_SESSION_WORKSPACE_BYTES,
-                max_files=MAX_SESSION_WORKSPACE_FILES,
-            )
-        except ValueError as exc:
-            raise CommandRuntimeError(
-                str(exc), "会话命令目录超过容量限制或存在不安全路径；新的写入请求已拒绝"
-            ) from exc
-        except OSError as exc:
-            raise CommandRuntimeError(
-                "session_workspace_usage_unavailable",
-                "无法确认会话命令目录用量；新的写入请求已拒绝",
-            ) from exc
-
     @staticmethod
     def _simple_windows_executable_name(cmd: str) -> str | None:
         stripped = cmd.strip()
@@ -2311,6 +2219,13 @@ class ExecCommandTool:
     @staticmethod
     def _path_identity(path: Path) -> tuple[int, int, int]:
         value = path.stat(follow_symlinks=False)
+        # Creating another hard link does not change the approved inode or mode.
+        # Check the actual grant again on resume, including read-only file grants.
+        if getattr(value, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or (
+            not stat.S_ISDIR(value.st_mode)
+            and (not stat.S_ISREG(value.st_mode) or value.st_nlink != 1)
+        ):
+            raise WorkspaceUnavailable(AccessFailure("unsafe_path", None))
         return value.st_dev, value.st_ino, value.st_mode
 
     @classmethod

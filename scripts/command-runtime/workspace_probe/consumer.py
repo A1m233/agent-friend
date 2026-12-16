@@ -43,7 +43,7 @@ def require(ok: object, name: str) -> None:
 
 
 class Consumers:
-    def __init__(self, root: Path, sessions: Any, workspace: Any, sid: str, recovery: Any) -> None:
+    def __init__(self, root: Path, sessions: Any, workspace: Any, sid: str) -> None:
         from agent.attachments import AttachmentStore
         from agent.session_files import SessionFileService
         from agent.sessions import Event
@@ -59,7 +59,6 @@ class Consumers:
             self.assets,
             workspace.workspaces_root,
             workspace_manager=workspace,
-            workspace_recovery=recovery,
         )
         self.skills = SkillCatalogService(
             personal_root=root / "consumer-skills",
@@ -103,7 +102,7 @@ class Consumers:
                 reopened_sessions,
                 self.assets,
                 recovery.manager.workspaces_root,
-                workspace_recovery=recovery,
+                workspace_manager=recovery.manager,
             )
         self.viewer = ViewImageTool(
             FilesystemService(
@@ -116,9 +115,7 @@ class Consumers:
             self.files,
         )
 
-    def blocked_attachments(self) -> dict[str, object]:
-        from agent.attachments import AttachmentError
-        from agent.session_files import SessionFileError
+    def available_attachments(self) -> dict[str, object]:
         from agent.session_files.inputs import SessionFileInputs
         from agent.tools.builtin.session_files import SessionFilesTool
         from agent.tools.protocol import IMAGE_INPUT_SUPPORTED_ARG
@@ -140,17 +137,6 @@ class Consumers:
         )
         cached = self.files.prepare(self.sid, self.refs[0])
         require(cached == self.cached, "cache_reuse")
-        expected = {
-            "error": "session_workspace_access_denied_recoverable",
-            "message": "未创建附件副本，原件仍保留。请用户到桌面端“设置 → 系统权限 → 会话工作区”核对并恢复访问，恢复后再试。",
-        }
-        try:
-            self.files.prepare(self.sid, self.refs[1])
-        except SessionFileError as error:
-            code = str(error)
-            require(code == expected["error"], "new_copy_error")
-        else:
-            raise RuntimeError("workspace_consumer_unexpected_attachment_publication")
         explicit = SessionFilesTool(self.files).invoke(
             {
                 "action": "prepare",
@@ -158,30 +144,19 @@ class Consumers:
                 "__agent_friend_current_session_id": self.sid,
             }
         )
-        require(
-            explicit.is_error
-            and json.loads(explicit.text) == expected
-            and (explicit.meta or {}).get("error_kind") == code,
-            "explicit_attachment_failure",
-        )
-        try:
-            SessionFileInputs(self.files, self.sid).prepare(files[self.refs[1]].source_message_ref)
-        except AttachmentError as error:
-            require(
-                {"error": error.code, "message": str(error)} == expected,
-                "automatic_attachment_failure",
-            )
-        else:
-            raise RuntimeError("workspace_consumer_automatic_attachment_published")
+        require(not explicit.is_error, "explicit_attachment_publication")
+        prepared = json.loads(explicit.text)
+        require(prepared == self.files.prepare(self.sid, self.refs[1]), "new_copy_reuse")
+        SessionFileInputs(self.files, self.sid).prepare(files[self.refs[1]].source_message_ref)
         return {
             "listed": 2,
             "original_image_verified": True,
             "cache_reused": True,
-            "new_copy_error": code,
-            "automatic_and_explicit": expected,
+            "new_copy_sha256": self.verified_attachment()["sha256"],
+            "automatic_and_explicit": "verified",
         }
 
-    def restored_attachment(self) -> dict[str, str]:
+    def verified_attachment(self) -> dict[str, str]:
         data = self.files.prepare(self.sid, self.refs[1])
         target = Path(data["workspace"]) / data["relative_path"]
         digest = hashlib.sha256(target.read_bytes()).hexdigest()

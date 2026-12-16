@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | 文字输出一半又从头出现 | 查[模型请求][providers]的尝试次数、错误类别和消费者是否允许重置输出 | [流式重试][py:LLMClient._stream_with_network_retries]只对允许重试的网络或临时服务错误生效。文字已输出还需显式支持重置。图片已开始或模型已发结束事件时停止这类重试 |
 | 工具卡停在执行中，命令可能已写文件 | 用会话、执行和工具调用 ID 关联[审批与派发][tools]、检查点和[命令结果][commands] | [工具恢复器][py:ToolTransactionReconciler.reconcile_session]可补写已取得的结果。仍在运行或探测未知时保留未闭合。确认失联后可记录中断，外部效果仍可能未知。见[四种探测结果][py:test_restart_recovery_eligibility_follows_real_transaction_reconciliation] |
-| Windows 命令已结束，工作区仍被占用 | 查[工作区][workspace]的目录身份、写入者和资源关闭记录 | [执行退出但资源未核实][py:test_only_proven_resource_release_unlocks_workspace_and_profile]时保留占用。恢复访问后重新核算用量，原命令不会随维护重跑 |
+| Windows 命令已结束，工作区仍被占用 | 查[工作区][workspace]的目录身份、写入者和资源关闭记录 | [执行退出但资源未核实][py:test_only_proven_resource_release_unlocks_workspace_and_profile]时保留占用。资源结清后解除原占用，维护不重新计量或重跑原命令 |
 | 回答已结束，重开后仍没有新记忆 | 按来源事件查[记忆][memory]的待抽取记录、冷却期和来源是否已撤回 | [延迟抽取][py:AsyncExtractionWorker._drain]等冷却结束后由后续活动触发，[每批最多处理两条][py:test_failed_turns_survive_restart_and_resume_at_most_two]。材料与原身份不符时暂停该条抽取 |
 
 ## 任务做过了，提醒或消息为什么没到？

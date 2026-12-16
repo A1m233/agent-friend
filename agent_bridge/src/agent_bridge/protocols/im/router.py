@@ -31,11 +31,6 @@ from agent import (
 from llm_providers import model_capabilities
 
 from ...errors import map_exception
-from ...notifications.workspace import (
-    WORKSPACE_RUN_NOTICE,
-    is_workspace_denial,
-    with_workspace_notice,
-)
 from ...session_bridge import PersistentBootstrap, SessionBridge
 from .approvals import IMApprovalService
 from .content import OutboundContent, OutboundImage, OutboundTextFormat
@@ -428,19 +423,10 @@ class IMRouter:
         on_compaction_progress: Callable[[StreamProgressUpdate], None] | None = None
         stop_delivery = threading.Event()
         image_barrier = threading.Event()
-        workspace_denied = False
 
         def observe_output(output: object) -> None:
-            nonlocal workspace_denied
             if isinstance(output, (AssistantImageStart, AssistantImage)):
                 image_barrier.set()
-            elif isinstance(output, ToolCallResult) and is_workspace_denial(
-                tool=output.tool_name,
-                failed=output.is_error,
-                code=output.error_code,
-                content=output.text,
-            ):
-                workspace_denied = True
 
         def publish_delta(delta: str) -> None:
             if (
@@ -542,7 +528,7 @@ class IMRouter:
             logger.info("IM delivery cancelled stream_trace=%s", stream_trace)
             raise
         except Exception as exc:
-            fallback_text = with_workspace_notice(map_exception(exc).message, workspace_denied)
+            fallback_text = map_exception(exc).message
             log_run_latency(
                 logger,
                 run_latency,
@@ -603,11 +589,7 @@ class IMRouter:
                     session_id=session_id,
                     user_event_id=user_event_id,
                 )
-                interrupted = (
-                    with_workspace_notice(partial_text, workspace_denied)
-                    if partial_text
-                    else fallback_text
-                ) + _STREAM_INTERRUPTED_SUFFIX
+                interrupted = (partial_text or fallback_text) + _STREAM_INTERRUPTED_SUFFIX
                 await stream_session.abort(interrupted, type(exc).__name__)
                 log_run_latency(
                     logger,
@@ -629,7 +611,7 @@ class IMRouter:
                 response_chars=len(agent_text),
             )
             await _finish_relay(delta_queue, relay_task, relay)
-            text = reply_prefix + with_workspace_notice(agent_text, workspace_denied)
+            text = reply_prefix + agent_text
 
         if not current():
             return
@@ -746,8 +728,7 @@ class IMRouter:
             await deliver_images(
                 replace(
                     base,
-                    text=reply_prefix
-                    + with_workspace_notice("".join(prefix_text), workspace_denied),
+                    text=reply_prefix + "".join(prefix_text),
                 ),
                 parts,
                 stream_session,
@@ -759,7 +740,7 @@ class IMRouter:
             return
 
         # 跑通了但 agent 一字未输出(罕见):也回 fallback,避免发空消息给 IM
-        if not agent_text and not workspace_denied:
+        if not agent_text:
             logger.warning(
                 "IM inbound router empty agent output im_type=%s session_id=%s message_id=%s",
                 im_type,
@@ -965,12 +946,9 @@ class IMRouter:
                         OutboundContent(
                             chat_id=event.chat_id,
                             chat_scope=event.chat_scope,
-                            text=with_workspace_notice(
-                                (reply_prefix if index == 0 else "")
-                                + bubble.text
-                                + (citations if last else ""),
-                                last and workspace_denied,
-                            ),
+                            text=(reply_prefix if index == 0 else "")
+                            + bubble.text
+                            + (citations if last else ""),
                             text_format=text_format,
                             reply_to_message_id=event.message_id,
                             controls=menu_controls() if last else None,
@@ -999,7 +977,7 @@ class IMRouter:
                 return
             if segment is not None and segment.interrupted:
                 return
-            text = reply_prefix + (WORKSPACE_RUN_NOTICE if workspace_denied else FALLBACK_TEXT)
+            text = reply_prefix + FALLBACK_TEXT
             include_menu = False
 
         send_result = await send_fn(

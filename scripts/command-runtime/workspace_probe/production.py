@@ -19,7 +19,7 @@ def sources() -> list[Path]:
     return [
         Path(__file__),
         HERE / "production_fixture.py",
-        *(SOURCE / name for name in (*WORKER_FILES, "usage.py", "safe_cleanup.py")),
+        *(SOURCE / name for name in (*WORKER_FILES, "safe_cleanup.py")),
     ]
 
 
@@ -40,7 +40,6 @@ def run(
     from agent.command_runtime.runtime import sandbox_context
     from agent.session_workspaces import native
     from agent.session_workspaces.safe_cleanup import remove_workspace
-    from agent.session_workspaces.usage import scan_usage
 
     if root.parent != Path(root).resolve().parent or not root.name.startswith(
         "af-workspace-qualification-"
@@ -117,13 +116,8 @@ def run(
         facts["workspace_binding"] = asdict(binding)
         private = workspace / "private"
         selected, other = private / "selected.bin", private / "other.bin"
-        initial = scan_usage(workspace)
-        facts["initial_usage"] = asdict(initial)
-        if not _denied(private, directory=True) or not (
-            initial.status == "unknown"
-            and initial.failure
-            and initial.failure.kind == "access_denied"
-        ):
+        facts["initial_enumeration_denied"] = _denied(private, directory=True)
+        if not facts["initial_enumeration_denied"]:
             raise RuntimeError("missing initial host enumeration denial")
         for action in ("count", "read", "delete"):
             request = requests / "request.json"
@@ -155,11 +149,22 @@ def run(
             ):
                 raise RuntimeError(f"worker reported incomplete {action}")
             if action == "count":
-                usage = scan_usage(workspace)
+                with native.pin_relative(held_root, "private", directory=True) as directory:
+                    ids = {
+                        name: native.named_binding(directory, name, directory=False)
+                        for name in (selected.name, other.name)
+                    }
                 denied = _denied(selected, directory=False) and _denied(other, directory=False)
-                facts["after_count"] = {"usage": asdict(usage), "file_reads_denied": denied}
-                if (usage.status, usage.files, usage.bytes, denied) != ("compliant", 2, 57, True):
-                    raise RuntimeError("count did not provide exact metadata-only accounting")
+                facts["after_count"] = {
+                    "distinct_leaves": len(set(ids.values())) == 2,
+                    "file_reads_denied": denied,
+                }
+                if not all(facts["after_count"].values()) or (
+                    selected.stat().st_size != len(b"AF managed workspace selected\n")
+                    or other.stat().st_size != len(b"AF managed workspace other\n")
+                    or {f.name for f in private.iterdir()} != set(ids)
+                ):
+                    raise RuntimeError("enumeration grant did not preserve metadata-only access")
             elif action == "read":
                 facts["after_read"] = {
                     "selected_matches": selected.read_bytes() == b"AF managed workspace selected\n",

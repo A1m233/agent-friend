@@ -89,83 +89,42 @@ def record(
 
 
 @pytest.mark.parametrize("tool", ["exec_command", "host_process_start"])
-def test_recovery_uses_only_the_host_call_id_and_owned_session(recovery: Any, tool: str) -> None:
-    client, store, service, _ = recovery
-    record(store, name=tool)
-    record(store, name=tool, provider_id="call-1", host_id="tool-b", process_status="exited")
-    record(store, name=tool, provider_id="call-2", host_id="tool-c", process_status="unknown")
-    record(store, name="write_stdin", provider_id="call-3", host_id="tool-d")
-    payload = {"tool_call_id": "tool-a", "request_key": KEY}
-    assert client.post(BASE.replace("s1", "s2"), json=payload).status_code == 409
-    assert client.post(BASE, json={**payload, "tool_call_id": "call-1"}).status_code == 409
-    assert client.post(BASE, json={**payload, "tool_call_id": "tool-b"}).status_code == 409
-    assert client.post(BASE, json={**payload, "tool_call_id": "tool-c"}).status_code == 409
-    assert client.post(BASE, json={**payload, "tool_call_id": "tool-d"}).status_code == 409
-    assert client.post(BASE, json={**payload, "path": "fixture/private"}).status_code == 422
-    assert client.post(BASE, json={**payload, "request_key": "not-a-uuid"}).status_code == 422
-    service.start.assert_not_called()
-    assert client.post(BASE, json=payload).status_code == 202
-    service.start.assert_called_once_with("s1", "tool-a", KEY)
-    service.get.return_value = {"session_id": "s1", "operation_id": "op1", "status": "verified"}
-    assert client.get(BASE + "/op1").json()["status"] == "verified"
-    assert client.get(BASE.replace("s1", "s2") + "/op1").status_code == 404
-    assert client.get(BASE + "/op2").status_code == 404
-
-
-def test_recovery_rejects_unavailable_or_read_only_sessions_and_stale_failures(
-    recovery: Any,
+@pytest.mark.parametrize("host_id", ["tool-a", None])
+def test_retired_chat_actions_never_change_permissions(
+    recovery: Any, tool: str, host_id: str | None
 ) -> None:
-    client, store, service, runtime = recovery
-    body = {"tool_call_id": "tool-a", "request_key": KEY}
-    record(store, sid="inner")
-    assert client.post(BASE.replace("s1", "inner"), json=body).status_code == 409
-    assert client.post(BASE.replace("s1", "unknown"), json=body).status_code == 404
-    record(store, workspace={**WORKSPACE, "recovery_state": "blocked"})
-    assert client.post(BASE, json=body).status_code == 409
-    service.available = False
-    assert client.post(BASE, json=body).status_code == 503
-    service.available = True
-    runtime.command_runtime = None
-    assert client.post(BASE, json=body).status_code == 503
-    service.start.assert_not_called()
-
-
-def test_unique_legacy_call_requires_a_matching_private_service_record(recovery: Any) -> None:
     client, store, service, _ = recovery
-    record(store, host_id=None, provider_id="old-call")
-    service.start.side_effect = KeyError("no private record")
-    body = {"tool_call_id": "old-call", "request_key": KEY}
-    assert client.post(BASE, json=body).status_code == 409
-    service.start.assert_called_once_with("s1", "old-call", KEY)
-    record(store, host_id=None, provider_id="old-call")
-    assert client.post(BASE, json=body).status_code == 409
-    assert service.start.call_count == 1
-
-
-def test_admin_prepare_accepts_only_existing_session_operation_and_idempotency_key(
-    recovery: Any,
-) -> None:
-    client, _, service, _ = recovery
-    url = BASE + "/op1/admin-request"
+    record(store, name=tool, host_id=host_id)
     body = {"request_key": KEY}
-    for field in ("path", "sid", "capability", "selected", "operation_id", "request_id"):
-        assert client.post(url, json={**body, field: "other"}).status_code == 422
-    assert client.post(url.replace("s1", "inner"), json=body).status_code == 409
-    assert client.post(url.replace("s1", "missing"), json=body).status_code == 404
+    for url, payload in (
+        (BASE, {**body, "tool_call_id": host_id or "call-1"}),
+        (BASE + "/op1/admin-request", body),
+    ):
+        for _ in range(2):
+            reply = client.post(url, json=payload)
+            assert reply.status_code == 410
+            assert reply.json()["detail"] == {"error": "workspace_count_retired"}
+        assert client.post(url, json={**payload, "path": "private"}).status_code == 422
+        assert client.post(url, json={**payload, "request_key": "invalid"}).status_code == 422
+    service.start.assert_not_called()
     service.prepare_admin.assert_not_called()
-    service.prepare_admin.return_value = {
-        "session_id": "s1",
-        "operation_id": "op1",
-        "admin_request_id": uuid4().hex,
-    }
-    assert client.post(url, json=body).status_code == 202
-    service.prepare_admin.assert_called_once_with("s1", "op1", KEY)
-    service.prepare_admin.side_effect = WorkspaceConflict("workspace_admin_operation_missing")
-    assert client.post(url.replace("s1", "s2"), json=body).status_code == 404
-    service.prepare_admin.side_effect = WorkspaceConflict("workspace_admin_already_requested")
-    assert client.post(url, json=body).status_code == 409
-    service.prepare_admin.side_effect = WorkspaceConflict("workspace_admin_unavailable")
-    assert client.post(url, json=body).status_code == 503
+
+
+def test_old_receipt_still_requires_the_original_session_and_operation(recovery: Any) -> None:
+    client, _, service, runtime = recovery
+    service.get.return_value = {"session_id": "s1", "operation_id": "op1", "status": "failed"}
+    url = BASE + "/op1"
+    assert client.get(url).json() == service.get.return_value
+    assert client.get(url.replace("s1", "s2")).status_code == 404
+    assert client.get(BASE + "/op2").status_code == 404
+    assert client.get(url.replace("s1", "inner")).status_code == 409
+    assert client.get(url.replace("s1", "missing")).status_code == 404
+    service.get.side_effect = WorkspaceConflict("workspace_state_unavailable")
+    assert client.get(url).status_code == 503
+    runtime.command_runtime = None
+    assert client.get(url).status_code == 503
+    service.start.assert_not_called()
+    service.prepare_admin.assert_not_called()
 
 
 def test_bridge_uses_one_workspace_authority_for_the_configured_profile(
@@ -196,11 +155,8 @@ def test_bridge_uses_one_workspace_authority_for_the_configured_profile(
         assert not manager.store.directory.is_relative_to(manager.workspaces_root)
         files = cast(Any, runtime.tool_registry.get("session_files")).service
         assert files.workspace_manager is manager
-        assert files._workspace_recovery is runtime.workspace_recovery
         auto_files = runtime.persistent_session_manager._session_file_service
-        assert (
-            auto_files is not None and auto_files._workspace_recovery is runtime.workspace_recovery
-        )
+        assert auto_files is not None and auto_files.workspace_manager is manager
         assert runtime.persistent_session_manager._workspace_manager is manager
         assert runtime.persistent_session_manager._workspace_recovery is runtime.workspace_recovery
         command = cast(Any, runtime.tool_registry.get("exec_command"))

@@ -6,28 +6,22 @@ import hashlib
 import os
 import re
 import stat
-import tempfile
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, BinaryIO
+from uuid import uuid4
 
 from ..attachments import AttachmentError, AttachmentRef, AttachmentStore
-from ..command_runtime.workspace import (
-    MAX_SESSION_WORKSPACE_FILE_BYTES,
-    reject_linked_path,
-)
+from ..command_runtime.workspace import reject_linked_path
 from ..session_workspaces.coordination import WorkspaceConflict
 from ..session_workspaces.failures import workspace_failure_reason
-from ..session_workspaces.manager import WorkspaceManager, WorkspaceUnavailable
-from ..session_workspaces.usage import ScanBudget
+from ..session_workspaces.manager import WorkspaceManager, WorkspaceUnavailable, _pin_directory
+from ..session_workspaces.types import RootBinding
 from ..sessions.reading import session_reader
 from ..sessions.store import SessionStore
 from .errors import workspace_file_code
-
-if TYPE_CHECKING:
-    from ..session_workspaces.recovery import WorkspaceRecoveryService
 
 
 class SessionFileError(ValueError):
@@ -60,47 +54,53 @@ def safe_filename(ref: AttachmentRef) -> str:
     return stem + suffix
 
 
-def verified_file(path: Path, ref: AttachmentRef) -> bool:
-    if not path.is_file() or path.stat().st_size != ref.size_bytes:
-        return False
-    with path.open("rb") as stream:
-        digest = hashlib.sha256()
-        remaining = ref.size_bytes
-        while chunk := stream.read(min(1024 * 1024, remaining + 1)):
-            remaining -= len(chunk)
-            if remaining < 0:
-                return False
-            digest.update(chunk)
-    return remaining == 0 and digest.hexdigest() == ref.sha256
-
-
 @contextmanager
-def _input_parent(workspace: Path, parent: Path, *, create: bool) -> Iterator[None]:
-    """Hold the verified destination parent throughout a Windows publication."""
+def _input_parent(
+    workspace: Path, binding: RootBinding, parent: Path, *, create: bool
+) -> Iterator[int | None]:
+    """Hold the destination ancestry. POSIX publications are relative to the open parent."""
+    parts = parent.relative_to(workspace).parts
+    if len(parts) != 2 or parts[0] != "inputs" or ".." in parts:
+        raise SessionFileError("session_workspace_unsafe_path")
     with ExitStack() as stack:
         if os.name == "nt":
             from ..session_workspaces.native import NativeWorkspaceError, pin_relative, pin_root
 
             try:
-                directory = stack.enter_context(pin_root(workspace))
-                for name in parent.relative_to(workspace).parts:
+                directory = stack.enter_context(pin_root(workspace, expected=binding))
+                for name in parts:
                     child = directory.path / name
                     if create:
                         child.mkdir(exist_ok=True)
                     directory = stack.enter_context(pin_relative(directory, name, directory=True))
             except NativeWorkspaceError as exc:
                 raise SessionFileError("session_workspace_unsafe_path") from exc
-        else:
-            reject_linked_path(parent)
+            yield None
+            return
+        reject_linked_path(parent)
+        root = stack.enter_context(_pin_directory(workspace, binding))
+        fd = root.fd
+        assert fd is not None
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW  # type: ignore[attr-defined]
+        for name in parts:
             if create:
-                parent.mkdir(parents=True, exist_ok=True)
-            reject_linked_path(parent)
-        yield
+                with suppress(FileExistsError):
+                    os.mkdir(name, mode=0o700, dir_fd=fd)
+            fd = os.open(name, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
+        reject_linked_path(parent)
+        if not os.path.samestat(parent.lstat(), os.fstat(fd)):
+            raise SessionFileError("session_workspace_changed")
 
 
 @contextmanager
-def _single_file(path: Path) -> Iterator[os.stat_result]:
-    reject_linked_path(path)
+def _single_file(path: Path, parent_fd: int | None = None) -> Iterator[os.stat_result]:
+    if parent_fd is None:
+        try:
+            reject_linked_path(path)
+        except ValueError as exc:
+            raise SessionFileError("session_workspace_unsafe_path") from exc
     with ExitStack() as stack:
         if os.name == "nt":
             from ..session_workspaces.native import NativeWorkspaceError, pin_relative, pin_root
@@ -110,30 +110,62 @@ def _single_file(path: Path) -> Iterator[os.stat_result]:
                 stack.enter_context(pin_relative(parent, path.name, directory=False))
             except NativeWorkspaceError as exc:
                 raise SessionFileError("session_workspace_unsafe_path") from exc
-        info = path.lstat()
+        info = path.lstat() if parent_fd is None else os.lstat(path.name, dir_fd=parent_fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise SessionFileError("session_workspace_unsafe_path")
         yield info
 
 
-def _verified_copy(path: Path, ref: AttachmentRef, *, set_readonly: bool = True) -> bool:
+@contextmanager
+def _open_input(path: Path, parent_fd: int | None = None) -> Iterator[BinaryIO]:
+    """Read only the observed, single-link object and confirm its name before delivery."""
+    with _single_file(path, parent_fd) as info:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path if parent_fd is None else path.name, flags, dir_fd=parent_fd)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(fd)
+            if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                raise SessionFileError("session_workspace_unsafe_path")
+            yield stream
+            with _single_file(path, parent_fd) as current:
+                if (
+                    not os.path.samestat(opened, current)
+                    or current.st_mtime_ns != opened.st_mtime_ns
+                    or current.st_size != opened.st_size
+                    or (current.st_mode ^ opened.st_mode) & 0o222
+                ):
+                    raise SessionFileError("session_workspace_changed")
+
+
+def verified_file(
+    path: Path,
+    ref: AttachmentRef,
+    *,
+    parent_fd: int | None = None,
+    require_readonly: bool = False,
+) -> bool:
+    """Verify the open file, without changing access on an existing or unrelated object."""
     try:
-        with _single_file(path) as info:
-            if not verified_file(path, ref):
+        with _open_input(path, parent_fd) as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_size != ref.size_bytes or (require_readonly and info.st_mode & 0o222):
                 return False
-            if info.st_mode & 0o222:
-                if not set_readonly:
+            digest = hashlib.sha256()
+            remaining = ref.size_bytes
+            while chunk := stream.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
                     return False
-                path.chmod(stat.S_IREAD)
-            return True
+                digest.update(chunk)
+            return remaining == 0 and digest.hexdigest() == ref.sha256
     except FileNotFoundError:
         return False
 
 
-def _cached_copy(workspace: Path, path: Path, ref: AttachmentRef) -> bool:
+def _cached_copy(workspace: Path, binding: RootBinding, path: Path, ref: AttachmentRef) -> bool:
     try:
-        with _input_parent(workspace, path.parent, create=False):
-            return _verified_copy(path, ref, set_readonly=False)
+        with _input_parent(workspace, binding, path.parent, create=False) as parent_fd:
+            return verified_file(path, ref, parent_fd=parent_fd, require_readonly=True)
     except FileNotFoundError:
         return False
 
@@ -146,19 +178,10 @@ class SessionFileService:
         root: Path,
         *,
         workspace_manager: WorkspaceManager | None = None,
-        workspace_recovery: WorkspaceRecoveryService | None = None,
     ) -> None:
         self.sessions = sessions
         self.assets = assets
         self.root = root.absolute()
-        if workspace_recovery is not None:
-            if (
-                workspace_manager is not None
-                and workspace_manager is not workspace_recovery.manager
-            ):
-                raise ValueError("session files and recovery must share one workspace manager")
-            workspace_manager = workspace_recovery.manager
-        self._workspace_recovery = workspace_recovery
         self._workspace_manager = workspace_manager
         if workspace_manager is not None and workspace_manager.workspaces_root != self.root:
             raise ValueError("session files and workspace manager must share one root")
@@ -177,7 +200,8 @@ class SessionFileService:
         except (KeyError, ValueError, TypeError) as exc:
             raise SessionFileError("session_file_reference_invalid") from exc
         if (
-            not re.fullmatch(r"[0-9a-f]{64}", ref.asset_id)
+            not re.fullmatch(r"file-[0-9a-f]{64}", file_ref)
+            or not re.fullmatch(r"[0-9a-f]{64}", ref.asset_id)
             or ref.asset_id != ref.sha256
             or ref.size_bytes < 0
         ):
@@ -229,7 +253,7 @@ class SessionFileService:
         ref = selected.attachment
         if ref.size_bytes > max_bytes:
             raise SessionFileError("session_file_too_large")
-        with self.assets.open(ref.asset_id) as stream:
+        with _open_input(self.assets.verify(ref.asset_id)) as stream:
             data = stream.read(max_bytes + 1)
         if len(data) != ref.size_bytes or hashlib.sha256(data).hexdigest() != ref.sha256:
             raise SessionFileError("attachment_integrity_failed")
@@ -239,45 +263,29 @@ class SessionFileService:
         try:
             return self._prepare_copy(session_id, file_ref)
         except (WorkspaceUnavailable, WorkspaceConflict) as exc:
-            if isinstance(exc, WorkspaceUnavailable) and self._record_denial(session_id, exc):
-                raise SessionFileError("session_workspace_access_denied_recoverable") from exc
             raise SessionFileError(workspace_file_code(workspace_failure_reason(exc))) from exc
+        except PermissionError as exc:
+            raise SessionFileError("session_workspace_access_denied") from exc
         except OSError as exc:
             raise SessionFileError("session_file_io_error") from exc
-
-    def _record_denial(self, session_id: str, exc: WorkspaceUnavailable) -> bool:
-        # The scan carries the original binding. Never reassign a denial to a new root.
-        failure = exc.usage.failure
-        return (
-            exc.usage.status == "unknown"
-            and failure is not None
-            and failure.kind == "access_denied"
-            and exc.scope is not None
-            and self._workspace_recovery is not None
-            and self._workspace_recovery.note_workspace_failure(
-                session_id, source="attachment", failure=failure, binding=exc.scope.binding
-            )
-        )
 
     def _prepare_copy(self, session_id: str, file_ref: str) -> dict[str, Any]:
         selected = self.file(session_id, file_ref)
         if selected is None:
             raise SessionFileError("session_file_not_found")
         ref = selected.attachment
-        if ref.size_bytes > min(self.assets.max_attachment_bytes, MAX_SESSION_WORKSPACE_FILE_BYTES):
+        if ref.size_bytes > self.assets.max_attachment_bytes:
             raise SessionFileError("session_file_too_large")
         # Authorize via the session first; global blob metadata is not an ownership grant.
         try:
             source = self.assets.verify(ref.asset_id)
+            if not verified_file(source, ref):
+                raise SessionFileError("attachment_integrity_failed")
         except AttachmentError as exc:
             raise SessionFileError(exc.code) from exc
-        reject_linked_path(source)
-        if not verified_file(source, ref):
-            raise SessionFileError("attachment_integrity_failed")
-        try:
-            plan = self.workspace_manager.plan(session_id)
         except PermissionError as exc:
-            raise SessionFileError("session_workspace_access_denied") from exc
+            raise SessionFileError("session_file_io_error") from exc
+        plan = self.workspace_manager.plan(session_id)
         workspace = plan.path
         destination = workspace / "inputs" / selected.file_ref / safe_filename(ref)
         result = {
@@ -293,45 +301,34 @@ class SessionFileService:
             ),
         }
         if plan.existing_binding is not None:
-            try:
-                with self.workspace_manager.verified_read_scope(plan):
-                    if _cached_copy(workspace, destination, ref):
-                        return result
-            except PermissionError as exc:
-                raise SessionFileError("session_workspace_access_denied") from exc
+            with self.workspace_manager.verified_read_scope(plan):
+                if _cached_copy(workspace, plan.existing_binding, destination, ref):
+                    return result
 
-        budget = ScanBudget()
-        self.workspace_manager.preflight(
-            plan, added_bytes=ref.size_bytes, added_files=1, replacing=destination, budget=budget
-        )
+        self.workspace_manager.preflight(plan)
         scope = self.workspace_manager.ensure(plan)
         with (
-            self.workspace_manager.materialization(
-                scope,
-                added_bytes=ref.size_bytes,
-                added_files=1,
-                replacing=destination,
-                budget=budget,
-            ),
-            _input_parent(scope.path, destination.parent, create=True),
+            self.workspace_manager.materialization(scope),
+            _input_parent(scope.path, scope.binding, destination.parent, create=True) as parent_fd,
         ):
             # A different publisher may have completed this copy after preflight.
-            if not _verified_copy(destination, ref):
-                self._publish(source, destination, ref)
+            if not verified_file(destination, ref, parent_fd=parent_fd, require_readonly=True):
+                self._publish(source, destination, ref, parent_fd)
         return result
 
     @staticmethod
-    def _publish(source: Path, destination: Path, ref: AttachmentRef) -> None:
-        temporary: Path | None = None
+    def _publish(
+        source: Path, destination: Path, ref: AttachmentRef, parent_fd: int | None
+    ) -> None:
+        temporary = destination.with_name(f".preparing-{uuid4().hex}")
+        name = temporary if parent_fd is None else temporary.name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         staged_identity: os.stat_result | None = None
         try:
             with (
-                source.open("rb") as incoming,
-                tempfile.NamedTemporaryFile(
-                    dir=destination.parent, prefix=".preparing-", delete=False
-                ) as outgoing,
+                _open_input(source) as incoming,
+                os.fdopen(os.open(name, flags, 0o600, dir_fd=parent_fd), "wb") as outgoing,
             ):
-                temporary = Path(outgoing.name)
                 staged_identity = os.fstat(outgoing.fileno())
                 digest = hashlib.sha256()
                 size = 0
@@ -344,36 +341,45 @@ class SessionFileService:
                 if size != ref.size_bytes or digest.hexdigest() != ref.sha256:
                     raise SessionFileError("attachment_integrity_failed")
                 outgoing.flush()
+                if parent_fd is not None:
+                    os.fchmod(outgoing.fileno(), stat.S_IREAD)  # type: ignore[attr-defined]
                 os.fsync(outgoing.fileno())
-            with _single_file(temporary) as current:
+            with _single_file(temporary, parent_fd) as current:
                 if not os.path.samestat(staged_identity, current):
                     raise SessionFileError("session_workspace_unsafe_path")
-                temporary.chmod(stat.S_IREAD)
+                if parent_fd is None:
+                    temporary.chmod(stat.S_IREAD)
             prior = None
             try:
-                with _single_file(destination) as current:
+                with _single_file(destination, parent_fd) as current:
                     if os.name == "nt" and not current.st_mode & stat.S_IWRITE:
                         prior = current
                         destination.chmod(stat.S_IREAD | stat.S_IWRITE)
             except FileNotFoundError:
                 pass
             try:
-                os.replace(temporary, destination)
+                if parent_fd is None:
+                    os.replace(temporary, destination)
+                else:
+                    os.replace(name, destination.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             except OSError:
                 if prior is not None:
                     with _single_file(destination) as current:
                         if os.path.samestat(prior, current):
                             destination.chmod(stat.S_IREAD)
                 raise
-            temporary = None
+            with _single_file(destination, parent_fd) as published:
+                if not os.path.samestat(staged_identity, published):
+                    raise SessionFileError("session_workspace_changed")
+            staged_identity = None
         finally:
-            if temporary is not None and staged_identity is not None:
+            if staged_identity is not None:
                 try:
-                    with _single_file(temporary) as remaining:
+                    with _single_file(temporary, parent_fd) as remaining:
                         ours = os.path.samestat(staged_identity, remaining)
                         if ours and os.name == "nt" and not remaining.st_mode & stat.S_IWRITE:
                             temporary.chmod(stat.S_IREAD | stat.S_IWRITE)
                     if ours:
-                        temporary.unlink()
+                        os.unlink(name, dir_fd=parent_fd)
                 except FileNotFoundError:
                     pass

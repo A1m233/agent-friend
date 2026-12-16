@@ -1,4 +1,5 @@
 import type {
+  CommandProcessSnapshot,
   CommandProcessStatus,
   CommandRuntimeStatus,
 } from "@/services/api/commandRuntime";
@@ -26,7 +27,10 @@ const COMMAND_PROCESS_STATUSES = new Set<CommandProcessStatus>([
 export interface CommandToolResultPresentation {
   error: string;
   message: string;
+  historicalWorkspaceFailure?: string;
   status?: CommandProcessStatus;
+  processId?: string;
+  executionResult?: CommandProcessSnapshot["execution_result"];
   processStatus?: "not_started" | "unknown";
   exitCode?: number | null;
   sandboxDenied?: boolean;
@@ -57,6 +61,44 @@ export function commandExitedLabel(
   return `退出码 ${exitCode ?? "未知"}`;
 }
 
+export function commandResourceNotice(
+  result: CommandToolResultPresentation,
+  process: CommandProcessSnapshot | undefined,
+): string {
+  // A later closure for the original process can settle the recorded uncertainty.
+  // An older running snapshot cannot undo an exit or a confirmed release.
+  const recordedExit = result.executionResult === "exited";
+  const observedExit = process?.execution_result === "exited";
+  if ((observedExit && process.resource_state === "closed" && process.phase === "finished")
+    || (recordedExit && result.resourceState === "closed")) {
+    return "主进程已退出，资源已释放";
+  }
+  if (recordedExit && result.resourceState === "unverified") {
+    return "主进程已退出，记录时尚未确认资源释放";
+  }
+  if (observedExit && process.resource_state === "unverified") {
+    return "主进程已退出，资源释放待核实";
+  }
+  return "";
+}
+
+// The original receipt remains in history. Only the obsolete recovery guidance
+// is replaced when presenting it. Root errors still use the shared legacy code.
+function historicalWorkspaceFailure({ error, workspace }: Record<string, unknown>): string | undefined {
+  switch (error) {
+    case "session_workspace_quota_exceeded": return "当时工作区用量超过了旧版限制。";
+    case "session_workspace_access_denied_recoverable": return "当时工作目录访问被拒绝。";
+    case "session_workspace_scan_limit": return "当时无法核算工作区用量。";
+    case "session_workspace_usage_unavailable":
+      if (!workspace || typeof workspace !== "object" || !("reason" in workspace)) return;
+      if (workspace.reason === "scan_limit") return "当时无法核算工作区用量。";
+      if (workspace.reason === "access_denied" && "recovery_state" in workspace
+        && workspace.recovery_state === "requires_confirmation") {
+        return "当时无法读取部分文件，工作区用量检查未完成。";
+      }
+  }
+}
+
 export function parseCommandToolResult(result: string | undefined): CommandToolResultPresentation {
   let payload: Record<string, unknown> = {};
   try {
@@ -74,13 +116,21 @@ export function parseCommandToolResult(result: string | undefined): CommandToolR
   const exitCode = payload.exit_code === null || typeof payload.exit_code === "number"
     ? payload.exit_code
     : undefined;
+  // Buffered termination errors retain the command snapshot inside the failure receipt.
+  const process = payload.status === "failed" && payload.process
+    && typeof payload.process === "object" && !Array.isArray(payload.process)
+    ? payload.process as Record<string, unknown> : payload;
   return {
     error: typeof payload.error === "string" ? payload.error : "",
     message: typeof payload.message === "string" ? payload.message : "",
+    historicalWorkspaceFailure: historicalWorkspaceFailure(payload),
     status,
+    processId: typeof process.process_id === "string" ? process.process_id : undefined,
+    executionResult: process.execution_result === "exited" || process.execution_result === "not_started"
+      || process.execution_result === "unknown" ? process.execution_result : undefined,
     processStatus: payload.process_status === "not_started" || payload.process_status === "unknown"
       ? payload.process_status : undefined,
-    resourceState: typeof payload.resource_state === "string" ? payload.resource_state : "legacy_unverified",
+    resourceState: typeof process.resource_state === "string" ? process.resource_state : "legacy_unverified",
     exitCode,
     sandboxDenied: typeof payload.sandbox_denied === "boolean"
       ? payload.sandbox_denied

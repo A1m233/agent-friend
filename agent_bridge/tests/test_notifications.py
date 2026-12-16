@@ -13,9 +13,6 @@ import pytest
 from agent.notifications import NotificationConflict, NotificationFact, NotificationStore
 from agent.personas import EffectivePersonaStore
 from agent.runtime.models import RunOutcome, RunSnapshot, RunStatus
-from agent.session_workspaces.manager import WorkspaceManager
-from agent.session_workspaces.recovery import WorkspaceRecoveryService
-from agent.session_workspaces.types import AccessFailure
 from agent.sessions import ToolTransactionReconciler
 from agent.sessions.metadata import SessionMetadataStore
 from agent.sessions.reading import session_reader
@@ -62,7 +59,6 @@ def service(
     tmp_path: Path,
     *,
     session_metadata_store: SessionMetadataStore | None = None,
-    workspace_episodes: Callable[[], dict[str, str]] | None = None,
 ) -> tuple[NotificationService, FakeGenerator]:
     sessions = JsonlSessionStore(tmp_path / "sessions")
     sessions.create(Session.new(title="整理照片", persona="default", model="fake", session_id="s"))
@@ -77,15 +73,13 @@ def service(
         generator=cast(NotificationGenerator, generator),
         publisher=lambda _, _sound: None,
         session_metadata_store=session_metadata_store,
-        workspace_episodes=workspace_episodes,
         clock=lambda: NOW,
     )
     return result, generator
 
 
-def test_private_workspace_notice_is_distinct_from_run_and_approval(tmp_path: Path) -> None:
-    active: dict[str, str] = {}
-    svc, generator = service(tmp_path, workspace_episodes=active.copy)
+def test_private_run_does_not_emit_public_notifications(tmp_path: Path) -> None:
+    svc, generator = service(tmp_path)
     svc.sessions.create(
         Session.new(
             "PRIVATE THOUGHT", "default", "fake", session_id="background", origin_kind="inner_world"
@@ -110,75 +104,76 @@ def test_private_workspace_notice_is_distinct_from_run_and_approval(tmp_path: Pa
         )
     )
     assert svc.snapshot() == []
+    assert generator.calls == 0
+
+
+def test_retire_legacy_workspace_notices_preserves_other_deliveries(tmp_path: Path) -> None:
+    svc, generator = service(tmp_path)
+    unrelated = svc.accept(fact(), provided_text="本轮结果")
+    svc.approvals = cast(Any, SimpleNamespace(pending=lambda: (SimpleNamespace(request_id="a"),)))
+    approval = svc.accept(
+        replace(fact(), event_key="workspace:" + "d" * 64, kind="needs_action", approval_id="a"),
+        provided_text="请确认",
+    )
+    old = [
+        svc.store.accept(
+            replace(fact(), event_key="workspace:" + key * 64, kind="needs_action", run_id=None),
+            provided_text="旧版工作区计量提示",
+        )
+        for key in "abc"
+    ]
+    for item in old[1:]:
+        prepared = svc.store.prepare(item.notification_id, version=item.version, window_id="bubble")
+    svc.store.presented(
+        old[-1].notification_id,
+        attempt=prepared.delivery["attempt"],
+        text=prepared.text,
+        truncated=False,
+        now=NOW,
+    )
+    cursor, _ = svc.store.snapshot_since(None)
     signals: list[bool] = []
     svc.publisher = lambda _, sound: signals.append(sound)
-    active["a" * 64] = "background"
-    for _ in range(3):
-        svc.on_workspace_failure("background", "a" * 64)
-        assert not svc.run_once()
-    assert signals == [True]
-    (item,) = svc.store.list()
-    assert item.fact.approval_id is None
-    assert item.fact.event_key == "workspace:" + "a" * 64
-    assert item.fact.session_id == "background"
-    assert item.fact.title == "会话工作区"
-    assert "PRIVATE THOUGHT" not in str(item.to_wire())
-    assert "设置 → 系统权限 → 会话工作区" in item.text
-    assert generator.calls == 0
-    prepared = svc.prepare(item.notification_id, version=item.version, window_id="bubble")
-    svc.presented(
-        item.notification_id, attempt=prepared.delivery["attempt"], text=item.text, truncated=False
+    svc.start()
+    try:
+        # The first cursor after upgrading must carry the closure even for an
+        # already visible bubble. No new reminder or approval is created.
+        changes = svc.snapshot_since(cursor)
+        assert len(changes["notifications"]) == 3
+        assert [svc.store.get(i.notification_id).delivery["status"] for i in old] == [
+            "invalidated",
+            "invalidated",
+            "dismissed",
+        ]
+        assert svc.store.get(unrelated.notification_id) == unrelated
+        assert svc.store.get(approval.notification_id).delivery["status"] == "pending"
+        assert svc.store.get(approval.notification_id) == approval
+        assert svc.snapshot_since(changes["cursor"])["notifications"] == []
+        assert not any(signals) and generator.calls == 0
+    finally:
+        svc.stop()
+    # Check the memory outcome deterministically, even when shutdown ran before
+    # the worker's first projection.
+    svc._project_memory()
+    version = svc.store.get(old[-1].notification_id).version
+    svc.start()
+    try:
+        assert svc.store.get(old[-1].notification_id).version == version
+        assert svc.store.get(old[-1].notification_id).delivery["memoryStatus"] == "discarded"
+        assert not any(signals) and generator.calls == 0
+    finally:
+        svc.stop()
+
+
+def test_legacy_notices_cannot_be_presented_or_replayed_on_reconnect(tmp_path: Path) -> None:
+    svc, generator = service(tmp_path)
+    other = NotificationStore(svc.store.path)
+    cursor = svc.snapshot_since(None)["cursor"]
+    item = other.accept(
+        replace(fact(), event_key="workspace:" + "a" * 64, kind="needs_action", run_id=None),
+        provided_text="旧版工作区计量提示",
     )
-    svc.run_once()
-    assert svc.store.get(item.notification_id).delivery["memoryStatus"] == "discarded"
-
-    # The same incident stays silent across restarts. A verified new incident
-    # gets a fresh action even when attached to the same workspace.
-    restarted = NotificationService(
-        store=NotificationStore(svc.store.path),
-        sessions=svc.sessions,
-        presence=svc.presence,
-        reader=svc.reader,
-        generator=svc.generator,
-        publisher=svc.publisher,
-        workspace_episodes=active.copy,
-        clock=lambda: NOW,
-    )
-    restarted.run_once()
-    assert len(restarted.snapshot()) == 1
-    assert sum(signals) == 1
-    active.clear()
-    active["b" * 64] = "background"
-    restarted.on_workspace_failure("background", "b" * 64)
-    restarted.run_once()
-    assert restarted.store.get(item.notification_id).delivery["status"] == "dismissed"
-    assert len(restarted.snapshot()) == 2
-    assert sum(signals) == 2
-    assert generator.calls == 0
-
-
-def test_workspace_notice_rechecks_before_display_and_preserves_unknown_state(
-    tmp_path: Path,
-) -> None:
-    active = {"a" * 64: "s"}
-    unavailable = False
-
-    def read() -> dict[str, str]:
-        if unavailable:
-            raise OSError("state temporarily unavailable")
-        return active.copy()
-
-    svc, generator = service(tmp_path, workspace_episodes=read)
-    # Recovery can start with a saved incident but no notification receipt.
-    svc.run_once()
-    (item,) = svc.store.list()
-    unavailable = True
-    with pytest.raises(NotificationConflict):
-        svc.prepare(item.notification_id, version=item.version, window_id="bubble")
-    assert svc.store.get(item.notification_id).delivery["status"] == "pending"
-    unavailable = False
-    prepared = svc.prepare(item.notification_id, version=item.version, window_id="bubble")
-    active.clear()
+    prepared = other.prepare(item.notification_id, version=item.version, window_id="bubble")
     with pytest.raises(NotificationConflict):
         svc.presented(
             item.notification_id,
@@ -186,66 +181,24 @@ def test_workspace_notice_rechecks_before_display_and_preserves_unknown_state(
             text=item.text,
             truncated=False,
         )
+    with pytest.raises(NotificationConflict):
+        svc.prepare(item.notification_id, version=prepared.version, window_id="bubble")
     assert svc.store.get(item.notification_id).delivery["status"] == "invalidated"
+    later = other.accept(
+        replace(fact(), event_key="workspace:" + "b" * 64, kind="needs_action", run_id=None),
+        provided_text="旧版工作区计量提示",
+    )
+    showing = other.prepare(later.notification_id, version=later.version, window_id="old")
+    other.presented(
+        later.notification_id,
+        attempt=showing.delivery["attempt"],
+        text=later.text,
+        truncated=False,
+        now=NOW,
+    )
+    assert len(svc.snapshot_since(cursor)["notifications"]) == 2
+    assert svc.store.get(later.notification_id).delivery["status"] == "dismissed"
     assert generator.calls == 0
-
-
-def test_workspace_notices_respect_needs_action_setting(tmp_path: Path) -> None:
-    svc, generator = service(tmp_path, workspace_episodes=lambda: {"a" * 64: "s"})
-    svc.reader.path.write_text('{"notificationNeedsActionEnabled":false}', encoding="utf-8")
-    svc.run_once()
-    (item,) = svc.store.list()
-    assert item.delivery["status"] == "invalidated"
-    assert generator.calls == 0
-
-
-def test_workspace_notice_reopens_real_fault_journal_with_offline_runtime(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(WorkspaceRecoveryService, "_tracks_owned_jobs", True)
-    root = tmp_path / "command-workspaces"
-    manager = WorkspaceManager(root)
-    scope = manager.ensure(manager.plan("s"))
-    recovery = WorkspaceRecoveryService(manager, None)
-    failure = AccessFailure("access_denied", "PRIVATE-LOCATION", 5, 13)
-    try:
-        svc, generator = service(tmp_path, workspace_episodes=recovery.unresolved_episodes)
-        recovery.set_failure_listener(svc.on_workspace_failure)
-        svc.run_once()
-        assert not recovery.note_failure("wrong", "forged", scope, failure=failure)
-        assert svc.snapshot() == []
-        for call in ["first", "second"]:
-            # No worker is currently ready. The maintenance entry can still
-            # discover the incident, without exposing its relative path.
-            assert not recovery.note_failure("s", call, scope, failure=failure)
-            svc.run_once()
-        (notice,) = svc.store.list()
-        entries = recovery.maintenance_failures({"s": None})
-        assert {row["tool_call_id"] for row in entries} == {"first", "second"}
-        assert {row["episode_id"] for row in entries} == {
-            notice.fact.event_key.removeprefix("workspace:")
-        }
-        assert "PRIVATE-LOCATION" not in str(notice.to_wire())
-        assert generator.calls == 0
-    finally:
-        recovery.close()
-    reopened = WorkspaceRecoveryService(WorkspaceManager(root), None)
-    try:
-        assert reopened.unresolved_episodes() == {entries[0]["episode_id"]: "s"}
-        synced = NotificationService(
-            store=NotificationStore(svc.store.path),
-            sessions=svc.sessions,
-            presence=svc.presence,
-            reader=svc.reader,
-            generator=svc.generator,
-            publisher=lambda *_: pytest.fail("duplicate reminder on restart"),
-            workspace_episodes=reopened.unresolved_episodes,
-            clock=lambda: NOW,
-        )
-        synced.run_once()
-        assert synced.store.list() == [notice]
-    finally:
-        reopened.close()
 
 
 def fact() -> NotificationFact:

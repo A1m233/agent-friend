@@ -77,7 +77,7 @@ def test_damaged_workspace_database_preserves_bytes_and_never_grants_a_fresh_roo
     assert recovered.store.pending_intents() == old
     with pytest.raises(WorkspaceConflict, match="workspace_cleanup_recorded"):
         recovered.preflight(target)
-    assert recovered.preflight(recovered.plan("B")).status == "compliant"
+    recovered.preflight(recovered.plan("B"))
 
 
 def test_v8_write_failure_rolls_back_ddl_and_receipt_then_reopens(
@@ -175,7 +175,7 @@ def test_corrupt_cleanup_subject_returns_a_bounded_error_without_discarding_the_
         manager.preflight(target)
     # No mutation is running and it is the subject association, not the
     # disposition/owner facts, that is unavailable. B only needs local admission.
-    assert manager.preflight(manager.plan("B")).status == "compliant"
+    manager.preflight(manager.plan("B"))
     for response in responses:
         assert response.status_code >= 400 and response.headers["content-type"].startswith(
             "application/json"
@@ -246,7 +246,7 @@ def test_bad_intent_json_preserves_owner_fence_without_breaking_runtime_assembly
         service = WorkspaceRecoveryService(_reopen(manager), runtime)
         try:
             with pytest.raises(WorkspaceConflict, match="workspace_state_unavailable"):
-                service.maintenance_failures({})
+                service.require_reconciled_store()
             with pytest.raises(WorkspaceConflict, match="workspace_state_unavailable"):
                 recheck_resources(service)
             with pytest.raises(WorkspaceConflict, match="workspace_maintenance_in_progress"):
@@ -255,7 +255,7 @@ def test_bad_intent_json_preserves_owner_fence_without_breaking_runtime_assembly
                 assert db.execute("SELECT data FROM operation_intents").fetchone()[0] == invalid
                 db.execute("UPDATE operation_intents SET data=?", (original,))
             assert not recheck_resources(service)
-            assert service.maintenance_failures({}) == []
+            service.require_reconciled_store()
             assert cleanup_cases(service.manager)[0].can_retain
         finally:
             service.close()

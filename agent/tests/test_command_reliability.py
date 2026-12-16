@@ -297,7 +297,11 @@ def test_repair_requires_both_execution_modes_and_filesystem_preparation(
             stdout_tail=b"agent-friend-sandbox-ready\nhost\\offline\n",
         )
 
-    monkeypatch.setattr(rt, "_ensure_client", lambda: SimpleNamespace(request=request))
+    monkeypatch.setattr(
+        rt,
+        "_ensure_client",
+        lambda operation=None: SimpleNamespace(instance_id="fixture", request=request),
+    )
     monkeypatch.setattr(rt, "start_process", start)
     monkeypatch.setattr(rt, "wait", wait)
     if failure:

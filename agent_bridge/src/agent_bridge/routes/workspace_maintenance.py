@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import UUID
 
 from agent.runtime import SessionBusyError
 from agent.session_workspaces.coordination import WorkspaceConflict
@@ -27,10 +26,13 @@ if TYPE_CHECKING:
 
     from ..assembly import BridgeRuntime
 
-
-class Confirmation(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    request_key: UUID
+_CATALOG_STATE_MESSAGES = {
+    "busy": "工作区管理数据正在使用中，请稍后刷新工作区记录。",
+    "incompatible": "当前版本的 AF 无法识别工作区管理数据。请保留原文件，使用兼容版本的 AF 打开。",
+    "corrupt": "工作区管理数据可能已损坏。请保留原文件并导出诊断包。",
+    "access_denied": "无法访问工作区管理数据。请检查应用数据目录的权限和只读设置后重启 AF。",
+    "identity_changed": "无法确认原工作区管理文件的身份。请保留现有文件，核对应用数据目录后重启 AF。",
+}
 
 
 class CleanupDecision(BaseModel):
@@ -44,7 +46,9 @@ class Recheck(BaseModel):
 
 
 @contextmanager
-def _maintenance(runtime: BridgeRuntime) -> Iterator[WorkspaceRecoveryService]:
+def _maintenance(
+    runtime: BridgeRuntime, *, catalog: bool = False
+) -> Iterator[WorkspaceRecoveryService]:
     service = runtime.workspace_recovery
     if service is None:
         raise HTTPException(503, detail={"error": "workspace_recovery_unavailable"})
@@ -60,7 +64,17 @@ def _maintenance(runtime: BridgeRuntime) -> Iterator[WorkspaceRecoveryService]:
             status = 404
         elif exc.code.endswith(("_unavailable", "_state_invalid", "_state_full")):
             status = 503
-        raise HTTPException(status, detail={"error": exc.code}) from exc
+        detail = {"error": exc.code}
+        # Only the settings catalog needs actionable causes. Never project the
+        # database identity, raw exception or new internal reasons by default.
+        if (
+            catalog
+            and exc.code == "workspace_state_unavailable"
+            and exc.state_reason in _CATALOG_STATE_MESSAGES
+        ):
+            detail["state_reason"] = exc.state_reason
+            detail["message"] = _CATALOG_STATE_MESSAGES[exc.state_reason]
+        raise HTTPException(status, detail=detail) from exc
     except WorkspaceUnavailable as exc:
         raise HTTPException(409, detail={"error": exc.code}) from exc
     except (SessionError, OSError, KeyError, ValueError, TypeError) as exc:
@@ -87,16 +101,10 @@ def _blockers(
     ]
 
 
-def _snapshot(
-    result: dict[str, Any] | None, sid: str, operation_id: str | None = None
-) -> dict[str, Any]:
+def _snapshot(result: dict[str, Any] | None, sid: str, operation_id: str) -> dict[str, Any]:
     if not result:
         raise HTTPException(404, detail={"error": "workspace_recovery_not_found"})
-    if (
-        result.get("session_id") != sid
-        or not result.get("operation_id")
-        or (operation_id and result["operation_id"] != operation_id)
-    ):
+    if result.get("session_id") != sid or result.get("operation_id") != operation_id:
         raise WorkspaceConflict("workspace_confirmation_mismatch")
     return result
 
@@ -106,13 +114,9 @@ def register_maintenance_routes(router: APIRouter, runtime: BridgeRuntime) -> No
 
     @router.get(base)
     def maintenance() -> dict[str, Any]:
-        with _maintenance(runtime) as service:
+        with _maintenance(runtime, catalog=True) as service:
+            service.require_reconciled_store()
             catalog = _catalog(runtime)
-            failures = service.maintenance_failures(
-                {sid: summary.origin_kind for sid, summary in catalog.items()}
-            )
-            for fault in failures:
-                fault["session_title"] = catalog[fault["session_id"]].title
             cleanups = []
             for case in cleanup_cases(service.manager, session_ids=catalog):
                 sid = case.session_id
@@ -135,24 +139,10 @@ def register_maintenance_routes(router: APIRouter, runtime: BridgeRuntime) -> No
                     {"session_id": sid, "session_title": s.title, "origin_kind": s.origin_kind}
                     for sid, s in catalog.items()
                 ],
-                "failures": failures,
+                "failures": [],  # Retained for older clients. No capacity checks to repair.
                 "cleanups": cleanups,
                 "blockers": _blockers(resource_blockers(service.manager), catalog),
             }
-
-    @router.post(base + "/failures/{fault_id}/recoveries", status_code=202)
-    def recover(fault_id: str, body: Confirmation) -> dict[str, Any]:
-        with _maintenance(runtime) as service:
-            catalog = _catalog(runtime)
-            faults = service.maintenance_failures(
-                {sid: summary.origin_kind for sid, summary in catalog.items()}
-            )
-            fault = next((item for item in faults if item["fault_id"] == fault_id), None)
-            if fault is None:
-                raise WorkspaceConflict("workspace_recovery_not_found")
-            sid = fault["session_id"]
-            session_reader(runtime.persistent_store).identity(sid)
-            return _snapshot(service.start_registered(sid, fault_id, str(body.request_key)), sid)
 
     @router.get(base + "/operations/{operation_id}")
     def operation(operation_id: str) -> dict[str, Any]:
@@ -160,16 +150,6 @@ def register_maintenance_routes(router: APIRouter, runtime: BridgeRuntime) -> No
             sid = service.maintenance_session(operation_id)
             session_reader(runtime.persistent_store).identity(sid)
             return _snapshot(service.get(sid, operation_id), sid, operation_id)
-
-    @router.post(base + "/operations/{operation_id}/admin-request", status_code=202)
-    def prepare_admin(operation_id: str, body: Confirmation) -> dict[str, Any]:
-        with _maintenance(runtime) as service:
-            sid = service.maintenance_session(operation_id)
-            session_reader(runtime.persistent_store).identity(sid)
-            result = service.prepare_admin(sid, operation_id, str(body.request_key))
-            if not result.get("admin_request_id"):
-                raise WorkspaceConflict("workspace_confirmation_mismatch")
-            return _snapshot(result, sid, operation_id)
 
     @router.post(base + "/cleanups/{case_id}")
     def decide(case_id: str, body: CleanupDecision) -> dict[str, object]:
@@ -194,7 +174,4 @@ def register_maintenance_routes(router: APIRouter, runtime: BridgeRuntime) -> No
                 if body.session_id not in catalog:
                     raise HTTPException(404, detail={"error": "workspace_reference_missing"})
                 session_reader(runtime.persistent_store).identity(body.session_id)
-            response: dict[str, Any] = {"blockers": _blockers(recheck_resources(service), catalog)}
-            if body.session_id is not None:
-                response["inspection"] = service.inspect_existing(body.session_id)
-            return response
+            return {"blockers": _blockers(recheck_resources(service), catalog)}

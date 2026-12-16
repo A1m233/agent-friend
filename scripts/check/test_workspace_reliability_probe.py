@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import os
 from pathlib import Path
 
 import pytest
 from agent.session_workspaces.manager import WorkspaceManager
 from agent.session_workspaces.recovery import WorkspaceRecoveryService
-from agent.session_workspaces.types import AccessFailure, Usage
 
 from agent import JsonlSessionStore, Session
 
@@ -23,14 +23,12 @@ class _TestRecovery(WorkspaceRecoveryService):
         return not self._closed and self.manager.state_available
 
 
-@pytest.mark.parametrize("frozen", [False, True], ids=("bridge", "frozen-entry"))
-def test_workspace_probe_binds_reopened_operation_and_detects_omissions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen: bool
+def test_workspace_probe_reopens_with_unrelated_access_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.syspath_prepend(str(SCRIPTS / "command-runtime"))
-    monkeypatch.syspath_prepend(str(SCRIPTS / "package"))
     reliability = importlib.import_module("workspace_probe.reliability")
-    doctor = importlib.import_module("capability_smoke.workspace_maintenance")
+    consumer = importlib.import_module("workspace_probe.consumer")
     sid = "test-recovery"
     store = JsonlSessionStore(tmp_path / "sessions")
     store.create(Session.new("qualification", "default", "offline/fixture", session_id=sid))
@@ -41,78 +39,76 @@ def test_workspace_probe_binds_reopened_operation_and_detects_omissions(
     service = open_service()
     manager = service.manager
     scope = manager.ensure(manager.plan(sid))
-    observed: list[str] = []
-    consumers = None
-    if not frozen:
-        consumer = importlib.import_module("workspace_probe.consumer")
-        consumers = consumer.Consumers(tmp_path, store, manager, sid, service)
+    consumers = consumer.Consumers(tmp_path, store, manager, sid)
+    try:
         consumers.bind_recovery(service)
+        private = scope.path / "private"
+        private.mkdir()
+        (private / "keep").write_bytes(b"fixture")
+        scan = os.scandir
+        observed = []
 
-    def inspect(path: Path, **kwargs):
-        assert path == scope.path
-        if observed:
-            return Usage("compliant", 2, 57)
-        return Usage("unknown", 0, 0, AccessFailure("access_denied", "private", 5, 13))
+        def denied(path):
+            if path in (scope.path, private):
+                observed.append(path)
+                raise PermissionError("private workspace")
+            return scan(path)
 
-    def worker(bound, capability, selected, operation):
-        assert bound == scope and capability == "count" and not selected
-        observed.append(operation)
-        return {
+        monkeypatch.setattr(os, "scandir", denied)
+        report = consumers.available_attachments()
+        assert report["cache_reused"] and report["original_image_verified"]
+        assert report["new_copy_sha256"] == consumers.uploads[1].sha256
+        assert reliability.verify_available(store, service, sid)["countRequests"] == "retired"
+        service.close()
+        service = open_service()
+        new_store = JsonlSessionStore(tmp_path / "sessions")
+        consumers.bind_recovery(service, reopened_sessions=new_store)
+        assert consumers.verified_attachment()["sha256"] == report["new_copy_sha256"]
+        assert reliability.verify_available(new_store, service, sid)["admission"] == "verified"
+        with pytest.raises(RuntimeError, match="maintenance state"):
+            reliability.verify_available(new_store, service, "wrong-session")
+        assert not observed
+        assert (private / "keep").read_bytes() == b"fixture"
+    finally:
+        consumers.skills.stop()
+        service.close()
+
+
+def test_workspace_doctor_binds_read_receipt_and_private_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS / "package"))
+    doctor = importlib.import_module("capability_smoke.workspace_maintenance")
+    manager = WorkspaceManager(tmp_path / "workspaces", tmp_path / "state")
+    scope = manager.ensure(manager.plan("test-recovery"))
+    service = _TestRecovery(manager, None)
+    operation = "wrec_" + "a" * 32
+    try:
+        receipt = manager.store.begin_maintenance(
+            scope.key, scope.binding, operation, kind="maintenance"
+        )
+        manager.store.finish_maintenance(
+            scope.key, scope.binding, operation, attempt=receipt.attempt, status="verified"
+        )
+        audit = {
+            "capability": "read",
             "status": "verified",
-            "phase": "worker_verified",
-            "worker_process_id": "fixture",
             "worker_execution": "exited",
             "worker_exit_code": 0,
+            "worker_process_id": "fixture-worker",
         }
-
-    # Admission pins the root and invokes the scanner directly. Exercise both
-    # preflight and read-only inspection without replacing the binding checks.
-    faults = pytest.MonkeyPatch()
-    faults.setattr("agent.session_workspaces.manager.scan_usage", inspect)
-    monkeypatch.setattr(service, "_worker", worker)
-    try:
-        if frozen:
-            count = doctor._confirmed_count(service, sid, scope)
-            doctor._require_worker("count", count)
-            assert (count["files"], count["bytes"]) == (2, 57)
-            operation = count["operation_id"]
-        else:
-            assert service.note_failure(sid, "blocked-write", scope)
-            assert service.note_failure(sid, "blocked-host", scope)
-            with pytest.raises(RuntimeError, match="missing or duplicate"):
-                reliability.confirm(store, service, sid)
-            assert not observed
-            assert consumers is not None
-            blocked = consumers.blocked_attachments()
-            assert blocked["cache_reused"] and blocked["original_image_verified"]
-            result = reliability.confirm(store, service, sid)
-            assert (result["status"], result["usage_status"]) == ("verified", "compliant")
-            operation = result["operation_id"]
+        service._audit(operation, scope, audit)
     finally:
-        if consumers is not None:
-            consumers.skills.stop()
         service.close()
-        faults.undo()
-
-    reopened = open_service()
+    reopened = _TestRecovery(WorkspaceManager(tmp_path / "workspaces", tmp_path / "state"), None)
     try:
-        if frozen:
-            doctor._verify_reopen(reopened, sid, operation)
-            with pytest.raises(RuntimeError, match="after reopen"):
-                doctor._verify_reopen(reopened, sid, "unrelated")
-        else:
-            new_store = JsonlSessionStore(tmp_path / "sessions")
-            assert consumers is not None
-            consumers.bind_recovery(reopened, reopened_sessions=new_store)
-            assert consumers.restored_attachment()["sha256"] == consumers.uploads[1].sha256
-            assert (
-                reliability.verify_reopened(new_store, reopened, sid, operation)[
-                    "resolved_observations"
-                ]
-                == 3
-            )
-            with pytest.raises(RuntimeError, match="reopened maintenance index"):
-                reliability.verify_reopened(new_store, reopened, sid, "unrelated")
-        assert observed == [operation]
+        doctor._verify_reopen(reopened, scope, operation, "fixture-worker")
+        with pytest.raises(RuntimeError, match="after reopen"):
+            doctor._verify_reopen(reopened, scope, "unrelated", "fixture-worker")
+        with pytest.raises(RuntimeError, match="mismatched"):
+            doctor._verify_reopen(reopened, scope, operation, "another-worker")
+        reopened._audit(operation, scope, audit | {"capability": "count"})
+        with pytest.raises(RuntimeError, match="mismatched"):
+            doctor._verify_reopen(reopened, scope, operation, "fixture-worker")
     finally:
         reopened.close()

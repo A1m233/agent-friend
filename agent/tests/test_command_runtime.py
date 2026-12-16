@@ -2139,6 +2139,7 @@ def test_screenshot_binding_uses_narrow_output_and_current_turn_image_scope(
         assert output.is_relative_to((tmp_path / "workspaces").resolve())
         assert (output, True) in roots
         assert not any(path == Path.home().resolve() and writable for path, writable in roots)
+        output.mkdir(parents=True)
         scope_result = screenshot_output_scope(details, context)["output_directory"]
         assert isinstance(scope_result, dict)
         scope = context.filesystem_authorizations.scope(scope_result["filesystem_scope_id"])
@@ -2944,23 +2945,24 @@ def test_environment_read_access_is_prepared_after_approval_before_launch(
         context.close_commands()
 
 
-def test_session_workspace_over_quota_rejects_new_write_request(
+def test_history_file_size_does_not_change_command_preparation(
     runtime: CommandRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from functools import partial
-
-    import agent.session_workspaces.manager as workspace_manager
-    from agent.session_workspaces.usage import scan_usage
-
     root = tmp_path / "session-workspaces"
     tool = ExecCommandTool(runtime, ApprovalBroker(), session_workspaces_root=root)
     workdir = tool._session_workdir("session-a")
-    (workdir / "existing.bin").write_bytes(b"1234")
-    monkeypatch.setattr(workspace_manager, "scan_usage", partial(scan_usage, max_bytes=3))
-    context = ToolRunContext.create("")
+    existing = workdir / "existing.bin"
+    existing.write_bytes(b"1234")
+    original = Path.lstat
 
-    with pytest.raises(CommandRuntimeError) as raised:
-        tool._parse(
+    def observe(path: Path) -> os.stat_result:
+        assert path != existing, "preparation must not inspect a previous command's output"
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", observe)
+    context = ToolRunContext.create("")
+    try:
+        _, directory, *_ = tool._parse(
             {
                 "cmd": "echo more > next.txt",
                 "access": {"filesystem": "read_write"},
@@ -2970,9 +2972,9 @@ def test_session_workspace_over_quota_rejects_new_write_request(
             session_id="session-a",
             run_id="run-a",
         )
-    context.close_commands()
-
-    assert raised.value.code == "session_workspace_quota_exceeded"
+        assert directory == workdir
+    finally:
+        context.close_commands()
 
 
 def test_skill_binding_rejects_top_level_workdir(runtime: CommandRuntime, tmp_path: Path) -> None:

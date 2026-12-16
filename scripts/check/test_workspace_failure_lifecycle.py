@@ -147,7 +147,7 @@ def test_a_business_result_cannot_replace_closure_or_authorize_a_retry(probe, ca
         "resource_state": "closed",
         "resource_evidence": "owned_scope_closed" if lost else "observed_exit_owned_scope_empty",
         "exit_code": None if lost else 7 if case == "sandbox-nonzero" else 0,
-        "artifact": True,
+        "artifact": False,
         "host": False,
         "scope": False,
     }
@@ -165,7 +165,7 @@ def test_a_business_result_cannot_replace_closure_or_authorize_a_retry(probe, ca
             "is_error": True,
         }
     probe.commands._check(case, result, final)
-    for change in ({"scope": True}, {"resource_state": "unverified"}, {"artifact": False}):
+    for change in ({"scope": True}, {"resource_state": "unverified"}, {"artifact": True}):
         with pytest.raises(probe.cli.ProbeFailure):
             probe.commands._check(case, result, final | change)
     with pytest.raises(probe.cli.ProbeFailure):

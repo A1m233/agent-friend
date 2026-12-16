@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
+import logging
 import os
 import re
 import shutil
 import stat
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -17,22 +20,20 @@ import portalocker
 
 from ..paths import workspace_state_dir
 from .coordination import (
+    MAX_INTENT_BYTES,
     CleanupObservation,
+    DatabaseIdentity,
     Receipt,
     ResourceState,
+    StateFailure,
     WorkspaceConflict,
     WorkspaceStore,
     workspace_owner,
 )
-from .types import AccessFailure, FailureKind, RootBinding, Usage, relative_location
-from .usage import (
-    MAX_SESSION_WORKSPACE_FILE_BYTES,
-    MAX_SESSION_WORKSPACE_FILES,
-    ScanBudget,
-    scan_usage,
-)
+from .types import AccessFailure, FailureKind, RootBinding, relative_location
 
 _NAME = re.compile("session-[0-9a-f]{64}")
+log = logging.getLogger(__name__)
 
 
 def workspace_name(session_id: str) -> str:
@@ -57,15 +58,14 @@ class WorkspaceScope:
 
 
 class WorkspaceUnavailable(RuntimeError):
-    def __init__(self, usage: Usage, *, scope: WorkspaceScope | None = None) -> None:
-        self.usage = usage
-        self.scope = scope
-        if usage.status == "exceeded":
-            self.code = "session_workspace_quota_exceeded"
-        elif usage.failure and usage.failure.kind == "unsafe_path":
-            self.code = "session_workspace_unsafe_path"
-        else:
-            self.code = "session_workspace_usage_unavailable"
+    def __init__(self, failure: AccessFailure) -> None:
+        self.failure = failure
+        # Retain the published error code for unavailable roots on older clients.
+        self.code = (
+            "session_workspace_unsafe_path"
+            if failure.kind == "unsafe_path"
+            else "session_workspace_usage_unavailable"
+        )
         super().__init__(self.code)
 
 
@@ -85,9 +85,7 @@ def _pin_windows(path: Path, expected: RootBinding | None) -> Iterator[_Director
         except NativeWorkspaceError as exc:
             if exc.code == "workspace_object_changed":
                 raise WorkspaceConflict("workspace_root_changed") from exc
-            raise WorkspaceUnavailable(
-                Usage("unknown", 0, 0, AccessFailure("unsafe_path", "."))
-            ) from exc
+            raise WorkspaceUnavailable(AccessFailure("unsafe_path", ".")) from exc
         yield _Directory(handle.binding)
 
 
@@ -114,12 +112,6 @@ def _pin_directory(path: Path, expected: RootBinding | None = None) -> Iterator[
             raise WorkspaceConflict("workspace_root_changed")
 
 
-def _require(usage: Usage, *, scope: WorkspaceScope | None = None) -> Usage:
-    if usage.status != "compliant":
-        raise WorkspaceUnavailable(usage, scope=scope)
-    return usage
-
-
 @contextmanager
 def _binding_errors() -> Iterator[None]:
     """A failed lookup cannot prove the root identity or authorize a repair."""
@@ -136,7 +128,7 @@ def _binding_errors() -> Iterator[None]:
         else:
             kind = "io_error"
         failure = AccessFailure(kind, None, getattr(exc, "winerror", None), exc.errno)
-        raise WorkspaceUnavailable(Usage("unknown", 0, 0, failure)) from exc
+        raise WorkspaceUnavailable(failure) from exc
 
 
 def _missing(path: Path) -> bool:
@@ -155,7 +147,9 @@ class WorkspaceManager:
         if ".." in self.workspaces_root.parts:
             raise ValueError("workspace root must be canonical")
         self._store: WorkspaceStore | None = None
-        self._state_error: Exception | None = None
+        self._state_error: WorkspaceConflict | None = None
+        self._open_lock = threading.Lock()
+        self._on_reopen: list[Callable[[WorkspaceStore], Callable[[], None]]] = []
         try:
             if (
                 ".." in state.parts
@@ -167,7 +161,73 @@ class WorkspaceManager:
         except (OSError, ValueError, WorkspaceConflict) as exc:
             # The application can still serve chat and verified attachment
             # reads. Every mutation must obtain the typed store below.
-            self._state_error = exc
+            self._record_failure(exc)
+
+    def _record_failure(self, error: Exception, source: DatabaseIdentity | None = None) -> None:
+        # Retain only the cause and source identity. Saving exception tracebacks
+        # across repeated failed opens would also retain each previous attempt.
+        if isinstance(error, WorkspaceConflict):
+            problem = WorkspaceConflict(
+                error.code,
+                state_reason=error.state_reason or "unavailable",
+                database_identity=source or error.database_identity,
+            )
+        else:
+            denied = isinstance(error, PermissionError)
+            problem = WorkspaceConflict(
+                "workspace_state_unavailable",
+                state_reason="access_denied" if denied else "unavailable",
+            )
+        self._state_error = problem
+        log.warning("workspace state unavailable reason=%s", problem.state_reason)
+
+    @property
+    def state_failure(self) -> StateFailure | None:
+        error = self._state_error
+        return error.state_reason if error is not None else None
+
+    def attach_recovery(self, prepare: Callable[[WorkspaceStore], Callable[[], None]]) -> None:
+        """Validate outstanding reservations before publication, start observers afterwards."""
+        with self._open_lock:
+            if self._store is None:
+                if self.state_failure == "busy":
+                    self._on_reopen.append(prepare)
+                return
+            try:
+                activate = prepare(self._store)
+            except WorkspaceConflict as exc:
+                if exc.state_reason != "busy":
+                    raise
+                # The database opened but another writer interrupted ownership
+                # reconciliation. Apply the same retry gate as a busy open.
+                self._on_reopen.append(prepare)
+                self._record_failure(exc, self._store.database_identity)
+                self._store = None
+                return
+        activate()
+
+    def _retry_busy(self, error: WorkspaceConflict) -> None:
+        # Only the first caller for this failed attempt probes the original source.
+        # Concurrent callers share its result, including another SQLITE_BUSY.
+        if error.database_identity is None or not self._open_lock.acquire(timeout=5):
+            return
+        try:
+            if self._state_error is not error:
+                return
+            try:
+                store = WorkspaceStore(self.state_directory, reopen=error.database_identity)
+                observers = [prepare(store) for prepare in self._on_reopen]
+            except (OSError, ValueError, WorkspaceConflict) as exc:
+                self._record_failure(exc, error.database_identity)
+                return
+            self._on_reopen.clear()
+            self._store = store
+            self._state_error = None
+        finally:
+            self._open_lock.release()
+        log.info("workspace state reopened after busy")
+        for activate in observers:
+            activate()
 
     @property
     def state_available(self) -> bool:
@@ -175,9 +235,15 @@ class WorkspaceManager:
 
     @property
     def store(self) -> WorkspaceStore:
-        if self._store is None:
-            raise WorkspaceConflict("workspace_state_unavailable") from self._state_error
-        return self._store
+        error = self._state_error
+        if error is not None and error.state_reason == "busy":
+            self._retry_busy(error)
+        store = self._store
+        if store is None:
+            raise WorkspaceConflict(
+                "workspace_state_unavailable", state_reason=self.state_failure
+            ) from self._state_error
+        return store
 
     def _validate_path(self, key: str, path: Path) -> None:
         if not _NAME.fullmatch(key) or path != self.workspaces_root / key:
@@ -302,55 +368,20 @@ class WorkspaceManager:
                     info = current.lstat()
                 except FileNotFoundError:
                     break
-                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                if (
+                    stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or (
+                        not stat.S_ISDIR(info.st_mode)
+                        and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
+                    )
+                ):
                     raise WorkspaceConflict("workspace_scope_ambiguous")
             self.store.snapshot(key, obj.binding)
             return WorkspaceScope(key, root, obj.binding)
 
-    def inspect(
-        self,
-        scope: WorkspaceScope,
-        *,
-        added_bytes: int = 0,
-        added_files: int = 0,
-        replacing: Path | None = None,
-        budget: ScanBudget | None = None,
-    ) -> Usage:
-        try:
-            with self._pinned(scope):
-                return scan_usage(
-                    scope.path,
-                    added_bytes=added_bytes,
-                    added_files=added_files,
-                    replacing=replacing,
-                    budget=budget,
-                )
-        except WorkspaceUnavailable as exc:
-            return exc.usage
-        except (FileNotFoundError, NotADirectoryError, WorkspaceConflict):
-            return Usage("unknown", 0, 0, AccessFailure("changed", "."))
-        except OSError as exc:
-            return Usage(
-                "unknown",
-                0,
-                0,
-                AccessFailure(
-                    "access_denied" if isinstance(exc, PermissionError) else "io_error",
-                    ".",
-                    getattr(exc, "winerror", None),
-                    exc.errno,
-                ),
-            )
-
-    def preflight(
-        self,
-        target: WorkspacePlan | WorkspaceScope,
-        *,
-        added_bytes: int = 0,
-        added_files: int = 0,
-        replacing: Path | None = None,
-        budget: ScanBudget | None = None,
-    ) -> Usage:
+    def preflight(self, target: WorkspacePlan | WorkspaceScope) -> None:
+        """Check the approved object and conflicting maintenance without reading its children."""
         if isinstance(target, WorkspacePlan):
             self._validate_plan(target)
             with (
@@ -361,43 +392,13 @@ class WorkspaceManager:
                     with self.store.inspection(target.path.name, None):
                         if not _missing(target.path):
                             raise WorkspaceConflict("workspace_root_changed")
-                        if min(added_files, added_bytes) < 0:
-                            raise ValueError("negative workspace usage")
-                        if replacing is not None and (
-                            not replacing.is_relative_to(target.path)
-                            or replacing == target.path
-                            or ".." in replacing.parts
-                        ):
-                            raise ValueError("replacement must be inside the workspace")
-                        if (
-                            added_files > MAX_SESSION_WORKSPACE_FILES
-                            or added_bytes > MAX_SESSION_WORKSPACE_FILE_BYTES
-                        ):
-                            return _require(
-                                Usage("exceeded", added_files, added_bytes, limit_exceeded=True)
-                            )
-                        return Usage("compliant", added_files, added_bytes)
-                return self.preflight(
-                    WorkspaceScope(target.path.name, target.path, target.existing_binding),
-                    added_bytes=added_bytes,
-                    added_files=added_files,
-                    replacing=replacing,
-                    budget=budget,
+                    return
+                self.preflight(
+                    WorkspaceScope(target.path.name, target.path, target.existing_binding)
                 )
-        self._validate_path(target.key, target.path)
-        # inspect() also reports failed bindings as Usage for read-only callers.
-        # Admission must first prove which root actually produced a scan failure.
-        with self.store.inspection(target.key, target.binding), self._pinned(target):
-            return _require(
-                scan_usage(
-                    target.path,
-                    added_bytes=added_bytes,
-                    added_files=added_files,
-                    replacing=replacing,
-                    budget=budget,
-                ),
-                scope=target,
-            )
+            return
+        with self._pinned(target), self.store.inspection(target.key, target.binding):
+            pass
 
     def use(
         self,
@@ -407,7 +408,6 @@ class WorkspaceManager:
         relative_roots: Iterable[str],
         *,
         runtime_instance_id: str | None = None,
-        budget: ScanBudget | None = None,
     ) -> None:
         with self._pinned(scope):
             self.store.begin_use(
@@ -417,11 +417,7 @@ class WorkspaceManager:
                 domain=domain,
                 roots=relative_roots,
                 runtime_instance_id=runtime_instance_id,
-                check=lambda: self._check(scope, budget=budget),
             )
-
-    def _check(self, scope: WorkspaceScope, *, budget: ScanBudget | None = None) -> None:
-        _require(scan_usage(scope.path, budget=budget), scope=scope)
 
     def finish_use(
         self, scope: WorkspaceScope, operation_id: str, resource_state: ResourceState
@@ -431,26 +427,9 @@ class WorkspaceManager:
         self.store.finish_use(scope.key, scope.binding, operation_id, resource_state=resource_state)
 
     @contextmanager
-    def materialization(
-        self,
-        scope: WorkspaceScope,
-        *,
-        added_bytes: int = 0,
-        added_files: int = 0,
-        replacing: Path | None = None,
-        budget: ScanBudget | None = None,
-    ) -> Iterator[None]:
+    def materialization(self, scope: WorkspaceScope) -> Iterator[None]:
+        """Serialize publication on the bound root. The publisher verifies its own target."""
         with self._pinned(scope), self.store.materialization(scope.key, scope.binding):
-            _require(
-                scan_usage(
-                    scope.path,
-                    added_bytes=added_bytes,
-                    added_files=added_files,
-                    replacing=replacing,
-                    budget=budget,
-                ),
-                scope=scope,
-            )
             yield
 
     def begin_cleanup(self, scope: WorkspaceScope, operation_id: str) -> Receipt:
@@ -663,27 +642,40 @@ class WorkspaceManager:
 
             intents = self.store.pending_intents(scope.key)
 
-            def before_dispose(
-                path: str, binding: RootBinding, parent: RootBinding, directory: bool, removed: int
-            ) -> None:
-                if intents:
-                    current = intents[0]
-                    base = current.data.get("removed_count")
-                    self.store.update_intent(
-                        scope.key,
-                        current.operation_id,
-                        current.attempt,
-                        phase="physical",
-                        removed_count=base + removed if base is not None else None,
-                        pending={
-                            "path": path,
-                            "binding": asdict(binding),
-                            "parent": asdict(parent),
-                            "directory": directory,
-                        },
-                    )
+            if (
+                len(intents) != 1
+                or intents[0].kind != "cleanup"
+                or intents[0].operation_id != f"delete:{scope.key}"
+                or intents[0].data["phase"] != "physical"
+                or intents[0].data["binding"] != asdict(scope.binding)
+                or intents[0].data.get("pending") is not None
+            ):
+                raise WorkspaceConflict("workspace_cleanup_unverified")
+            current = intents[0]
+            base = current.data.get("removed_count")
 
-            result = remove_workspace(scope.path, scope.binding, before_dispose=before_dispose)
+            def record_pending(pending: dict[str, object], removed: int) -> bool:
+                count = base + removed if base is not None else None
+                # Use the same JSON representation as the store, including
+                # the retained owner/worker facts and escaped Unicode names.
+                data = dict(current.data, removed_count=count, pending=pending)
+                if len(json.dumps(data)) > MAX_INTENT_BYTES:
+                    return False
+                self.store.update_intent(
+                    scope.key,
+                    current.operation_id,
+                    current.attempt,
+                    removed_count=count,
+                    pending=pending,
+                )
+                return True
+
+            result = remove_workspace(
+                scope.path,
+                scope.binding,
+                expected_parent=RootBinding(**current.data["parent"]),
+                record_pending=record_pending,
+            )
             return CleanupObservation(
                 result.status,
                 result.removed_count,

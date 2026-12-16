@@ -145,12 +145,6 @@ fn random_id() -> Check<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-pub(super) fn probe() -> Result<(), String> {
-    route(Request::Probe {})
-        .map(|_| ())
-        .map_err(|failure| failure.code)
-}
-
 pub(super) fn start(id: &str, owner_hwnd: Option<u64>) -> LaunchResult {
     match route(Request::Start {
         request_id: id.into(),

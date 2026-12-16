@@ -1,19 +1,23 @@
-"""Explicit 191 stress suite: scripts/test/run.* agent/tests/workspace_scan_stress.py -q -s -x."""
+"""Explicit workspace growth regression: scripts/test/run.* agent/tests/workspace_scan_stress.py -q -s -x."""
 
 from __future__ import annotations
 
 import multiprocessing
+import os
+import tempfile
 import time
-from collections import Counter
 from multiprocessing.synchronize import Event
 from pathlib import Path
+from typing import Any
 
 import pytest
+
+from .test_workspace_command_integration import SESSION, _Harness
 
 
 def _append(path: Path, ready: Event, stop: Event) -> None:
     # One visible size increment per close. No replacements, truncation or partial records.
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 180
     while not stop.is_set() and time.monotonic() < deadline:
         with path.open("ab") as stream:
             stream.write(b"a")
@@ -21,51 +25,62 @@ def _append(path: Path, ready: Event, stop: Event) -> None:
         stop.wait(0.01)
 
 
-@pytest.mark.parametrize("round_number", range(1, 4))
-def test_scan_while_an_independent_process_writes(tmp_path: Path, round_number: int) -> None:
-    from agent.session_workspaces.usage import scan_usage
+def test_workspace_growth_during_concurrent_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_FRIEND_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AGENT_FRIEND_LOG_DIR", str(tmp_path / "logs"))
+    with tempfile.TemporaryDirectory(dir=tmp_path) as scratch:
+        harness = _Harness(Path(scratch), monkeypatch)
+        try:
+            scope = harness.workspaces.ensure(harness.workspaces.plan(SESSION))
+            history = scope.path / "history"
+            history.mkdir()
+            data = history / "growing"
+            data.touch()
+            context = multiprocessing.get_context("spawn")
+            ready, stop = context.Event(), context.Event()
+            writer = context.Process(target=_append, args=(data, ready, stop))
+            original = os.scandir
+            reads: list[Path] = []
 
-    root = tmp_path / "workspace"
-    child = root / "outputs"
-    child.mkdir(parents=True)
-    for index in range(10):
-        (child / str(index)).write_bytes(b"abc")
-    data = child / "growing"
-    data.touch()
-    ctx = multiprocessing.get_context("spawn")
-    ready = ctx.Event()
-    stop = ctx.Event()
-    writer = ctx.Process(target=_append, args=(data, ready, stop))
-    writer.start()
-    results: Counter[str] = Counter()
-    try:
-        assert ready.wait(30)
-        start = time.monotonic()
-        while time.monotonic() < start + 30:
-            before = data.stat().st_size
-            observed = scan_usage(root)
-            after = data.stat().st_size
-            if observed.failure:
-                assert observed.status == "unknown" and observed.failure.kind == "changed"
-                results["changed"] += 1
-            else:
-                assert observed.status == "compliant" and observed.files == 11
-                assert before + 30 <= observed.bytes <= after + 30
-                results["complete"] += 1
-            time.sleep(0.01)
-        assert writer.is_alive()
-    finally:
-        stop.set()
-        writer.join(10)
-        if writer.is_alive():
-            writer.terminate()
-            writer.join(10)
-    assert writer.exitcode == 0 and results["complete"] > 0
-    written = data.stat().st_size
-    assert written > 1
-    final = scan_usage(root)
-    assert (final.status, final.files, final.bytes) == ("compliant", 11, written + 30)
-    print(
-        f"round={round_number} elapsed={time.monotonic() - start:.2f}s "
-        f"writes={written} scans={dict(results)} final={final.files}/{final.bytes}"
-    )
+            def scan(path: Any = ".") -> Any:
+                if isinstance(path, (str, Path)) and Path(path).is_relative_to(scope.path):
+                    reads.append(Path(path))
+                return original(path)
+
+            writer.start()
+            try:
+                assert ready.wait(20)
+                created = 0
+                for size in (2_000, 10_000, 50_000):
+                    for index in range(created, size):
+                        (history / str(index)).touch()
+                    created = size
+                    with monkeypatch.context() as patch:
+                        patch.setattr(os, "scandir", scan)
+                        for host in (False, True):
+                            result = harness.invoke(host=host, call_id=f"{size}-{host}")
+                            assert not result.is_error, result.text
+                    assert not reads and writer.is_alive()
+                    print(f"history={size} calls=2 scans={len(reads)}")
+            finally:
+                stop.set()
+                writer.join(10)
+                if writer.is_alive():
+                    writer.terminate()
+                    writer.join(10)
+            assert writer.exitcode == 0 and data.stat().st_size > 1
+            # Exercise both former byte thresholds independently of the file count.
+            budget = harness.workspaces.ensure(harness.workspaces.plan("large"))
+            for index in range(11):
+                with (budget.path / str(index)).open("xb") as stream:
+                    stream.truncate(96 * 1024 * 1024)
+            harness.workspaces.preflight(budget)
+            assert not harness.invoke(workdir=str(budget.path), call_id="total").is_error
+            oversized = harness.workspaces.ensure(harness.workspaces.plan("oversized"))
+            with (oversized.path / "recording").open("xb") as stream:
+                stream.truncate(100 * 1024 * 1024 + 1)
+            assert not harness.invoke(workdir=str(oversized.path), call_id="large").is_error
+        finally:
+            harness.close()

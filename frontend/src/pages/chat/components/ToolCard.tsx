@@ -14,7 +14,6 @@ import type { ToolBlock, ToolStatus } from "@/types/chat";
 import { SocialAuthCard } from "./SocialAuthCard";
 import { ApplicationLaunchCard } from "./ApplicationLaunchCard";
 import { ToolResultImages } from "./ToolResultImages";
-import { offersWorkspaceRecovery, WorkspaceRecovery } from "@/components/app/WorkspaceRecovery";
 import { openSettings } from "@/lib/settings/navigation";
 import {
   useConversationStore,
@@ -30,6 +29,7 @@ import type {
 import {
   commandExitedLabel,
   commandNeedsSandboxPreparation,
+  commandResourceNotice,
   parseCommandToolResult,
 } from "./commandRuntimePresentation";
 import {
@@ -380,16 +380,24 @@ function CommandRuntimeCard({
   embedded?: boolean;
   isPrimaryActivity?: boolean;
 }) {
+  const currentSessionId = useConversationStore((state) => state.currentSessionId);
+  const result = parseCommandToolResult(block.result);
   const approval = useCommandRuntimeStore((state) =>
     Object.values(state.approvals).find((item) => item.kind === "command" && item.tool_call_id === block.toolCallId),
   );
-  const process = useCommandRuntimeStore((state) =>
-    Object.values(state.processes).find((item) => item.tool_call_id === block.toolCallId),
-  );
+  const process = useCommandRuntimeStore((state) => {
+    if (!result.processId && block.status !== "running") return undefined;
+    const item = result.processId
+      ? state.processes[result.processId]
+      : Object.values(state.processes).find((entry) => entry.tool_call_id === block.toolCallId
+          && (!currentSessionId || entry.session_id === currentSessionId));
+    if (!item || item.tool_call_id !== block.toolCallId
+      || (currentSessionId && item.session_id !== currentSessionId)
+      || (result.processId && item.process_id !== result.processId)) return undefined;
+    return item;
+  });
   const cancel = useCommandRuntimeStore((state) => state.cancel);
   const runtimeStatus = useCommandRuntimeStore((state) => state.runtimeStatus);
-  const currentSessionId = useConversationStore((state) => state.currentSessionId);
-  const readOnly = useConversationStore((state) => Boolean(state.currentSessionId && state.readOnlySessionIds[state.currentSessionId]));
   const activeRunId = useConversationStore((state) => (
     sessionActiveRun(state, state.currentSessionId)?.run_id
   ));
@@ -408,9 +416,8 @@ function CommandRuntimeCard({
   if (block.status === "running" && !approval && !process && currentRunActive) {
     return null;
   }
-  const result = parseCommandToolResult(block.result);
   const resultError = result.error;
-  const resultMessage = result.message;
+  const resultMessage = result.historicalWorkspaceFailure ?? result.message;
   const sandboxCapability = runtimeStatus?.sandbox_capability;
   const execution = details?.execution
     || (block.name === "host_process_start" ? "host_user" : args.execution || "sandboxed");
@@ -419,8 +426,9 @@ function CommandRuntimeCard({
     && !workspaceError && resultError !== "command_preparation_failed"
     && commandNeedsSandboxPreparation(resultError, runtimeStatus, execution);
   const preferPersistedResult = block.status !== "running"
-    && (result.processStatus === "not_started" || result.processStatus === "unknown"
+    && (result.executionResult === "exited" || result.processStatus === "not_started" || result.processStatus === "unknown"
       || (result.status !== undefined && !isActiveCommandProcess({ status: result.status })));
+  const resourceNotice = commandResourceNotice(result, process);
   const presentedProcess = preferPersistedResult ? undefined : process;
   const status = presentedProcess?.status ?? result.status;
   const exitCode = presentedProcess?.exit_code ?? result.exitCode;
@@ -431,13 +439,18 @@ function CommandRuntimeCard({
   let tone: StatusDotProps["tone"] = "warning";
   let pulse = approval?.status === "pending" && runActive;
   if (status === "queued" || status === "preparing" || status === "starting" || status === "stopping") {
-    label = { queued: "等待执行", preparing: "正在准备", starting: "正在启动", stopping: "正在停止，等待资源确认" }[status];
+    label = { queued: "等待执行", preparing: "正在准备", starting: "正在启动", stopping: resourceNotice || "正在停止，等待资源确认" }[status];
     tone = "accent";
     pulse = true;
   } else if (status === "running") {
-    label = details?.mode === "streaming" ? "交互式进程运行中" : "运行中";
-    tone = "accent";
-    pulse = true;
+    if (!presentedProcess) {
+      label = "记录时运行中";
+      pulse = false;
+    } else {
+      label = details?.mode === "streaming" ? "交互式进程运行中" : "运行中";
+      tone = "accent";
+      pulse = true;
+    }
   } else if (status === "exited") {
     label = commandExitedLabel(exitCode, sandboxDenied);
     tone = exitCode === 0 && !sandboxDenied ? "success" : "danger";
@@ -527,6 +540,7 @@ function CommandRuntimeCard({
           {durationSeconds != null
             ? ` · 已运行 ${durationSeconds.toFixed(1)} 秒`
             : ""}
+          {resourceNotice && status !== "stopping" ? ` · ${resourceNotice}` : ""}
         </p>
         <p>
           执行级别：{execution === "host_user" ? "宿主用户（不受沙箱限制）" : "Codex 沙箱"}
@@ -580,10 +594,7 @@ function CommandRuntimeCard({
           失败原因：{resultMessage}
         </p>
       ) : null}
-      {currentSessionId && !readOnly && offersWorkspaceRecovery(block) ? (
-        <WorkspaceRecovery key={JSON.stringify([currentSessionId, block.toolCallId])} sessionId={currentSessionId} toolCallId={block.toolCallId} />
-      ) : null}
-      {block.status === "error" && workspaceError ? (
+      {block.status === "error" && resultError.startsWith("workspace_") ? (
         <Button size="sm" variant="ghost" className="mt-2" onClick={() => void openSettings({ target: "permissions" })}>
           查看会话工作区
         </Button>
@@ -669,10 +680,14 @@ export function ToolCard({
       )}
       {fileFailure && (fileFailure.error.startsWith("session_workspace_") || fileFailure.error.startsWith("workspace_")) && (
         <div className="mt-2 space-y-2">
-          {fileFailure.message && <p className="text-danger">{fileFailure.message}</p>}
-          <Button size="sm" variant="outline" onClick={() => void openSettings({ target: "permissions" })}>
-            查看会话工作区
-          </Button>
+          {fileFailure.historicalWorkspaceFailure
+            ? <p className="text-danger">{fileFailure.historicalWorkspaceFailure}未创建附件副本。</p>
+            : fileFailure.message && <p className="text-danger">{fileFailure.message}</p>}
+          {fileFailure.error.startsWith("workspace_") && (
+            <Button size="sm" variant="outline" onClick={() => void openSettings({ target: "permissions" })}>
+              查看会话工作区
+            </Button>
+          )}
         </div>
       )}
       {hasDetails && !embedded && (

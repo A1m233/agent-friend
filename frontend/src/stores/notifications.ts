@@ -19,12 +19,21 @@ export function getNotificationRecord(id: string): AgentNotification | undefined
   return records.get(id);
 }
 
+// The Bridge retires these ledger entries. A replay from an older snapshot must
+// neither occupy a visible slot nor keep delivery retries running meanwhile.
+function retiredWorkspaceNotice(item: AgentNotification): boolean {
+  return item.kind === "needs_action" && item.approvalId === null && item.runId === null
+    && Boolean(item.sessionId) && /^workspace:[a-f0-9]{64}$/.test(item.eventKey);
+}
+
 function unsettled(item: AgentNotification | undefined): boolean {
-  return item?.delivery.status === "pending" || item?.delivery.status === "prepared";
+  return (item?.delivery.status === "pending" || item?.delivery.status === "prepared")
+    && !retiredWorkspaceNotice(item);
 }
 
 function bubbleCandidate(item: AgentNotification | undefined): boolean {
-  return item?.generationStatus === "ready" && (unsettled(item) || item.delivery.status === "presented");
+  return item?.generationStatus === "ready"
+    && (unsettled(item) || (item.delivery.status === "presented" && !retiredWorkspaceNotice(item)));
 }
 
 function compareCandidates(a: AgentNotification, b: AgentNotification): number {
@@ -135,7 +144,7 @@ export function refreshNotifications({ recheckAfterPending = true } = {}): Promi
 export async function prepareNotification(id: string): Promise<void> {
   const store = useNotificationStore.getState();
   const item = getNotificationRecord(id);
-  if (!store.ready || !item || !["pending", "prepared"].includes(item.delivery.status)
+  if (!store.ready || !item || !unsettled(item)
     || (item.delivery.status === "prepared" && store.ownedAttempts[id] === item.delivery.attempt)
     || preparing.has(id) || (retryAfter.get(id) ?? 0) > Date.now()) return;
   if (!windowId) windowId = crypto.randomUUID();
@@ -164,7 +173,7 @@ export async function recordNotificationPresented(
   id: string, text: string, truncated: boolean,
 ): Promise<void> {
   const item = getNotificationRecord(id);
-  if (!useNotificationStore.getState().ready || !item || item.delivery.status !== "prepared"
+  if (!useNotificationStore.getState().ready || !item || item.delivery.status !== "prepared" || retiredWorkspaceNotice(item)
     || useNotificationStore.getState().ownedAttempts[id] !== item.delivery.attempt
     || presenting.has(id) || (retryAfter.get(`present:${id}`) ?? 0) > Date.now()) return;
   const token = generation;

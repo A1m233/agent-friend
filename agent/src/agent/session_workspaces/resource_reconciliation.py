@@ -65,6 +65,9 @@ def recheck_resources(service: WorkspaceRecoveryService) -> tuple[ResourceBlocke
     for attempt in manager.store.pending_intents():
         if attempt.kind in {"cleanup", "absent"} and not attempt.data["workers"]:
             service._reconcile_intents(attempt.session_key)
+    # Old administrator workers have a separate native journal. Their outcome
+    # can be checked even while the normal command backend is unavailable.
+    service._admin.recheck()
     if runtime is None or not service._tracks_owned_jobs:
         return resource_blockers(manager)
     try:
@@ -107,7 +110,7 @@ def _recheck_counts(
     service._reconcile_counts(operations)
     manager = service.manager
     # A missing public index cannot authorize a retry or elevation. Its
-    # independent SQL receipt can still support a read-only recount, once
+    # independent SQL receipt can still release the original fence once
     # the public owner, scope owner and dispatched worker have all ended.
     for operation in operations:
         attempts = manager.store.count_attempts(operation)

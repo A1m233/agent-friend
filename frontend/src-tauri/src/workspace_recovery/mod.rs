@@ -38,25 +38,28 @@ pub(crate) struct Availability {
     error_code: Option<String>,
 }
 
+// Older chat windows can still invoke these commands. The only ticket the
+// Bridge issued here was for accounting. Do not probe, claim or re-dispatch it.
+// The Bridge reconciles previously dispatched requests from their journals.
+const INVALID_INVOCATION: &str = "workspace_admin_invalid_invocation";
+const UNAVAILABLE: &str = if cfg!(windows) {
+    "workspace_admin_ineligible"
+} else {
+    "workspace_admin_platform_unavailable"
+};
+
 #[tauri::command]
 pub(crate) async fn get_workspace_admin_recovery_availability(
     window: tauri::WebviewWindow,
 ) -> Availability {
-    if window.label() != "chat" {
-        return Availability {
-            available: false,
-            error_code: Some("workspace_admin_invalid_invocation".into()),
-        };
-    }
-    #[cfg(windows)]
-    let result = tauri::async_runtime::spawn_blocking(coordinator::probe)
-        .await
-        .unwrap_or_else(|_| Err("workspace_admin_host_unqualified".into()));
-    #[cfg(not(windows))]
-    let result = Err::<(), String>("workspace_admin_platform_unavailable".into());
+    let code = if window.label() == "chat" {
+        UNAVAILABLE
+    } else {
+        INVALID_INVOCATION
+    };
     Availability {
-        available: result.is_ok(),
-        error_code: result.err(),
+        available: false,
+        error_code: Some(code.into()),
     }
 }
 
@@ -115,45 +118,44 @@ pub(crate) async fn start_workspace_admin_recovery(
     window: tauri::WebviewWindow,
     request_id: String,
 ) -> LaunchResult {
-    if window.label() != "chat"
+    retired_request(window.label(), &request_id)
+}
+
+fn retired_request(label: &str, request_id: &str) -> LaunchResult {
+    if label != "chat"
         || request_id.len() != 32
         || !request_id
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     {
-        return LaunchResult::new(
-            "",
-            "unavailable",
-            Some("workspace_admin_invalid_invocation"),
-        );
+        return LaunchResult::new("", "unavailable", Some(INVALID_INVOCATION));
     }
-    #[cfg(windows)]
-    {
-        let key = request_id.clone();
-        let Ok(hwnd) = window.hwnd() else {
-            return LaunchResult::new(
-                &key,
-                "unavailable",
-                Some("workspace_admin_requester_closed"),
-            );
-        };
-        let owner = hwnd.0 as usize as u64;
-        tauri::async_runtime::spawn_blocking(move || coordinator::start(&key, Some(owner)))
-            .await
-            .unwrap_or_else(|_| {
-                LaunchResult::new(
-                    &request_id,
-                    "requires_reconciliation",
-                    Some("workspace_admin_host_interrupted"),
-                )
-            })
+    LaunchResult::new(request_id, "unavailable", Some(UNAVAILABLE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_chat_request_returns_an_unavailable_receipt() {
+        let id = "1".repeat(32);
+        let receipt = retired_request("chat", &id);
+        assert_eq!(receipt.schema_version, 1);
+        assert_eq!(receipt.request_id, id);
+        assert_eq!(receipt.status, "unavailable");
+        assert_eq!(receipt.error_code.as_deref(), Some(UNAVAILABLE));
     }
-    #[cfg(not(windows))]
-    {
-        LaunchResult::new(
-            &request_id,
-            "unavailable",
-            Some("workspace_admin_platform_unavailable"),
-        )
+
+    #[test]
+    fn invalid_callers_do_not_get_an_echoed_identifier() {
+        for result in [
+            retired_request("pet", &"a".repeat(32)),
+            retired_request("chat", "../ticket"),
+            retired_request("chat", &"g".repeat(32)),
+        ] {
+            assert_eq!(result.error_code.as_deref(), Some(INVALID_INVOCATION));
+            assert!(result.request_id.is_empty());
+        }
     }
 }

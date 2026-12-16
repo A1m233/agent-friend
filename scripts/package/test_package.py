@@ -1076,7 +1076,7 @@ def test_runtime_workspace_maintenance_capability_smoke() -> None:
             "standalone_dispatch": "ordinary_identity_rejected",
             "raw_descriptor": True,
             "count_grant_idempotent": True,
-            "usage_complete": True,
+            "enumeration_verified": True,
             "bound_cleanup": True,
         }
     else:
@@ -1100,7 +1100,7 @@ def test_workspace_smoke_verifies_host_content_denial(tmp_path, monkeypatch) -> 
     _require_access_denied(path)
 
 
-def test_frozen_workspace_fixture_creates_only_the_fixed_pair(tmp_path) -> None:
+def test_frozen_workspace_fixture_separates_private_leaves_and_cleanup(tmp_path) -> None:
     from capability_smoke.workspace_maintenance import _CREATE_FIXTURE
 
     workspace = tmp_path / "command-workspaces" / "session-fixture"
@@ -1113,10 +1113,95 @@ def test_frozen_workspace_fixture_creates_only_the_fixed_pair(tmp_path) -> None:
         for path in workspace.rglob("*")
         if path.is_file()
     } == {
-        "private/selected.bin": b"AF managed workspace selected\n",
-        "private/other.bin": b"AF managed workspace other\n",
+        "selected.bin": b"AF managed workspace selected\n",
+        "other.bin": b"AF managed workspace other\n",
+        "private/cleanup.bin": b"AF private cleanup fixture\n",
     }
     assert subprocess.run(command, cwd=workspace, capture_output=True).returncode != 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows bound listing handles")
+def test_frozen_workspace_requires_actual_enumeration_denial(tmp_path, monkeypatch):
+    from agent.session_workspaces import native
+    from agent.session_workspaces.manager import WorkspaceManager
+    from capability_smoke.workspace_maintenance import _require_private_directory
+
+    manager = WorkspaceManager(tmp_path / "workspaces", tmp_path / "state")
+    scope = manager.ensure(manager.plan("qualification"))
+    with pytest.raises(FileNotFoundError):
+        _require_private_directory(scope)
+    (scope.path / "private").mkdir()
+    with pytest.raises(RuntimeError, match="unexpectedly listed"):
+        _require_private_directory(scope)
+
+    original = native.pin_relative
+    error = PermissionError(errno.EACCES, "synthetic denial")
+
+    def denied(root, name, *, directory, access="identity"):
+        if name == "private" and directory and access == "list":
+            raise error
+        return original(root, name, directory=directory, access=access)
+
+    monkeypatch.setattr(native, "pin_relative", denied)
+    error.winerror = 5
+    _require_private_directory(scope)
+    error.winerror = 32
+    with pytest.raises(PermissionError):
+        _require_private_directory(scope)
+
+
+@pytest.mark.parametrize("grant_delete", [False, True])
+def test_frozen_workspace_checks_required_workers_and_rejects_unattributed_processes(grant_delete):
+    from agent.session_workspaces.types import RootBinding
+    from capability_smoke.workspace_maintenance import _verify_workers
+
+    scope = SimpleNamespace(key="test", binding=RootBinding(1, "a" * 32))
+    read = {"operation_id": "read-request", "worker_process_id": "reader"}
+    stages = [
+        {
+            "status": "verified",
+            "capability": capability,
+            "worker_execution": "exited",
+            "worker_exit_code": 0,
+            "worker_process_id": capability,
+        }
+        for capability in (("count", "delete") if grant_delete else ("count",))
+    ]
+    grant = {
+        "receipt": "delete:test",
+        "binding": {"volume": 1, "file_id": "a" * 32},
+        "status": "verified",
+        "stages": stages,
+    }
+
+    def closed(pid, run):
+        return SimpleNamespace(
+            process_id=pid,
+            run_id=run,
+            tool_call_id=run,
+            tool_name="workspace_maintenance",
+            execution_result="exited",
+            resource_state="closed",
+            exit_code=0,
+            sandbox_type="windowsRestrictedToken",
+        )
+
+    cleanup = [closed(s["capability"], "clean_one_" + s["capability"]) for s in stages]
+    workers = (closed("reader", "read-request"), *cleanup)
+    ids = _verify_workers(workers, scope, read, grant)
+    assert ids["read"] == "reader" and ids["count"] == "count"
+    assert ("delete" in ids) == grant_delete
+    with pytest.raises(RuntimeError, match="identities"):
+        _verify_workers(workers[:-1], scope, read, grant)
+    with pytest.raises(RuntimeError, match="identities"):
+        _verify_workers((*workers, closed("extra", "clean_one_delete")), scope, read, grant)
+    with pytest.raises(RuntimeError, match="receipt"):
+        _verify_workers(workers, scope, read, grant | {"receipt": "delete:other"})
+    with pytest.raises(RuntimeError, match="stages"):
+        _verify_workers(workers, scope, read, grant | {"stages": []})
+    workers[-1].resource_state = "unverified"
+    with pytest.raises(RuntimeError, match="closure"):
+        _verify_workers(workers, scope, read, grant)
 
 
 def test_frozen_workspace_smoke_requires_real_worker_and_ready_environment(

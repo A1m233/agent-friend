@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -170,7 +171,7 @@ def run(executable: Path, report: Path, *, case: str = "artifact") -> dict[str, 
         result["host_cost_metadata_network_disabled"] = True
         from agent.command_runtime import CommandRuntime
         from agent.command_runtime.runtime import sandbox_context
-        from agent.command_runtime.workspace import check_workspace_budget, reject_linked_path
+        from agent.command_runtime.workspace import reject_linked_path
         from agent.paths import sessions_dir
 
         host_sid = _host_sid()
@@ -342,20 +343,26 @@ def run(executable: Path, report: Path, *, case: str = "artifact") -> dict[str, 
             raise RuntimeError("ordinary host observed a different fixture identity")
         result["host_binding_verified"] = True
         payload = workdir / "private" / "payload.bin"
-        if payload.read_bytes() != PAYLOAD:
-            raise RuntimeError("host content verification failed")
-        files = list(workdir.rglob("*"))
-        check_workspace_budget(workdir)
-        if sorted(path.relative_to(workdir).as_posix() for path in files) != [
-            "private",
-            "private/payload.bin",
+        reject_linked_path(payload)
+        if list(workdir.iterdir()) != [payload.parent] or list(payload.parent.iterdir()) != [
+            payload
         ]:
             raise RuntimeError("unexpected fixture objects")
+        info = payload.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(PAYLOAD):
+            raise RuntimeError("unexpected private payload")
+        with payload.open("rb") as source:
+            opened = os.fstat(source.fileno())
+            if (
+                opened.st_nlink != 1
+                or not os.path.samestat(info, opened)
+                or source.read(len(PAYLOAD) + 1) != PAYLOAD
+            ):
+                raise RuntimeError("host content verification failed")
         result["host_after"] = {
             "read_verified": True,
-            "budget_complete": True,
-            "file_count": 1,
-            "total_bytes": payload.stat().st_size,
+            "fixture_verified": True,
+            "payload_bytes": info.st_size,
         }
         command("grant_delete")
         # Cleanup is an independent fixed-fixture authorization; never user data.

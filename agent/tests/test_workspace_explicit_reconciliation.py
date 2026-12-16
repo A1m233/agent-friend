@@ -205,7 +205,8 @@ def test_legacy_bound_receipt_needs_host_identity_and_never_grants_delete(tmp_pa
     resolve_cleanup(
         manager, known.case_id, action="retain", session_exists=sessions.exists, session_ids=["A"]
     )
-    assert manager.preflight(manager.plan("A")).bytes == len(b"original")
+    manager.preflight(manager.plan("A"))
+    assert (manager.plan("A").path / "keep").read_bytes() == b"original"
 
 
 def test_logical_delete_without_worker_can_be_checked_while_runtime_is_unavailable(
@@ -278,7 +279,7 @@ def test_orphan_host_and_writer_require_two_trusted_boot_observations(
                 return selected
 
             monkeypatch.setattr(boot, "compare_boot_observations", compare)
-            assert manager.preflight(other).files == 0
+            manager.preflight(other)
             if relation != "changed":
                 assert len(recheck_resources(service)) == 2
                 with pytest.raises(WorkspaceConflict, match="unbounded_host"):
@@ -305,7 +306,7 @@ def test_reused_reservation_does_not_inherit_old_boot_witness(
         assert len(manager.store.unbounded_host_uses()) == 1
 
 
-def test_orphan_count_requires_owner_release_and_restart_then_real_recount(
+def test_orphan_count_requires_owner_release_and_restart_before_settlement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -329,7 +330,8 @@ def test_orphan_count_requires_owner_release_and_restart_then_real_recount(
             assert recheck_resources(service)
         assert not recheck_resources(service)
         receipt = manager.store.snapshot(target.key, target.binding).receipt
-        assert receipt and receipt.status == "verified"
+        assert receipt and receipt.status == "partial"
+        assert receipt.last_error == "workspace_recovery_outcome_unknown"
         manager.store.begin_host_use("external")
         manager.store.finish_host_use("external", resource_state="not_created")
 
@@ -367,7 +369,9 @@ def test_v7_interrupted_intent_survives_upgrade_before_first_reconciliation(
     (case,) = cleanup_cases(reopened)
     assert case.can_retain and case.case_id == pending.case_id
     resolve_cleanup(reopened, case.case_id, action="retain", session_exists=lambda sid: sid == "A")
-    assert reopened.preflight(reopened.plan("A")).files == int(bound)
+    reopened.preflight(reopened.plan("A"))
+    if bound:
+        assert (reopened.plan("A").path / "asset").read_bytes() == b"original"
 
 
 def test_unverified_session_or_corrupt_subject_never_authorizes_cleanup(tmp_path: Path) -> None:
@@ -391,7 +395,7 @@ def test_unverified_session_or_corrupt_subject_never_authorizes_cleanup(tmp_path
     assert (manager.plan("A").path / "keep").read_bytes() == b"original"
 
 
-def test_public_count_without_index_waits_for_owner_then_only_recounts(
+def test_public_count_without_index_waits_for_owner_then_only_releases_fence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager = WorkspaceManager(tmp_path / "workspaces")
@@ -406,7 +410,8 @@ def test_public_count_without_index_waits_for_owner_then_only_recounts(
             assert recheck_resources(service)
         assert not recheck_resources(service)
         (attempt,) = manager.store.count_attempts()
-        assert attempt.projection and attempt.projection["usage_status"] == "compliant"
+        assert attempt.projection and attempt.projection["phase"] == "count_not_dispatched"
+        assert "usage_status" not in attempt.projection
         assert not service._index().path.exists()
         manager.store.begin_host_use("external")
         manager.store.finish_host_use("external", resource_state="not_created")

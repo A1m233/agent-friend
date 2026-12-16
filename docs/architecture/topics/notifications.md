@@ -4,13 +4,13 @@
 
 ## 一条消息涉及哪些记录？
 
-[Bridge 装配][assembly]把执行终态、恢复、审批和工作区事件接到通知服务。[通知事实][py:NotificationFact]以用户和事件键确定通知 ID。[账本受理][py:NotificationStore.accept]在同一事务保存事实与桌宠渠道记录，重复受理沿用原记录。通知管理器只负责桌面提示，不会为此重新发起业务执行。
+[Bridge 装配][assembly]把执行终态、恢复和审批事件接到通知服务。[通知事实][py:NotificationFact]以用户和事件键确定通知 ID。[账本受理][py:NotificationStore.accept]在同一事务保存事实与桌宠渠道记录，重复受理沿用原记录。通知管理器只负责桌面提示，不会为此重新发起业务执行。
 
 | 触发来源 | 通知如何识别 | 业务结果在哪里查 |
 | --- | --- | --- |
 | [对话终态][py:NotificationService.on_terminal]和[中断恢复][py:NotificationService.on_recovered] | 同一会话和执行共用一个事件键。成功时需按[通知取文规则][reply-display]取得完整答复。执行失败提示失败。因断连、消费方离开或宿主丢失而取消时提示中断。主动停止不产生普通中断通知。 | 查[任务归属和实际采纳][meaning]。仅写记忆、无呈现及待办提醒的执行不产生普通结果提示。[主动气泡][py:ListenerRegistry.manage_ambient_notifications]（`ambient`）复用已有正文。 |
 | [审批][py:NotificationService.on_approval] | 每个审批请求独立。处理后复核尚未呈现的通知。 | 查审批请求当前状态。关闭气泡不会作出审批决定。 |
-| [工作区访问故障][py:NotificationService.on_workspace_failure] | 回调只唤醒后台。以故障记录中的事件为单位，用[固定文案][workspace]提示处理。 | 呈现前再核实故障仍在，读取失败时保留未知。确认恢复后使待显示项失效或关闭已显示项。点击跳转权限设置。 |
+| [旧工作区计量提醒][py:NotificationService._retire_workspace_notices] | 不再生成计量恢复提示。旧账本中已展示的提示关闭，尚未投递的提示取消。 | 根据原通知类型、事件键和归属识别，保留普通审批和结果通知。历史提醒不触发命令重放。 |
 | [待办到期][py:NotificationService.on_todo] | 按单次提醒 ID 受理，用待办标题和说明。 | [提醒编排][scheduling]负责会话卡片、固定 IM 提醒及后续 Agent 回复。定时任务的 IM 结果也由任务侧单独投递。 |
 | [跨会话主动分享][py:NotificationService.on_prepared_message] | 按[跨会话投递][py:SessionDeliveryService.submit]的 ID 复用已写入的正文，沿用新回复显示策略。 | `session_delivery` 负责[目标会话写入][py:SessionManager.append_delivered_message]和[可选 IM、失败反馈][im]。桌宠气泡被抑制不撤销目标消息，IM 回执也不代替桌面呈现。自主发起条件见[陪伴流程][companionship]。 |
 
@@ -57,8 +57,7 @@ Bridge [发布通知变化][py:ListenerRegistry.publish_notification_change]后�
 [py:NotificationService.on_recovered]: ../../../agent_bridge/src/agent_bridge/notifications/service.py
 [meaning]: session-semantics.md
 [py:NotificationService.on_approval]: ../../../agent_bridge/src/agent_bridge/notifications/service.py
-[py:NotificationService.on_workspace_failure]: ../../../agent_bridge/src/agent_bridge/notifications/service.py
-[workspace]: ../../../agent_bridge/src/agent_bridge/notifications/workspace.py
+[py:NotificationService._retire_workspace_notices]: ../../../agent_bridge/src/agent_bridge/notifications/service.py
 [py:NotificationService.on_todo]: ../../../agent_bridge/src/agent_bridge/notifications/service.py
 [scheduling]: scheduling.md
 [py:NotificationService.on_prepared_message]: ../../../agent_bridge/src/agent_bridge/notifications/service.py
