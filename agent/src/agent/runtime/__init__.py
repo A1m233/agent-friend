@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, nullcontext
@@ -83,6 +84,7 @@ from .models import (
 )
 from .scheduler import RunScheduler, RuntimeActivitySnapshot, RuntimeDrainReport
 from .steering import InputTicket, RunInputBuffer, SamplingPreempted
+from .terminal import persist_run_terminal
 
 if TYPE_CHECKING:
     from ..session_requests.user_input import UserInput
@@ -205,6 +207,7 @@ class AgentRuntime:
         self._recent_terminal_ttl = recent_terminal_ttl
         self._recent_terminal_limit = recent_terminal_limit
         self._thread: threading.Thread | None = None
+        self._cancel_observers: list[Callable[[str, str], None]] = []
         self._stop_evt = threading.Event()
         self._last_dispatch_finished_at = datetime.now(UTC)
         self._session_turn_guard = session_turn_guard or (lambda _session_id: nullcontext())
@@ -214,6 +217,8 @@ class AgentRuntime:
             max_queued_runs=max_queued_runs,
             max_session_queue=max_session_queue,
             on_run_changed=self._handle_run_changed,
+            on_cancelled=self._propagate_cancel,
+            known_run=lambda run_id: self.get_run_snapshot(run_id) is not None,
         )
         self._register_default_hooks()
 
@@ -300,41 +305,55 @@ class AgentRuntime:
         """启动各 EventSource + dispatch thread；idempotent。"""
         if self._thread is not None:
             return None
-        self._scheduler.start()
+        if not self._scheduler.start():
+            raise RuntimeError("previous runtime has not stopped")
         for src in self._sources:
             src.start(self._inbox)
         self._stop_evt.clear()
         self._thread = threading.Thread(target=self._run, daemon=True, name="AgentRuntime")
         self._thread.start()
 
-    def stop(self, timeout: float = 5.0) -> None:
-        """停止各 source + dispatch thread；幂等。
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Stop accepting immediately. Do not recycle a still-owned worker generation."""
+        deadline = time.monotonic() + timeout
+        if self._thread is not None:
+            self._stop_evt.set()
+            self._inbox.put(_SENTINEL)
+        stopped = self._scheduler.stop(timeout=max(0, deadline - time.monotonic()))
+        if self._thread is not None:
+            for src in self._sources:
+                try:
+                    src.stop()
+                except Exception:
+                    logger.exception("failed to stop source %s", getattr(src, "name", "?"))
+            self._thread.join(timeout=max(0, deadline - time.monotonic()))
+            if not self._thread.is_alive():
+                self._thread = None
+                # Detached sources and late events can only address the retired inbox.
+                self._inbox = queue.Queue()
+        if not stopped or self._thread is not None:
+            logger.error("AgentRuntime did not stop within %.1fs", timeout)
+            return False
+        return True
 
-        Args:
-            timeout: dispatch thread join 的超时时间（秒）。超时不抛——
-                daemon thread 会随进程退出，避免阻塞 shutdown。
-        """
-        if self._thread is None:
-            self._scheduler.stop(timeout=timeout)
-            return
-        self._stop_evt.set()
-        self._inbox.put(_SENTINEL)  # 唤醒阻塞在 inbox.get() 的 dispatch loop
-        for src in self._sources:
+    def resume_after_drain(self) -> bool:
+        return (
+            self._thread is not None
+            and self._thread.is_alive()
+            and not self._stop_evt.is_set()
+            and self._scheduler.resume_after_drain()
+        )
+
+    def add_cancel_observer(self, observer: Callable[[str, str], None]) -> None:
+        """Register a run-scoped effect for the first accepted stop, before startup."""
+        self._cancel_observers.append(observer)
+
+    def _propagate_cancel(self, request: RunRequest) -> None:
+        for observer in self._cancel_observers:
             try:
-                src.stop()
+                observer(request.session_id, request.run_id)
             except Exception:
-                logger.warning(
-                    "source %r stop 抛异常",
-                    getattr(src, "name", "?"),
-                    exc_info=True,
-                )
-        self._thread.join(timeout=timeout)
-        if not self._thread.is_alive():
-            self._thread = None
-        else:
-            logger.error("AgentRuntime legacy dispatch thread 未在 %.1fs 内停止", timeout)
-        if not self._scheduler.stop(timeout=timeout):
-            logger.error("AgentRuntime scheduler 未在 %.1fs 内干净停止", timeout)
+                logger.exception("failed to propagate cancellation for %s", request.run_id)
 
     def submit(
         self,
@@ -402,6 +421,9 @@ class AgentRuntime:
             kwargs["latency_started_ms"] = latency_started_ms
         return self._scheduler.submit(RunRequest(**kwargs))
 
+    def wait_for_stopping_owner(self, session_id: str, timeout: float) -> bool:
+        return self._scheduler.wait_for_stopping_owner(session_id, timeout)
+
     def offer_user_input(self, session_id: str, message: UserInput) -> InputTicket | None:
         """Return the writer's confirmation ticket, or None to start a successor."""
         return self._scheduler.offer_user_input(session_id, message)
@@ -435,6 +457,7 @@ class AgentRuntime:
         *,
         expected_session_id: str,
         required_control_scope: str,
+        terminal_wait: float = 0.0,
     ) -> tuple[RunCancelResult, RunSnapshot | None]:
         snapshot = self.get_run_snapshot(run_id)
         if snapshot is None:
@@ -445,11 +468,24 @@ class AgentRuntime:
             return RunCancelResult.SCOPE_MISMATCH, snapshot
         if snapshot.status is RunStatus.TERMINAL:
             return RunCancelResult.ALREADY_TERMINAL, snapshot
-        return self._scheduler.cancel_run(
+        result, current = self._scheduler.cancel_run(
             run_id,
             expected_session_id=expected_session_id,
             required_control_scope=required_control_scope,
+            terminal_wait=terminal_wait,
         )
+        if result is RunCancelResult.NOT_FOUND:
+            latest = self.get_run_snapshot(run_id)
+            if (
+                latest is not None
+                and latest.status is RunStatus.TERMINAL
+                and (
+                    latest.session_id == expected_session_id
+                    and latest.control_scope == required_control_scope
+                )
+            ):
+                return RunCancelResult.ALREADY_TERMINAL, latest
+        return result, current
 
     def activity_snapshot(self) -> RuntimeActivitySnapshot:
         return self._scheduler.activity_snapshot()
@@ -482,6 +518,8 @@ class AgentRuntime:
 
     def _handle_run_changed(self, snapshot: RunSnapshot) -> None:
         with self._run_lock:
+            if snapshot.run_id in self._recent_terminal_snapshots:
+                return
             self._listeners.ensure_run_journal(snapshot.run_id, snapshot.session_id)
             if snapshot.status is RunStatus.TERMINAL:
                 self._active_run_snapshots.pop(snapshot.run_id, None)
@@ -498,7 +536,10 @@ class AgentRuntime:
                 observer(snapshot)
             except Exception:
                 logger.exception("run receipt observer failed: %s", snapshot.run_id)
-        self._listeners.publish_run_change(snapshot)
+        try:
+            self._listeners.publish_run_change(snapshot)
+        except Exception:
+            logger.exception("run snapshot broadcast failed: %s", snapshot.run_id)
         if snapshot.status is RunStatus.TERMINAL:
             for observer in tuple(getattr(self, "_terminal_observers", ())):
                 try:
@@ -571,6 +612,8 @@ class AgentRuntime:
         """dispatch loop 主体（独立 thread 里跑）。"""
         while not self._stop_evt.is_set():
             ev = self._inbox.get()
+            if self._stop_evt.is_set():
+                return
             if ev is _SENTINEL:
                 continue
             if not isinstance(ev, (UserEvent, SystemTriggerEvent)):
@@ -736,44 +779,36 @@ class AgentRuntime:
             conv.set_input_accepted_callback(handle.mark_input_accepted)
         started_at = handle.snapshot().started_at
 
-        def persist_terminal(terminal: RunTerminal) -> None:
+        def persist_terminal(terminal: RunTerminal) -> RunTerminal:
             final_outcome = terminal.outcome
             final_reason = terminal.reason_code
             try:
                 with self._session_turn_guard(request.session_id):
-                    conv.append_run_terminal_event(
-                        run_id=request.run_id,
-                        status=(
-                            "completed"
-                            if terminal.outcome is RunOutcome.COMPLETED
-                            else "failed"
-                            if terminal.outcome is RunOutcome.FAILED
-                            else "interrupted"
-                        ),
-                        reason_code=terminal.reason_code,
-                        owner_runtime_instance_id=request.runtime_instance_id,
-                        started_at=started_at,
-                        finished_at=terminal.finished_at,
-                    )
+                    saved = persist_run_terminal(conv, request, terminal, started_at)
+                    final_outcome, final_reason = saved.outcome, saved.reason_code
+                    return saved
             except BaseException as persist_error:
                 logger.exception("run terminal persistence failed: %s", request.run_id)
                 if terminal.outcome is RunOutcome.FAILED and terminal.error is not None:
                     terminal.error.add_note(
                         f"Run terminal persistence also failed ({type(persist_error).__name__})."
                     )
-                    return  # Preserve the failure that stopped the execution.
+                    return terminal
                 final_outcome = RunOutcome.FAILED
                 final_reason = run_failure_reason_code(
                     persist_error, default="run_terminal_persist_failed"
                 )
                 raise
             finally:
-                self._listeners.finish_run(
-                    request.event,
-                    run_id=request.run_id,
-                    outcome=final_outcome,
-                    reason_code=final_reason,
-                )
+                try:
+                    self._listeners.finish_run(
+                        request.event,
+                        run_id=request.run_id,
+                        outcome=final_outcome,
+                        reason_code=final_reason,
+                    )
+                except Exception:
+                    logger.exception("failed to broadcast run terminal: %s", request.run_id)
 
         handle.set_terminal_callback(persist_terminal)
         turn_start_idx = len(session.events)

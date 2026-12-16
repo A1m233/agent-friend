@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
-import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -31,12 +31,7 @@ from .models import (
     ScheduledTriggerKind,
 )
 
-_NON_TERMINAL_STATES = (
-    ScheduledOccurrenceState.PENDING.value,
-    ScheduledOccurrenceState.CLAIMED.value,
-    ScheduledOccurrenceState.SUBMITTED.value,
-    ScheduledOccurrenceState.RUNNING.value,
-)
+logger = logging.getLogger(__name__)
 _ON_TIME_GRACE = timedelta(minutes=1)
 
 
@@ -51,7 +46,8 @@ _OCCURRENCE_REFS = ReferenceSource(
 class ScheduledTaskStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or scheduled_tasks_db_path()
-        self._lock = threading.RLock()
+        self._reconcile: Callable[[ScheduledOccurrence], None] | None = None
+        self._deferred: dict[str, datetime] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
         self.notifications = ScheduledNotificationStore(self._connect, self._transaction)
@@ -153,6 +149,46 @@ class ScheduledTaskStore:
             result.update(_OCCURRENCE_REFS.references(conn, candidates, check))
             return result
 
+    def set_reconciler(self, reconcile: Callable[[ScheduledOccurrence], None]) -> None:
+        """Check the previous execution without holding this database's write lock."""
+        self._reconcile = reconcile
+
+    def _check_previous(self, task_id: str) -> set[tuple[str, str | None, str | None]]:
+        if self._reconcile is None:
+            return set()
+        with self._connect(short=True) as conn:
+            rows = conn.execute(
+                """SELECT * FROM scheduled_occurrences
+                WHERE task_id=? AND state IN ('submitted','running')""",
+                (task_id,),
+            ).fetchall()
+        checked = set()
+        for row in rows:
+            occurrence = _occurrence_from_row(row)
+            self._reconcile(occurrence)
+            checked.add((occurrence.id, occurrence.session_id, occurrence.run_id))
+        return checked
+
+    def _blocked(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        checked: set[tuple[str, str | None, str | None]],
+    ) -> bool:
+        rows = conn.execute(
+            """SELECT id,state,session_id,run_id FROM scheduled_occurrences
+            WHERE task_id=? AND state IN ('pending','claimed','submitted','running')""",
+            (task_id,),
+        ).fetchall()
+        for row in rows:
+            if (
+                self._reconcile is not None
+                and row["state"] in ("submitted", "running")
+                and (row["id"], row["session_id"], row["run_id"]) not in checked
+            ):
+                raise ScheduledTaskError("run_unconfirmed", "上次运行发生变化，请重新核对。")
+        return bool(rows)
+
     def create_due_occurrences(
         self,
         now: datetime,
@@ -161,88 +197,125 @@ class ScheduledTaskStore:
         limit: int = 100,
     ) -> list[str]:
         current = _as_utc(now)
-        created: list[str] = []
-        with self._transaction() as conn:
+        self._deferred = {key: at for key, at in self._deferred.items() if at > current}
+        with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM scheduled_tasks
                 WHERE status = 'active' AND next_fire_at_utc IS NOT NULL
                     AND next_fire_at_utc <= ?
+                    AND id NOT IN (SELECT value FROM json_each(?))
                 ORDER BY next_fire_at_utc, id LIMIT ?
                 """,
-                (_dump_dt(current), limit),
+                (_dump_dt(current), json.dumps(list(self._deferred)), limit),
             ).fetchall()
-            for row in rows:
-                task = _task_from_row(row)
-                first_due = task.next_fire_at_utc
-                if first_due is None:
-                    continue
-                window = advance_due_window(
-                    task.schedule,
-                    first_due,
-                    current,
-                    generated_count=task.fire_count,
-                )
-                outcome: ScheduledOccurrenceOutcome | None = None
-                reason_code = ""
-                state = ScheduledOccurrenceState.PENDING
-                if window.latest_due_at < current - max_lateness:
-                    state = ScheduledOccurrenceState.TERMINAL
-                    outcome = ScheduledOccurrenceOutcome.EXPIRED
-                    reason_code = "missed_beyond_lateness_window"
-                elif self._has_non_terminal_occurrence(conn, task.id):
-                    state = ScheduledOccurrenceState.TERMINAL
-                    outcome = ScheduledOccurrenceOutcome.SKIPPED
-                    reason_code = "task_run_in_progress"
-                trigger = (
-                    ScheduledTriggerKind.CATCH_UP
-                    if window.due_count > 1 or window.latest_due_at < current - _ON_TIME_GRACE
-                    else ScheduledTriggerKind.SCHEDULED
-                )
-                occurrence = _new_occurrence(
-                    task,
-                    trigger_kind=trigger,
-                    scheduled_at=window.latest_due_at,
-                    now=current,
-                    state=state,
-                    outcome=outcome,
-                    reason_code=reason_code,
-                    coalesced_count=max(0, window.due_count - 1),
-                    coalesced_from=(window.earliest_due_at if window.due_count > 1 else None),
-                )
-                if self._insert_occurrence(
-                    conn, occurrence, schedule_key=_schedule_key(task.id, window.latest_due_at)
-                ):
-                    created.append(occurrence.id)
-                next_status = (
-                    ScheduledTaskStatus.ACTIVE
-                    if window.next_fire_at is not None
-                    else ScheduledTaskStatus.EXHAUSTED
-                )
-                conn.execute(
-                    """
-                    UPDATE scheduled_tasks SET next_fire_at_utc = ?, status = ?,
-                        fire_count = ?, revision = revision + 1, updated_at = ?
-                    WHERE id = ? AND revision = ?
-                    """,
-                    (
-                        _dump_dt(window.next_fire_at),
-                        next_status.value,
-                        task.fire_count + window.due_count,
-                        _dump_dt(current),
-                        task.id,
-                        task.revision,
-                    ),
-                )
+        created: list[str] = []
+        for row in rows:
+            try:
+                item = self._create_due(_task_from_row(row), current, max_lateness)
+                if item is not None:
+                    created.append(item)
+            except Exception:
+                # Keep the original plan point. Avoid starving later rows or
+                # spinning the coordinator on this same overdue task.
+                self._deferred[row["id"]] = current + timedelta(seconds=1)
+                logger.exception("Scheduled task deferred task=%s", row["id"])
         return created
 
-    def create_manual_occurrence(self, task_id: str, *, now: datetime) -> ScheduledOccurrence:
-        current = _as_utc(now)
-        with self._transaction() as conn:
+    def _create_due(
+        self, observed: ScheduledTask, current: datetime, max_lateness: timedelta
+    ) -> str | None:
+        checked = self._check_previous(observed.id)
+        with self._transaction(short=True) as conn:
+            task = self._require_task(conn, observed.id)
+            first_due = task.next_fire_at_utc
+            if (
+                first_due is None
+                or task.revision != observed.revision
+                or first_due != observed.next_fire_at_utc
+            ):
+                return None
+            window = advance_due_window(
+                task.schedule,
+                first_due,
+                current,
+                generated_count=task.fire_count,
+            )
+            outcome: ScheduledOccurrenceOutcome | None = None
+            reason_code = ""
+            state = ScheduledOccurrenceState.PENDING
+            if window.latest_due_at < current - max_lateness:
+                state = ScheduledOccurrenceState.TERMINAL
+                outcome = ScheduledOccurrenceOutcome.EXPIRED
+                reason_code = "missed_beyond_lateness_window"
+            elif self._blocked(conn, task.id, checked):
+                state = ScheduledOccurrenceState.TERMINAL
+                outcome = ScheduledOccurrenceOutcome.SKIPPED
+                reason_code = "task_run_in_progress"
+            trigger = (
+                ScheduledTriggerKind.CATCH_UP
+                if window.due_count > 1 or window.latest_due_at < current - _ON_TIME_GRACE
+                else ScheduledTriggerKind.SCHEDULED
+            )
+            occurrence = _new_occurrence(
+                task,
+                trigger_kind=trigger,
+                scheduled_at=window.latest_due_at,
+                now=current,
+                state=state,
+                outcome=outcome,
+                reason_code=reason_code,
+                coalesced_count=max(0, window.due_count - 1),
+                coalesced_from=(window.earliest_due_at if window.due_count > 1 else None),
+            )
+            inserted = self._insert_occurrence(
+                conn, occurrence, schedule_key=_schedule_key(task.id, window.latest_due_at)
+            )
+            next_status = (
+                ScheduledTaskStatus.ACTIVE
+                if window.next_fire_at is not None
+                else ScheduledTaskStatus.EXHAUSTED
+            )
+            conn.execute(
+                """
+                UPDATE scheduled_tasks SET next_fire_at_utc = ?, status = ?,
+                    fire_count = ?, revision = revision + 1, updated_at = ?
+                WHERE id = ? AND revision = ?
+                """,
+                (
+                    _dump_dt(window.next_fire_at),
+                    next_status.value,
+                    task.fire_count + window.due_count,
+                    _dump_dt(current),
+                    task.id,
+                    task.revision,
+                ),
+            )
+            return occurrence.id if inserted else None
+
+    def create_manual_occurrence(
+        self, task_id: str, *, now: datetime, expected_revision: int | None = None
+    ) -> ScheduledOccurrence:
+        try:
+            return self._manual(task_id, _as_utc(now), expected_revision)
+        except ScheduledTaskError:
+            raise
+        except Exception as exc:
+            raise ScheduledTaskError(
+                "run_unconfirmed", "暂时无法确认运行状态，请先核对任务历史。"
+            ) from exc
+
+    def _manual(
+        self, task_id: str, current: datetime, expected_revision: int | None
+    ) -> ScheduledOccurrence:
+        checked = self._check_previous(task_id)
+        with self._transaction(short=True) as conn:
             task = self._require_task(conn, task_id)
+            if expected_revision is not None and task.revision != expected_revision:
+                raise _revision_error(expected_revision, task.revision)
             if task.status is ScheduledTaskStatus.DELETED:
                 raise ScheduledTaskError("invalid_task_state", "已删除任务不能立即运行")
-            blocked = self._has_non_terminal_occurrence(conn, task.id)
+            blocked = self._blocked(conn, task.id, checked)
             occurrence = _new_occurrence(
                 task,
                 trigger_kind=ScheduledTriggerKind.MANUAL,
@@ -270,7 +343,7 @@ class ScheduledTaskStore:
     ) -> list[ScheduledOccurrenceClaim]:
         current = _as_utc(now)
         claimed: list[ScheduledOccurrenceClaim] = []
-        with self._transaction() as conn:
+        with self._transaction(short=True) as conn:
             conn.execute(
                 """
                 UPDATE scheduled_occurrences SET state = 'pending', claim_until = NULL,
@@ -316,6 +389,24 @@ class ScheduledTaskStore:
                 claimed.append(ScheduledOccurrenceClaim(fresh, task))
         return claimed
 
+    def release_claims(self, claims: list[ScheduledOccurrenceClaim], now: datetime) -> None:
+        """Return only the unsubmitted tail of this driver's own batch."""
+        with self._transaction(short=True) as conn:
+            conn.executemany(
+                """UPDATE scheduled_occurrences SET state='pending', claim_until=NULL, updated_at=?
+                WHERE id=? AND state='claimed' AND session_id=? AND run_id=? AND claim_until=?""",
+                (
+                    (
+                        _dump_dt(now),
+                        item.id,
+                        item.session_id,
+                        item.run_id,
+                        _dump_dt(item.claim_until),
+                    )
+                    for item in (claim.occurrence for claim in claims)
+                ),
+            )
+
     def mark_submitted(
         self,
         occurrence_id: str,
@@ -323,10 +414,12 @@ class ScheduledTaskStore:
         now: datetime,
         skill_source: str | None,
         skill_version: str | None,
+        claim: ScheduledOccurrence | None = None,
     ) -> ScheduledOccurrence:
         return self._transition(
             occurrence_id,
             expected=(ScheduledOccurrenceState.CLAIMED,),
+            claim=claim,
             state=ScheduledOccurrenceState.SUBMITTED,
             now=now,
             skill_source=skill_source,
@@ -334,11 +427,14 @@ class ScheduledTaskStore:
             clear_claim=True,
         )
 
-    def mark_running(self, occurrence_id: str, *, now: datetime) -> ScheduledOccurrence:
+    def mark_running(
+        self, occurrence_id: str, *, now: datetime, identity: tuple[str, str] | None = None
+    ) -> ScheduledOccurrence:
         return self._transition(
             occurrence_id,
             expected=(ScheduledOccurrenceState.SUBMITTED,),
             state=ScheduledOccurrenceState.RUNNING,
+            identity=identity,
             now=now,
             started_at=_as_utc(now),
         )
@@ -351,6 +447,8 @@ class ScheduledTaskStore:
         reason_code: str,
         now: datetime,
         started_at: datetime | None = None,
+        claim: ScheduledOccurrence | None = None,
+        identity: tuple[str, str] | None = None,
         expected: tuple[ScheduledOccurrenceState, ...] = (
             ScheduledOccurrenceState.CLAIMED,
             ScheduledOccurrenceState.SUBMITTED,
@@ -361,6 +459,8 @@ class ScheduledTaskStore:
             occurrence_id,
             expected=expected,
             state=ScheduledOccurrenceState.TERMINAL,
+            claim=claim,
+            identity=identity,
             now=now,
             outcome=outcome,
             reason_code=reason_code,
@@ -370,10 +470,16 @@ class ScheduledTaskStore:
         )
 
     def recover_startup(
-        self, now: datetime, terminal_lookup: Callable[[str], tuple[str, str] | None] | None = None
+        self,
+        now: datetime,
+        terminal_lookup: Callable[[str], tuple[str, str] | None] | None = None,
+        *,
+        recover: Callable[[ScheduledOccurrence], bool] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> dict[str, int]:
+        """Release only unsubmitted claims. Resolve other owners outside the write lock."""
         current = _as_utc(now)
-        with self._transaction() as conn:
+        with self._transaction(short=True) as conn:
             released = conn.execute(
                 """
                 UPDATE scheduled_occurrences SET state = 'pending', claim_until = NULL,
@@ -381,31 +487,42 @@ class ScheduledTaskStore:
                 """,
                 (_dump_dt(current),),
             ).rowcount
-            if terminal_lookup is not None:
-                rows = conn.execute(
-                    "SELECT id,run_id FROM scheduled_occurrences WHERE state IN ('submitted','running')"
-                ).fetchall()
-                for row in rows:
-                    terminal = terminal_lookup(row["run_id"])
-                    if terminal is not None:
-                        outcome, reason = terminal
-                        conn.execute(
-                            "UPDATE scheduled_occurrences SET state='terminal',outcome=?,reason_code=?,claim_until=NULL,finished_at=?,updated_at=? WHERE id=?",
-                            (outcome, reason, _dump_dt(current), _dump_dt(current), row["id"]),
-                        )
-            interrupted = conn.execute(
-                """
-                UPDATE scheduled_occurrences SET state = 'terminal', outcome = 'interrupted',
-                    reason_code = 'bridge_restarted_after_submit', claim_until = NULL,
-                    finished_at = ?, updated_at = ?
-                WHERE state IN ('submitted', 'running')
-                """,
-                (_dump_dt(current), _dump_dt(current)),
-            ).rowcount
+            rows = conn.execute(
+                "SELECT id FROM scheduled_occurrences WHERE state IN ('submitted','running')"
+            ).fetchall()
+        interrupted = 0
+        for row in rows:
+            try:
+                item = self.get_occurrence(row["id"], short=True)
+                if item.state not in (
+                    ScheduledOccurrenceState.SUBMITTED,
+                    ScheduledOccurrenceState.RUNNING,
+                ):
+                    continue
+                if recover is not None:
+                    interrupted += int(recover(item))
+                    continue
+                if not item.session_id or not item.run_id:
+                    raise ScheduledTaskError("missing_run_identity", "触发记录缺少运行身份")
+                terminal = terminal_lookup(item.run_id) if terminal_lookup else None
+                outcome, reason = terminal or ("interrupted", "bridge_restarted_after_submit")
+                self.mark_terminal(
+                    item.id,
+                    outcome=ScheduledOccurrenceOutcome(outcome),
+                    reason_code=reason,
+                    now=current,
+                    claim=item,
+                    expected=(item.state,),
+                )
+                interrupted += int(terminal is None)
+            except Exception:
+                logger.exception("Scheduled recovery unconfirmed occurrence=%s", row["id"])
+                if on_error is not None:
+                    on_error(row["id"])
         return {"released_claims": released, "interrupted_runs": interrupted}
 
-    def get_occurrence(self, occurrence_id: str) -> ScheduledOccurrence:
-        with self._connect() as conn:
+    def get_occurrence(self, occurrence_id: str, *, short: bool = False) -> ScheduledOccurrence:
+        with self._connect(short=short) as conn:
             row = conn.execute(
                 "SELECT * FROM scheduled_occurrences WHERE id = ?",
                 (occurrence_id,),
@@ -433,21 +550,28 @@ class ScheduledTaskStore:
         return [_occurrence_from_row(row) for row in rows]
 
     def next_wakeup_at(self) -> datetime | None:
+        deferred = self._deferred.copy()
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT MIN(value) AS wake_at FROM (
                     SELECT next_fire_at_utc AS value FROM scheduled_tasks
                     WHERE status = 'active' AND next_fire_at_utc IS NOT NULL
+                    AND id NOT IN (SELECT value FROM json_each(?))
                     UNION ALL
                     SELECT created_at AS value FROM scheduled_occurrences WHERE state = 'pending'
                     UNION ALL
                     SELECT claim_until AS value FROM scheduled_occurrences
                     WHERE state = 'claimed' AND claim_until IS NOT NULL
                 )
-                """
+                """,
+                (json.dumps(list(deferred)),),
             ).fetchone()
-        return _load_dt(row["wake_at"]) if row and row["wake_at"] else None
+        wake = _load_dt(row["wake_at"]) if row and row["wake_at"] else None
+        retry = min(deferred.values(), default=None)
+        if wake is not None and retry is not None:
+            return min(wake, retry)
+        return wake or retry
 
     def _transition(
         self,
@@ -463,12 +587,22 @@ class ScheduledTaskStore:
         started_at: datetime | None = None,
         finished_at: datetime | None = None,
         clear_claim: bool = False,
+        claim: ScheduledOccurrence | None = None,
+        identity: tuple[str, str] | None = None,
     ) -> ScheduledOccurrence:
         current_time = _as_utc(now)
-        with self._transaction() as conn:
+        with self._transaction(short=True) as conn:
             current = self._require_occurrence(conn, occurrence_id)
+            if claim is not None and current != claim:
+                raise ScheduledTaskError("claim_changed", "原触发领取已失效")
+            if identity is not None and identity != (current.session_id, current.run_id):
+                raise ScheduledTaskError("run_identity_conflict", "触发记录与原运行身份不一致")
             if current.state not in expected:
-                if current.state is state and current.outcome == outcome:
+                if (
+                    current.state is state
+                    and current.outcome == outcome
+                    and (reason_code is None or reason_code == current.reason_code)
+                ):
                     return current
                 raise ScheduledTaskError(
                     "invalid_occurrence_state",
@@ -497,7 +631,7 @@ class ScheduledTaskStore:
                     occurrence_id,
                 ),
             )
-        return self.get_occurrence(occurrence_id)
+            return self._require_occurrence(conn, occurrence_id)
 
     def _insert_occurrence(
         self,
@@ -544,17 +678,9 @@ class ScheduledTaskStore:
             ScheduledNotificationStore.register(conn, occurrence.id)
         return inserted
 
-    def _has_non_terminal_occurrence(self, conn: sqlite3.Connection, task_id: str) -> bool:
-        placeholders = ",".join("?" for _ in _NON_TERMINAL_STATES)
-        row = conn.execute(
-            f"SELECT 1 FROM scheduled_occurrences WHERE task_id = ? "
-            f"AND state IN ({placeholders}) LIMIT 1",
-            (task_id, *_NON_TERMINAL_STATES),
-        ).fetchone()
-        return row is not None
-
     def _initialize(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS scheduled_tasks (
@@ -607,6 +733,8 @@ class ScheduledTaskStore:
                     ON scheduled_occurrences(state, scheduled_at_utc);
                 CREATE INDEX IF NOT EXISTS idx_scheduled_occurrences_task
                     ON scheduled_occurrences(task_id, scheduled_at_utc DESC);
+                CREATE INDEX IF NOT EXISTS idx_scheduled_occurrences_task_state
+                    ON scheduled_occurrences(task_id, state);
                 """
             )
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(scheduled_tasks)")}
@@ -632,19 +760,18 @@ class ScheduledTaskStore:
             conn.commit()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path, timeout=10.0)
+    def _connect(self, *, short: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=0.05 if short else 10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
         try:
             yield conn
         finally:
             conn.close()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._lock, self._connect() as conn:
+    def _transaction(self, *, short: bool = False) -> Iterator[sqlite3.Connection]:
+        with self._connect(short=short) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn

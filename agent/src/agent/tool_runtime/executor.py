@@ -11,7 +11,7 @@ from typing import Any
 
 from ..tools.protocol import ToolResult
 from ..tools.registry import ToolRegistry
-from .control import TOOL_INVOCATION_CONTROL_ARG, ToolInvocationControl
+from .control import TOOL_INVOCATION_CONTROL_ARG, ToolInvocationCancelled, ToolInvocationControl
 
 ToolHookInvoker = Callable[[str, dict[str, Any], Callable[[], ToolResult]], ToolResult]
 PreToolHook = Callable[[str, dict[str, Any]], ToolResult | None]
@@ -76,6 +76,8 @@ class ToolBatchExecutor:
         default_timeout_seconds: float,
         invocation_args: Callable[[str, dict[str, Any], str], dict[str, Any]],
         cancel_check: Callable[[], None] | None = None,
+        worker_check: Callable[[], None] | None = None,
+        collected: list[ExecutedToolCall] | None = None,
         legacy_hook_invoker: ToolHookInvoker | None = None,
         pre_hook: PreToolHook | None = None,
         post_hook: PostToolHook | None = None,
@@ -83,9 +85,11 @@ class ToolBatchExecutor:
         dispatch: Callable[[Callable[[], Future[_Completed]]], Future[_Completed] | None]
         | None = None,
     ) -> list[ExecutedToolCall]:
-        results: list[ExecutedToolCall] = []
+        # The caller also needs the confirmed prefix when a later call is stopped.
+        results: list[ExecutedToolCall] = collected if collected is not None else []
         for batch in self._batches(calls, registry, force_serial=legacy_hook_invoker is not None):
             pending: list[_Pending] = []
+            batch_start = len(results)
             try:
                 for call in batch:
                     if cancel_check is not None:
@@ -96,6 +100,7 @@ class ToolBatchExecutor:
                             registry=registry,
                             default_timeout_seconds=default_timeout_seconds,
                             invocation_args=invocation_args,
+                            worker_check=worker_check,
                             legacy_hook_invoker=legacy_hook_invoker,
                             pre_hook=pre_hook,
                         )
@@ -128,10 +133,22 @@ class ToolBatchExecutor:
                     result = self._finish(item, cancel_check)
                     if result_transform is not None:
                         result = replace(result, result=result_transform(result.result))
+                    results.append(result)
                     if post_hook is not None and legacy_hook_invoker is None:
                         post_hook(item.call["name"], item.public_args, result.result)
-                    results.append(result)
-            except BaseException:
+            except BaseException as exc:
+                if collected is not None and getattr(exc, "cancellation", None):
+                    # A later parallel read can already have a result when the first
+                    # one is stopped. Snapshot it before signalling any callbacks.
+                    for item in pending[len(results) - batch_start :]:
+                        future = item.future
+                        if (
+                            future is not None
+                            and future.done()
+                            and not future.cancelled()
+                            and future.exception() is None
+                        ):
+                            results.append(self._finish(item, None))
                 # Cancel every in-flight sibling, including reads whose result
                 # has not yet reached the ordered result collector.
                 for item in pending:
@@ -149,6 +166,7 @@ class ToolBatchExecutor:
         registry: ToolRegistry | None,
         default_timeout_seconds: float,
         invocation_args: Callable[[str, dict[str, Any], str], dict[str, Any]],
+        worker_check: Callable[[], None] | None,
         legacy_hook_invoker: ToolHookInvoker | None,
         pre_hook: PreToolHook | None,
     ) -> _Pending:
@@ -170,11 +188,8 @@ class ToolBatchExecutor:
             if blocked is not None:
                 return _Pending(call, public_args, None, started_at, timeout, blocked)
 
-        control = (
-            ToolInvocationControl()
-            if tool is not None and getattr(tool, "supports_invocation_control", False) is True
-            else None
-        )
+        control = ToolInvocationControl(worker_check)
+        inject_control = getattr(tool, "supports_invocation_control", False) is True
 
         def invoke() -> ToolResult:
             def raw() -> ToolResult:
@@ -185,18 +200,25 @@ class ToolBatchExecutor:
                         meta={"error_kind": "unavailable"},
                     )
                 try:
+                    control.check_cancelled()
                     tool_call_id = str(call.get("event_id") or call.get("id") or "")
                     args = invocation_args(name, public_args, tool_call_id)
-                    if control is not None:
+                    if inject_control:
                         args[TOOL_INVOCATION_CONTROL_ARG] = control
-                    return registry.invoke(name, args)
+                    with control.bind():
+                        return registry.invoke(name, args)
                 except Exception as exc:
+                    if isinstance(exc, ToolInvocationCancelled) and worker_check is not None:
+                        # Preserve the owning run's stop reason across the worker boundary.
+                        worker_check()
                     return ToolResult(
                         text=f"工具 {name!r} 执行出错: {exc}",
                         is_error=True,
                         meta={"error_kind": "internal_error", "exception_type": type(exc).__name__},
                     )
 
+            if worker_check is not None:
+                worker_check()
             return legacy_hook_invoker(name, public_args, raw) if legacy_hook_invoker else raw()
 
         return _Pending(
@@ -218,12 +240,7 @@ class ToolBatchExecutor:
                 + (pending.control.recovery_wait_seconds if pending.control is not None else 0.0)
             )
             if cancel_check is not None:
-                try:
-                    cancel_check()
-                except BaseException:
-                    if pending.control is not None:
-                        pending.control.cancel("run_cancelled")
-                    raise
+                cancel_check()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if pending.future.done():

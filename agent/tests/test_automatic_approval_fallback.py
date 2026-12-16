@@ -106,6 +106,44 @@ def test_terminal_boundaries_never_open_manual_approval(tmp_path: Path, boundary
     assert item.review_fallback is None
 
 
+@pytest.mark.parametrize("stop_at", ["before_review", "during_review"])
+def test_stop_before_review_dispatch_starts_no_review_or_manual_fallback(
+    tmp_path: Path, stop_at: str
+) -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason
+    from agent.tool_runtime.control import ToolInvocationControl
+
+    broker = _broker(tmp_path, "failed")
+    token = CancellationToken()
+    control = ToolInvocationControl(token.raise_if_cancelled)
+    changes: list[object] = []
+    reviews: list[object] = []
+
+    def review(*args: Any) -> ReviewAssessment:
+        reviews.append(args)
+        if stop_at == "during_review":
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+            raise ValueError("review failed after stop")
+        return allow()
+
+    def stop(item: dict[str, object]) -> None:
+        changes.append(item["status"])
+        if item["status"] == "reviewing" and stop_at == "before_review":
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+
+    assert broker.automatic is not None
+    broker.automatic.review = review
+    broker.add_listener(stop)
+    item = request(tmp_path / "note")
+    with control.bind():
+        decision = broker.request(item, timeout_seconds=1, surface="desktop_chat")
+    assert not decision.approved
+    assert changes == ["reviewing", "aborted"]
+    assert len(reviews) == (0 if stop_at == "before_review" else 1)
+    assert not broker.pending()
+    assert ToolInvocationControl.current() is None
+
+
 def test_manual_timeout_does_not_accept_late_review_result(tmp_path: Path) -> None:
     broker = _broker(tmp_path, "timed_out")
     release = threading.Event()

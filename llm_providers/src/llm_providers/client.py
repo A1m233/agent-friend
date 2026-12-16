@@ -761,6 +761,9 @@ class LLMClient:
                     attempt_witness = event.request_witness
                 _emit_transport_diagnostic(diagnostic_callback, event)
 
+            if attempt > 0 and cancel_check is not None:
+                # Backoff (including a zero delay) is not permission to retry.
+                cancel_check()
             upstream = self._stream_once(
                 spec,
                 messages,

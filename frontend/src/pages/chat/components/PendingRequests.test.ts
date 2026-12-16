@@ -180,7 +180,7 @@ it("keeps cancellation scoped to the session and prevents an earlier poll from r
   const latest = deferred<{ requests: typeof row[] }>();
   mocks.get.mockReset().mockResolvedValueOnce({requests: [row]})
     .mockReturnValueOnce(pending.promise).mockReturnValueOnce(latest.promise);
-  mocks.cancel.mockResolvedValue({});
+  mocks.cancel.mockResolvedValue({ result: "accepted" });
   const { container, stop } = await mount();
   try {
     await act(async () => vi.advanceTimersByTimeAsync(1000));
@@ -192,5 +192,28 @@ it("keeps cancellation scoped to the session and prevents an earlier poll from r
     expect(container.textContent).not.toContain(row.run_id);
     expect(mocks.get).toHaveBeenCalledTimes(3);
     await act(async () => latest.resolve({requests: []}));
+  } finally { await stop(); }
+});
+
+it("rechecks a finalizing request without claiming cancellation or submitting again", async () => {
+  vi.useFakeTimers();
+  const row = scheduled("finishing");
+  const successor = scheduled("successor");
+  mocks.get.mockReset().mockResolvedValue({ requests: [row, successor] });
+  mocks.cancel.mockRejectedValueOnce({ code: "run_finalizing", status: 409, friendly: "正在收尾" });
+  const { container, stop } = await mount();
+  const buttons = () => [...container.querySelectorAll("button")].filter((button) => button.textContent === "取消");
+  try {
+    await act(async () => buttons()[0].click());
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(buttons().map((button) => button.disabled)).toEqual([true, false]);
+    await act(async () => buttons()[0].click());
+    expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith("s", row.run_id);
+    mocks.get.mockResolvedValueOnce({ requests: [successor] });
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(container.textContent).not.toContain(row.run_id);
+    expect(buttons()).toHaveLength(1);
+    expect(buttons()[0].disabled).toBe(false);
   } finally { await stop(); }
 });

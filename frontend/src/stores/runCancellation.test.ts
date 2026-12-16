@@ -15,12 +15,107 @@ function deferred<T>() {
 }
 function setup(storage?: () => Storage | undefined) {
   const cancel = vi.fn<(...args: [string, string, string?]) => Promise<CancelRunResponse>>();
+  const lookup = vi.fn<(runId: string) => Promise<RunSnapshot>>();
   const snapshot = vi.fn(); const accepted = vi.fn(); const changed = vi.fn();
-  const coordinator = createRunCancellation({ cancel, snapshot, accepted, changed, storage: storage ?? (() => undefined) });
-  return { coordinator, cancel, snapshot, accepted, changed };
+  const coordinator = createRunCancellation({ cancel, lookup, snapshot, accepted, changed, storage: storage ?? (() => undefined) });
+  return { coordinator, cancel, lookup, snapshot, accepted, changed };
+}
+
+function windowStorage() {
+  const values = new Map<string, string>();
+  const storage: Storage = {
+    get length() { return values.size; },
+    key: (index) => [...values.keys()][index] ?? null,
+    clear: () => values.clear(),
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => { values.set(key, value); },
+    removeItem: (key) => { values.delete(key); },
+  };
+  return { values, storage };
 }
 
 describe("run cancellation intent", () => {
+  it("merges an existing terminal result without accepting a stop or aborting the stream", async () => {
+    const { coordinator, cancel, snapshot, accepted, changed } = setup();
+    const terminal = { ...run(3), status: "terminal", outcome: "completed" } as const;
+    cancel.mockResolvedValueOnce({ result: "already_terminal", run: terminal });
+    await expect(coordinator.request(run())).resolves.toBe("already-terminal");
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(terminal);
+    expect(accepted).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalledWith({ "run-a": "accepted" });
+    expect(coordinator.has("run-a")).toBe(false);
+  });
+
+  it("switches to read-only confirmation even when a retry was queued before the 409", async () => {
+    const { coordinator, cancel, lookup, snapshot, accepted, changed } = setup();
+    cancel.mockRejectedValueOnce({ status: 409, code: "run_finalizing", friendly: "正在收尾" });
+    lookup.mockResolvedValueOnce(run(3));
+    const pending = coordinator.request(run());
+    coordinator.observe(run(2));
+    await expect(pending).resolves.toBe("finalizing");
+    expect(changed).toHaveBeenLastCalledWith({ "run-a": "finalizing" });
+    expect(lookup).toHaveBeenCalledExactlyOnceWith("run-a");
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(run(3));
+    coordinator.observe(run(4));
+    await coordinator.retry();
+    await coordinator.request(run(4));
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(accepted).not.toHaveBeenCalled();
+    coordinator.observe({ ...run(5), status: "terminal", outcome: "completed" });
+    expect(coordinator.has("run-a")).toBe(false);
+  });
+
+  it("reloads a finalizing run as read-only after a failed lookup", async () => {
+    const { storage } = windowStorage();
+    const first = setup(() => storage);
+    first.cancel.mockRejectedValueOnce({ status: 409, code: "run_finalizing" });
+    first.lookup.mockRejectedValueOnce({ code: "network" });
+    await first.coordinator.request(run());
+    const second = setup(() => storage);
+    second.coordinator.restore();
+    second.coordinator.observe(run(4));
+    await second.coordinator.retry();
+    expect(second.changed).toHaveBeenLastCalledWith({ "run-a": "finalizing" });
+    expect(second.cancel).not.toHaveBeenCalled();
+    second.coordinator.observe({ ...run(5), status: "terminal" });
+    expect(storage.length).toBe(0);
+  });
+
+  it.each([{ run_id: "successor" }, { session_id: "other" }, { runtime_instance_id: "runtime-b" }])(
+    "rejects a mismatched finalization read %o", async (overrides) => {
+      const { coordinator, cancel, lookup, snapshot, accepted } = setup();
+      cancel.mockRejectedValueOnce({ status: 409, code: "run_finalizing" });
+      lookup.mockResolvedValueOnce({ ...run(3), status: "terminal", ...overrides });
+      await coordinator.request(run());
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(accepted).not.toHaveBeenCalled();
+      expect(coordinator.has("run-a")).toBe(true);
+    },
+  );
+
+  it("retains the accepted-stop behavior for an already requested cancellation", async () => {
+    const { coordinator, cancel, accepted } = setup();
+    cancel.mockResolvedValueOnce({ result: "already_requested", run: run(2) });
+    await expect(coordinator.request(run())).resolves.toBe("accepted");
+    expect(accepted).toHaveBeenCalledExactlyOnceWith("session-a", "run-a");
+  });
+
+  it("does not publish stale terminal evidence or re-enable stopping after a newer push", async () => {
+    const { coordinator, cancel, lookup, snapshot } = setup();
+    const read = deferred<RunSnapshot>();
+    cancel.mockRejectedValueOnce({ status: 409, code: "run_finalizing" });
+    lookup.mockReturnValueOnce(read.promise);
+    const pending = coordinator.request(run(3));
+    await Promise.resolve();
+    coordinator.observe(run(5));
+    read.resolve({ ...run(4), status: "terminal", outcome: "cancelled" });
+    await pending;
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(coordinator.has("run-a")).toBe(true);
+    await coordinator.retry();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("records failed attempts, retries and terminal confirmation without logging response content", async () => {
     const log = vi.spyOn(console, "info").mockImplementation(() => {});
     try {
@@ -106,12 +201,7 @@ describe("run cancellation intent", () => {
   });
 
   it("restores only minimal window-scoped identity and cancellation phase", async () => {
-    const values = new Map<string, string>();
-    const storage = {
-      getItem: (key: string) => values.get(key) ?? null,
-      setItem: (key: string, value: string) => { values.set(key, value); },
-      removeItem: (key: string) => { values.delete(key); },
-    } as Storage;
+    const { values, storage } = windowStorage();
     const first = setup(() => storage);
     first.cancel.mockRejectedValueOnce({ code: "network" });
     await first.coordinator.request(run());

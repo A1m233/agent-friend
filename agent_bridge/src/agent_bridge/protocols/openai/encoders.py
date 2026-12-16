@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from typing import Any, cast
 from uuid import uuid4
 
@@ -54,7 +54,8 @@ def encode_streaming(
     surface: InteractionSurfaceId | None = None,
     run_handle: RunHandle | None = None,
     skill_selections: tuple[SkillSelection, ...] = (),
-) -> Iterator[bytes]:
+    polling: bool = False,
+) -> Generator[bytes, None, None]:
     """流式编码：生成 SSE bytes 流。
 
     Args:
@@ -63,6 +64,7 @@ def encode_streaming(
         model: 透传给 chunk 的 model 字段。
         agent_runtime: 014 起新增；非 ``None`` 时每条 ConversationEvent 被同步
             镜像复制给 push listener（按 ``kinds=user_turn`` 过滤可见）。
+        polling: HTTP 响应层异步等候可读事件，内部空块不会发送给客户端。
 
     输出格式（每行末尾 ``\\n\\n``）::
 
@@ -113,7 +115,10 @@ def encode_streaming(
     )
     try:
         event_stream = (
-            cast(Iterator[ConversationEvent], run_handle.events())
+            cast(
+                Iterator[ConversationEvent | None],
+                run_handle.poll_events() if polling else run_handle.events(),
+            )
             if run_handle is not None
             else conv.stream(
                 user_input,
@@ -123,6 +128,9 @@ def encode_streaming(
             )
         )
         for ev in event_stream:
+            if ev is None:
+                yield b""
+                continue
             # 014: 镜像复制给 push 通道订阅者
             if agent_runtime is not None and mirror_user_event is not None:
                 try:
@@ -191,29 +199,30 @@ def encode_streaming(
         else:
             err = map_exception(exc)
             yield _sse_data(build_openai_error_envelope(err))
-    finally:
-        if not errored or voice_error_fallback_sent:
-            yield _sse_data(
-                _build_chunk(
-                    response_id=response_id,
-                    created=created,
-                    model=model,
-                    delta={},
-                    finish_reason=finish_reason,
-                )
+    # A disconnected consumer closes the generator with GeneratorExit. Only a
+    # connected client can consume the protocol trailers.
+    if not errored or voice_error_fallback_sent:
+        yield _sse_data(
+            _build_chunk(
+                response_id=response_id,
+                created=created,
+                model=model,
+                delta={},
+                finish_reason=finish_reason,
             )
-        yield b"data: [DONE]\n\n"
-        log_voice_latency(
-            logger,
-            voice_latency_context,
-            "agent_bridge_stream_done",
-            session_id=conv.session.session_id,
-            elapsed_ms=monotonic_ms() - stream_start_ms,
-            errored=errored,
         )
+    yield b"data: [DONE]\n\n"
+    log_voice_latency(
+        logger,
+        voice_latency_context,
+        "agent_bridge_stream_done",
+        session_id=conv.session.session_id,
+        elapsed_ms=monotonic_ms() - stream_start_ms,
+        errored=errored,
+    )
 
 
-def encode_nonstreaming(
+async def encode_nonstreaming(
     conv: Conversation,
     user_input: str,
     *,
@@ -244,8 +253,10 @@ def encode_nonstreaming(
         if agent_runtime is not None and run_handle is None
         else None
     )
+    # A synchronous queue wait here would also prevent unrelated streaming
+    # responses on this event loop from observing a disconnect or making progress.
     event_stream = (
-        cast(Iterator[ConversationEvent], run_handle.events())
+        cast(Iterator[ConversationEvent | None], run_handle.poll_events())
         if run_handle is not None
         else conv.stream(
             user_input,
@@ -255,6 +266,10 @@ def encode_nonstreaming(
         )
     )
     for ev in event_stream:
+        if ev is None:
+            assert run_handle is not None
+            await run_handle.wait_readable()
+            continue
         if agent_runtime is not None and mirror_user_event is not None:
             try:
                 agent_runtime.listeners.fan_out_event(mirror_user_event, ev)

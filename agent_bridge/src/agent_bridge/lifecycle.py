@@ -5,7 +5,10 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable
 from dataclasses import asdict
+from threading import Lock
+from typing import Literal
 
+from agent.runtime.scheduler import RuntimeActivitySnapshot, RuntimeDrainReport
 from fastapi import APIRouter, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from runtime_config.build_identity import readiness_identity
@@ -13,9 +16,23 @@ from runtime_config.build_identity import readiness_identity
 from .assembly import BridgeRuntime
 
 LIFECYCLE_TOKEN_ENV = "AGENT_FRIEND_LIFECYCLE_TOKEN"
+MIGRATION_ONLY_ENV = "AGENT_FRIEND_BRIDGE_MIGRATION_ONLY"
 
 
-class DrainPayload(BaseModel):
+class ControlOperation(BaseModel):
+    # Older owners can stop a service without an operation identity. They
+    # cannot authorize reopening it.
+    purpose: Literal["config_restart", "stop", "exit", "migration"] | None = None
+    bridge_instance_id: str | None = Field(default=None, alias="bridgeInstanceId")
+    supervisor_generation: int | None = Field(
+        default=None, alias="supervisorGeneration", ge=0, strict=True
+    )
+    operation_generation: int | None = Field(
+        default=None, alias="operationGeneration", ge=0, strict=True
+    )
+
+
+class DrainPayload(ControlOperation):
     grace_timeout: float = Field(default=5.0, ge=0.0, le=60.0)
     cancel_timeout: float = Field(default=5.0, ge=0.0, le=60.0)
 
@@ -27,12 +44,22 @@ class BridgeLifecycleController:
         *,
         token: str,
         shutdown_callback: Callable[[], None] | None = None,
+        migration_only: bool = False,
     ) -> None:
         if not token:
             raise ValueError("lifecycle token cannot be empty")
         self.runtime = runtime
         self._token = token
         self._shutdown_callback = shutdown_callback
+        self.migration_only = migration_only
+        self._lock = Lock()
+        self._drain_lock = Lock()
+        self._generation = -1
+        self._resume_generation: int | None = None
+        self._current: ControlOperation | None = None
+        self._exiting = False
+        self._recovered = False
+        self._dispatch_started = False
 
     def set_shutdown_callback(self, callback: Callable[[], None]) -> None:
         self._shutdown_callback = callback
@@ -42,14 +69,27 @@ class BridgeLifecycleController:
             raise HTTPException(status_code=401, detail="invalid lifecycle authorization")
 
     def readiness(self) -> dict[str, object]:
+        with self._lock:
+            return self._readiness()
+
+    def _readiness(self) -> dict[str, object]:
         agent_runtime = self.runtime.agent_runtime
         activity = agent_runtime.activity_snapshot() if agent_runtime is not None else None
-        ready = activity is not None and activity.accepting
+        ready = (
+            not self.migration_only
+            and not self._exiting
+            and self._current is None
+            and activity is not None
+            and activity.accepting
+        )
+        status = "ready" if ready else "not_ready"
+        if self.migration_only and not self._exiting and self._current is None:
+            status = "maintenance"
         return {
-            "status": "ready" if ready else "not_ready",
+            "status": status,
             **readiness_identity("bridge"),
             "runtime": self.runtime.runtime_identity.to_public_dict(),
-            "accepting": activity.accepting if activity is not None else False,
+            "accepting": ready,
             "checks": {
                 "runtime": "ready" if ready else "not_ready",
                 "routes": "ready",
@@ -76,28 +116,161 @@ class BridgeLifecycleController:
             },
         }
 
-    def quiesce(self) -> dict[str, object]:
-        if self.runtime.agent_runtime is None:
-            raise HTTPException(status_code=503, detail="agent runtime is unavailable")
-        return asdict(self.runtime.agent_runtime.quiesce())
+    def scheduled_recovery_completed(self) -> None:
+        with self._lock:
+            self._recovered = True
+            self._sync_dispatch()
+
+    def _sync_dispatch(self) -> None:
+        agent_runtime = self.runtime.agent_runtime
+        if (
+            not self._recovered
+            or (agent_runtime is not None and not agent_runtime.activity_snapshot().accepting)
+            or self._current is not None
+            or self._exiting
+            or self.migration_only
+        ):
+            return
+        coordinator = self.runtime.schedule_coordinator
+        if coordinator is not None:
+            if self._dispatch_started:
+                coordinator.resume()
+            else:
+                coordinator.start()
+                self._dispatch_started = True
+
+    def _pause_dispatch(self) -> None:
+        if self._dispatch_started and self.runtime.schedule_coordinator is not None:
+            self.runtime.schedule_coordinator.pause()
+
+    def _check_identity(self, operation: ControlOperation) -> int:
+        identity = self.runtime.runtime_identity
+        if (
+            operation.purpose is None
+            or operation.bridge_instance_id != identity.bridge_instance_id
+            or operation.supervisor_generation is None
+            or operation.supervisor_generation != identity.supervisor_generation
+            or operation.operation_generation is None
+            # The supervisor increments the same service slot on boot and stop.
+            or operation.operation_generation <= operation.supervisor_generation
+        ):
+            raise HTTPException(status_code=409, detail={"code": "invalid_operation_identity"})
+        return operation.operation_generation
+
+    def _begin_stop(self, operation: ControlOperation) -> None:
+        if self._exiting:
+            raise HTTPException(status_code=409, detail={"code": "shutdown_committed"})
+        if operation.model_fields_set.intersection(ControlOperation.model_fields):
+            generation = self._check_identity(operation)
+            if generation <= self._generation:
+                raise HTTPException(status_code=409, detail={"code": "stale_operation"})
+            self._generation = generation
+        self._resume_generation = None
+        self._current = operation
+        self._pause_dispatch()
+
+    def quiesce(self, operation: ControlOperation | None = None) -> dict[str, object]:
+        with self._lock:
+            self._begin_stop(operation or ControlOperation())
+            if self.migration_only:
+                return asdict(RuntimeActivitySnapshot(False, 0, 0))
+            if self.runtime.agent_runtime is None:
+                raise HTTPException(status_code=503, detail="agent runtime is unavailable")
+            return asdict(self.runtime.agent_runtime.quiesce())
 
     def drain(self, payload: DrainPayload) -> dict[str, object]:
-        if self.runtime.agent_runtime is None:
-            raise HTTPException(status_code=503, detail="agent runtime is unavailable")
-        report = self.runtime.agent_runtime.drain(
-            grace_timeout=payload.grace_timeout,
-            cancel_timeout=payload.cancel_timeout,
-        )
-        return asdict(report)
+        return self._stop(payload, shutdown=False)
 
     def shutdown(self, payload: DrainPayload) -> dict[str, object]:
-        report = self.drain(payload)
-        if report["timed_out"]:
-            raise HTTPException(status_code=409, detail={"code": "drain_timeout", **report})
-        if self._shutdown_callback is None:
-            raise HTTPException(status_code=503, detail="controlled shutdown is unavailable")
-        self._shutdown_callback()
+        return self._stop(payload, shutdown=True)
+
+    def _stop(self, payload: DrainPayload, *, shutdown: bool) -> dict[str, object]:
+        runtime = self.runtime.agent_runtime
+        with self._lock:
+            may_resume = (
+                shutdown
+                and payload.purpose == "config_restart"
+                and self._current is None
+                and not self.migration_only
+                and runtime is not None
+                and runtime.activity_snapshot().accepting
+                and self._shutdown_callback is not None
+            )
+            self._begin_stop(payload)
+
+        # A later stop can revoke the operation while this thread waits for
+        # workers. Never hold the control lock during the drain or exit callback.
+        with self._drain_lock:
+            with self._lock:
+                self._require_current(payload)
+            if self.migration_only:
+                drained = RuntimeDrainReport(0, 0, 0, 0, 0, False)
+            elif runtime is not None:
+                drained = runtime.drain(
+                    grace_timeout=payload.grace_timeout,
+                    cancel_timeout=payload.cancel_timeout,
+                )
+            else:
+                raise HTTPException(status_code=503, detail="agent runtime is unavailable")
+            report = asdict(drained)
+            with self._lock:
+                self._require_current(payload)
+                if not shutdown:
+                    return report
+                if drained.timed_out:
+                    if may_resume:
+                        self._resume_generation = payload.operation_generation
+                    raise HTTPException(status_code=409, detail={"code": "drain_timeout", **report})
+                callback = self._shutdown_callback
+                if callback is None:
+                    raise HTTPException(
+                        status_code=503, detail="controlled shutdown is unavailable"
+                    )
+                self._exiting = True
+        callback()
         return {"status": "shutting_down", "drain": report}
+
+    def _require_current(self, payload: DrainPayload) -> None:
+        if self._current is not payload or self._exiting:
+            raise HTTPException(status_code=409, detail={"code": "stale_operation"})
+
+    def resume(self, operation: ControlOperation) -> dict[str, object]:
+        with self._lock:
+            generation = self._check_identity(operation)
+            runtime = self.runtime.agent_runtime
+            if (
+                operation.purpose != "config_restart"
+                or generation != self._resume_generation
+                or self._exiting
+                or self.migration_only
+                or runtime is None
+            ):
+                raise HTTPException(status_code=409, detail={"code": "resume_not_allowed"})
+            self._resume_generation = None
+            if not runtime.resume_after_drain():
+                raise HTTPException(status_code=409, detail={"code": "runtime_unavailable"})
+            self._current = None
+            try:
+                self._sync_dispatch()
+                return self._readiness()
+            except Exception:
+                # Do not leave a partially resumed service open if dispatch or
+                # identity verification fails before responding to the owner.
+                self._current = operation
+                runtime.quiesce()
+                self._pause_dispatch()
+                raise
+
+    def begin_exit(self) -> bool:
+        """Revoke all pending resumes before lifespan cleanup. Return whether to drain."""
+        with self._lock:
+            needs_drain = not self._exiting and not self.migration_only
+            self._exiting = True
+            self._resume_generation = None
+            if needs_drain and self.runtime.agent_runtime is not None:
+                self.runtime.agent_runtime.quiesce()
+            self._pause_dispatch()
+            return needs_drain
 
 
 def register_lifecycle_routes(app: FastAPI, controller: BridgeLifecycleController) -> None:
@@ -122,10 +295,19 @@ def register_lifecycle_routes(app: FastAPI, controller: BridgeLifecycleControlle
 
     @router.post("/quiesce")
     def quiesce(
+        payload: ControlOperation | None = None,
         x_agent_friend_lifecycle_token: str | None = Header(default=None),
     ) -> dict[str, object]:
         authorize(x_agent_friend_lifecycle_token)
-        return controller.quiesce()
+        return controller.quiesce(payload)
+
+    @router.post("/resume")
+    def resume(
+        payload: ControlOperation,
+        x_agent_friend_lifecycle_token: str | None = Header(default=None),
+    ) -> dict[str, object]:
+        authorize(x_agent_friend_lifecycle_token)
+        return controller.resume(payload)
 
     @router.post("/drain")
     def drain(

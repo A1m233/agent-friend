@@ -2078,6 +2078,9 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(move |app_handle, event| {
             if let tauri::RunEvent::ExitRequested { code, .. } = &event {
+                // No code path vetoes this application's ExitRequested. Revoke
+                // in-flight restarts before their callbacks can publish Ready.
+                exit_runtime_service_supervisor.cancel_startup();
                 exit_runtime_observer.record(
                     "lifecycle",
                     "exit-requested",

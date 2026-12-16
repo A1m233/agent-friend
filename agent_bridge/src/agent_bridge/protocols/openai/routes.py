@@ -31,6 +31,7 @@ from ...session_bridge import (
     SessionBridge,
     TransientBootstrap,
 )
+from ..streaming import run_stream_response
 from .decoders import DecodeError, decode_chat_completion_request
 from .encoders import encode_nonstreaming, encode_streaming
 
@@ -40,9 +41,8 @@ logger = logging.getLogger(__name__)
 def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     """把 ``POST /v1/chat/completions`` 挂到 :class:`FastAPI` 实例。
 
-    路由函数是普通同步函数 —— :class:`agent.Conversation` 的 ``stream`` 是
-    同步生成器（基于 :class:`llm_providers.LanguageModel`），FastAPI 在
-    StreamingResponse 里能正确驱动同步迭代器。
+    流式请求由响应层监听断开并异步等候运行输出。无运行时的兼容入口仍由
+    StreamingResponse 驱动同步对话生成器。
 
     Args:
         app: 已建好的 :class:`FastAPI` 实例。
@@ -187,7 +187,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             )
 
         if decoded.stream:
-            return StreamingResponse(
+            return run_stream_response(
+                handle,
                 encode_streaming(
                     conv,
                     decoded.latest_user_input,
@@ -197,17 +198,13 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     channel=channel,
                     surface=surface,
                     run_handle=handle,
+                    polling=True,
                     skill_selections=decoded.skills,
                 ),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                },
             )
 
         try:
-            payload = encode_nonstreaming(
+            payload = await encode_nonstreaming(
                 conv,
                 decoded.latest_user_input,
                 model=model,
@@ -220,6 +217,9 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         except Exception as exc:
             logger.exception("OpenAI 非流式编码失败")
             return _error_response(map_exception(exc))
+        finally:
+            if handle is not None:
+                handle.abandon_consumer()
         return JSONResponse(content=payload)
 
     app.include_router(router)

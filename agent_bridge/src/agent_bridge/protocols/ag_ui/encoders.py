@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, cast
@@ -91,7 +91,8 @@ def encode_stream(
     surface: InteractionSurfaceId | None = None,
     turn_coordinator: SessionTurnCoordinator | None = None,
     run_handle: RunHandle | None = None,
-) -> Iterator[bytes]:
+    polling: bool = False,
+) -> Generator[bytes, None, None]:
     """流式编码 AG-UI SSE bytes。
 
     Args:
@@ -113,6 +114,7 @@ def encode_stream(
             endpoint 通过这里切换到 ``Conversation.edit_resend_latest``，保持编码逻辑复用。
         turn_coordinator: 可选 per-session turn 协调器。同一 ``thread_id`` 的持久化
             写入轮必须串行，避免下一轮读到上一轮 finally 尚未落完的半旧状态。
+        polling: HTTP 响应层异步等候可读事件，内部空块不会发送给客户端。
     """
     encoder = EventEncoder(accept=accept or "")
 
@@ -157,7 +159,10 @@ def encode_stream(
 
         try:
             if run_handle is not None:
-                event_stream = cast(Iterator[ConversationEvent], run_handle.events())
+                event_stream = cast(
+                    Iterator[ConversationEvent | None],
+                    run_handle.poll_events() if polling else run_handle.events(),
+                )
                 mirror_user_event = None
             else:
                 conv = conv_factory()
@@ -172,6 +177,9 @@ def encode_stream(
                     else conv.stream(user_input, channel=channel, surface=surface, run_id=run_id)
                 )
             for ev in event_stream:
+                if ev is None:
+                    yield b""
+                    continue
                 # 014: 镜像复制给 push 通道订阅者（kinds=user_turn 时可见）
                 if (
                     run_handle is None

@@ -20,6 +20,8 @@ def generate_summary(model: LanguageModel, request: ModelRequest) -> ModelRespon
     # Only the validated terminal response becomes a summary. Reasoning,
     # commentary and partial text remain private, but streaming lets the
     # transport refresh its idle timeout while the provider is making progress.
+    if request.control.cancel_check is not None:
+        request.control.cancel_check()
     events = model.stream(request)
     trace = request.control.trace_context
     logger.info(

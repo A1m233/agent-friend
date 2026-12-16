@@ -160,6 +160,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             run_id,
             expected_session_id=session_id,
             required_control_scope=DESKTOP_TEXT_CONTROL_SCOPE,
+            terminal_wait=0.1,
         )
         if result is RunCancelResult.NOT_FOUND:
             raise HTTPException(
@@ -181,10 +182,14 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             )
         if snapshot is None:  # pragma: no cover - defensive invariant
             raise HTTPException(status_code=500, detail="run snapshot unavailable")
-        if runtime.approval_broker is not None:
-            runtime.approval_broker.cancel_run(session_id, run_id)
-        if runtime.command_runtime is not None:
-            runtime.command_runtime.terminate_run(session_id, run_id)
+        if result is RunCancelResult.FINALIZING:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "run_finalizing",
+                    "message": "正在保存运行结果，请等待原运行结束。",
+                },
+            )
         return {"result": result, "run": _snapshot_payload(snapshot)}
 
     app.include_router(router)

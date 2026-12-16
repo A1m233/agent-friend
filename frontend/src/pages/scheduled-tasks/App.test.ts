@@ -6,6 +6,9 @@ import type { ScheduledTask } from "@/services/api/scheduledTasks";
 import { formatTimestamp } from "@/components/scheduling/presentation";
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), remove: vi.fn(), editor: vi.fn(), history: vi.fn(), taskId: "t" as string | null }));
+const stopMocks = vi.hoisted(() => ({ cancel: vi.fn(), success: vi.fn(), error: vi.fn() }));
+vi.mock("@/services/api/runs", () => ({ runsApi: { cancel: stopMocks.cancel } }));
+vi.mock("sonner", () => ({ toast: { success: stopMocks.success, error: stopMocks.error } }));
 vi.mock("@/lib/model-config", () => ({
   useModelCatalogStore: Object.assign(() => ({ providers: [{ label: "Test connection", models: [{ id: "custom/connection/model", label: "Readable model" }] }] }), {
     getState: () => ({ load: async () => {} }),
@@ -53,6 +56,46 @@ vi.mock("./TaskEditor", () => ({
 }));
 
 import { ScheduledTasksApp } from "./App";
+
+it.each(["run_finalizing", "already_terminal", "already_requested", "accepted"])(
+  "rechecks the original occurrence after %s without claiming a task mutation", async (result) => {
+    vi.useFakeTimers();
+    mocks.get.mockResolvedValue({ id: "t", name: "Task", status: "active", schedule: {}, request_options: { attachments: [] } });
+    const active = {
+      ...defaultHistory.occurrences[0], session_id: "s", run_id: "r", state: "running", outcome: null, reason_code: "",
+    };
+    mocks.history.mockResolvedValue({ occurrences: [active] });
+    if (result === "run_finalizing") {
+      stopMocks.cancel.mockRejectedValueOnce({ code: result, status: 409, friendly: "正在收尾" });
+    } else {
+      stopMocks.cancel.mockResolvedValueOnce({ result });
+    }
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const stop = () => container.querySelector<HTMLButtonElement>('button[aria-label="取消本次执行"]')!;
+    try {
+      await act(async () => root.render(createElement(ScheduledTasksApp, { active: true })));
+      await act(async () => { stop().click(); stop().click(); });
+      expect(stopMocks.cancel).toHaveBeenCalledExactlyOnceWith("s", "r");
+      expect(mocks.history).toHaveBeenCalledTimes(2);
+      expect(stopMocks.success).not.toHaveBeenCalled();
+      expect(stopMocks.error).not.toHaveBeenCalled();
+      expect(stop().disabled).toBe(true);
+      await act(async () => stop().click());
+      expect(stopMocks.cancel).toHaveBeenCalledOnce();
+      mocks.history.mockResolvedValue({ occurrences: [
+        { ...active, id: "next", run_id: "next" },
+        { ...active, state: "terminal", outcome: "completed", reason_code: "end_turn" },
+      ] });
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(container.textContent).toContain("执行完成");
+      expect(stop().disabled).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  },
+);
 
 it("refreshes quietly every 30 seconds without flashing the footer", async () => {
   vi.useFakeTimers();

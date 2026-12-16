@@ -1024,6 +1024,112 @@ def test_cancel_while_publishing_tool_result_retains_usage_and_closes_generator(
         runtime.stop()
 
 
+def test_stop_during_final_model_preparation_never_calls_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason, RunCancelled
+
+    token = CancellationToken()
+
+    class ImmediateModel(_ScriptedLLMClient):
+        def stream(self, request: ModelRequest) -> Iterator[LLMStreamEvent]:
+            self.received.append(request.messages)
+            return iter([LLMTextDelta(text="obsolete"), LLMTurnDone()])
+
+    fake = ImmediateModel()
+    conv = _make_conversation(tmp_path, fake_llm=fake)
+    original = conv._validate_pending_compaction_source
+
+    def stop_during_validation() -> None:
+        original()
+        token.cancel(CancelReason.EXPLICIT_REQUEST)
+
+    monkeypatch.setattr(conv, "_validate_pending_compaction_source", stop_during_validation)
+    with pytest.raises(RunCancelled):
+        list(
+            conv._iter_model_stream(
+                [{"role": "user", "content": "start"}],
+                tools=None,
+                cancel_check=token.raise_if_cancelled,
+            )
+        )
+    assert fake.received == []
+
+
+@pytest.mark.parametrize(
+    "stage", ["request_close", "argument_preparation", "post_hook", "publish", "result_close"]
+)
+def test_stop_between_tool_actions_preserves_completed_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason, RunCancelled
+
+    token = CancellationToken()
+    tool = _BlockingTool()
+    tool.release.set()
+    fake = _ScriptedLLMClient(
+        script=[
+            [
+                LLMToolCallDelta(0, "first", tool.name, "{}"),
+                LLMToolCallDelta(1, "second", tool.name, "{}"),
+                LLMTurnDone(stop_reason="tool_use"),
+            ],
+            [LLMTextDelta(text="continued"), LLMTurnDone()],
+        ]
+    )
+    conv = _make_conversation(tmp_path, fake_llm=fake, tool_registry=ToolRegistry([tool]))
+    original = conv._tool_args_with_invocation_context
+
+    def prepare(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = original(*args, **kwargs)
+        if stage == "argument_preparation":
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+        return result
+
+    def after_tool(_name: str, _args: dict[str, Any], _result: ToolResult) -> None:
+        if stage == "post_hook":
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+
+    monkeypatch.setattr(conv, "_tool_args_with_invocation_context", prepare)
+    monkeypatch.setattr(conv, "_tool_post_hook", after_tool)
+    events = conv.stream("start", run_id="r", cancel_check=token.raise_if_cancelled)
+    if stage in {"request_close", "result_close"}:
+        # AgentRuntime closes the iterator on a stop during event publication.
+        boundary = ToolCallRequest if stage == "request_close" else ToolCallResult
+        assert next(e for e in events if isinstance(e, boundary))
+        token.cancel(CancelReason.EXPLICIT_REQUEST)
+        close = getattr(events, "close", None)
+        assert callable(close)
+        close()
+    else:
+        with pytest.raises(RunCancelled):
+            for event in events:
+                if stage == "publish" and isinstance(event, ToolCallResult):
+                    token.cancel(CancelReason.EXPLICIT_REQUEST)
+
+    expected = {
+        "request_close": 0,
+        "argument_preparation": 0,
+        "post_hook": 1,
+        "publish": 2,
+        "result_close": 2,
+    }[stage]
+    assert len(fake.received) == 1
+    assert tool.invocations == expected
+    results = [event.payload for event in conv.session.events if event.type == "tool_call_result"]
+    assert [result["tool_call_id"] for result in results] == ["first", "second"]
+    assert [result["content"] for result in results[:expected]] == ["late result"] * expected
+    assert all(result["transaction_status"] == "interrupted" for result in results[expected:])
+    if stage == "request_close":
+        assert all(result["executed"] is False for result in results)
+    list(conv.stream("follow up", run_id="next"))
+    assert tool.invocations == expected
+    assert len(fake.received) == 2
+    assert [row["content"] for row in fake.received[1] if row["role"] == "tool"] == [
+        result["content"] for result in results
+    ]
+
+
 def test_cancelled_tool_is_closed_before_same_process_followup(tmp_path: Path) -> None:
     from agent.runtime import RunRequest
     from agent.runtime.cancellation import CancelReason, RunCancelled

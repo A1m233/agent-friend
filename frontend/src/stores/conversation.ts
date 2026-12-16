@@ -71,7 +71,7 @@ import { createStreamUpdateScheduler } from "./streamUpdateScheduler";
 import { createSessionDetailReads } from "./sessionDetailReads";
 import { createSessionHistoryPages } from "./sessionHistoryPages";
 import { findMessageAnchorIndex } from "./messageNavigation";
-import { createRunCancellation, type StopRequestPhase } from "./runCancellation";
+import { createRunCancellation, type StopRequestOutcome, type StopRequestPhase } from "./runCancellation";
 import {
   createApprovalModeRefresher,
   type ApprovalModeRefreshOptions,
@@ -301,7 +301,7 @@ export type SendOutcome = "completed" | "failed" | "interrupted" | "rejected";
 
 export type { StopRequestPhase } from "./runCancellation";
 
-export type StopOutcome = "accepted" | "pending" | "already-pending" | "no-session"
+export type StopOutcome = StopRequestOutcome | "already-pending" | "no-session"
   | "no-active-run" | "not-controllable" | "state-changed" | "failed";
 
 export type SendStartResult =
@@ -539,6 +539,8 @@ async function markCompletedRunUnread(snapshot: RunSnapshot): Promise<void> {
 }
 
 function dropOptimisticRun(runId: string): void {
+  // A stream ending without a readable snapshot cannot clear a registered run's stop phase.
+  if (useConversationStore.getState().runSnapshots[runId]?.version) return;
   cancellations.forget(runId);
   useConversationStore.setState((state) => {
     if (state.runSnapshots[runId]?.version !== 0) return state;
@@ -713,6 +715,7 @@ export function releaseRejectedStartupInput(messageId: string) {
 const cancellations = createRunCancellation({
   cancel: (sessionId, runId, runtimeId) => runtimeId
     ? runsApi.cancel(sessionId, runId, runtimeId) : runsApi.cancel(sessionId, runId),
+  lookup: (runId) => runsApi.get(runId),
   snapshot: (snapshot) => useConversationStore.getState().applyRunSnapshot(snapshot),
   accepted: (sessionId, runId) => {
     const transport = activeTransports.get(runId);
@@ -1412,7 +1415,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       if (previous && previous.session_id !== snapshot.session_id) return state;
       if (state.runtimeInstanceId && snapshot.runtime_instance_id
         && state.runtimeInstanceId !== snapshot.runtime_instance_id) return state;
-      if (previous?.status === "terminal" && snapshot.status !== "terminal") return state;
+      if (previous?.status === "terminal") return state;
       if (previous && previous.version >= snapshot.version) return state;
       accepted = true;
       const terminal = snapshot.status === "terminal";
@@ -1477,7 +1480,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   async calibrateRuns() {
     cancellations.restore();
     for (const intent of cancellations.identities()) {
-      if (get().runSnapshots[intent.runId]) continue;
+      const existing = get().runSnapshots[intent.runId];
+      if (existing) {
+        if (existing.status === "terminal") cancellations.observe(existing);
+        continue;
+      }
       set((state) => ({ runSnapshots: {
         ...state.runSnapshots,
         [intent.runId]: {
@@ -1489,6 +1496,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const calibrationSeq = runCalibrationSeq + 1;
     runCalibrationSeq = calibrationSeq;
     const requestStartEpoch = get().runFence.mutationEpoch;
+    const stopsAtRequest = get().stopRequestsByRun;
     const requestRuntimeGeneration = runtimeGeneration;
     set({ runCalibrationPhase: "calibrating" });
     try {
@@ -1507,19 +1515,22 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }
       const returnedRunIds = new Set(response.runs.map((snapshot) => snapshot.run_id));
       const sessionsToRefresh = new Set<string>();
+      const expiredFinalizations: string[] = [];
       set((state) => {
         const runSnapshots = { ...state.runSnapshots };
         const stopRequestsByRun = { ...state.stopRequestsByRun };
         for (const [runId, run] of Object.entries(runSnapshots)) {
           if (
             run.status === "terminal"
-            || cancellations.has(runId)
+            // Only a list requested after the 409 can clear an expired read-only marker.
+            || (cancellations.has(runId) && stopsAtRequest[runId] !== "finalizing")
             || (run.version === 0 && (activeTransports.has(runId) || [...pendingInputs.values()].some((p) => p.input.runId === runId)))
             || returnedRunIds.has(runId)
             || !canReconcileSnapshotAbsence(state.runFence, runId, requestStartEpoch)
           ) continue;
           delete runSnapshots[runId];
           delete stopRequestsByRun[runId];
+          if (stopsAtRequest[runId] === "finalizing") expiredFinalizations.push(runId);
           sessionsToRefresh.add(run.session_id);
         }
         return {
@@ -1529,6 +1540,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           runFence: pruneSnapshotFence(state.runFence, new Set(Object.keys(runSnapshots))),
         };
       });
+      for (const id of expiredFinalizations) cancellations.forget(id);
       void cancellations.retry();
       const currentSessionId = get().currentSessionId;
       if (currentSessionId && sessionsToRefresh.has(currentSessionId)) {
@@ -2155,17 +2167,6 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             runStillActive = false;
           }
         }
-        set((s) => {
-          const view = s.sessionViews[sessionId];
-          if (!view) return s;
-          const next = view;
-          const stopRequestsByRun = { ...s.stopRequestsByRun };
-          if (!runStillActive) delete stopRequestsByRun[runId];
-          return {
-            sessionViews: { ...s.sessionViews, [sessionId]: next },
-            stopRequestsByRun,
-          };
-        });
         if (!runStillActive) {
           try {
             const epoch = runtimeGeneration;
@@ -2314,31 +2315,16 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     } finally {
       streamUpdates?.dispose();
       activeTransports.delete(runId);
-      let runStillActive = controller.signal.aborted;
       try {
         const snapshot = await runsApi.get(runId);
         get().applyRunSnapshot(snapshot);
-        runStillActive = (get().runSnapshots[runId] ?? snapshot).status !== "terminal";
         if (snapshot.status === "terminal" && get().currentSessionId === sessionId) {
           void get().refreshCurrentSession(sessionId);
         }
       } catch {
         // run_changed / reconnect calibration remains the fallback.
-        if (sawTerminalEvent) {
-          dropOptimisticRun(runId);
-          runStillActive = false;
-        }
+        if (sawTerminalEvent) dropOptimisticRun(runId);
       }
-      set((s) => {
-        const view = s.sessionViews[sessionId];
-        if (!view) return s;
-        const stopRequestsByRun = { ...s.stopRequestsByRun };
-        if (!runStillActive) delete stopRequestsByRun[runId];
-        return {
-          sessionViews: s.sessionViews,
-          stopRequestsByRun,
-        };
-      });
       // Admission failures produce no durable assistant entry. Reload the
       // authoritative history instead of keeping an optimistic empty error.
       await get().refreshCurrentSession(sessionId);
@@ -2360,6 +2346,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     };
     if (!sessionId) return decision("no-session");
     if (!runId) return decision(initial.runCalibrationPhase === "ready" ? "no-active-run" : "state-changed");
+    if (initial.stopRequestsByRun[runId] === "finalizing") return decision("finalizing");
     if (initial.stopRequestsByRun[runId]) return decision("already-pending");
     if (!presentation.canStop) return decision("not-controllable");
     logRunStop("decision", {

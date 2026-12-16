@@ -52,8 +52,8 @@ sequenceDiagram
 | --- | --- |
 | [应用启动与关闭][py:_make_lifespan] | 开放服务前先恢复未完成的删除，再启动执行运行时等服务。工具事务核对、附件整理、驻留维护可在后台继续。通知和定时任务恢复失败时分别退避重试，定时分派要等自身恢复完成且运行时仍接单。 |
 | `GET /healthz` | HTTP 路由能回应。即使[缺少模型凭据][py:test_runtime_starts_without_llm_credentials_for_local_control_plane]，本地管理功能也能启动。 |
-| [受控就绪查询][py:BridgeLifecycleController.readiness] | `/internal/lifecycle/readiness` 校验管理令牌，返回服务构建身份、运行实例和 `accepting`。已停止接单时可返回 `not_ready`。后台恢复进度与模型连通性另查。 |
-| [受控退出][py:BridgeLifecycleController.shutdown] | 等[调度器排空工作][execution]，超时返回 409，只有成功排空并且回调可用时才触发退出。应用退出时等待后台恢复与维护收尾，停止分派、投递、IM 和执行等服务，再[关闭共享资源][py:BridgeRuntime.close]。 |
+| [受控就绪查询][py:BridgeLifecycleController.readiness] | `/internal/lifecycle/readiness` 校验管理令牌，返回服务构建身份、运行实例和 `accepting`。已停止接单时可返回 `not_ready`。[迁移管理实例][migration]返回 `maintenance` 和 `accepting=false`，只注册生命周期与迁移路由，不提供 `/healthz`。 |
+| [受控退出][py:BridgeLifecycleController.shutdown] | 等[调度器排空工作][execution]，超时返回 409，只有成功排空并且回调可用时才触发退出。配置重启超时后能否恢复接收由[桌面主管与原实例][desktop]共同核实。应用退出时撤销恢复资格，等待后台恢复与维护收尾，停止分派、投递、IM 和执行等服务，核对工作线程退出后[关闭共享资源][py:BridgeRuntime.close]。 |
 
 ## 同一句话从不同入口进来，历史和回包有什么区别？
 
@@ -66,7 +66,7 @@ sequenceDiagram
 
 OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非空用户输入。多段内容只拼接文本。服务端负责系统指令和工具执行，忽略客户端的系统、工具消息。[语音通话][voice]的追踪 ID、通话 ID 和可解析的轮次头共同选择通话入口，单传会话 ID 仍走文本。
 
-**收件未确认时如何重试？** 业务解码错误通常返回 400，目标或请求冲突返回 409，`503 input_unconfirmed` 表示写入结果待核实。[客户端回查][transport]优先采用已确认凭据。同样查到 404，普通收件和[启动首发][performance]的新建请求处理不同。补交条件见[会话写入与恢复][persistence]。
+**收件未确认时如何重试？** 业务解码错误通常返回 400，目标或请求冲突返回 409，`503 input_unconfirmed` 表示写入结果待核实。即使[停止已让提交请求返回][py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]，原写入仍可能完成。普通回执和启动回执都按会话、消息[限时等原写入结束][py:HumanInputAdmissions.wait_for_write]，等不到就保持未确认。[客户端回查][transport]优先采用已确认凭据。可靠查无后，[启动首发][performance]仅对创建身份仍匹配的原会话补交原请求，新建目标不能凭 404 再创建。见[会话写入与恢复][persistence]。
 
 **怎样把 HTTP 错误与存储耗时对上？** [请求观测中间件][py:RequestObservationMiddleware]给每次 HTTP 请求分配独立 ID，写入响应头 `x-agent-friend-request-id`，用它关联路由模板、响应开始与结束时间、字节数和会话存储观测。重查回执会获得另一个请求 ID，输入仍沿用原消息 ID。
 
@@ -74,8 +74,22 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 
 - [AG-UI 编码][py:encode_stream]先发 `RUN_STARTED`，再按消息身份传递文本、工具调用与结果、图片和阶段等事件。开始帧可早于实际执行。带句柄时还返回实例身份和输入接受状态。终态失败走 `RUN_ERROR`，取消走带 `outcome=cancelled` 的 `RUN_FINISHED`。仅凭 HTTP 200 或流关闭无法判定成功。
 - [OpenAI 流式编码][py:encode_streaming]只输出助手文本及协议控制信息。工具过程留在服务端。普通流中途失败发送错误对象再发 `[DONE]`，通话流则发送可朗读的兜底文本并正常封帧。两者都可能已有部分文本。[非流式响应][py:encode_nonstreaming]在返回前汇总文本，解码、装配和非流式编码的已处理错误走 HTTP 错误响应。[异常映射][py:map_exception]提供错误码、文案和适用的恢复信息。
-- **断开哪个连接很重要。** 推送订阅断开只注销订阅者。[主消费者退出][py:RunHandle.abandon_consumer]按请求策略处理。普通收件由服务端消费，运行时承接的 AG-UI 执行、编辑和继续可脱离消费者，OpenAI 使用默认取消策略。停止指定桌面执行走[独立取消接口][runs]，受理之后还要等[执行结算][execution]。
 - [人格编辑][persona]使用固定的 `threadId` 和独立会话管理器，直接编码对话流。它不经过普通聊天的运行句柄和增量补读路径。
+
+### 首帧没收到或客户端读得慢，会挡住下一轮吗？
+
+有运行句柄时，[响应层][py:BridgeStream]在发送响应头前就负责连接清理。首帧发送失败、等待正文时断开、HTTP 任务被取消都会[解绑主消费者][py:RunHandle.abandon_consumer]，唤醒阻塞的读写双方。后续处理取决于连接的用途。
+
+| 断开的连接 | 对原执行的影响 |
+| --- | --- |
+| 普通收件的短回执、`enqueue=true` 的排队响应 | 执行不挂接主输出流，回执请求结束不取消执行。普通收件回执丢失按上文核对。 |
+| 桌面 AG-UI、编辑重发、显式继续 | 后台继续执行。主动停止走[独立取消接口][runs]，受理之后仍要等[执行结算][execution]。 |
+| OpenAI 兼容流、[通话代理][proxy] | 通话代理[关闭上游连接][py:TestAC4LLMProxySessionInject.test_downstream_disconnect_closes_open_upstream_response]。兼容流按原句柄请求取消，仍在排队时可撤下，不影响同会话的其他执行。 |
+| 推送订阅 | 只注销当前订阅，重连后按下文核对缺口。 |
+
+[主输出缓冲区][py:RunOutput]满时，生产者等待读取、停止或解绑。最后一条数据恰好填满缓冲区时，关闭无需再占一个位置。旧回复可以[等后继完成后再按序读完][py:test_terminal_publication_with_full_stream_does_not_block_successor]。
+
+[连接超时][py:send_stream]只针对一次发送持续阻塞，或有积压却持续没有消费进展。模型思考、工具执行和等待审批期间没有待发数据时不计时。[持续慢读][py:test_idle_then_slow_but_progressing_delivers_every_delta_in_order]保留完整顺序。[超过停滞时限][py:test_no_progress_times_out_only_the_blocked_stream]会记录 `reason=no_progress` 及阻塞阶段，中断该连接并按上表处理，不补发成功结束帧。
 
 ## 打开会话时，该查哪组 REST 数据？
 
@@ -112,6 +126,7 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 ## 可复查的边界
 
 - [恢复中退出][py:test_shutdown_during_recovery_never_starts_the_dispatcher]与[受控关闭][py:test_shutdown_calls_callback_only_after_successful_drain]覆盖定时分派和退出时机。
+- [响应头、首帧、正文和满队列断流][py:test_stream_loss_releases_session_without_another_read]核对断开后同会话的下一项工作能否实际开始并完成。
 - [启动目标校验与重复提交][startup-tests]、[普通收件丢失响应][py:test_input_receipts_survive_lost_ack_and_expired_draft]和[两种 OpenAI 会话模式及流内错误][openai-tests]区分请求入口。
 - [AG-UI 接受状态和原始身份][py:test_run_error_serializes_input_acceptance_and_exact_identity]、[完整详情中的推理数据过滤][py:TestGetSessionEndpoint.test_provider_reasoning_state_is_redacted_from_rest]和[历史页失效][history-tests]覆盖各自出口。
 - [无订阅者仍可补读与截断判断][journal-tests]、[慢订阅者上限][memory-tests]、[运行路由与取消范围][run-tests]、[桌面重连去重][sync-tests]及[Web 轮询与桌面推送][conversation-tests]覆盖传输和恢复。
@@ -127,6 +142,7 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 [im]: im.md
 [scheduling]: scheduling.md
 [desktop]: desktop-runtime.md
+[migration]: migration.md
 [voice]: voice.md
 [frontend]: frontend-state.md
 [py:create_app]: ../../../agent_bridge/src/agent_bridge/app.py
@@ -141,6 +157,8 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 [ag-ui]: ../../../agent_bridge/src/agent_bridge/protocols/ag_ui/routes.py
 [py:decode_run_agent_input]: ../../../agent_bridge/src/agent_bridge/protocols/ag_ui/decoders.py
 [py:SessionRequestService.lookup_target_input]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
+[py:HumanInputAdmissions.wait_for_write]: ../../../agent_bridge/src/agent_bridge/session_requests/human.py
+[py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]: ../../../agent_bridge/tests/test_input_stop.py
 [py:SessionRequestService.submit]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
 [openai]: ../../../agent_bridge/src/agent_bridge/protocols/openai/routes.py
 [py:decode_chat_completion_request]: ../../../agent_bridge/src/agent_bridge/protocols/openai/decoders.py
@@ -156,6 +174,15 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 [py:encode_nonstreaming]: ../../../agent_bridge/src/agent_bridge/protocols/openai/encoders.py
 [py:map_exception]: ../../../agent_bridge/src/agent_bridge/errors.py
 [py:RunHandle.abandon_consumer]: ../../../agent/src/agent/runtime/models.py
+[py:BridgeStream]: ../../../agent_bridge/src/agent_bridge/protocols/streaming.py
+[proxy]: ../../../voice_bridge/src/voice_bridge/routes/llm_proxy.py
+[py:TestAC4LLMProxySessionInject.test_downstream_disconnect_closes_open_upstream_response]: ../../../voice_bridge/tests/integration/test_acceptance_criteria.py
+[py:RunOutput]: ../../../agent/src/agent/runtime/output.py
+[py:send_stream]: ../../../runtime_config/src/runtime_config/streaming.py
+[py:test_terminal_publication_with_full_stream_does_not_block_successor]: ../../../agent/tests/test_worker_lifecycle.py
+[py:test_idle_then_slow_but_progressing_delivers_every_delta_in_order]: ../../../agent_bridge/tests/test_streaming_lifecycle.py
+[py:test_no_progress_times_out_only_the_blocked_stream]: ../../../agent_bridge/tests/test_streaming_lifecycle.py
+[py:test_stream_loss_releases_session_without_another_read]: ../../../agent_bridge/tests/test_streaming_lifecycle.py
 [runs]: ../../../agent_bridge/src/agent_bridge/routes/runs.py
 [persona]: ../../../agent_bridge/src/agent_bridge/routes/persona.py
 [meta]: ../../../agent_bridge/src/agent_bridge/routes/meta.py

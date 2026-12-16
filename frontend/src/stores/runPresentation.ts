@@ -1,5 +1,6 @@
 import type { RunSnapshot } from "@/types/run";
 import type { ChatMessage } from "@/types/chat";
+import type { StopRequestPhase } from "./runCancellation";
 
 export type RunCalibrationPhase = "calibrating" | "ready" | "degraded";
 
@@ -11,7 +12,7 @@ export interface RunPresentationSource {
 
 export interface SessionRunPresentation {
   phase: "recovering" | "queued" | "preparing" | "running" | "stopping" | "idle";
-  stopPhase?: "requesting" | "accepted";
+  stopPhase?: StopRequestPhase;
   run: RunSnapshot | null;
   busy: boolean;
   canStop: boolean;
@@ -41,12 +42,13 @@ export function sessionRunPresentation(
 ): SessionRunPresentation {
   const run = sessionActiveRun(source, sessionId);
   if (run) {
-    const stopping = Boolean(source.stopRequestsByRun[run.run_id]);
+    const stopPhase = source.stopRequestsByRun[run.run_id];
+    const stopping = Boolean(stopPhase);
     return {
       phase: stopping ? "stopping" : run.status === "queued" ? "queued"
         : run.input_accepted === false ? "preparing" : "running",
-      ...(stopping ? { stopPhase: source.stopRequestsByRun[run.run_id] === "requesting"
-        ? "requesting" as const : "accepted" as const } : {}),
+      ...(stopping ? { stopPhase: stopPhase === "requesting" || stopPhase === "finalizing"
+        ? stopPhase : "accepted" as const } : {}),
       run,
       busy: true,
       canStop: run.control_scope === "desktop_text" && !stopping,

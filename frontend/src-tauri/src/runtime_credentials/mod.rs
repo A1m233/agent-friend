@@ -689,6 +689,34 @@ fn validation_response(value: &serde_json::Value) -> (&str, &str) {
     )
 }
 
+fn apply_result(operation_id: String, restart: Result<(), String>) -> RuntimeCredentialOperation {
+    let (phase, code, message) = match restart {
+        Ok(()) => (
+            RuntimeCredentialOperationPhase::Applied,
+            None,
+            "凭据已保存并应用".to_string(),
+        ),
+        Err(error) if error.starts_with("service_activity_blocked:") => (
+            RuntimeCredentialOperationPhase::ApplyBlocked,
+            Some("apply_blocked"),
+            "凭据已保存，尚未应用。当前任务结束后可重试应用。".to_string(),
+        ),
+        Err(error) => (
+            RuntimeCredentialOperationPhase::Failed,
+            Some("restart_failed"),
+            format!("凭据已保存，未能确认应用成功。可重试应用。{error}"),
+        ),
+    };
+    RuntimeCredentialOperation {
+        operation_id: Some(operation_id),
+        phase,
+        safe_code: code.map(str::to_owned),
+        message: Some(message),
+        persisted: true,
+        applied: phase == RuntimeCredentialOperationPhase::Applied,
+    }
+}
+
 async fn update_and_emit(
     coordinator: &RuntimeCredentialCoordinator,
     app: &AppHandle,
@@ -799,32 +827,7 @@ async fn persist_and_apply(
             restart_reason_for(pending.group),
         )
         .await;
-    let operation = match restart {
-        Ok(_) => RuntimeCredentialOperation {
-            operation_id: Some(pending.operation_id),
-            phase: RuntimeCredentialOperationPhase::Applied,
-            safe_code: None,
-            message: Some("凭据已保存并应用".to_string()),
-            persisted: true,
-            applied: true,
-        },
-        Err(error) if error.starts_with("service_activity_blocked") => RuntimeCredentialOperation {
-            operation_id: Some(pending.operation_id),
-            phase: RuntimeCredentialOperationPhase::ApplyBlocked,
-            safe_code: Some("apply_blocked".to_string()),
-            message: Some("凭据已保存；当前任务结束后可重试应用。".to_string()),
-            persisted: true,
-            applied: false,
-        },
-        Err(error) => RuntimeCredentialOperation {
-            operation_id: Some(pending.operation_id),
-            phase: RuntimeCredentialOperationPhase::Failed,
-            safe_code: Some("restart_failed".to_string()),
-            message: Some(error),
-            persisted: true,
-            applied: false,
-        },
-    };
+    let operation = apply_result(pending.operation_id, restart.map(|_| ()));
     update_and_emit(coordinator, app, pending.group, operation).await;
     coordinator.group_snapshot(pending.group).await
 }
@@ -1116,39 +1119,14 @@ pub async fn retry_runtime_credential_apply(
         },
     )
     .await;
-    let operation = match supervisor
+    let restart = supervisor
         .restart_with_reason(
             Some(&app),
             service_for(payload.group),
             restart_reason_for(payload.group),
         )
-        .await
-    {
-        Ok(_) => RuntimeCredentialOperation {
-            operation_id: Some(operation_id),
-            phase: RuntimeCredentialOperationPhase::Applied,
-            safe_code: None,
-            message: Some("凭据已应用".to_string()),
-            persisted: true,
-            applied: true,
-        },
-        Err(error) if error.starts_with("service_activity_blocked") => RuntimeCredentialOperation {
-            operation_id: Some(operation_id),
-            phase: RuntimeCredentialOperationPhase::ApplyBlocked,
-            safe_code: Some("apply_blocked".to_string()),
-            message: Some("当前任务仍在运行，暂时无法重启服务。".to_string()),
-            persisted: true,
-            applied: false,
-        },
-        Err(error) => RuntimeCredentialOperation {
-            operation_id: Some(operation_id),
-            phase: RuntimeCredentialOperationPhase::Failed,
-            safe_code: Some("restart_failed".to_string()),
-            message: Some(error),
-            persisted: true,
-            applied: false,
-        },
-    };
+        .await;
+    let operation = apply_result(operation_id, restart.map(|_| ()));
     update_and_emit(&coordinator, &app, payload.group, operation).await;
     coordinator.group_snapshot(payload.group).await
 }
@@ -1172,6 +1150,9 @@ pub async fn retry_runtime_credential_validation(
     let group_lock = coordinator.group_lock(payload.group);
     let _group_guard = group_lock.lock().await;
     let current = coordinator.group_snapshot(payload.group).await?;
+    // Validation probes the saved credential. It cannot apply it to the
+    // previous service generation after a blocked or unconfirmed restart.
+    let applied = !current.operation.persisted || current.operation.applied;
     let revision = current
         .credential_revision
         .ok_or_else(|| "credential_validation_requires_managed_keyring_source".to_string())?;
@@ -1186,7 +1167,7 @@ pub async fn retry_runtime_credential_validation(
             safe_code: None,
             message: Some("正在重新校验当前凭据".to_string()),
             persisted: true,
-            applied: true,
+            applied,
         },
     )
     .await;
@@ -1201,7 +1182,7 @@ pub async fn retry_runtime_credential_validation(
                 safe_code: Some("invalid_candidate".to_string()),
                 message: Some(error),
                 persisted: true,
-                applied: true,
+                applied,
             },
         )
         .await;
@@ -1222,13 +1203,21 @@ pub async fn retry_runtime_credential_validation(
                         PersistedValidationStatus::Valid,
                         safe_code,
                     )?;
-                    RuntimeCredentialOperation {
-                        operation_id: Some(operation_id),
-                        phase: RuntimeCredentialOperationPhase::Applied,
-                        safe_code: None,
-                        message: Some("当前凭据校验成功".to_string()),
-                        persisted: true,
-                        applied: true,
+                    if applied {
+                        RuntimeCredentialOperation {
+                            operation_id: Some(operation_id),
+                            phase: RuntimeCredentialOperationPhase::Applied,
+                            safe_code: None,
+                            message: Some("当前凭据校验成功".to_string()),
+                            persisted: true,
+                            applied,
+                        }
+                    } else {
+                        RuntimeCredentialOperation {
+                            operation_id: Some(operation_id),
+                            message: Some("当前凭据校验成功，尚未应用。请重试应用。".to_string()),
+                            ..current.operation
+                        }
                     }
                 }
                 "invalid" => {
@@ -1244,7 +1233,7 @@ pub async fn retry_runtime_credential_validation(
                         safe_code: Some(safe_code.to_string()),
                         message: Some("当前凭据无效，请修改后重新保存。".to_string()),
                         persisted: true,
-                        applied: true,
+                        applied,
                     }
                 }
                 _ => RuntimeCredentialOperation {
@@ -1253,7 +1242,7 @@ pub async fn retry_runtime_credential_validation(
                     safe_code: Some(safe_code.to_string()),
                     message: Some("当前仍无法完成校验，请稍后重试。".to_string()),
                     persisted: true,
-                    applied: true,
+                    applied,
                 },
             }
         }
@@ -1263,7 +1252,7 @@ pub async fn retry_runtime_credential_validation(
             safe_code: Some("validation_unavailable".to_string()),
             message: Some("校验服务暂时不可用，请稍后重试。".to_string()),
             persisted: true,
-            applied: true,
+            applied,
         },
     };
     update_and_emit(&coordinator, &app, payload.group, operation).await;
@@ -1279,7 +1268,9 @@ pub async fn report_runtime_credential_auth_failure(
     let group_lock = coordinator.group_lock(payload.group);
     let _group_guard = group_lock.lock().await;
     let current = coordinator.group_snapshot(payload.group).await?;
-    if current.credential_revision.as_deref() != Some(payload.credential_revision.as_str()) {
+    if (current.operation.persisted && !current.operation.applied)
+        || current.credential_revision.as_deref() != Some(payload.credential_revision.as_str())
+    {
         return Ok(current);
     }
     write_validation_for_revision(
@@ -1308,6 +1299,28 @@ pub async fn report_runtime_credential_auth_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_credentials_are_applied_only_after_a_confirmed_restart() {
+        for (message, phase) in [
+            (
+                "service_activity_blocked: bridge",
+                RuntimeCredentialOperationPhase::ApplyBlocked,
+            ),
+            (
+                "control_request_failed: bridge",
+                RuntimeCredentialOperationPhase::Failed,
+            ),
+        ] {
+            let blocked = apply_result("original".into(), Err(message.into()));
+            assert!(blocked.persisted && !blocked.applied);
+            assert_eq!(blocked.phase, phase);
+            assert!(blocked.message.unwrap().contains("重试应用"));
+        }
+        let retry = apply_result("retry".into(), Ok(()));
+        assert!(retry.persisted && retry.applied);
+        assert_eq!(retry.phase, RuntimeCredentialOperationPhase::Applied);
+    }
 
     #[test]
     fn dictation_accepts_a_key_or_a_complete_legacy_pair() {

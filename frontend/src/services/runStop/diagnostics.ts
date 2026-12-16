@@ -27,6 +27,7 @@ export function stopErrorCode(error: unknown): string {
   const code = error && typeof error === "object" && "code" in error ? error.code : null;
   switch (code) {
     case "run_runtime_mismatch":
+    case "run_finalizing":
     case "run_not_found":
     case "run_session_mismatch":
     case "run_not_desktop_controllable":

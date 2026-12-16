@@ -468,6 +468,66 @@ def make_persona_editor_session_manager(
     )
 
 
+def _persona_catalog(settings: BridgeSettings) -> tuple[PersonaCatalog, EffectivePersonaStore]:
+    catalog = PersonaCatalog(external_dir=settings.personas_dir)
+    return catalog, EffectivePersonaStore(
+        user_file=settings.personas_dir / "default" / "persona.md",
+        internal_dir=settings.personas_dir / ".internal" / "default",
+        builtin_loader=lambda: catalog.read_content(BUILTIN_DEFAULT_PERSONA_ID),
+    )
+
+
+def build_migration_runtime(
+    settings: BridgeSettings, *, runtime_config: BridgeRuntimeConfig
+) -> BridgeRuntime:
+    """Only open the inventory, dense index and IM stores used by migration.
+
+    Normal assembly already recovers the request ledger and starts command
+    environment maintenance, even before the ASGI lifespan begins.
+    """
+    catalog, persona_store = _persona_catalog(settings)
+    store = JsonlSessionStore(settings.sessions_dir)
+    runtime = BridgeRuntime(
+        settings=settings,
+        runtime_identity=_runtime_identity_from_env(),
+        persistent_store=store,
+        transient_store=NullSessionStore(),
+        persistent_session_manager=SessionManager(
+            store=store,
+            metadata_store=SessionMetadataStore(settings.sessions_dir / "metadata.json"),
+        ),
+        catalog=catalog,
+        persona_store=persona_store,
+        tool_registry=ToolRegistry([]),
+        prompt_builder_factory=_make_prompt_factory(
+            catalog, DesktopSelfPresentationModeProvider(DesktopSettingsReader())
+        ),
+        default_persona=catalog.find_by_name("default").name,
+        default_model=runtime_config.default_model,
+        memory=build_memory(
+            settings.memory_db,
+            DeferredLanguageModel(runtime_config.memory_client_factory),
+            dense_model_dir=settings.memory_model_dir,
+        )
+        if settings.memory_enabled
+        else None,
+    )
+    if not settings.im_enabled:
+        return runtime
+    from .protocols.im import CredentialStore, IMRouter, IMRuntime, IMStateStore
+    from .session_bridge import SessionBridge
+
+    return dataclasses.replace(
+        runtime,
+        im_runtime=IMRuntime(
+            router=IMRouter(SessionBridge(runtime), runtime.default_persona, runtime.default_model),
+            credentials=CredentialStore(base_dir=settings.im_credentials_dir),
+            state_store=IMStateStore(settings.im_state_path),
+            resume_base_dir=settings.im_resume_dir,
+        ),
+    )
+
+
 def build_runtime(
     settings: BridgeSettings,
     *,
@@ -536,12 +596,7 @@ def _assemble_runtime(
         session_change_broker,
     )
     transient_store = NullSessionStore()
-    catalog = PersonaCatalog(external_dir=settings.personas_dir)
-    persona_store = EffectivePersonaStore(
-        user_file=settings.personas_dir / "default" / "persona.md",
-        internal_dir=settings.personas_dir / ".internal" / "default",
-        builtin_loader=lambda: catalog.read_content(BUILTIN_DEFAULT_PERSONA_ID),
-    )
+    catalog, persona_store = _persona_catalog(settings)
     # 050：persona.md 是唯一公开人格正文。Bridge 启动时即创建，避免把文件存在与否
     # 暴露成用户需要理解的“默认 / 自定义”产品状态。
     persona_store.materialize()
@@ -850,6 +905,8 @@ def _assemble_runtime(
         include_legacy_sources=False,
     )
     persistent_session_manager.approval_mode_provider = approval_broker.mode_state
+    agent_runtime.add_cancel_observer(approval_broker.cancel_run)
+    agent_runtime.add_cancel_observer(command_runtime.terminate_run)
 
     def stop_denied_run(session_id: str, run_id: str) -> None:
         snapshot = agent_runtime.get_run_snapshot(run_id)
@@ -917,7 +974,7 @@ def _assemble_runtime(
     ) -> tuple[ScheduledRunTracker, ScheduleCoordinator]:
         tracker = ScheduledRunTracker(
             scheduled_task_store,
-            terminal_lookup=request_service.terminal_receipt,
+            scheduled_lookup=request_service.scheduled_terminal,
             notifications=ScheduledIMNotifications(
                 scheduled_task_store, persistent_store, im_runtime
             ),
@@ -935,6 +992,8 @@ def _assemble_runtime(
                 ScheduledTaskDriver(
                     scheduled_task_store,
                     orchestrator.dispatch_batch,
+                    capacity=tracker.capacity,
+                    accepting=lambda: agent_runtime.activity_snapshot().accepting,
                 ),
                 ReminderDriver(todo_store, reminder_delivery.deliver_batch),
             )

@@ -19,6 +19,11 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard};
 
+mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
+use lifecycle::{BridgeBoot, Readiness, Shutdown, StopPurpose, StopRequest};
+
 const EVENT_CHANGED: &str = "runtime-service://changed";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(60);
 const PACKAGED_VOICE_READINESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,6 +49,9 @@ struct ServiceSlot {
     snapshot: RuntimeServiceSnapshot,
     child: Option<ServiceProcess>,
     token: Option<String>,
+    // A blocked restart advances the operation generation, but the same
+    // process and its original boot identity may still own the service.
+    bridge_boot: Option<BridgeBoot>,
 }
 
 impl ServiceSlot {
@@ -52,6 +60,7 @@ impl ServiceSlot {
             snapshot: RuntimeServiceSnapshot::stopped(service),
             child: None,
             token: None,
+            bridge_boot: None,
         }
     }
 
@@ -78,10 +87,13 @@ impl ServiceSlot {
         self.snapshot.last_error = Some(error);
     }
 
-    fn reject_stop_while_running(&mut self, code: &str, message: String) -> String {
+    fn confirmed_activity_block(&mut self) -> String {
         let error = RuntimeServiceError {
-            code: code.to_string(),
-            message,
+            code: "service_activity_blocked".to_string(),
+            message: format!(
+                "active work blocks {} restart",
+                self.snapshot.service.module()
+            ),
             retryable: true,
         };
         let result = format!("{}: {}", error.code, error.message);
@@ -101,6 +113,8 @@ pub struct RuntimeServiceSupervisor {
     voice_public_url: Mutex<Option<String>>,
     tunnel_child: Mutex<Option<Child>>,
     client: reqwest::Client,
+    #[cfg(test)]
+    control_url: Option<String>,
     process_job: Option<Arc<PackagedProcessJob>>,
     observed_readiness: Mutex<HashMap<RuntimeServiceKind, serde_json::Value>>,
     observer: Option<Arc<RuntimeObserver>>,
@@ -108,6 +122,11 @@ pub struct RuntimeServiceSupervisor {
 
 #[derive(Clone, Debug)]
 pub(super) enum RuntimeLaunchContext {
+    #[cfg(test)]
+    Fixture {
+        port: u16,
+        scenario: &'static str,
+    },
     Source(PathBuf),
     Packaged {
         activation: Activation,
@@ -161,11 +180,27 @@ impl std::ops::Deref for MigrationServices<'_> {
 }
 
 impl MigrationServices<'_> {
+    pub(crate) async fn start_maintenance(&self, app: Option<&AppHandle>) -> Result<(), String> {
+        let service = RuntimeServiceKind::Bridge;
+        let operation = self.supervisor.operation(service);
+        let _operation = operation.lock().await;
+        // A prior migration attempt may have stopped admission but failed
+        // to finish shutting down. Retry the stop before replacing anything.
+        self.supervisor
+            .stop_locked(app, service, StopPurpose::Migration)
+            .await?;
+        self.supervisor
+            .start_locked(app, service, DEFAULT_RUNTIME_START_REASON, true)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn start(
         &self,
         app: Option<&AppHandle>,
         service: RuntimeServiceKind,
     ) -> Result<RuntimeServiceSnapshot, String> {
+        crate::data_migration::journal::require_settled(&self.supervisor.migration_work_dir)?;
         self.supervisor
             .start_owned(app, service, DEFAULT_RUNTIME_START_REASON)
             .await
@@ -176,7 +211,9 @@ impl MigrationServices<'_> {
         app: Option<&AppHandle>,
         service: RuntimeServiceKind,
     ) -> Result<RuntimeServiceSnapshot, String> {
-        self.supervisor.stop_owned(app, service).await
+        self.supervisor
+            .stop_owned(app, service, StopPurpose::Migration)
+            .await
     }
 }
 
@@ -262,6 +299,8 @@ impl RuntimeServiceSupervisor {
             voice_public_url: Mutex::new(None),
             tunnel_child: Mutex::new(None),
             client: reqwest::Client::new(),
+            #[cfg(test)]
+            control_url: None,
             process_job,
             observed_readiness: Mutex::new(HashMap::new()),
             observer,
@@ -344,6 +383,8 @@ impl RuntimeServiceSupervisor {
                     Some(activation.payload_root.as_path())
                 }
                 RuntimeLaunchContext::Source(_) => None,
+                #[cfg(test)]
+                RuntimeLaunchContext::Fixture { .. } => None,
             };
             work(root)
         })
@@ -386,12 +427,30 @@ impl RuntimeServiceSupervisor {
         self.slot(service).lock().await.snapshot.clone()
     }
 
-    pub async fn background_demand(&self) -> Result<BackgroundDemandSnapshot, String> {
+    // Keep network waits outside the slot. In particular a stalled management
+    // request must not prevent exit from revoking a pending restart.
+    async fn bridge_token(&self, migration: bool) -> Option<String> {
         let slot_ref = self.slot(RuntimeServiceKind::Bridge);
         let slot = slot_ref.lock().await;
-        let token = slot
-            .token
-            .as_deref()
+        self.discovery.check_open().ok()?;
+        if slot.snapshot.phase == RuntimeServicePhase::Ready
+            || (migration
+                && slot.snapshot.phase == RuntimeServicePhase::Starting
+                && slot
+                    .bridge_boot
+                    .as_ref()
+                    .is_some_and(|boot| boot.maintenance))
+        {
+            slot.token.clone()
+        } else {
+            None
+        }
+    }
+
+    pub async fn background_demand(&self) -> Result<BackgroundDemandSnapshot, String> {
+        let token = self
+            .bridge_token(false)
+            .await
             .ok_or_else(|| "bridge_demand_unavailable: bridge is not owned or ready".to_string())?;
         let response = self
             .client
@@ -421,11 +480,11 @@ impl RuntimeServiceSupervisor {
         group_id: &str,
         operation_id: &str,
     ) -> Result<serde_json::Value, String> {
-        let slot_ref = self.slot(RuntimeServiceKind::Bridge);
-        let slot = slot_ref.lock().await;
-        let token = slot
-            .token
-            .as_deref()
+        let operation = self.operation(RuntimeServiceKind::Bridge);
+        let _operation = operation.lock().await;
+        let token = self
+            .bridge_token(false)
+            .await
             .ok_or_else(|| "credential_validation_bridge_not_ready".to_string())?;
         let response = self
             .client
@@ -462,11 +521,13 @@ impl RuntimeServiceSupervisor {
         if !matches!(action, "prepare" | "finish" | "inspect") {
             return Err("invalid_model_connection_action".into());
         }
-        let slot_ref = self.slot(RuntimeServiceKind::Bridge);
-        let slot = slot_ref.lock().await;
-        let token = slot
-            .token
-            .as_deref()
+        // Preserve serialization with normal restarts, without holding a
+        // snapshot lock (or blocking the final exit path) over network I/O.
+        let operation = self.operation(RuntimeServiceKind::Bridge);
+        let _operation = operation.lock().await;
+        let token = self
+            .bridge_token(false)
+            .await
             .ok_or("model_connection_bridge_not_ready")?;
         let response = self
             .client
@@ -499,12 +560,9 @@ impl RuntimeServiceSupervisor {
         &self,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let slot_ref = self.slot(RuntimeServiceKind::Bridge);
-        let token = slot_ref
-            .lock()
+        let token = self
+            .bridge_token(false)
             .await
-            .token
-            .clone()
             .ok_or("todo_bridge_not_ready")?;
         let response = self
             .client
@@ -529,11 +587,9 @@ impl RuntimeServiceSupervisor {
     }
 
     pub async fn migration_snapshot_im_credentials(&self) -> Result<serde_json::Value, String> {
-        let slot_ref = self.slot(RuntimeServiceKind::Bridge);
-        let slot = slot_ref.lock().await;
-        let token = slot
-            .token
-            .as_deref()
+        let token = self
+            .bridge_token(true)
+            .await
             .ok_or_else(|| "migration_bridge_not_ready".to_string())?;
         let response = self
             .client
@@ -557,18 +613,34 @@ impl RuntimeServiceSupervisor {
             .map_err(|error| format!("migration_im_snapshot_invalid: {error}"))
     }
 
-    pub async fn migration_inventory(&self) -> Result<serde_json::Value, String> {
-        let slot_ref = self.slot(RuntimeServiceKind::Bridge);
-        let slot = slot_ref.lock().await;
-        let token = slot
-            .token
-            .as_deref()
+    pub(crate) async fn migration_inventory(
+        &self,
+        app: Option<&AppHandle>,
+    ) -> Result<serde_json::Value, String> {
+        let migration = self.reserve_data_migration().await;
+        crate::data_migration::journal::require_settled(&self.migration_work_dir)?;
+        let temporary =
+            self.snapshot(RuntimeServiceKind::Bridge).await.phase != RuntimeServicePhase::Ready;
+        if temporary {
+            migration.start_maintenance(app).await?;
+        }
+        let result = self.read_migration_inventory().await;
+        if temporary {
+            migration.stop(app, RuntimeServiceKind::Bridge).await?;
+        }
+        result
+    }
+
+    async fn read_migration_inventory(&self) -> Result<serde_json::Value, String> {
+        let token = self
+            .bridge_token(true)
+            .await
             .ok_or_else(|| "migration_bridge_not_ready".to_string())?;
         let response = self
             .client
             .get(format!(
                 "{}/internal/migration/inventory",
-                RuntimeServiceKind::Bridge.base_url()
+                self.lifecycle_url(RuntimeServiceKind::Bridge)
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .send()
@@ -590,11 +662,9 @@ impl RuntimeServiceSupervisor {
         &self,
         payload: &serde_json::Value,
     ) -> Result<(), String> {
-        let slot_ref = self.slot(RuntimeServiceKind::Bridge);
-        let slot = slot_ref.lock().await;
-        let token = slot
-            .token
-            .as_deref()
+        let token = self
+            .bridge_token(true)
+            .await
             .ok_or_else(|| "migration_bridge_not_ready".to_string())?;
         let response = self
             .client
@@ -618,11 +688,9 @@ impl RuntimeServiceSupervisor {
     }
 
     pub async fn migration_rebuild_memory_index(&self) -> Result<(), String> {
-        let slot_ref = self.slot(RuntimeServiceKind::Bridge);
-        let slot = slot_ref.lock().await;
-        let token = slot
-            .token
-            .as_deref()
+        let token = self
+            .bridge_token(true)
+            .await
             .ok_or_else(|| "migration_bridge_not_ready".to_string())?;
         let response = self
             .client
@@ -670,10 +738,20 @@ impl RuntimeServiceSupervisor {
         service: RuntimeServiceKind,
         start_reason: &str,
     ) -> Result<RuntimeServiceSnapshot, String> {
-        self.discovery.check_open()?;
-        let start_reason = validate_runtime_start_reason(start_reason)?;
         let operation_ref = self.operation(service);
         let _operation = operation_ref.lock().await;
+        self.start_locked(app, service, start_reason, false).await
+    }
+
+    async fn start_locked(
+        &self,
+        app: Option<&AppHandle>,
+        service: RuntimeServiceKind,
+        start_reason: &str,
+        maintenance: bool,
+    ) -> Result<RuntimeServiceSnapshot, String> {
+        self.discovery.check_open()?;
+        let start_reason = validate_runtime_start_reason(start_reason)?;
         let voice_public_url = if service == RuntimeServiceKind::Voice {
             self.voice_public_url.lock().await.clone()
         } else {
@@ -681,7 +759,7 @@ impl RuntimeServiceSupervisor {
         };
         let slot_ref = self.slot(service);
         let mut slot = slot_ref.lock().await;
-        if matches!(slot.snapshot.phase, RuntimeServicePhase::Ready) {
+        if !maintenance && slot.snapshot.phase == RuntimeServicePhase::Ready {
             return Ok(slot.snapshot.clone());
         }
         if slot.child.is_some() {
@@ -690,6 +768,7 @@ impl RuntimeServiceSupervisor {
             );
         }
         let generation = slot.begin(RuntimeServicePhase::Starting);
+        slot.bridge_boot = None;
         let context = serde_json::json!({"service": service.command(), "generation": generation});
         let start_phase = self
             .observer
@@ -743,6 +822,7 @@ impl RuntimeServiceSupervisor {
                 self.process_job.as_deref(),
                 generation,
                 start_reason,
+                maintenance,
             )
         });
         if let Some(phase) = spawn_phase {
@@ -791,20 +871,26 @@ impl RuntimeServiceSupervisor {
             drop(slot);
             let readiness = tokio::select! {
                 _ = shutdown.changed() => return Err("runtime_startup_cancelled".into()),
-                result = tokio::time::timeout_at(deadline, self.readiness(service, &token, &launch_context)) => match result {
+                result = tokio::time::timeout_at(deadline, self.readiness(service, &token, &launch_context, generation, maintenance)) => match result {
                     Ok(readiness) => readiness,
                     Err(_) => break,
                 },
             };
             match readiness {
-                Ok(true) => {
+                Ok(Some(ready)) => {
                     let mut slot = slot_ref.lock().await;
-                    Discovery::check_cancelled(&shutdown)?;
                     if slot.snapshot.generation != generation {
                         return Err("service operation was superseded".to_string());
                     }
-                    slot.snapshot.phase = RuntimeServicePhase::Ready;
-                    slot.snapshot.error = None;
+                    Discovery::while_open(&shutdown, || {
+                        slot.bridge_boot = ready.bridge_boot;
+                        // Only internal migration calls may use this Bridge.
+                        if !maintenance {
+                            slot.snapshot.phase = RuntimeServicePhase::Ready;
+                        }
+                        slot.snapshot.error = None;
+                        Ok(())
+                    })?;
                     emit(app, &slot.snapshot);
                     if let Some(phase) = readiness_phase {
                         phase.finish(true);
@@ -834,7 +920,7 @@ impl RuntimeServiceSupervisor {
                     emit(app, &slot.snapshot);
                     return Err(error_message(&slot.snapshot));
                 }
-                Ok(false) | Err(_) => {
+                Ok(None) | Err(_) => {
                     tokio::time::sleep_until(
                         deadline.min(tokio::time::Instant::now() + POLL_DELAY),
                     )
@@ -875,67 +961,121 @@ impl RuntimeServiceSupervisor {
         service: RuntimeServiceKind,
     ) -> Result<RuntimeServiceSnapshot, String> {
         let _admission = self.migration.read().await;
-        self.stop_owned(app, service).await
+        self.stop_owned(app, service, StopPurpose::Stop).await
     }
 
     async fn stop_owned(
         &self,
         app: Option<&AppHandle>,
         service: RuntimeServiceKind,
+        purpose: StopPurpose,
     ) -> Result<RuntimeServiceSnapshot, String> {
         let operation_ref = self.operation(service);
         let _operation = operation_ref.lock().await;
-        self.stop_locked(app, service).await
+        self.stop_locked(app, service, purpose).await
     }
 
     async fn stop_locked(
         &self,
         app: Option<&AppHandle>,
         service: RuntimeServiceKind,
+        purpose: StopPurpose,
     ) -> Result<RuntimeServiceSnapshot, String> {
         let slot_ref = self.slot(service);
         let mut slot = slot_ref.lock().await;
+        if purpose != StopPurpose::Exit {
+            self.discovery.check_open()?;
+        }
+        // A lost shutdown response can leave a handle to an already exited
+        // tree. Reap only that owned generation before retrying the operation.
+        if let Some(child) = slot.child.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                slot.child = None;
+            }
+        }
         if slot.child.is_none() {
+            slot.token = None;
+            slot.bridge_boot = None;
             slot.snapshot.phase = RuntimeServicePhase::Stopped;
             slot.snapshot.error = None;
+            emit(app, &slot.snapshot);
             return Ok(slot.snapshot.clone());
         }
-        slot.begin(RuntimeServicePhase::Quiescing);
+        let purpose = if purpose == StopPurpose::ConfigRestart
+            && slot.snapshot.phase != RuntimeServicePhase::Ready
+        {
+            StopPurpose::Stop
+        } else {
+            purpose
+        };
+        let mut generation = slot.begin(RuntimeServicePhase::Quiescing);
         emit(app, &slot.snapshot);
-        let token = slot
-            .token
-            .clone()
-            .ok_or_else(|| "owned service is missing its lifecycle token".to_string())?;
-        let generation = slot.snapshot.generation;
+        let Some(token) = slot.token.clone() else {
+            slot.fail(
+                RuntimeServicePhase::Blocked,
+                "control_request_failed",
+                "owned service is missing its lifecycle token".into(),
+            );
+            emit(app, &slot.snapshot);
+            return Err(error_message(&slot.snapshot));
+        };
+        let request = StopRequest {
+            service,
+            purpose,
+            generation,
+            bridge_boot: slot.bridge_boot.clone(),
+            token,
+        };
         drop(slot);
 
-        let response = self.request_shutdown(service, &token).await;
+        let response = self.request_shutdown(&request).await;
         let mut slot = slot_ref.lock().await;
         if slot.snapshot.generation != generation {
             return Err("service operation was superseded".to_string());
         }
         match response {
-            Ok(status) if status.is_success() => {}
-            Ok(status) if status == reqwest::StatusCode::CONFLICT => {
-                let error = slot.reject_stop_while_running(
-                    "service_activity_blocked",
-                    format!("active work blocks {} restart", service.module()),
-                );
-                emit(app, &slot.snapshot);
-                return Err(error);
-            }
-            Ok(status) => {
-                let error = slot.reject_stop_while_running(
-                    "shutdown_rejected",
-                    format!("lifecycle shutdown returned HTTP {status}"),
-                );
+            Ok(Shutdown::Accepted) => {}
+            Ok(Shutdown::ActivityBlocked) => {
+                if !slot
+                    .child
+                    .as_mut()
+                    .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+                {
+                    slot.fail(
+                        RuntimeServicePhase::Blocked,
+                        "process_not_confirmed",
+                        "owned service no longer confirmed running after readiness".into(),
+                    );
+                    emit(app, &slot.snapshot);
+                    return Err(error_message(&slot.snapshot));
+                }
+                let error = Discovery::while_open(&self.discovery.shutdown_signal(), || {
+                    Ok(slot.confirmed_activity_block())
+                })?;
                 emit(app, &slot.snapshot);
                 return Err(error);
             }
             Err(error) => {
-                let error = slot.reject_stop_while_running("control_request_failed", error);
+                let mut message = error.message;
+                if error.uncertain
+                    && request.bridge_boot.is_some()
+                    && self.discovery.check_open().is_ok()
+                {
+                    // The resume response may have been lost after admission
+                    // reopened. Fence that request even if its caller timed out.
+                    generation = slot.begin(RuntimeServicePhase::Quiescing);
+                    drop(slot);
+                    if let Err(cause) = self.revoke_resume(&request, generation).await {
+                        message.push_str(&format!("; quiesce unconfirmed: {cause}"));
+                    }
+                    slot = slot_ref.lock().await;
+                    if slot.snapshot.generation != generation {
+                        return Err("service operation was superseded".to_string());
+                    }
+                }
+                slot.fail(RuntimeServicePhase::Blocked, error.code, message);
                 emit(app, &slot.snapshot);
-                return Err(error);
+                return Err(error_message(&slot.snapshot));
             }
         }
 
@@ -952,6 +1092,7 @@ impl RuntimeServiceSupervisor {
                     Ok(Some(_)) => {
                         slot.child = None;
                         slot.token = None;
+                        slot.bridge_boot = None;
                         slot.snapshot.phase = RuntimeServicePhase::Stopped;
                         slot.snapshot.error = None;
                         emit(app, &slot.snapshot);
@@ -987,6 +1128,7 @@ impl RuntimeServiceSupervisor {
             return Err(error_message(&slot.snapshot));
         }
         slot.token = None;
+        slot.bridge_boot = None;
         // The service already accepted the authenticated shutdown request and did not report
         // blocking activity. Once the supervisor has confirmed the entire owned tree exited, the requested
         // terminal state is reached even if graceful shutdown exceeded the deadline.
@@ -1018,18 +1160,30 @@ impl RuntimeServiceSupervisor {
         validate_runtime_start_reason(start_reason)?;
         let _admission = self.migration.read().await;
         crate::data_migration::journal::require_settled(&self.migration_work_dir)?;
-        self.stop_owned(app, service).await?;
-        self.start_owned(app, service, start_reason).await
+        let operation = self.operation(service);
+        let _operation = operation.lock().await;
+        self.stop_locked(app, service, StopPurpose::for_restart(start_reason))
+            .await?;
+        self.start_locked(app, service, start_reason, false).await
     }
 
     pub async fn cleanup_owned_children(&self) {
         self.cancel_startup();
+        // Exit supersedes in-flight restarts, including one awaiting a drain
+        // response. Do not queue behind the operation it needs to revoke.
+        let drain = self.stop_locked(None, RuntimeServiceKind::Bridge, StopPurpose::Exit);
+        match tokio::time::timeout(Duration::from_secs(16), drain).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => log::warn!("bridge exit drain failed: {error}"),
+            Err(_) => log::warn!("bridge exit drain timed out"),
+        }
         for service in [RuntimeServiceKind::Bridge, RuntimeServiceKind::Voice] {
             let slot_ref = self.slot(service);
             let mut slot = slot_ref.lock().await;
             match terminate_service(&mut slot.child) {
                 Ok(()) => {
                     slot.token = None;
+                    slot.bridge_boot = None;
                     slot.snapshot.phase = RuntimeServicePhase::Stopped;
                 }
                 Err(error) => {
@@ -1062,7 +1216,8 @@ impl RuntimeServiceSupervisor {
         let voice_port = launch_context.port(RuntimeServiceKind::Voice);
         let process_job = self.process_job.clone();
 
-        self.stop_owned(app, RuntimeServiceKind::Voice).await?;
+        self.stop_owned(app, RuntimeServiceKind::Voice, StopPurpose::Stop)
+            .await?;
         let shutdown = self.discovery.shutdown_signal();
         let tunnel_result = tokio::task::spawn_blocking(move || {
             spawn_quick_tunnel(
@@ -1128,6 +1283,8 @@ impl RuntimeServiceSupervisor {
 
     fn cloudflared_executable(context: &RuntimeLaunchContext) -> Result<PathBuf, String> {
         match context {
+            #[cfg(test)]
+            RuntimeLaunchContext::Fixture { .. } => unreachable!(),
             RuntimeLaunchContext::Source(_) => std::env::var_os("AGENT_FRIEND_CLOUDFLARED_PATH")
                 .map(PathBuf::from)
                 .ok_or_else(|| {
@@ -1158,19 +1315,21 @@ impl RuntimeServiceSupervisor {
         service: RuntimeServiceKind,
         token: &str,
         launch_context: &RuntimeLaunchContext,
-    ) -> Result<bool, String> {
+        generation: u64,
+        maintenance: bool,
+    ) -> Result<Option<Readiness>, String> {
         let response = self
             .client
             .get(format!(
                 "{}/internal/lifecycle/readiness",
-                service.base_url()
+                self.lifecycle_url(service)
             ))
             .header("X-Agent-Friend-Lifecycle-Token", token)
             .send()
             .await
             .map_err(|error| error.to_string())?;
         if !response.status().is_success() {
-            return Ok(false);
+            return Ok(None);
         }
         let body: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
         self.observed_readiness.lock().await.insert(
@@ -1183,7 +1342,15 @@ impl RuntimeServiceSupervisor {
                 "status": body.get("status"),
             }),
         );
-        validate_readiness_identity(&body, service, launch_context)
+        Readiness::verify(&body, service, launch_context, generation, maintenance)
+    }
+
+    fn lifecycle_url(&self, service: RuntimeServiceKind) -> String {
+        #[cfg(test)]
+        if let Some(url) = &self.control_url {
+            return url.clone();
+        }
+        service.base_url()
     }
 
     pub async fn install_integrity_runtime_evidence(&self) -> serde_json::Value {
@@ -1200,42 +1367,15 @@ impl RuntimeServiceSupervisor {
             }
         })
     }
-
-    async fn request_shutdown(
-        &self,
-        service: RuntimeServiceKind,
-        token: &str,
-    ) -> Result<reqwest::StatusCode, String> {
-        let request = self
-            .client
-            .post(format!(
-                "{}/internal/lifecycle/shutdown",
-                service.base_url()
-            ))
-            .header("X-Agent-Friend-Lifecycle-Token", token);
-        let request = if service == RuntimeServiceKind::Bridge {
-            request.json(&serde_json::json!({
-                "grace_timeout": 5.0,
-                "cancel_timeout": 5.0
-            }))
-        } else {
-            request
-        };
-        request
-            .send()
-            .await
-            .map(|response| response.status())
-            .map_err(|error| error.to_string())
-    }
 }
 
 fn validate_readiness_identity(
     body: &serde_json::Value,
     service: RuntimeServiceKind,
     launch_context: &RuntimeLaunchContext,
-) -> Result<bool, String> {
-    if body.get("status").and_then(|value| value.as_str()) != Some("ready") {
-        return Ok(false);
+) -> Result<(), String> {
+    if body["service"] != service.command() {
+        return Err("runtime_identity_mismatch: unexpected service".into());
     }
     if let RuntimeLaunchContext::Packaged {
         identity,
@@ -1270,7 +1410,7 @@ fn validate_readiness_identity(
                 ));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 fn discover_packaged_runtime(
@@ -1345,6 +1485,8 @@ impl RuntimeLaunchContext {
 
     fn port(&self, service: RuntimeServiceKind) -> u16 {
         match self {
+            #[cfg(test)]
+            Self::Fixture { port, .. } => *port,
             Self::Packaged { profile, .. } => match service {
                 RuntimeServiceKind::Bridge => profile.bridge_port,
                 RuntimeServiceKind::Voice => profile.voice_port,
@@ -1362,8 +1504,13 @@ fn spawn_service(
     process_job: Option<&PackagedProcessJob>,
     supervisor_generation: u64,
     start_reason: &str,
+    maintenance: bool,
 ) -> Result<ServiceProcess, String> {
     let mut command = match context {
+        #[cfg(test)]
+        RuntimeLaunchContext::Fixture { port, scenario } => {
+            lifecycle_tests::command(*port, scenario, service)
+        }
         RuntimeLaunchContext::Source(root) => {
             let mut command = super::source::command(root, service)?;
             command
@@ -1436,6 +1583,10 @@ fn spawn_service(
     };
     if let Some(public_url) = voice_public_url {
         command.env("VOICE_BRIDGE_PUBLIC_URL", public_url);
+    }
+    command.env_remove("AGENT_FRIEND_BRIDGE_MIGRATION_ONLY");
+    if maintenance {
+        command.env("AGENT_FRIEND_BRIDGE_MIGRATION_ONLY", "1");
     }
     command
         .env(
@@ -1665,15 +1816,12 @@ mod tests {
     }
 
     #[test]
-    fn rejected_stop_keeps_the_running_service_ready() {
+    fn confirmed_activity_block_preserves_last_error() {
         let mut slot = ServiceSlot::new(RuntimeServiceKind::Voice);
         slot.begin(RuntimeServicePhase::Starting);
         slot.snapshot.phase = RuntimeServicePhase::Ready;
 
-        let error = slot.reject_stop_while_running(
-            "service_activity_blocked",
-            "active work blocks voice_bridge restart".to_string(),
-        );
+        let error = slot.confirmed_activity_block();
 
         assert!(error.contains("service_activity_blocked"));
         assert_eq!(slot.snapshot.phase, RuntimeServicePhase::Ready);
@@ -2004,9 +2152,7 @@ mod tests {
             "profileId": "production",
             "buildIdentitySha256": "c".repeat(64),
         });
-        assert!(
-            validate_readiness_identity(&matching, RuntimeServiceKind::Bridge, &context).unwrap()
-        );
+        validate_readiness_identity(&matching, RuntimeServiceKind::Bridge, &context).unwrap();
         let mut stale = matching;
         stale["buildId"] = serde_json::json!("old-build");
         assert!(

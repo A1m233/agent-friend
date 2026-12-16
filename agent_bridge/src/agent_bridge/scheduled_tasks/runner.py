@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Protocol
 
 from agent.runtime import (
     AgentRuntime,
     RunHandle,
-    RunOutcome,
+    RunSnapshot,
     RunStatus,
 )
 from agent.scheduled_tasks import (
+    ScheduledOccurrence,
     ScheduledOccurrenceClaim,
     ScheduledOccurrenceOutcome,
     ScheduledOccurrenceState,
@@ -55,7 +62,11 @@ class ScheduledTaskRunOrchestrator:
 
     def dispatch_batch(self, claims: tuple[ScheduledOccurrenceClaim, ...]) -> None:
         for claim in claims:
-            self._dispatch_one(claim)
+            try:
+                self._dispatch_one(claim)
+            except Exception:
+                logger.exception("Failed scheduled dispatch occurrence=%s", claim.occurrence.id)
+                self._fail_pre_submit(claim.occurrence, "occurrence_handler_failed")
 
     def _dispatch_one(self, claim: ScheduledOccurrenceClaim) -> None:
         occurrence = claim.occurrence
@@ -63,7 +74,7 @@ class ScheduledTaskRunOrchestrator:
             return
         if not occurrence.session_id or not occurrence.run_id:
             self._fail_pre_submit(
-                occurrence.id,
+                occurrence,
                 "missing_run_identity",
             )
             return
@@ -75,7 +86,7 @@ class ScheduledTaskRunOrchestrator:
         skill_id = occurrence.task_snapshot.skill_id
         if skill_id is not None:
             if self._skill_service is None:
-                self._fail_pre_submit(occurrence.id, "skill_service_unavailable")
+                self._fail_pre_submit(occurrence, "skill_service_unavailable")
                 return
             initial_selection = SkillSelection(id=skill_id)
             skill_snapshot = self._skill_service.begin_turn((initial_selection,))
@@ -85,7 +96,7 @@ class ScheduledTaskRunOrchestrator:
                     if skill_snapshot.activation_issues
                     else "skill_activation_failed"
                 )
-                self._fail_pre_submit(occurrence.id, code)
+                self._fail_pre_submit(occurrence, code)
                 return
             activation = skill_snapshot.activations[0]
             selection = SkillSelection(id=activation.record.id, expected_version=activation.version)
@@ -93,26 +104,35 @@ class ScheduledTaskRunOrchestrator:
             skill_version = activation.version
 
         if self._request_service is None:
-            self._fail_pre_submit(occurrence.id, "request_service_unavailable")
+            self._fail_pre_submit(occurrence, "request_service_unavailable")
             return
         try:
             self._request_service.validate_target(occurrence.session_id)
         except SessionRequestError as exc:
             self._store.pause_for_target(occurrence.session_id, exc.kind)
-            self._fail_pre_submit(occurrence.id, exc.kind)
+            self._fail_pre_submit(occurrence, exc.kind)
             return
 
+        from ..session_bridge import PersistentBootstrap
+
+        snapshot = occurrence.task_snapshot
         try:
             self._store.mark_submitted(
                 occurrence.id,
                 now=self._now(),
                 skill_source=skill_source,
                 skill_version=skill_version,
+                claim=occurrence,
             )
-
-            from ..session_bridge import PersistentBootstrap
-
-            snapshot = occurrence.task_snapshot
+        except (sqlite3.Error, OSError):
+            # Never send on an uncertain commit. A still-claimed row can be
+            # released by lease expiry. A committed marker needs reconciliation.
+            logger.exception("Scheduled submission marker unconfirmed occurrence=%s", occurrence.id)
+            self._tracker.submission_uncertain(
+                occurrence, admission_error="request_admission_unconfirmed"
+            )
+            return
+        try:
             handle = self._request_service.submit(
                 boot=PersistentBootstrap(
                     thread_id=occurrence.session_id,
@@ -136,32 +156,27 @@ class ScheduledTaskRunOrchestrator:
                 supersede_background=False,
                 detached=True,
             )
+        except SessionRequestError as exc:
+            self._tracker.submission_uncertain(occurrence, admission_error=exc.kind)
+            return
         except Exception:
-            logger.exception("scheduled AgentRuntime submit failed: %s", occurrence.id)
-            self._store.mark_terminal(
-                occurrence.id,
-                outcome=ScheduledOccurrenceOutcome.REJECTED,
-                reason_code="runtime_submit_failed",
-                now=self._now(),
-                expected=(
-                    ScheduledOccurrenceState.CLAIMED,
-                    ScheduledOccurrenceState.SUBMITTED,
-                ),
-            )
+            logger.exception("Scheduled submission unconfirmed occurrence=%s", occurrence.id)
+            self._tracker.submission_uncertain(occurrence)
             return
         self._tracker.track(occurrence.id, handle)
 
-    def _fail_pre_submit(self, occurrence_id: str, reason_code: str) -> None:
+    def _fail_pre_submit(self, occurrence: ScheduledOccurrence, reason_code: str) -> None:
         try:
             self._store.mark_terminal(
-                occurrence_id,
+                occurrence.id,
                 outcome=ScheduledOccurrenceOutcome.FAILED,
                 reason_code=reason_code,
                 now=self._now(),
                 expected=(ScheduledOccurrenceState.CLAIMED,),
+                claim=occurrence,
             )
-        except ScheduledTaskError:
-            logger.exception("failed to close scheduled pre-submit failure: %s", occurrence_id)
+        except Exception:
+            logger.exception("Scheduled claim changed or unconfirmed: %s", occurrence.id)
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -170,8 +185,36 @@ class ScheduledTaskRunOrchestrator:
         return value.astimezone(UTC)
 
 
+class ScheduledLookup(Protocol):
+    def __call__(
+        self,
+        occurrence: ScheduledOccurrence,
+        /,
+        *,
+        restarted: bool = False,
+        snapshot: RunSnapshot | None = None,
+        admission_unconfirmed: bool = False,
+    ) -> tuple[str, str] | None: ...
+
+
+@dataclass
+class _TrackedRun:
+    handle: RunHandle | None = None
+    snapshot: RunSnapshot | None = None
+    identity: tuple[str, str] | None = None
+    receipt: tuple[str, str] | None = None
+    restarted: bool = False
+    admission_unconfirmed: bool = False
+    saved_version: int = -1
+    next_check: float = 0
+    busy: bool = False
+    failures: int = 0
+    first_failure: datetime | None = None
+    error: str = ""
+
+
 class ScheduledRunTracker:
-    """One bounded polling thread persists RunHandle lifecycle snapshots."""
+    """One bounded loop. Only a confirmed write retires a terminal snapshot."""
 
     def __init__(
         self,
@@ -180,119 +223,279 @@ class ScheduledRunTracker:
         clock: Clock | None = None,
         poll_seconds: float = 0.2,
         terminal_lookup: Callable[[str], tuple[str, str] | None] | None = None,
+        scheduled_lookup: ScheduledLookup | None = None,
         notifications: ScheduledIMNotifications | None = None,
+        max_tracked: int = 128,
     ) -> None:
         self._store = store
         self._clock = clock or (lambda: datetime.now(UTC))
         self._poll_seconds = poll_seconds
         self._terminal_lookup = terminal_lookup
+        self._scheduled_lookup = scheduled_lookup
         self.notifications = notifications
         self._condition = threading.Condition()
-        self._handles: dict[str, RunHandle] = {}
-        self._stopping = False
+        self._items: OrderedDict[str, _TrackedRun] = OrderedDict()
+        self._max_tracked = max_tracked
+        self._stop_at: float | None = None
         self._thread: threading.Thread | None = None
+        self._store.set_reconciler(self.reconcile)
+
+    def capacity(self) -> int:
+        with self._condition:
+            if self._stop_at is not None or self._thread is None:
+                return 0
+            return max(0, self._max_tracked - len(self._items))
+
+    def diagnostics(self) -> dict[str, object]:
+        with self._condition:
+            failures = [item for item in self._items.values() if item.first_failure]
+            oldest = min(
+                (item.first_failure for item in failures if item.first_failure), default=None
+            )
+            return {
+                "tracked": len(self._items),
+                "pending": len(failures),
+                "oldest_pending_at": oldest.isoformat() if oldest else None,
+                "last_error": failures[-1].error if failures else None,
+                "retry_in_seconds": max(0.0, min(i.next_check for i in failures) - time.monotonic())
+                if failures
+                else None,
+            }
 
     def start(self) -> dict[str, int]:
         with self._condition:
             if self._thread is not None:
+                if not self._thread.is_alive():
+                    raise RuntimeError("Unconfirmed scheduled shutdown must be retried")
                 return {"released_claims": 0, "interrupted_runs": 0}
-            recovered = self._store.recover_startup(self._now(), self._terminal_lookup)
+            recovered = self._store.recover_startup(
+                self._now(), recover=self._recover, on_error=self._retry_recovery
+            )
             if self.notifications is not None:
                 self.notifications.start()
-            self._handles.clear()
-            self._stopping = False
-            self._thread = threading.Thread(
-                target=self._run,
-                daemon=True,
-                name="ScheduledRunTracker",
-            )
-            self._thread.start()
+            self._stop_at = None
+            self._start_worker()
         return recovered
 
+    def _start_worker(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="ScheduledRunTracker")
+        self._thread.start()
+
     def stop(self, timeout: float = 5.0) -> bool:
-        notifications_stopped = self.notifications is None or self.notifications.stop(timeout)
+        deadline = time.monotonic() + timeout
         with self._condition:
+            self._stop_at = deadline
+            for item in self._items.values():
+                item.next_check = 0
+            # A previous bounded flush can have stopped with confirmations
+            # outstanding. A retry may flush those same items, never re-dispatch.
+            if self._items and (self._thread is None or not self._thread.is_alive()):
+                self._start_worker()
             thread = self._thread
-            if thread is None:
-                return notifications_stopped
-            self._stopping = True
             self._condition.notify_all()
-        thread.join(timeout=timeout)
-        stopped = not thread.is_alive()
-        if stopped:
-            with self._condition:
-                tracked = tuple(self._handles.items())
-                self._thread = None
-            for occurrence_id, handle in tracked:
-                self._persist_snapshot(occurrence_id, handle)
-            if self.notifications is not None:
-                self.notifications.wake()
-            with self._condition:
-                self._handles.clear()
-        return stopped and notifications_stopped
+        if thread is not None:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        stopped = thread is None or not thread.is_alive()
+        if self.notifications is not None:
+            stopped = self.notifications.stop(max(0, deadline - time.monotonic())) and stopped
+        with self._condition:
+            if self._items or not stopped:
+                logger.warning("Scheduled shutdown unconfirmed: %s", self.diagnostics())
+                return False
+            self._thread = None
+            return True
 
     def track(self, occurrence_id: str, handle: RunHandle) -> None:
         with self._condition:
-            self._handles[occurrence_id] = handle
+            self._items.setdefault(occurrence_id, _TrackedRun(handle=handle))
             self._condition.notify_all()
+
+    def submission_uncertain(
+        self, occurrence: ScheduledOccurrence, *, admission_error: str | None = None
+    ) -> None:
+        assert occurrence.session_id and occurrence.run_id
+        unconfirmed = admission_error == "request_admission_unconfirmed"
+        item = _TrackedRun(
+            identity=(occurrence.session_id, occurrence.run_id),
+            receipt=("rejected", admission_error) if admission_error and not unconfirmed else None,
+            admission_unconfirmed=unconfirmed,
+        )
+        with self._condition:
+            self._items.setdefault(occurrence.id, item)
+            self._condition.notify_all()
+
+    def _retry_recovery(self, occurrence_id: str) -> None:
+        self._items.setdefault(occurrence_id, _TrackedRun(restarted=True))
+
+    def _recover(self, occurrence: ScheduledOccurrence) -> bool:
+        item = self._items.setdefault(occurrence.id, _TrackedRun(restarted=True))
+        if self._persist(occurrence.id, item, occurrence):
+            self._items.pop(occurrence.id, None)
+        return item.receipt == ("interrupted", "bridge_restarted_after_submit")
+
+    def reconcile(self, occurrence: ScheduledOccurrence) -> None:
+        """A due or manual trigger cannot infer a live run from 'submitted'."""
+        with self._condition:
+            item = self._items.get(occurrence.id)
+            if item is not None and not item.busy:
+                item.busy = True
+            else:
+                item = None
+        if item is not None:
+            self._process(occurrence.id, item)
+        elif (
+            self._store.get_occurrence(occurrence.id, short=True).state
+            is not ScheduledOccurrenceState.TERMINAL
+        ):
+            # Between submission and registration, or another writer is still checking.
+            raise ScheduledTaskError("run_unconfirmed", "上次运行状态仍在核对。")
 
     def _run(self) -> None:
         while True:
             with self._condition:
-                if self._stopping:
+                now = time.monotonic()
+                if self._stop_at is not None and (not self._items or now >= self._stop_at):
                     return
-                tracked = tuple(self._handles.items())
-            for occurrence_id, handle in tracked:
-                self._persist_snapshot(occurrence_id, handle)
-            with self._condition:
-                if self._stopping:
-                    return
-                self._condition.wait(timeout=self._poll_seconds)
-
-    def _persist_snapshot(self, occurrence_id: str, handle: RunHandle) -> None:
-        snapshot = handle.snapshot()
-        try:
-            if snapshot.status is RunStatus.RUNNING:
-                self._store.mark_running(occurrence_id, now=snapshot.started_at or self._now())
-                return
-            if snapshot.status is not RunStatus.TERMINAL or snapshot.outcome is None:
-                return
-            self._store.mark_terminal(
-                occurrence_id,
-                outcome=ScheduledOccurrenceOutcome.INTERRUPTED
-                if snapshot.reason_code == "runtime_stopping"
-                else _map_outcome(snapshot.outcome),
-                reason_code=snapshot.reason_code,
-                now=snapshot.finished_at or self._now(),
-                started_at=snapshot.started_at,
-                expected=(
-                    ScheduledOccurrenceState.SUBMITTED,
-                    ScheduledOccurrenceState.RUNNING,
-                ),
-            )
-            if self.notifications is not None:
-                self.notifications.wake()
-        except ScheduledTaskError:
-            logger.exception("failed to persist scheduled run snapshot: %s", occurrence_id)
-        finally:
-            if snapshot.status is RunStatus.TERMINAL:
+                due = [
+                    key
+                    for key, item in self._items.items()
+                    if not item.busy and item.next_check <= now
+                ]
+                if not due:
+                    until = min(
+                        (i.next_check for i in self._items.values() if not i.busy),
+                        default=self._stop_at,
+                    )
+                    if self._stop_at is not None and until is not None:
+                        until = min(until, self._stop_at)
+                    self._condition.wait(None if until is None else max(0, until - now))
+                    continue
+            for key in due[:16]:
                 with self._condition:
-                    self._handles.pop(occurrence_id, None)
+                    if self._stop_at is not None and time.monotonic() >= self._stop_at:
+                        return
+                    item = self._items.get(key)
+                    if item is None or item.busy or item.next_check > time.monotonic():
+                        continue
+                    self._items.move_to_end(key)
+                    item.busy = True
+                # _process records the individual failure and next attempt.
+                with suppress(Exception):
+                    self._process(key, item)
+                if time.monotonic() - now >= 0.15:
+                    break
+
+    def _process(self, key: str, item: _TrackedRun) -> None:
+        try:
+            confirmed = self._persist(key, item)
+        except Exception as exc:
+            with self._condition:
+                item.failures += 1
+                item.error = exc.kind if isinstance(exc, ScheduledTaskError) else type(exc).__name__
+                item.first_failure = item.first_failure or self._now()
+                item.next_check = time.monotonic() + min(5.0, 0.1 * 2 ** min(6, item.failures - 1))
+                item.busy = False
+                self._condition.notify_all()
+                diagnostic = self.diagnostics()
+            if item.failures in (1, 4) or item.failures % 12 == 0:
+                logger.warning(
+                    "Scheduled result unconfirmed occurrence=%s %s", key, diagnostic, exc_info=True
+                )
+            raise
+        with self._condition:
+            if confirmed:
+                self._items.pop(key, None)
+            else:
+                item.busy = False
+                item.first_failure = None
+                item.failures = 0
+                item.next_check = time.monotonic() + self._poll_seconds
+            self._condition.notify_all()
+        if confirmed and self.notifications is not None:
+            self.notifications.wake()
+
+    def _persist(
+        self, key: str, item: _TrackedRun, occurrence: ScheduledOccurrence | None = None
+    ) -> bool:
+        snapshot: RunSnapshot | None
+        if item.handle is not None:
+            snapshot = item.handle.snapshot()
+            if snapshot.version <= item.saved_version:
+                return False
+            item.identity = (snapshot.session_id, snapshot.run_id)
+            if snapshot.status is not RunStatus.TERMINAL:
+                if snapshot.status is RunStatus.RUNNING:
+                    self._store.mark_running(
+                        key, now=snapshot.started_at or self._now(), identity=item.identity
+                    )
+                item.saved_version = snapshot.version
+                return False
+            item.snapshot = snapshot
+            item.handle = None  # Never retain the executor or conversation during backoff.
+
+        occurrence = occurrence or self._store.get_occurrence(key, short=True)
+        if item.admission_unconfirmed and occurrence.state in (
+            ScheduledOccurrenceState.PENDING,
+            ScheduledOccurrenceState.CLAIMED,
+        ):
+            # No submission marker committed. The original lease still owns
+            # dispatch, and no request was sent by this attempt.
+            return True
+        if not occurrence.session_id or not occurrence.run_id:
+            raise ScheduledTaskError("missing_run_identity", "触发记录缺少运行身份")
+        identity = (occurrence.session_id, occurrence.run_id)
+        if item.identity is not None and item.identity != identity:
+            raise ScheduledTaskError("run_identity_conflict", "触发记录与原运行身份不一致")
+        item.identity = identity
+        snapshot = item.snapshot
+        if item.receipt is None:
+            expected = None
+            if snapshot is not None and snapshot.outcome is not None:
+                outcome = (
+                    "interrupted"
+                    if snapshot.reason_code == "runtime_stopping"
+                    else snapshot.outcome.value
+                )
+                expected = (outcome, snapshot.reason_code)
+            if self._scheduled_lookup is not None:
+                receipt = self._scheduled_lookup(
+                    occurrence,
+                    restarted=item.restarted,
+                    snapshot=snapshot,
+                    admission_unconfirmed=item.admission_unconfirmed,
+                )
+            elif expected is not None:
+                receipt = expected
+            else:
+                receipt = (
+                    self._terminal_lookup(occurrence.run_id) if self._terminal_lookup else None
+                )
+            if receipt is None and item.restarted:
+                receipt = ("interrupted", "bridge_restarted_after_submit")
+            if receipt is None:
+                raise ScheduledTaskError("run_unconfirmed", "提交结果仍在核对。")
+            if expected is not None and expected != receipt:
+                raise ScheduledTaskError("terminal_conflict", "请求回执与原运行结果不一致")
+            item.receipt = receipt
+        outcome, reason = item.receipt
+        if occurrence.state is ScheduledOccurrenceState.TERMINAL:
+            if occurrence.outcome != outcome or occurrence.reason_code != reason:
+                raise ScheduledTaskError("terminal_conflict", "触发记录与原运行结果不一致")
+            return True
+        self._store.mark_terminal(
+            key,
+            outcome=ScheduledOccurrenceOutcome(outcome),
+            reason_code=reason,
+            now=(snapshot.finished_at if snapshot else None) or self._now(),
+            started_at=snapshot.started_at if snapshot else None,
+            identity=identity,
+            claim=occurrence if item.restarted else None,
+            expected=(ScheduledOccurrenceState.SUBMITTED, ScheduledOccurrenceState.RUNNING),
+        )
+        return True
 
     def _now(self) -> datetime:
         value = self._clock()
         if value.tzinfo is None:
             raise ValueError("ScheduledRunTracker clock must be timezone-aware")
         return value.astimezone(UTC)
-
-
-def _map_outcome(outcome: RunOutcome) -> ScheduledOccurrenceOutcome:
-    mapping = {
-        RunOutcome.COMPLETED: ScheduledOccurrenceOutcome.COMPLETED,
-        RunOutcome.FAILED: ScheduledOccurrenceOutcome.FAILED,
-        RunOutcome.CANCELLED: ScheduledOccurrenceOutcome.CANCELLED,
-        RunOutcome.SKIPPED: ScheduledOccurrenceOutcome.SKIPPED,
-        RunOutcome.EXPIRED: ScheduledOccurrenceOutcome.EXPIRED,
-        RunOutcome.REJECTED: ScheduledOccurrenceOutcome.REJECTED,
-    }
-    return mapping[outcome]

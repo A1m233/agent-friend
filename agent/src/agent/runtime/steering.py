@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager
+from itertools import islice
 from typing import TYPE_CHECKING, TypeVar
 
 from llm_providers.errors import ModelSamplingInterrupted
@@ -59,6 +61,7 @@ class RunControl(CancellationToken):
             self._receipts.clear()
         for write in receipts:
             write()
+            super().raise_if_cancelled()
 
     def prepare_with_receipts(
         self,
@@ -101,17 +104,18 @@ class InputTicket:
         self.run_id = run_id
         self.message_id = message.message_id
         self._result: Future[InputReceipt] = Future()
-        self._publication: Future[None] | None = Future() if message.attachments else None
+        self._publication: Future[None] = Future()
 
     def release_after_publication(self, release: Callable[[], None]) -> None:
-        """Release a blob hold after persistence returns, even if the HTTP wait was cancelled."""
-        if self._publication is None:
-            raise ValueError("ticket has no attachments")
+        """Retire the in-flight write and any blob holds even if the caller stopped waiting."""
         self._publication.add_done_callback(lambda _: release())
 
     def _finished_writing(self) -> None:
-        if self._publication is not None:
-            self._publication.set_result(None)
+        self._publication.set_result(None)
+
+    @property
+    def publication_finished(self) -> bool:
+        return self._publication.done()
 
     def wait(self, timeout: float | None = None) -> InputReceipt:
         return self._result.result(timeout=timeout)
@@ -133,6 +137,7 @@ class RunInputBuffer:
         self._waiting: deque[UserInput] = deque()
         self._writing: InputTicket | None = None
         self._ready: deque[UserInput] = deque()
+        self._applying = 0
         self._revision = 0
         self._first_confirmed = False
         self._sealed = False
@@ -230,10 +235,27 @@ class RunInputBuffer:
         with self._condition:
             return tuple(self._ready)
 
+    @contextmanager
+    def applying(self, *, first_only: bool) -> Iterator[tuple[UserInput, ...]]:
+        """Pin exactly the prefix whose checkpoint the owner is about to commit."""
+        with self._condition:
+            if self._applying:
+                raise RuntimeError("concurrent input checkpoints")
+            batch = tuple(islice(self._ready, 1)) if first_only else tuple(self._ready)
+            self._applying = len(batch)
+        try:
+            yield batch
+        finally:
+            with self._condition:
+                self._applying = 0
+                if self._sealed:
+                    self._ready.clear()
+
     def mark_applied(self, message_ids: Sequence[str]) -> None:
         """The caller committed the matching prefix to the run's input checkpoint."""
         with self._condition:
-            if list(message_ids) != [m.message_id for m in self._ready][: len(message_ids)]:
+            count = self._applying or len(message_ids)
+            if list(message_ids) != [m.message_id for m in islice(self._ready, count)]:
                 raise ValueError("user inputs must be applied in receipt order")
             for _ in message_ids:
                 self._ready.popleft()
@@ -259,22 +281,33 @@ class RunInputBuffer:
 
     def try_seal(self) -> bool:
         with self._condition:
-            if self._waiting or self._writing is not None or self._ready:
+            if self._waiting or self._writing is not None or self._ready or self._applying:
                 return False
             self._sealed = True
             self._condition.notify_all()
             return True
 
-    def close(self, reason: str) -> None:
-        """Close on explicit stop or failure and release every unacknowledged waiter."""
+    def stop_admission(self, reason: str) -> Callable[[], None]:
+        """Seal and wake waiters now. Release blob holds outside scheduler locks."""
         with self._condition:
             self._sealed = True
-            unwritten = [self._tickets[message.message_id][1] for message in self._waiting]
+            unwritten = [self._tickets.pop(message.message_id)[1] for message in self._waiting]
             self._waiting.clear()
-            self._ready.clear()
-            for _, ticket in self._tickets.values():
-                if not ticket._result.done():
-                    ticket._result.set_exception(InputNotConfirmed(reason))
+            # A stop cannot roll back a checkpoint already being written. Let
+            # the owner verify its prefix, even if the journal append won.
+            if not self._applying:
+                self._ready.clear()
+            for ticket in unwritten:
+                ticket._result.set_exception(InputNotConfirmed(reason))
+            if self._writing is not None and not self._writing._result.done():
+                self._writing._result.set_exception(InputNotConfirmed(reason))
             self._condition.notify_all()
-        for ticket in unwritten:
-            ticket._finished_writing()
+
+        def release() -> None:
+            for ticket in unwritten:
+                ticket._finished_writing()
+
+        return release
+
+    def close(self, reason: str) -> None:
+        self.stop_admission(reason)()

@@ -109,3 +109,33 @@ def test_coordinator_prevents_driver_reentry_and_bounds_stop_wait() -> None:
 
     driver.release.set()
     assert coordinator.stop(timeout=1) is True
+
+
+def test_pause_during_driver_query_defers_claim_until_resume() -> None:
+    now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    reading, release_read, read_finished = (threading.Event() for _ in range(3))
+
+    class SlowRead(_BlockingDriver):
+        def next_wakeup_at(self) -> datetime:
+            reading.set()
+            assert release_read.wait(5)
+            read_finished.set()
+            return self.wake_at
+
+    driver = SlowRead(now, threading.Event(), threading.Event())
+    coordinator = ScheduleCoordinator((driver,), clock=lambda: now)
+    coordinator.start()
+    try:
+        assert reading.wait(5)
+        coordinator.pause()
+        release_read.set()
+        assert read_finished.wait(5)
+        coordinator.wake()
+        assert not driver.started.wait(0.1)
+        coordinator.resume()
+        assert driver.started.wait(5)
+        assert driver.calls == 1
+    finally:
+        release_read.set()
+        driver.release.set()
+        assert coordinator.stop(timeout=5)

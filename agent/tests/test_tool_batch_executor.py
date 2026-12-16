@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -310,3 +312,60 @@ def test_cancellation_signals_all_parallel_tool_controls() -> None:
             cancel_check=check,
         )
     assert all(event.wait(1) for event in stopped)
+
+
+def test_stop_keeps_parallel_result_already_waiting_for_collection() -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason, RunCancelled
+    from agent.tool_runtime import ExecutedToolCall
+
+    token = CancellationToken()
+    entered = threading.Event()
+    released = threading.Event()
+    completed = threading.Event()
+    collected: list[ExecutedToolCall] = []
+
+    class Started(_ControlledTool):
+        def invoke(self, args: dict[str, Any]) -> ToolResult:
+            entered.set()
+            return super().invoke(args)
+
+    submitted = 0
+
+    def dispatch[T](submit: Callable[[], Future[T]]) -> Future[T]:
+        nonlocal submitted
+        future = submit()
+        submitted += 1
+        if submitted == 1:
+            assert entered.wait(2)
+        else:
+            future.add_done_callback(lambda _: completed.set())
+        return future
+
+    registry = ToolRegistry(
+        cast(
+            list[Tool],
+            [
+                Started(released, execution_kind="parallel_read", timeout_seconds=3),
+                _SleepTool("finished", 0),
+            ],
+        )
+    )
+    executor = ToolBatchExecutor(max_workers=2)
+
+    def check() -> None:
+        if completed.is_set():
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+        token.raise_if_cancelled()
+
+    with pytest.raises(RunCancelled):
+        executor.execute(
+            [_call("controlled", "a"), _call("finished", "b")],
+            registry=registry,
+            default_timeout_seconds=3,
+            invocation_args=lambda _name, args, _tool_id: args,
+            cancel_check=check,
+            collected=collected,
+            dispatch=dispatch,
+        )
+    assert released.wait(1)
+    assert [(item.call["id"], item.result.text) for item in collected] == [("b", "b")]

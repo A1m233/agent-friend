@@ -7,10 +7,11 @@ from dataclasses import replace
 import pytest
 from agent.attachments.models import AttachmentRef
 from agent.message_references import QuotedTextLocator, QuotedTextReference, QuotedTextSource
+from agent.runtime.cancellation import CancelReason, RunCancelled
 from agent.runtime.inbox import UserEvent
 from agent.runtime.models import RunHandle, RunOutcome, RunRequest
 from agent.runtime.scheduler import RunScheduler
-from agent.runtime.steering import InputNotConfirmed, RunInputBuffer, SamplingPreempted
+from agent.runtime.steering import InputNotConfirmed, RunControl, RunInputBuffer, SamplingPreempted
 from agent.session_requests.user_input import InputReceipt, UserInput
 from agent.skills.models import SkillSelection
 
@@ -145,6 +146,50 @@ def test_failed_persistence_and_explicit_stop_release_waiters() -> None:
     with pytest.raises(InputNotConfirmed, match="explicit_request"):
         retry.wait(0)
     assert inputs.offer(UserInput("later", "")) is None
+
+
+def test_stop_preserves_only_the_owners_checkpoint_and_releases_unwritten_tickets() -> None:
+    inputs = RunInputBuffer("session", "run")
+    for key in ("first", "later"):
+        inputs.offer(UserInput(key, key))
+    inputs.receive(_receipt)
+    queued = UserInput("queued", "not written")
+    pending = inputs.offer(queued)
+    assert pending is not None
+    released = threading.Event()
+    pending.release_after_publication(released.set)
+    with inputs.applying(first_only=True) as batch:
+        assert [m.message_id for m in batch] == ["first"]
+        release = inputs.stop_admission("explicit_request")
+        with pytest.raises(InputNotConfirmed):
+            pending.wait(0)
+        assert not released.is_set()
+        assert inputs.offer(queued) is None
+        assert not inputs.try_seal()
+        inputs.close("redundant_stop")
+        release()
+        assert released.is_set()
+        with pytest.raises(ValueError, match="receipt order"):
+            inputs.mark_applied(["first", "later"])
+        inputs.mark_applied(["first"])
+    assert not inputs.pending_inputs()
+    assert inputs.try_seal()
+
+
+def test_cancellation_during_receipt_stops_before_next_dispatch() -> None:
+    control = RunControl()
+    control.bind_receipt_owner()
+    calls: list[str] = []
+
+    def interrupt() -> None:
+        calls.append("first")
+        control.cancel(CancelReason.EXPLICIT_REQUEST)
+
+    assert control.offer_receipt("one", interrupt)
+    assert control.offer_receipt("two", lambda: calls.append("second"))
+    with pytest.raises(RunCancelled):
+        control.raise_if_cancelled()
+    assert calls == ["first"]
 
 
 def test_only_steerable_run_accepts_and_sealed_owner_cannot_consume_successor_input() -> None:

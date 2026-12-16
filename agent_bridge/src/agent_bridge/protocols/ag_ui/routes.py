@@ -18,9 +18,8 @@ from __future__ import annotations
 import dataclasses
 import logging
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import nullcontext, suppress
 from datetime import datetime
-from threading import Condition
 
 from ag_ui.core import RunAgentInput
 from ag_ui.encoder import EventEncoder
@@ -44,6 +43,7 @@ from ...attachment_inputs import (
     prepare_attachment_input,
 )
 from ...session_bridge import PersistentBootstrap, SessionBridge
+from ..streaming import run_stream_response
 from .decoders import DecodedRequest, DecodeError, decode_run_agent_input
 from .encoders import encode_stream
 
@@ -84,28 +84,6 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         SessionRequestService(runtime) if runtime.agent_runtime else None
     )
     router = APIRouter()
-    # The original HTTP worker may still be validating the journal when the
-    # desktop loses its response. A miss in that interval would invite a repost.
-    submitting: dict[tuple[str, str], int] = {}
-    submissions = Condition()
-
-    @contextmanager
-    def submitting_input(key: tuple[str, str], targeted: bool) -> Iterator[None]:
-        if targeted:
-            with submissions:
-                submitting[key] = submitting.get(key, 0) + 1
-        try:
-            # Validation can itself be the first cold read. Prioritize the
-            # input before that read, overlapping the worker's binding guard.
-            with runtime.persistent_session_manager.foreground_execution(key[0]):
-                yield
-        finally:
-            if targeted:
-                with submissions:
-                    submitting[key] -= 1
-                    if not submitting[key]:
-                        del submitting[key]
-                        submissions.notify_all()
 
     def process_input(
         payload: RunAgentInput, *, require_target: bool = False, lookup_only: bool = False
@@ -136,9 +114,6 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             key = (decoded.thread_id, decoded.user_message_id)
             if lookup_only:
                 assert target is not None
-                with submissions:
-                    if not submissions.wait_for(lambda: key not in submitting, timeout=10):
-                        raise InputNotConfirmed("input_receipt_temporarily_unavailable")
                 # Never share an ACK by ID alone. Verify creation identity,
                 # body fingerprint and durability even after a successful POST.
                 known = request_service.lookup_target_input(
@@ -147,7 +122,12 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 if known is None:
                     raise HTTPException(404, detail={"error": "input_not_found"})
                 return _receipt(known)
-            with submitting_input(key, target is not None):
+            # Guard lookup from before cold validation through handoff to
+            # the writer. Its ticket can outlive this HTTP submission.
+            with (
+                request_service.input_admission.submitting(key),
+                runtime.persistent_session_manager.foreground_execution(key[0]),
+            ):
                 receipt = request_service.receive_human(
                     boot=_bootstrap(runtime, decoded),
                     run_id=decoded.run_id,
@@ -306,7 +286,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 session_files_available=runtime.session_files_available,
             )
 
-        return StreamingResponse(
+        return run_stream_response(
+            handle,
             encode_stream(
                 lambda: bridge.bind_persistent(boot),
                 decoded.new_user_input,
@@ -318,13 +299,10 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 surface=DESKTOP_CHAT_SURFACE,
                 turn_coordinator=runtime.turn_coordinator,
                 run_handle=handle,
+                polling=True,
                 run_conversation=stream,
             ),
             media_type=EventEncoder(accept=accept).get_content_type(),
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
         )
 
     app.include_router(router)
