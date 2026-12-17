@@ -918,10 +918,14 @@ class SessionManager:
                 read = snapshots.enter_context(self.reader.input_snapshot(session_id))
                 source = event.meta.get("input_source") or {}
                 desktop = source.get("desktop_input")
+                expected = event.meta.get("input_session_created_at")
                 if desktop is not None:
                     expected = desktop["target"].get("createdAt")
+                if desktop is not None or expected is not None or expected_created_at is not None:
                     creation = datetime.fromisoformat(expected) if expected else expected_created_at
                     if creation is None or self.is_archived(session_id):
+                        raise InputTargetChanged()
+                    if expected_created_at is not None and creation != expected_created_at:
                         raise InputTargetChanged()
                     head = require_creation(read, session_id, creation)
                     if head.payload.get("origin_kind") == "inner_world":

@@ -5,7 +5,7 @@ import html
 import json
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -67,7 +67,10 @@ class Harness:
     def __init__(self, tmp_path: Path) -> None:
         self.provider = Provider()
         self.typed_provider = cast(IMProvider, self.provider)
-        self.state = IMStateStore(tmp_path / "im.json")
+        self.created_at = datetime.now(UTC)
+        self.state = IMStateStore(
+            tmp_path / "im.json", session_created_at=lambda _sid: self.created_at
+        )
         self.key = IMBindingKey("qq", "owner", "c2c", "owner")
         self.state.set_binding(self.key, "session")
         self.exists = True
@@ -377,6 +380,24 @@ async def test_failed_controls_never_enable_mode(
         for row in msg.controls.rows
         for a in row
     )
+
+
+@pytest.mark.asyncio
+async def test_recreated_session_cannot_inherit_old_confirmation(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    await h.click(PAGE_PAYLOAD)
+    await h.click(h.button("本会话免授权"))
+    confirm = h.button("确认开启")
+    h.created_at += timedelta(seconds=1)
+    await h.click(confirm)
+    assert h.broker.mode_state("session").mode == "per_request"
+    h.state.set_binding(h.key, "session")
+    await h.click(confirm)
+    assert h.broker.mode_state("session").mode == "per_request"
+    await h.click(PAGE_PAYLOAD)
+    await h.click(h.button("本会话免授权"))
+    await h.click(h.button("确认开启"))
+    assert h.broker.mode_state("session").mode == "session_auto"
 
 
 @pytest.mark.asyncio

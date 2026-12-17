@@ -415,6 +415,7 @@ class ScheduledTaskStore:
         skill_source: str | None,
         skill_version: str | None,
         claim: ScheduledOccurrence | None = None,
+        session_created_at: datetime | None = None,
     ) -> ScheduledOccurrence:
         return self._transition(
             occurrence_id,
@@ -424,6 +425,7 @@ class ScheduledTaskStore:
             now=now,
             skill_source=skill_source,
             skill_version=skill_version,
+            session_created_at=session_created_at,
             clear_claim=True,
         )
 
@@ -449,6 +451,7 @@ class ScheduledTaskStore:
         started_at: datetime | None = None,
         claim: ScheduledOccurrence | None = None,
         identity: tuple[str, str] | None = None,
+        session_created_at: datetime | None = None,
         expected: tuple[ScheduledOccurrenceState, ...] = (
             ScheduledOccurrenceState.CLAIMED,
             ScheduledOccurrenceState.SUBMITTED,
@@ -461,6 +464,7 @@ class ScheduledTaskStore:
             state=ScheduledOccurrenceState.TERMINAL,
             claim=claim,
             identity=identity,
+            session_created_at=session_created_at,
             now=now,
             outcome=outcome,
             reason_code=reason_code,
@@ -589,6 +593,7 @@ class ScheduledTaskStore:
         clear_claim: bool = False,
         claim: ScheduledOccurrence | None = None,
         identity: tuple[str, str] | None = None,
+        session_created_at: datetime | None = None,
     ) -> ScheduledOccurrence:
         current_time = _as_utc(now)
         with self._transaction(short=True) as conn:
@@ -608,6 +613,8 @@ class ScheduledTaskStore:
                     "invalid_occurrence_state",
                     f"Occurrence 当前状态 {current.state.value} 不能迁移到 {state.value}",
                 )
+            if current.state is ScheduledOccurrenceState.CLAIMED and session_created_at is not None:
+                self.notifications.record_session(conn, occurrence_id, session_created_at)
             conn.execute(
                 """
                 UPDATE scheduled_occurrences SET state = ?, outcome = ?, reason_code = ?,

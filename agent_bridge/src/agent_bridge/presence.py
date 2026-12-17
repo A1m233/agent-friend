@@ -34,6 +34,8 @@ class IMPresenceSnapshot:
     online: bool
     last_interaction_at: datetime | None
     binding_updated_at: datetime | None = None
+    binding_id: str | None = None
+    session_created_at: datetime | None = None
 
     @property
     def destination_id(self) -> str:

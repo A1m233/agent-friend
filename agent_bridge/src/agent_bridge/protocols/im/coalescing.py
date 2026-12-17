@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import uuid4
@@ -21,6 +21,9 @@ __all__ = [
     "CoalescedInbound",
     "CoalescingDecision",
     "QQAttachmentTextCoalescer",
+    "combine_events",
+    "is_attachment_only_candidate",
+    "is_pure_text",
 ]
 
 QQ_ATTACHMENT_TEXT_WINDOW_SECONDS = 3.0
@@ -143,7 +146,7 @@ class QQAttachmentTextCoalescer:
             expired_dispatch = (
                 self._dispatch_pending(removed, "timeout", now=now) if removed is not None else None
             )
-            if _is_attachment_only_candidate(event):
+            if is_attachment_only_candidate(event):
                 started = self._start_pending(
                     provider=provider,
                     binding_key=binding_key,
@@ -168,7 +171,7 @@ class QQAttachmentTextCoalescer:
             )
 
         if pending is None:
-            if _is_attachment_only_candidate(event):
+            if is_attachment_only_candidate(event):
                 started = self._start_pending(
                     provider=provider,
                     binding_key=binding_key,
@@ -190,11 +193,11 @@ class QQAttachmentTextCoalescer:
                 dropped_message_ids=dropped,
             )
 
-        if _is_pure_text(event):
+        if is_pure_text(event):
             removed = self._remove_pending(binding_key, pending.token)
             if removed is None:  # pragma: no cover - synchronous state mutation invariant.
                 return CoalescingDecision(dispatches=(_dispatch(event, "direct"),))
-            merged = _merge_attachment_and_text(removed.event, event)
+            merged = combine_events((removed.event, event))
             return CoalescingDecision(
                 dispatches=(
                     CoalescedInbound(
@@ -206,7 +209,7 @@ class QQAttachmentTextCoalescer:
                 )
             )
 
-        if _is_attachment_only_candidate(event):
+        if is_attachment_only_candidate(event):
             appended = self._append_pending(pending, event, now=now)
             return CoalescingDecision(
                 held_message_id=event.message_id,
@@ -323,7 +326,7 @@ class QQAttachmentTextCoalescer:
         timeout_task = pending.timeout_task
         if timeout_task is not None and not timeout_task.done():
             timeout_task.cancel()
-        pending.event = _merge_attachment_events(pending.event, event)
+        pending.event = combine_events((pending.event, event))
         pending.source_message_ids = (*pending.source_message_ids, *_message_ids(event))
         pending.last_updated_at = now
         self._schedule_timeout(pending, now=now)
@@ -429,35 +432,22 @@ def _dispatch(
     )
 
 
-def _merge_attachment_events(
-    earlier_event: InboundEvent,
-    later_event: InboundEvent,
-) -> InboundEvent:
+def combine_events(events: Sequence[InboundEvent]) -> InboundEvent:
     """Use the last QQ event as reply anchor while retaining all attachments."""
-
+    if len(events) == 1:
+        return events[0]
     return replace(
-        later_event,
-        attachments=[*earlier_event.attachments, *later_event.attachments],
-        msg_elements=[*earlier_event.msg_elements, *later_event.msg_elements],
+        events[-1],
+        attachments=[part for event in events for part in event.attachments],
+        msg_elements=[part for event in events for part in event.msg_elements],
     )
 
 
-def _merge_attachment_and_text(
-    attachment_event: InboundEvent,
-    text_event: InboundEvent,
-) -> InboundEvent:
-    return replace(
-        text_event,
-        attachments=[*attachment_event.attachments, *text_event.attachments],
-        msg_elements=[*attachment_event.msg_elements, *text_event.msg_elements],
-    )
-
-
-def _is_pure_text(event: InboundEvent) -> bool:
+def is_pure_text(event: InboundEvent) -> bool:
     return bool((event.content or "").strip()) and not _all_attachments(event)
 
 
-def _is_attachment_only_candidate(event: InboundEvent) -> bool:
+def is_attachment_only_candidate(event: InboundEvent) -> bool:
     if (event.content or "").strip():
         return False
     attachments = _all_attachments(event)

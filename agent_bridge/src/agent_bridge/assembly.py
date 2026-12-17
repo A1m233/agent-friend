@@ -1077,7 +1077,9 @@ def _assemble_runtime(
         im_reference_aliases = IMReferenceAliasIndex(settings.im_reference_alias_path)
         from .protocols.im.approvals import IMApprovalService
 
-        im_state_store = IMStateStore(settings.im_state_path)
+        im_state_store = IMStateStore(
+            settings.im_state_path, session_created_at=persistent_session_manager.reader.created_at
+        )
         im_approvals = IMApprovalService(
             approval_broker,
             im_state_store,
@@ -1099,6 +1101,7 @@ def _assemble_runtime(
             persona=lambda: persona_store.load().content,
         )
         im_router = IMRouter(
+            reply_db=settings.im_resume_dir.parent / "im-replies" / "replies.db",
             request_service=request_service,
             reply_style=im_reply_style,
             session_bridge=session_bridge,
@@ -1144,6 +1147,7 @@ def _assemble_runtime(
             IMAttachmentResolver(attachment_store),
         )
         im_runtime = _IMRuntime(
+            inbox_path=settings.im_resume_dir.parent / "im-inbox" / "inbox.db",
             lookup_input_source=request_service.lookup_human_source,
             reply_style=im_reply_style,
             reference_aliases=im_reference_aliases,

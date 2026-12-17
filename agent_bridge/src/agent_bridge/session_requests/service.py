@@ -41,7 +41,7 @@ from agent.sessions.input_receipts import (
     confirmed_input_event,
 )
 from agent.sessions.reading import InputRead
-from agent.sessions.steering import received_user_input
+from agent.sessions.steering import platform_message_keys, received_user_input
 from agent.skills import SkillSelection, SkillTurnSnapshot
 from agent.system_prompt.surfaces import DESKTOP_CHAT_SURFACE, InteractionSurfaceId
 from fastapi import HTTPException
@@ -102,15 +102,39 @@ class SessionRequestService:
 
         return read_input_fact(lookup, wait_for_stop)
 
-    def _input_event(self, session_id: str, message_id: str) -> Event | None:
-        return self._read(
-            session_id,
-            lambda: confirmed_input_event(
-                self.runtime.persistent_store,
-                session_id,
-                lambda read: read.event(message_id, active=False),
-            ),
-        )
+    def _input_event(
+        self,
+        session_id: str,
+        message_id: str | None,
+        *,
+        expected_created_at: datetime | None = None,
+        source_key: str | None = None,
+    ) -> Event | None:
+        def lookup(read: InputRead) -> Event | None:
+            if expected_created_at is not None:
+                require_creation(read, session_id, expected_created_at)
+            if source_key is None:
+                assert message_id is not None
+                return read.event(message_id, active=False)
+            found = read.received_input_by_source(source_key)
+            if found is not None and source_key not in platform_message_keys(found):
+                raise InputNotConfirmed("input_source_not_confirmed")
+            if message_id is not None:
+                if found is not None and found.uuid != message_id:
+                    raise ValueError("user_input_id_conflict")
+                if found is None and read.event(message_id, active=False) is not None:
+                    raise ValueError("user_input_id_conflict")
+            return found
+
+        def check() -> Event | None:
+            try:
+                return confirmed_input_event(self.runtime.persistent_store, session_id, lookup)
+            except SessionNotFoundError:
+                if expected_created_at is not None:
+                    raise InputTargetChanged() from None
+                return None
+
+        return self._read(session_id, check)
 
     def lookup_human_input(self, session_id: str, message_id: str) -> InputReceipt | None:
         self.input_admission.wait_for_write(session_id, message_id)
@@ -119,16 +143,6 @@ class SessionRequestService:
             receipt_for(session_id, event)
             if event and event.type == "user_input_received"
             else None
-        )
-
-    def _source_event(self, session_id: str, source_key: str) -> Event | None:
-        return self._read(
-            session_id,
-            lambda: confirmed_input_event(
-                self.runtime.persistent_store,
-                session_id,
-                lambda read: read.received_input_by_source(source_key),
-            ),
         )
 
     def _target_input_event(
@@ -173,8 +187,22 @@ class SessionRequestService:
         event = self._target_input_event(session_id, message, target)
         return verified_receipt(session_id, event, message) if event is not None else None
 
-    def lookup_human_source(self, session_id: str, source_key: str) -> InputReceipt | None:
-        event = self._source_event(session_id, source_key)
+    def lookup_human_source(
+        self,
+        session_id: str,
+        source_key: str,
+        *,
+        expected_session_created_at: datetime | None = None,
+        message_id: str | None = None,
+    ) -> InputReceipt | None:
+        """Check a component or its exact coalesced message against the original journal."""
+        self.input_admission.wait_for_write(session_id, message_id, source_key=source_key)
+        event = self._input_event(
+            session_id,
+            message_id,
+            expected_created_at=expected_session_created_at,
+            source_key=source_key,
+        )
         return receipt_for(session_id, event) if event else None
 
     def receive_human(
@@ -195,6 +223,7 @@ class SessionRequestService:
         latency_started_ms: int | None = None,
         draft_attachments: tuple[DraftAttachmentInput, ...] = (),
         target: DesktopInputTarget | None = None,
+        expected_session_created_at: datetime | None = None,
     ) -> InputReceipt:
         """Return only the owner's durable acknowledgement. Never wait under the admission lock."""
         runtime = self.runtime
@@ -204,6 +233,8 @@ class SessionRequestService:
         options = options or RequestOptions()
         if draft_attachments and options.attachments:
             raise ValueError("mixed_input_attachment_modes")
+        if expected_session_created_at is not None and (target is not None or allow_create):
+            raise InputTargetChanged()
         sid = boot.thread_id
         surface = surface or DESKTOP_CHAT_SURFACE
         source = dict(source or {})
@@ -223,12 +254,15 @@ class SessionRequestService:
             surface,
             interaction_destination_id,
             turn_context,
+            expected_session_created_at=expected_session_created_at,
         )
 
         def existing_event() -> Event | None:
             if target is not None:
                 return self._target_input_event(sid, message, target)
-            return self._input_event(sid, user_event_id)
+            return self._input_event(
+                sid, user_event_id, expected_created_at=expected_session_created_at
+            )
 
         def wait_for_receipt(ticket: InputTicket) -> InputReceipt:
             try:
@@ -260,7 +294,9 @@ class SessionRequestService:
                     )
                 return verified_receipt(sid, existing, message)
             for key in source.get("platform_message_keys", ()):
-                source_event = self._source_event(sid, key)
+                source_event = self._input_event(
+                    sid, None, expected_created_at=expected_session_created_at, source_key=key
+                )
                 if source_event is not None:
                     return verified_receipt(sid, source_event, message)
             if not allow_create or self._read(
@@ -307,7 +343,7 @@ class SessionRequestService:
                     )
                     message = replace(message, attachments=options.attachments)
             new_target = target is not None and target.created_at is None
-            expected = target.created_at if target else None
+            expected = target.created_at if target else expected_session_created_at
             buffer = None
             ticket = None if new_target else agent_runtime.offer_user_input(sid, message)
             if ticket is None:
@@ -464,7 +500,9 @@ class SessionRequestService:
                 raise ValueError("scheduled_request_terminal_unconfirmed")
         return result
 
-    def validate_target(self, session_id: str) -> None:
+    def validate_target(
+        self, session_id: str, *, expected_created_at: datetime | None = None
+    ) -> None:
         manager = self.runtime.persistent_session_manager
         try:
             if not manager.exists(session_id):
@@ -472,7 +510,10 @@ class SessionRequestService:
             # A ready execution state already validated the journal under its
             # retained writer lease. Actual bind rechecks source ownership;
             # admission need not rebuild the full business history as well.
-            if manager.preparation_status(session_id) != "ready":
+            if expected_created_at is not None:
+                with manager.reader.input_snapshot(session_id) as read:
+                    require_creation(read, session_id, expected_created_at)
+            elif manager.preparation_status(session_id) != "ready":
                 with manager.reader.input_snapshot(session_id):
                     pass  # Validated index certificate; no full business hydration.
         except SessionNotFoundError as exc:
@@ -503,6 +544,7 @@ class SessionRequestService:
         latency_started_ms: int | None = None,
         supersede_background: bool = True,
         detached: bool = False,
+        expected_created_at: datetime | None = None,
     ) -> RunHandle:
         options = options or RequestOptions()
         runtime = self.runtime
@@ -523,8 +565,12 @@ class SessionRequestService:
             if existing is None:
                 if agent_runtime.get_run_snapshot(run_id) is not None:
                     raise ValueError("request_id_conflict")
-                if not allow_create or runtime.persistent_session_manager.exists(boot.thread_id):
-                    self.validate_target(boot.thread_id)
+                if (
+                    expected_created_at is not None
+                    or not allow_create
+                    or runtime.persistent_session_manager.exists(boot.thread_id)
+                ):
+                    self.validate_target(boot.thread_id, expected_created_at=expected_created_at)
             admitted = self.store.admit(run_id, boot.thread_id, user_event_id, payload)
         except sqlite3.Error as exc:
             raise SessionRequestError(
@@ -553,6 +599,7 @@ class SessionRequestService:
             latency_started_ms=latency_started_ms,
             supersede_background=supersede_background,
             detached=detached,
+            expected_created_at=expected_created_at,
         )
 
     def _start_execution(
@@ -585,7 +632,9 @@ class SessionRequestService:
             if not first_input_attempted:
                 return
             try:
-                receipt = self._input_event(boot.thread_id, user_event_id)
+                receipt = self._input_event(
+                    boot.thread_id, user_event_id, expected_created_at=expected_created_at
+                )
                 if (
                     receipt is None
                     or receipt.type != "user_input_received"
@@ -604,7 +653,7 @@ class SessionRequestService:
                 runtime.persistent_session_manager.append_unbound_input_terminal(
                     boot.thread_id, user_event_id, event
                 )
-            except (InputNotConfirmed, AgentError, OSError, ValueError):
+            except (InputNotConfirmed, InputTargetChanged, AgentError, OSError, ValueError):
                 # The owner could not certify an append. Keep the original failure and
                 # leave any receipt without an application/terminal as unresolved evidence.
                 logger.warning("Unconfirmed pre-bind terminal for run %s", run_id, exc_info=True)
@@ -619,7 +668,7 @@ class SessionRequestService:
             cancel_check()
             runtime.persistent_session_manager.retire_unconfirmed_writer(boot.thread_id)
             if not allow_create or runtime.persistent_session_manager.exists(boot.thread_id):
-                self.validate_target(boot.thread_id)
+                self.validate_target(boot.thread_id, expected_created_at=expected_created_at)
             from ..session_bridge import SessionBridge
 
             bridge = SessionBridge(runtime)
@@ -638,7 +687,7 @@ class SessionRequestService:
                     },
                 )
                 try:
-                    if message.message_id == user_event_id and input_target is not None:
+                    if message.message_id == user_event_id and expected_created_at is not None:
                         stored = manager.append_received_input(
                             boot.thread_id,
                             event,

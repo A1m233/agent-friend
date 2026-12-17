@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -18,9 +19,12 @@ from agent.scheduled_tasks import (
 )
 from agent.scheduling import OnceSchedule
 from agent.sessions.events import Event
+from agent.sessions.reading import session_reader
 from agent.sessions.store import SessionStore
+from agent_bridge.presence import IMPresenceSnapshot
 from agent_bridge.protocols.im.provider import OutboundSendResult
 from agent_bridge.protocols.im.runtime import IMRuntime
+from agent_bridge.protocols.im.state import IMBindingKey, IMStateStore
 from agent_bridge.scheduled_tasks.notifications import ScheduledIMNotifications, final_run_text
 
 from agent import JsonlSessionStore, Session
@@ -34,7 +38,9 @@ def event(kind: Any, run_id: str, **payload: Any) -> Event:
     return Event(type=kind, uuid=str(uuid4()), ts=NOW, payload=payload, meta={"run_id": run_id})
 
 
-def setup(tmp_path: Path, *, enabled: bool = True, outcome: str = "completed") -> tuple[Any, ...]:
+def setup(
+    tmp_path: Path, *, enabled: bool = True, outcome: str = "completed", empty: bool = False
+) -> tuple[Any, ...]:
     store = ScheduledTaskStore(tmp_path / "tasks.db")
     service = ScheduledTaskService(store, clock=lambda: NOW)
     task = service.create(
@@ -48,28 +54,38 @@ def setup(tmp_path: Path, *, enabled: bool = True, outcome: str = "completed") -
     )
     occurrence = service.run_now(task.id)
     claim = store.claim_pending(NOW)[0].occurrence
-    store.mark_terminal(
-        occurrence.id, outcome=ScheduledOccurrenceOutcome(outcome), reason_code="test", now=NOW
-    )
     sessions = JsonlSessionStore(tmp_path / "sessions")
-    sessions.create(Session.new("scheduled", "default", "fake/model", session_id="session"))
-    sessions.append_events(
-        "session",
-        [
-            event("assistant_message", claim.run_id or "", content="result", phase="final_answer"),
-            event(
-                "assistant_message",
-                "other-run",
-                content="PRIVATE OTHER RESULT",
-                phase="final_answer",
-            ),
-        ],
+    sessions.create(
+        Session.new("scheduled", "default", "fake/model", session_id="session", created_at=NOW)
     )
+    store.mark_terminal(
+        occurrence.id,
+        outcome=ScheduledOccurrenceOutcome(outcome),
+        reason_code="test",
+        now=NOW,
+        session_created_at=NOW,
+    )
+    if not empty:
+        sessions.append_events(
+            "session",
+            [
+                event(
+                    "assistant_message", claim.run_id or "", content="result", phase="final_answer"
+                ),
+                event(
+                    "assistant_message",
+                    "other-run",
+                    content="PRIVATE OTHER RESULT",
+                    phase="final_answer",
+                ),
+            ],
+        )
     im = Mock()
     im.presence_snapshots.return_value = [
-        SimpleNamespace(session_id="session", destination_id=A),
-        SimpleNamespace(session_id="session", destination_id=B),
-        SimpleNamespace(session_id="other", destination_id="PRIVATE DESTINATION"),
+        IMPresenceSnapshot(
+            "qq", "bot", "c2c", user, sid, True, None, binding_id=user, session_created_at=NOW
+        )
+        for user, sid in [("user-a", "session"), ("user-b", "session"), ("other", "other")]
     ]
     im.send_proactive.return_value = OutboundSendResult("delivered", "receipt")
     worker = ScheduledIMNotifications(store, cast(SessionStore, sessions), cast(IMRuntime, im))
@@ -140,12 +156,12 @@ def test_scheduled_reply_does_not_link_to_retired_workspace_recovery(
 def test_empty_failure_has_safe_status_without_model_or_business_rerun(
     tmp_path: Path, outcome: str
 ) -> None:
-    store, _, _, occurrence, sessions, im, worker = setup(tmp_path, outcome=outcome)
-    sessions.delete("session")
-    sessions.create(Session.new("empty", "default", "fake/model", session_id="session"))
+    store, _, _, occurrence, _, im, worker = setup(tmp_path, outcome=outcome, empty=True)
     worker.deliver_pending()
     assert im.send_proactive.call_count == 2
     assert "请在原会话查看执行记录" in im.send_proactive.call_args.args[1]
+    if outcome == "rejected":
+        assert "请求未能开始执行" in im.send_proactive.call_args.args[1]
     assert store.get_occurrence(occurrence.id).outcome.value == outcome
 
 
@@ -173,14 +189,20 @@ def test_disabled_and_no_bindings_do_not_send(tmp_path: Path) -> None:
 
 def test_restart_resumes_pending_but_never_unknown_or_failed_targets(tmp_path: Path) -> None:
     store, _, _, occurrence, sessions, im, worker = setup(tmp_path)
-    store.notifications.prepare(occurrence.id, "frozen result", (A, B))
+    store.notifications.prepare(occurrence.id, "frozen result", {A: "user-a", B: "user-b"})
     assert store.notifications.claim(occurrence.id, A)
     restarted = ScheduledTaskStore(store.path)
     worker = ScheduledIMNotifications(restarted, sessions, im)
     im.send_proactive.return_value = OutboundSendResult("failed", error_kind="platform_rejected")
     worker.deliver_pending()
     worker.deliver_pending()
-    im.send_proactive.assert_called_once_with(B, "frozen result", text_format="markdown")
+    im.send_proactive.assert_called_once_with(
+        B,
+        "frozen result",
+        text_format="markdown",
+        expected_binding_id="user-b",
+        expected_created_at=NOW,
+    )
     deliveries = restarted.notifications.summary(occurrence.id)["deliveries"]
     assert [(item["state"], item["attempt_count"]) for item in deliveries] == [
         ("unknown", 1),
@@ -219,7 +241,7 @@ def test_receipt_write_failure_does_not_repeat_external_send(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store, _, _, occurrence, sessions, im, worker = setup(tmp_path)
-    im.presence_snapshots.return_value = [SimpleNamespace(session_id="session", destination_id=A)]
+    im.presence_snapshots.return_value = im.presence_snapshots.return_value[:1]
     monkeypatch.setattr(
         store.notifications, "settle", Mock(side_effect=OSError("disk unavailable"))
     )
@@ -231,12 +253,180 @@ def test_receipt_write_failure_does_not_repeat_external_send(
     assert restarted.notifications.summary(occurrence.id)["deliveries"][0]["state"] == "unknown"
 
 
-def test_pre_submit_rejection_can_notify_without_session_body(tmp_path: Path) -> None:
+def test_pre_submit_rejection_cannot_notify_after_session_deletion(tmp_path: Path) -> None:
     store, _, _, occurrence, sessions, im, worker = setup(tmp_path, outcome="rejected")
     sessions.delete("session")
     worker.deliver_pending()
-    assert "请求未能开始执行" in im.send_proactive.call_args.args[1]
-    assert store.notifications.summary(occurrence.id)["state"] == "settled"
+    im.send_proactive.assert_not_called()
+    assert store.notifications.summary(occurrence.id)["reason"] == "session_missing"
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("recreated", [False, True])
+def test_deleted_execution_cannot_send_pending_result_after_restart(
+    tmp_path: Path, prepared: bool, recreated: bool
+) -> None:
+    store, _, _, occurrence, sessions, im, _ = setup(tmp_path)
+    if prepared:
+        store.notifications.prepare(occurrence.id, "private original", {A: "user-a", B: "user-b"})
+        assert store.notifications.claim(occurrence.id, A)
+    sessions.delete("session")
+    if recreated:
+        sessions.create(
+            Session.new(
+                "other",
+                "default",
+                "fake/model",
+                session_id="session",
+                created_at=NOW + timedelta(seconds=1),
+            )
+        )
+    restarted = ScheduledTaskStore(store.path)
+    ScheduledIMNotifications(restarted, sessions, im).deliver_pending()
+    im.send_proactive.assert_not_called()
+    assert restarted.notifications.pending_ids() == []
+    plan = restarted.notifications.summary(occurrence.id)
+    reason = "session_changed" if recreated else "session_missing"
+    if prepared:
+        assert [(d["state"], d["attempt_count"]) for d in plan["deliveries"]] == [
+            ("unknown", 1),
+            ("skipped", 0),
+        ]
+        assert plan["deliveries"][1]["error_kind"] == reason
+    else:
+        assert plan["reason"] == reason
+    assert restarted.get_occurrence(occurrence.id).outcome == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["before", "after", "rebind", "reconnect"])
+async def test_persisted_targets_follow_binding_only_until_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    store, _, _, occurrence, sessions, _, _ = setup(tmp_path)
+    sessions.create(Session.new("other", "default", "fake/model", session_id="other"))
+
+    def new_runtime() -> tuple[IMRuntime, IMStateStore, Mock]:
+        state = IMStateStore(
+            tmp_path / "im.json",
+            session_created_at=lambda sid: session_reader(sessions).identity(sid).created_at,
+        )
+        im = IMRuntime(Mock(), Mock(), tmp_path / "resume", state_store=state)
+        provider = Mock()
+        provider.status.return_value = "active"
+        provider.send = AsyncMock(return_value=OutboundSendResult("delivered", "receipt"))
+        im._event_loop = asyncio.get_running_loop()
+        im._providers[("qq", "bot")] = provider
+        return im, state, provider
+
+    im, state, original = new_runtime()
+    key = IMBindingKey("qq", "bot", "c2c", "user-a")
+    state.set_binding(key, "session")
+    state.set_binding(IMBindingKey("qq", "bot", "c2c", "user-b"), "session")
+    if change == "before":
+        state.set_binding(key, "other")
+        state.set_binding(key, "session")
+    worker = ScheduledIMNotifications(store, sessions, im)
+    prepare = store.notifications.prepare
+
+    def stop_after_prepare(*args: Any) -> None:
+        prepare(*args)
+        worker.stop()
+
+    monkeypatch.setattr(store.notifications, "prepare", stop_after_prepare)
+    await asyncio.to_thread(worker.deliver_pending)
+    original.send.assert_not_awaited()
+    assert store.notifications.summary(occurrence.id)["state"] == "ready"
+    if change == "after":
+        state.set_binding(key, "other")
+        state.set_binding(key, "session")
+    elif change == "rebind":
+        state.delete_binding(key)
+        state.set_binding(key, "session")
+    restored, _, provider = new_runtime()
+    reopened = ScheduledTaskStore(store.path)
+    resumed = ScheduledIMNotifications(reopened, sessions, restored)
+    await asyncio.to_thread(resumed.deliver_pending)
+    await asyncio.to_thread(resumed.deliver_pending)
+    changed = change in ("after", "rebind")
+    chats = [call.args[0].chat_id for call in provider.send.await_args_list]
+    assert chats == (["user-b"] if changed else ["user-a", "user-b"])
+    deliveries = reopened.notifications.summary(occurrence.id)["deliveries"]
+    assert [row["state"] for row in deliveries] == [
+        "skipped" if changed else "delivered",
+        "delivered",
+    ]
+
+
+@pytest.mark.parametrize("plan_column", [True, False])
+def test_legacy_pending_target_never_acquires_current_binding(
+    tmp_path: Path, plan_column: bool
+) -> None:
+    store, _, _, occurrence, sessions, im, _ = setup(tmp_path)
+    store.notifications.prepare(occurrence.id, "legacy", {A: "user-a", B: "user-b"})
+    assert store.notifications.claim(occurrence.id, A)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("ALTER TABLE scheduled_notification_deliveries DROP COLUMN binding_id")
+        if plan_column:
+            conn.execute("ALTER TABLE scheduled_notifications DROP COLUMN session_created_at")
+    reopened = ScheduledTaskStore(store.path)
+    ScheduledIMNotifications(reopened, sessions, im).deliver_pending()
+    im.send_proactive.assert_not_called()
+    im.presence_snapshots.assert_not_called()
+    summary = reopened.notifications.summary(occurrence.id)
+    assert [d["state"] for d in summary["deliveries"]] == ["unknown", "skipped"]
+    assert "binding_id" not in summary["deliveries"][0]
+    assert "session_created_at" not in summary
+
+
+@pytest.mark.parametrize("identity", ["bad", "2026-10-27T00:00:00"])
+def test_unverifiable_session_identity_cannot_authorize_a_new_send(
+    tmp_path: Path, identity: str
+) -> None:
+    store, _, _, occurrence, _, im, worker = setup(tmp_path)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE scheduled_notifications SET session_created_at=? WHERE occurrence_id=?",
+            (identity, occurrence.id),
+        )
+    worker.deliver_pending()
+    im.send_proactive.assert_not_called()
+    im.presence_snapshots.assert_not_called()
+    assert store.notifications.summary(occurrence.id)["reason"] == "session_identity_unknown"
+    assert store.notifications.pending_ids() == []
+
+
+@pytest.mark.parametrize("failure", ["before", "after", "persistent"])
+def test_settlement_fault_repairs_only_original_receipt_and_continues_other_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    store, _, _, occurrence, sessions, im, worker = setup(tmp_path)
+    settle = store.notifications.settle
+    affected = 0
+
+    def flaky(oid: str, dest: str, **kwargs: Any) -> None:
+        nonlocal affected
+        if dest == A:
+            affected += 1
+            if failure == "persistent" or (failure == "before" and affected == 1):
+                raise OSError("write failed")
+        settle(oid, dest, **kwargs)
+        if dest == A and failure == "after" and affected == 1:
+            raise OSError("ack lost")
+
+    monkeypatch.setattr(store.notifications, "settle", flaky)
+    worker.deliver_pending()
+    assert [call.args[0] for call in im.send_proactive.call_args_list] == [A, B]
+    assert affected == 2
+    reopened = ScheduledTaskStore(store.path)
+    ScheduledIMNotifications(reopened, sessions, im).deliver_pending()
+    assert im.send_proactive.call_count == 2
+    deliveries = reopened.notifications.summary(occurrence.id)["deliveries"]
+    assert [(d["state"], d["attempt_count"]) for d in deliveries] == [
+        ("unknown" if failure == "persistent" else "delivered", 1),
+        ("delivered", 1),
+    ]
+    assert reopened.get_occurrence(occurrence.id).outcome == "completed"
 
 
 def test_final_phase_and_tool_boundaries_exclude_private_and_partial_text() -> None:

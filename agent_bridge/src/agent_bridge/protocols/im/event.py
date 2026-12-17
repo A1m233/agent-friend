@@ -15,10 +15,24 @@ dataclass,Router / Runtime 零改动。本期不实装。
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from qqbot_agent_sdk.event_parser import InboundEvent
 
-__all__ = ["InboundEvent", "InboundInteraction"]
+__all__ = ["InboundEvent", "InboundInteraction", "platform_timestamp"]
+
+
+def platform_timestamp(event: InboundEvent) -> datetime | None:
+    """Only a timezone-aware platform time can establish post-binding origin."""
+    try:
+        value = (
+            datetime.fromisoformat(event.timestamp)
+            if isinstance(event.timestamp, str)
+            else event.timestamp
+        )
+    except ValueError:
+        return None
+    return value if isinstance(value, datetime) and value.tzinfo is not None else None
 
 
 @dataclass(frozen=True)

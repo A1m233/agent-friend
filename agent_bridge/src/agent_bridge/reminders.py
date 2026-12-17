@@ -34,7 +34,6 @@ from .presence import DestinationPolicy, IMPresenceSnapshot, PresenceRegistry, P
 if TYPE_CHECKING:
     from agent.runtime.models import RunHandle
 
-    from .protocols.im.delivery.once import DeliveryAttempt
     from .protocols.im.provider import OutboundSendResult
     from .protocols.im.runtime import IMRuntime
 
@@ -46,6 +45,7 @@ class _PersistenceTarget:
     session_id: str
     created_at: datetime | None
     destination_id: str | None
+    binding_id: str | None
     interaction_surface: InteractionSurfaceId
     reason: str
 
@@ -55,6 +55,7 @@ class _AgentResponseTarget:
     session_id: str
     created_at: datetime | None
     destination_id: str | None
+    binding_id: str | None
     interaction_surface: InteractionSurfaceId
 
 
@@ -161,6 +162,7 @@ class ReminderDeliveryOrchestrator:
                 session_id=target.session_id,
                 created_at=target.created_at,
                 destination_id=target.destination_id,
+                binding_id=target.binding_id,
                 interaction_surface=target.interaction_surface,
             ),
             current,
@@ -177,10 +179,18 @@ class ReminderDeliveryOrchestrator:
             target = _target_from_frozen(occurrence)
             return target, occurrence
 
+        history = {
+            sid: self._routing_history(sid)
+            for sid in dict.fromkeys(item.session_id for item in state.im_bindings)
+            if self._session_exists(sid)
+        }
         valid_im = tuple(
-            item for item in state.im_bindings if self._session_exists(item.session_id)
+            item
+            for item in state.im_bindings
+            if item.session_id in history
+            and item.session_created_at in (None, history[item.session_id][0])
         )
-        target = self._select_persistence_target(occurrence, valid_im)
+        target = self._select_persistence_target(occurrence, valid_im, history)
         valid_state = replace(state, im_bindings=valid_im)
         mode = self._notification_mode_provider()
         decision_kind: str
@@ -195,6 +205,7 @@ class ReminderDeliveryOrchestrator:
             persistence_session_id=target.session_id,
             persistence_session_created_at=target.created_at,
             persistence_destination_id=target.destination_id,
+            persistence_binding_id=target.binding_id,
             persistence_reason=target.reason,
             notification_mode=mode,
             notification_decision_kind=decision_kind,
@@ -206,18 +217,16 @@ class ReminderDeliveryOrchestrator:
         self,
         occurrence: ReminderOccurrence,
         candidates: tuple[IMPresenceSnapshot, ...],
+        history: dict[str, tuple[datetime, datetime | None]],
     ) -> _PersistenceTarget:
         candidates_by_session: dict[str, list[IMPresenceSnapshot]] = {}
         for candidate in candidates:
             candidates_by_session.setdefault(candidate.session_id, []).append(candidate)
 
-        history = {
-            session_id: self._routing_history(session_id) for session_id in candidates_by_session
-        }
         interacted_sessions = {
             session_id: interaction_at
             for session_id, (_, interaction_at) in history.items()
-            if interaction_at is not None
+            if interaction_at is not None and session_id in candidates_by_session
         }
         reason: str
         selected_session_id: str | None = None
@@ -249,6 +258,7 @@ class ReminderDeliveryOrchestrator:
                 session_id=selected.session_id,
                 created_at=history[selected.session_id][0],
                 destination_id=selected.destination_id,
+                binding_id=selected.binding_id,
                 interaction_surface=InteractionSurfaceId(f"im:{selected.im_type}"),
                 reason=reason,
             )
@@ -260,6 +270,7 @@ class ReminderDeliveryOrchestrator:
                 session_id=origin_session_id,
                 created_at=self._sessions.reader.identity(origin_session_id).created_at,
                 destination_id=None,
+                binding_id=None,
                 interaction_surface=DESKTOP_CHAT_SURFACE,
                 reason="origin_session",
             )
@@ -287,8 +298,6 @@ class ReminderDeliveryOrchestrator:
         pet_planned = decision_kind in {"pet", "all"}
 
         if im_destination_id is not None and decision_kind in {"im", "all"}:
-            from .protocols.im.delivery.once import deliver_once
-
             im_fixed = self._todos.ensure_delivery(
                 occurrence.id,
                 ReminderProjectionKind.IM_FIXED,
@@ -302,9 +311,11 @@ class ReminderDeliveryOrchestrator:
                 now=now,
             )
             if im_fixed.state is ReminderDeliveryState.PENDING:
-                deliver_once(
-                    [self._im_attempt(occurrence.id, ReminderProjectionKind.IM_FIXED)],
-                    lambda: self._deliver_im_fixed(occurrence, im_destination_id),
+                self._deliver_im(
+                    (occurrence.id,),
+                    ReminderProjectionKind.IM_FIXED,
+                    target,
+                    _fixed_text(occurrence),
                 )
 
         if pet_planned:
@@ -401,40 +412,57 @@ class ReminderDeliveryOrchestrator:
             expected_created_at=target.created_at,
         )
 
-    def _deliver_im_fixed(
+    def _deliver_im(
         self,
-        occurrence: ReminderOccurrence,
-        destination_id: str,
-    ) -> OutboundSendResult:
+        occurrence_ids: tuple[str, ...],
+        kind: ReminderProjectionKind,
+        target: _PersistenceTarget | _AgentResponseTarget,
+        text: str,
+    ) -> None:
+        from .protocols.im.delivery.once import DeliveryAttempt, deliver_once
         from .protocols.im.provider import OutboundSendResult
 
-        if self._im_runtime is None:
-            return OutboundSendResult("failed", error_kind="im_runtime_unavailable")
-        return self._im_runtime.send_proactive(destination_id, _fixed_text(occurrence))
+        destination_id = target.destination_id
+        if destination_id is None:
+            return
 
-    def _record_send_result(
-        self,
-        occurrence_id: str,
-        projection_kind: ReminderProjectionKind,
-        result: OutboundSendResult,
-        *,
-        now: datetime,
-    ) -> None:
-        if result.outcome == "delivered":
-            state = ReminderDeliveryState.DELIVERED
-        elif result.outcome == "unknown":
-            state = ReminderDeliveryState.UNKNOWN
-        else:
-            state = ReminderDeliveryState.FAILED
-        self._todos.update_delivery(
-            occurrence_id,
-            projection_kind,
-            state=state,
-            receipt=result.provider_message_id,
-            error_kind=result.error_kind,
-            now=now,
-            increment_attempt=False,
-        )
+        def claim() -> bool:
+            return self._todos.claim_im_delivery(
+                occurrence_ids,
+                kind,
+                destination_id=destination_id,
+                binding_id=target.binding_id,
+                session_created_at=target.created_at,
+                now=self._now(),
+            )
+
+        def send() -> OutboundSendResult:
+            if self._im_runtime is None:
+                return OutboundSendResult("failed", error_kind="im_runtime_unavailable")
+            return self._im_runtime.send_proactive(
+                destination_id,
+                text,
+                text_format="markdown" if kind is ReminderProjectionKind.IM_AGENT else "plain_text",
+                expected_binding_id=target.binding_id,
+                expected_created_at=target.created_at,
+            )
+
+        def settle(result: OutboundSendResult) -> None:
+            self._todos.settle_im_delivery(
+                occurrence_ids,
+                kind,
+                state=ReminderDeliveryState(result.outcome),
+                receipt=result.provider_message_id,
+                error_kind=result.error_kind,
+                now=self._now(),
+            )
+
+        try:
+            deliver_once([DeliveryAttempt(claim, settle, retry_settlement=True)], send)
+        except Exception:
+            # The already-claimed rows stay unknown if a receipt cannot be saved.
+            # Never reject the conversation result or resubmit the Agent for this.
+            logger.exception("Reminder IM delivery unavailable: %s %s", kind, occurrence_ids)
 
     def _start_agent_response(
         self,
@@ -464,7 +492,7 @@ class ReminderDeliveryOrchestrator:
             ),
             dedupe_key=(
                 f"todo-reminder-response:{batch_id}:{target.session_id}:"
-                f"{target.destination_id or 'conversation'}"
+                f"{target.destination_id or 'conversation'}:{target.binding_id or ''}"
             ),
             channel="text",
             surface=target.interaction_surface,
@@ -494,90 +522,28 @@ class ReminderDeliveryOrchestrator:
         batch_id: str,
     ) -> None:
         text_parts: list[str] = []
+        status = AgentResponseStatus.FAILED
+        error_kind = "agent_response_failed"
         try:
             for event in handle.events():
                 if isinstance(event, TextDelta):
                     text_parts.append(event.text)
             terminal = handle.terminal
             text = "".join(text_parts).strip()
-            success = (
-                terminal is not None and terminal.outcome is RunOutcome.COMPLETED and bool(text)
-            )
-            if success:
-                self._project_agent_response_to_im(occurrence_ids, target=target, text=text)
+            if terminal is not None and terminal.outcome is RunOutcome.COMPLETED and text:
                 status = AgentResponseStatus.COMPLETED
-            else:
-                self._fail_pending_agent_projections(
-                    occurrence_ids, error_kind="agent_response_failed"
-                )
-                status = AgentResponseStatus.FAILED
         except Exception:
             logger.exception("Reminder Agent response watcher failed: %s", batch_id)
-            self._fail_pending_agent_projections(occurrence_ids, error_kind="watcher_failed")
-            status = AgentResponseStatus.FAILED
-        for occurrence_id in occurrence_ids:
-            self._todos.update_agent_response_status(occurrence_id, status, now=self._now())
-
-    def _project_agent_response_to_im(
-        self,
-        occurrence_ids: tuple[str, ...],
-        *,
-        target: _AgentResponseTarget,
-        text: str,
-    ) -> None:
-        from .protocols.im.delivery.once import deliver_once
-        from .protocols.im.provider import OutboundSendResult
-
-        eligible: list[str] = []
+            error_kind = "watcher_failed"
         for occurrence_id in occurrence_ids:
             try:
-                agent_delivery = self._todos.get_delivery(
-                    occurrence_id, ReminderProjectionKind.IM_AGENT
-                )
-                fixed_delivery = self._todos.get_delivery(
-                    occurrence_id, ReminderProjectionKind.IM_FIXED
-                )
-            except TodoError:
-                continue
-            if agent_delivery.state is not ReminderDeliveryState.PENDING:
-                continue
-            if fixed_delivery.state is ReminderDeliveryState.DELIVERED:
-                eligible.append(occurrence_id)
-            else:
-                self._todos.update_delivery(
-                    occurrence_id,
-                    ReminderProjectionKind.IM_AGENT,
-                    state=ReminderDeliveryState.SKIPPED,
-                    error_kind=f"im_fixed_{fixed_delivery.state.value}",
-                    now=self._now(),
-                    increment_attempt=False,
-                )
-
-        def send() -> OutboundSendResult:
-            if self._im_runtime is None or target.destination_id is None:
-                return OutboundSendResult("failed", error_kind="im_runtime_unavailable")
-            return self._im_runtime.send_proactive(
-                target.destination_id, text, text_format="markdown"
-            )
-
-        deliver_once(
-            [self._im_attempt(item, ReminderProjectionKind.IM_AGENT) for item in eligible],
-            send,
-        )
-
-    def _im_attempt(
-        self, occurrence_id: str, projection_kind: ReminderProjectionKind
-    ) -> DeliveryAttempt:
-        from .protocols.im.delivery.once import DeliveryAttempt
-
-        return DeliveryAttempt(
-            claim=lambda: self._todos.begin_delivery_attempt(
-                occurrence_id, projection_kind, now=self._now()
-            )[1],
-            settle=lambda result: self._record_send_result(
-                occurrence_id, projection_kind, result, now=self._now()
-            ),
-        )
+                self._todos.update_agent_response_status(occurrence_id, status, now=self._now())
+            except Exception:
+                logger.exception("Reminder Agent status write failed: %s", occurrence_id)
+        if status is AgentResponseStatus.COMPLETED:
+            self._deliver_im(occurrence_ids, ReminderProjectionKind.IM_AGENT, target, text)
+        else:
+            self._fail_pending_agent_projections(occurrence_ids, error_kind=error_kind)
 
     def _fail_pending_agent_projections(
         self,
@@ -654,6 +620,7 @@ def _target_from_frozen(occurrence: ReminderOccurrence) -> _PersistenceTarget:
         session_id=session_id,
         created_at=occurrence.persistence_session_created_at,
         destination_id=destination_id,
+        binding_id=occurrence.persistence_binding_id,
         interaction_surface=surface,
         reason=occurrence.persistence_reason or "frozen",
     )

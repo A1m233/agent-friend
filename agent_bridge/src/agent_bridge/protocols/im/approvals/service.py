@@ -15,6 +15,7 @@ from agent.approvals import ApprovalBroker, ApprovalModeConflictError
 
 from ..content import OutboundAction, OutboundContent, OutboundControls
 from ..delivery.recovery import send_observed
+from ..dispatch_guard import dispatch_allowed, dispatch_guard
 from ..event import InboundEvent, InboundInteraction
 from ..provider import IMProvider, OutboundSendResult
 from ..state import IMBindingKey, IMSessionBinding, IMStateStore
@@ -227,7 +228,12 @@ class IMApprovalService:
         outcome = _STALE
         next_page: ActionKind | None = None
         with self._state.binding_guard(action.binding) as matches, self._lock:
-            if matches and self._active(provider) and self._exists(action.binding.session_id):
+            if (
+                matches
+                and dispatch_allowed()
+                and self._active(provider)
+                and self._exists(action.binding.session_id)
+            ):
                 consumed = self._tokens.consume(event.payload)
                 if consumed is not None:
                     for route in self._routes.values():
@@ -250,13 +256,21 @@ class IMApprovalService:
             action.kind,
         )
         if next_page == "page":
-            await self.show_page(provider, key, event_id=event.reply_event_id)
+            await self.show_page(
+                provider, key, expected=action.binding, event_id=event.reply_event_id
+            )
         elif next_page == "enable":
             await self.show_page(
                 provider, key, confirm=True, expected=action.binding, event_id=event.reply_event_id
             )
         else:
-            await self._notice(provider, key, outcome, event_id=event.reply_event_id)
+            await self._notice(
+                provider,
+                key,
+                outcome,
+                expected=action.binding if outcome != _STALE else None,
+                event_id=event.reply_event_id,
+            )
         return True
 
     def _set_mode(self, action: Action) -> str:
@@ -327,16 +341,15 @@ class IMApprovalService:
         expected: IMSessionBinding | None = None,
         event_id: str | None = None,
     ) -> None:
-        binding = self._state.get_binding(key)
-        if binding is None or not self._exists(binding.session_id):
+        binding = expected or self._state.get_binding(key)
+        if (
+            binding is None
+            or not self._state.matches_binding(binding)
+            or not self._exists(binding.session_id)
+        ):
             await self._notice(
                 provider, key, "当前没有有效绑定会话，请在桌面重新选择。", event_id=event_id
             )
-            return
-        if expected is not None and (
-            binding.session_id != expected.session_id or binding.updated_at != expected.updated_at
-        ):
-            await self._notice(provider, key, _STALE, event_id=event_id)
             return
         mode = self.broker.mode_state(binding.session_id)
         group = uuid4().hex
@@ -388,7 +401,14 @@ class IMApprovalService:
         group: str,
         request_id: str = "",
     ) -> None:
-        receipt = await self._send(provider, content)
+        def current() -> bool:
+            if not self._active(provider) or not self._state.matches_binding(binding):
+                return False
+            with self._lock:
+                return not request_id or request_id in self._announced
+
+        with dispatch_guard(current):
+            receipt = await self._send(provider, content)
         with self._state.binding_guard(binding) as matches:
             accepted = (
                 matches
@@ -416,6 +436,7 @@ class IMApprovalService:
                 provider,
                 binding.key,
                 "QQ 授权按钮未确认送达，本次未授权。请在桌面原会话处理；待审批请求约 5 分钟后失效。",
+                expected=binding,
                 event_id=content.reply_to_event_id,
                 reply_id=content.reply_to_message_id,
             )
@@ -486,6 +507,7 @@ class IMApprovalService:
                 route.provider,
                 binding.key,
                 f"授权请求 {request_id}：{labels.get(status, status)}。历史按钮已失效。",
+                expected=binding,
                 reply_id=None if route.reply_event_id else route.reply_id,
                 event_id=route.reply_event_id,
             )
@@ -513,6 +535,7 @@ class IMApprovalService:
                 route.provider,
                 binding.key,
                 f"授权请求 {request_id} 的完整详情无法在 QQ 展示，请在桌面原会话处理。约 5 分钟后失效。",
+                expected=binding,
                 reply_id=None if route.reply_event_id else route.reply_id,
                 event_id=route.reply_event_id,
             )
@@ -538,6 +561,7 @@ class IMApprovalService:
                 route.provider,
                 binding.key,
                 f"请求 {request_id} 已不再等待授权，请忽略这张旧卡片。",
+                expected=binding,
                 reply_id=None if route.reply_event_id else route.reply_id,
                 event_id=route.reply_event_id,
             )
@@ -548,22 +572,31 @@ class IMApprovalService:
         key: IMBindingKey,
         text: str,
         *,
+        expected: IMSessionBinding | None = None,
         reply_id: str | None = None,
         event_id: str | None = None,
     ) -> None:
-        await self._send(
-            provider,
-            OutboundContent(
-                chat_id=key.chat_id,
-                chat_scope=key.chat_scope,
-                text=text,
-                reply_to_message_id=reply_id,
-                reply_to_event_id=event_id,
-            ),
-        )
+        def current() -> bool:
+            return self._active(provider) and (
+                expected is None or self._state.matches_binding(expected)
+            )
+
+        with dispatch_guard(current):
+            await self._send(
+                provider,
+                OutboundContent(
+                    chat_id=key.chat_id,
+                    chat_scope=key.chat_scope,
+                    text=text,
+                    reply_to_message_id=reply_id,
+                    reply_to_event_id=event_id,
+                ),
+            )
 
     @staticmethod
     async def _send(provider: IMProvider, content: OutboundContent) -> OutboundSendResult:
+        if not dispatch_allowed():
+            return OutboundSendResult("failed", error_kind="binding_changed")
         try:
             return await asyncio.wait_for(send_observed(provider.send, content), timeout=15.0)
         except TimeoutError:

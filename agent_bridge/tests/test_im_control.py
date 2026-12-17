@@ -1,22 +1,29 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from uuid import UUID
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
 
 import pytest
 from agent_bridge.model_connections.catalog import connection_model_catalog
 from agent_bridge.model_connections.runtime import ConnectionRuntime
+from agent_bridge.protocols.im.adapters.qq import QQAdapter
 from agent_bridge.protocols.im.content import OutboundContent
 from agent_bridge.protocols.im.control import MENU_PAYLOAD, IMControlService
 from agent_bridge.protocols.im.coordinator import IMBindingCoordinator
+from agent_bridge.protocols.im.credentials import ImCredential
 from agent_bridge.protocols.im.event import InboundInteraction
 from agent_bridge.protocols.im.provider import IMProvider, ProviderStatus
+from agent_bridge.protocols.im.runtime import IMRuntime
 from agent_bridge.protocols.im.state import ControlCapability, IMBindingKey, IMStateStore
-from agent_bridge.session_models import SessionModelService
+from agent_bridge.session_models import SessionModelConflict, SessionModelService
+from agent_bridge.session_turns import SessionTurnCoordinator
 from llm_providers.connections import (
     ConnectionDefinition,
     CustomModel,
@@ -58,9 +65,11 @@ class FakeProvider:
 class FakeSessions:
     def __init__(self) -> None:
         self.reader = self
+        now = datetime.now(UTC)
         self.sessions = {
             "SESSION-A": SimpleNamespace(
                 session_id="SESSION-A",
+                created_at=now,
                 initial_title="Alpha",
                 current_model="deepseek/deepseek-flash",
                 current_model_config=ModelRuntimeConfig(
@@ -71,16 +80,16 @@ class FakeSessions:
             ),
             "SESSION-B": SimpleNamespace(
                 session_id="SESSION-B",
+                created_at=now,
                 initial_title="Beta",
                 current_model="kimi/kimi-k2.6",
                 current_model_config=ModelRuntimeConfig("kimi/kimi-k2.6", "on"),
                 messages=[SimpleNamespace(role="assistant", content="最近一条回复")],
             ),
         }
-        now = datetime.now(UTC)
         self.summaries = [
-            SimpleNamespace(session_id="SESSION-A", title="Alpha", updated_at=now),
-            SimpleNamespace(session_id="SESSION-B", title="Beta", updated_at=now),
+            SimpleNamespace(session_id="SESSION-A", title="Alpha", updated_at=now, created_at=now),
+            SimpleNamespace(session_id="SESSION-B", title="Beta", updated_at=now, created_at=now),
         ]
 
     def state(self, session_id: str) -> Any:
@@ -108,7 +117,12 @@ class FakeModels:
         *,
         model: str | None = None,
         reasoning_preset: str | None = None,
+        expected_created_at: datetime | None = None,
+        can_apply: Callable[[], bool] | None = None,
     ) -> ModelRuntimeConfig:
+        if can_apply is not None and not can_apply():
+            raise SessionModelConflict(session_id)
+        assert self._sessions.state(session_id).created_at == expected_created_at
         self.calls.append(
             {
                 "session_id": session_id,
@@ -135,7 +149,7 @@ class FakeModels:
 
 def interaction(payload: str) -> InboundInteraction:
     return InboundInteraction(
-        interaction_id="INTERACTION-1",
+        interaction_id=uuid4().hex,
         event_type="INTERACTION_CREATE",
         chat_scope="c2c",
         chat_id="OPENID-USER",
@@ -249,7 +263,9 @@ def make_service(
     FakeModels,
 ]:
     sessions = FakeSessions()
-    state = IMStateStore(tmp_path / "im_state.json")
+    state = IMStateStore(
+        tmp_path / "im_state.json", session_created_at=lambda sid: sessions.state(sid).created_at
+    )
     state.set_binding(
         IMBindingKey("qq", "OPENID-USER", "c2c", "OPENID-USER"),
         "SESSION-A",
@@ -310,13 +326,153 @@ async def test_dynamic_menu_button_can_be_reused_within_token_ttl(tmp_path: Path
     assert menu.controls is not None
     session_menu_payload = menu.controls.rows[1][0].payload
 
-    await service.handle(cast(IMProvider, provider), interaction(session_menu_payload))
+    open_page = interaction(session_menu_payload)
+    await service.handle(cast(IMProvider, provider), open_page)
     first_page = provider.sent[-1]
-    await service.handle(cast(IMProvider, provider), interaction(session_menu_payload))
+    await service.handle(cast(IMProvider, provider), open_page)
     second_page = provider.sent[-1]
 
     assert first_page.text == second_page.text == "选择会话（第 1/1 页）"
     assert second_page.controls is not None
+
+
+@pytest.mark.asyncio
+async def test_switch_replay_and_late_click_cannot_override_new_binding(tmp_path: Path) -> None:
+    service, provider, state, _, _models = make_service(tmp_path)
+    account = cast(IMProvider, provider)
+    key = IMBindingKey("qq", provider.bind_id, "c2c", provider.bind_id)
+    await service.handle(account, interaction(MENU_PAYLOAD))
+    menu = button(provider.sent[-1], "切换会话")
+    await service.handle(account, interaction(menu))
+    first = interaction(button(provider.sent[-1], "Beta"))
+    await service.handle(account, first)
+    chosen = state.get_binding(key)
+    assert chosen and chosen.session_id == "SESSION-B"
+    count = len(provider.sent)
+    await service.handle(account, first)
+    assert len(provider.sent) == count
+    assert state.get_binding(key) == chosen
+    await service.handle(account, interaction(menu))
+    await service.handle(account, interaction(button(provider.sent[-1], "Alpha")))
+    returned = state.get_binding(key)
+    assert returned and returned.session_id == "SESSION-A"
+    await service.handle(account, first)
+    await service.handle(account, interaction(first.payload))
+    assert state.get_binding(key) == returned
+    assert "绑定会话已变化" in provider.sent[-1].text
+
+
+@pytest.mark.asyncio
+async def test_session_button_rejects_recreated_destination(tmp_path: Path) -> None:
+    service, provider, state, _, _models = make_service(tmp_path)
+    account = cast(IMProvider, provider)
+    key = IMBindingKey("qq", provider.bind_id, "c2c", provider.bind_id)
+    before = state.get_binding(key)
+    await service.handle(account, interaction(MENU_PAYLOAD))
+    await service.handle(account, interaction(button(provider.sent[-1], "切换会话")))
+    event = interaction(button(provider.sent[-1], "Beta"))
+    cast(Any, service._sessions).sessions["SESSION-B"].created_at += timedelta(seconds=1)
+    await service.handle(account, event)
+    assert state.get_binding(key) == before
+    assert "已经不存在" in provider.sent[-1].text
+
+
+@pytest.mark.asyncio
+async def test_model_click_is_once_and_bound_to_its_menu(tmp_path: Path) -> None:
+    service, provider, state, _, models = make_service(tmp_path)
+    account = cast(IMProvider, provider)
+    key = IMBindingKey("qq", provider.bind_id, "c2c", provider.bind_id)
+    await service.handle(account, interaction(MENU_PAYLOAD))
+    await service.handle(account, interaction(button(provider.sent[-1], "切换模型")))
+    page = provider.sent[-1]
+    assert page.controls is not None
+    first = interaction(page.controls.rows[0][0].payload)
+    await service.handle(account, first)
+    await service.handle(account, first)
+    assert len(models.calls) == 1
+    await service.handle(account, interaction(page.controls.rows[1][0].payload))
+    assert "当前模型已变化" in provider.sent[-1].text
+    state.set_binding(key, "SESSION-B")
+    state.set_binding(key, "SESSION-A")
+    await service.handle(account, interaction(first.payload))
+    assert len(models.calls) == 1
+    assert "绑定会话已变化" in provider.sent[-1].text
+
+
+@pytest.mark.asyncio
+async def test_deferred_model_switch_rechecks_route_under_reservation(tmp_path: Path) -> None:
+    service, provider, state, _, _models = make_service(tmp_path)
+    account = cast(IMProvider, provider)
+    key = IMBindingKey("qq", provider.bind_id, "c2c", provider.bind_id)
+    manager = MagicMock()
+    runtime = MagicMock()
+    runtime.try_reserve_session_mutation.return_value.__enter__.side_effect = lambda *_: (
+        state.set_binding(key, "SESSION-B")
+    )
+    service._models = SessionModelService(manager, SessionTurnCoordinator(), runtime)
+    await service.handle(account, interaction(MENU_PAYLOAD))
+    await service.handle(account, interaction(button(provider.sent[-1], "切换模型")))
+    page = provider.sent[-1]
+    assert page.controls is not None
+    await service.handle(account, interaction(page.controls.rows[0][0].payload))
+    runtime.try_reserve_session_mutation.assert_called_once_with("SESSION-A")
+    manager.update_model_config.assert_not_called()
+    assert provider.sent[-1] is page
+
+
+@pytest.mark.asyncio
+async def test_inflight_ack_cannot_restore_unbound_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, fake, state, coordinator, _models = make_service(tmp_path)
+    key = IMBindingKey("qq", fake.bind_id, "c2c", fake.bind_id)
+    runtime = IMRuntime(
+        router=MagicMock(),
+        credentials=MagicMock(),
+        resume_base_dir=tmp_path,
+        coordinator=coordinator,
+        state_store=state,
+        control_service=service,
+    )
+    adapter = QQAdapter(ImCredential("qq", fake.bind_id, "app", "dummy"), tmp_path, state)
+    monkeypatch.setattr(adapter, "send", fake.send)
+    runtime._providers[("qq", fake.bind_id)] = adapter
+    handler = runtime._make_interaction_cb(adapter)
+    assert handler
+    adapter._on_interaction = handler
+    await handler(interaction(MENU_PAYLOAD))
+    await handler(interaction(button(fake.sent[-1], "切换会话")))
+    clicked = interaction(button(fake.sent[-1], "Beta"))
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def acknowledge(*_args: object, **_kwargs: object) -> None:
+        started.set()
+        await finish.wait()
+
+    api = MagicMock()
+    api.acknowledge_interaction = AsyncMock(side_effect=acknowledge)
+    adapter._api = api
+    task = asyncio.create_task(
+        adapter._on_interaction_event(
+            "INTERACTION_CREATE",
+            {
+                "id": clicked.interaction_id,
+                "type": 11,
+                "chat_type": 2,
+                "user_openid": fake.bind_id,
+                "data": {"resolved": {"button_data": clicked.payload, "button_id": "beta"}},
+            },
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert await runtime.unbind("qq", fake.bind_id)
+    assert state.get_binding(key) is None
+    finish.set()
+    await task
+    await handler(clicked)
+    assert state.get_binding(key) is None
+    assert state.snapshot()["capabilities"] == []
+    assert len(fake.sent) == 2
 
 
 @pytest.mark.asyncio
@@ -325,12 +481,18 @@ async def test_session_pagination_keeps_ids_unique_for_same_prefixes(tmp_path: P
     sessions = cast(Any, service._sessions)
     now = datetime.now(UTC)
     sessions.summaries = [
-        SimpleNamespace(session_id=f"ordinary-{index}", title=f"Ordinary {index}", updated_at=now)
+        SimpleNamespace(
+            session_id=f"ordinary-{index}",
+            title=f"Ordinary {index}",
+            updated_at=now,
+            created_at=now,
+        )
         for index in range(8)
     ] + [
         SimpleNamespace(
             session_id=f"acceptance-059-{kind}-{index}",
             title=f"Acceptance {index}",
+            created_at=now,
             updated_at=now,
         )
         for index, kind in enumerate(("image", "pdf", "txt", "image-extra"))

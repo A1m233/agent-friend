@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+
+from agent.sessions.errors import SessionHistoryChanged
+
+from agent import SessionNotFoundError
 
 __all__ = [
     "ControlCapability",
@@ -42,6 +48,8 @@ class IMSessionBinding:
     session_id: str
     updated_at: datetime
     last_interaction_at: datetime | None = None
+    binding_id: str = ""
+    session_created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -55,8 +63,11 @@ class IMControlCapabilityState:
 class IMStateStore:
     """Atomic JSON store for IM session bindings and observed controls capability."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self, path: Path, *, session_created_at: Callable[[str], datetime] | None = None
+    ) -> None:
         self._path = Path(path)
+        self._session_created_at = session_created_at
         self._lock = threading.RLock()
         self._binding_listeners: list[Callable[[IMBindingKey], None]] = []
 
@@ -67,15 +78,60 @@ class IMStateStore:
     @contextmanager
     def binding_guard(self, expected: IMSessionBinding) -> Iterator[bool]:
         """Serialize a short decision with binding writes, never network I/O."""
+        # Read the immutable session header outside the binding lock. A transient
+        # I/O error must propagate rather than authorizing a different session.
+        if not self.session_matches(expected):
+            yield False
+            return
         with self._lock:
-            current = self.get_binding(expected.key)
+            current = self._stored_binding(expected.key)
             yield bool(
                 current is not None
+                and current.binding_id == expected.binding_id
                 and current.session_id == expected.session_id
                 and current.updated_at == expected.updated_at
+                and (
+                    current.session_created_at is None
+                    or current.session_created_at == expected.session_created_at
+                )
             )
 
-    def get_binding(self, key: IMBindingKey) -> IMSessionBinding | None:
+    def session_matches(self, binding: IMSessionBinding) -> bool:
+        """Check the frozen creation time without re-reading a binding snapshot."""
+        if self._session_created_at is None:
+            return binding.session_created_at is None
+        return (
+            binding.session_created_at is not None
+            and self._creation(binding.session_id) == binding.session_created_at
+        )
+
+    def _creation(self, session_id: str) -> datetime | None:
+        if self._session_created_at is None:
+            return None
+        # Windows may deny even a first-line read during a concurrent append.
+        # Bound pure reads tightly; never use a cached SID to bypass an ACL.
+        delays = iter((0.001, 0.002, 0.004))
+        while True:
+            try:
+                return self._session_created_at(session_id)
+            except SessionNotFoundError:
+                return None
+            except (SessionHistoryChanged, PermissionError):
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+                time.sleep(delay)
+
+    def _with_creation(self, binding: IMSessionBinding) -> IMSessionBinding:
+        """A legacy route may only refer to a session that existed when bound."""
+        if binding.session_created_at is not None or self._session_created_at is None:
+            return binding
+        created = self._creation(binding.session_id)
+        if created is None or binding.updated_at.tzinfo is None or created > binding.updated_at:
+            return binding
+        return replace(binding, session_created_at=created)
+
+    def _stored_binding(self, key: IMBindingKey) -> IMSessionBinding | None:
         with self._lock:
             payload = self._load()
             for raw in payload["bindings"]:
@@ -84,14 +140,48 @@ class IMStateStore:
                     return binding
         return None
 
+    def get_binding(self, key: IMBindingKey) -> IMSessionBinding | None:
+        binding = self._stored_binding(key)
+        return self._with_creation(binding) if binding is not None else None
+
     def matches_binding(self, expected: IMSessionBinding) -> bool:
         with self.binding_guard(expected) as matches:
             return matches
 
-    def set_binding(self, key: IMBindingKey, session_id: str) -> IMSessionBinding:
-        binding = IMSessionBinding(key=key, session_id=session_id, updated_at=datetime.now(UTC))
+    def set_binding(
+        self, key: IMBindingKey, session_id: str, *, expected_created_at: datetime | None = None
+    ) -> IMSessionBinding:
+        created = self._creation(session_id)
+        if self._session_created_at is not None and (
+            created is None or (expected_created_at is not None and created != expected_created_at)
+        ):
+            raise SessionNotFoundError(session_id)
         with self._lock:
             payload = self._load()
+            for raw in payload["bindings"]:
+                current = _binding_from_dict(raw)
+                if current.key != key or current.session_id != session_id:
+                    continue
+                if current.session_created_at == created:
+                    return current
+                if (
+                    current.session_created_at is None
+                    and created is not None
+                    and current.updated_at.tzinfo is not None
+                    and created <= current.updated_at
+                ):
+                    # Selecting an existing legacy binding only confirms its identity.
+                    current = replace(current, session_created_at=created)
+                    raw.update(_binding_to_dict(current))
+                    self._save(payload)
+                    return current
+            binding = IMSessionBinding(
+                key=key,
+                session_id=session_id,
+                updated_at=datetime.now(UTC),
+                binding_id=uuid4().hex,
+                session_created_at=created,
+            )
             payload["bindings"] = [
                 raw for raw in payload["bindings"] if _binding_from_dict(raw).key != key
             ]
@@ -101,7 +191,8 @@ class IMStateStore:
 
     def list_bindings(self) -> tuple[IMSessionBinding, ...]:
         with self._lock:
-            return tuple(_binding_from_dict(raw) for raw in self._load()["bindings"])
+            bindings = self._load()["bindings"]
+        return tuple(self._with_creation(_binding_from_dict(raw)) for raw in bindings)
 
     def record_interaction(
         self,
@@ -220,11 +311,11 @@ class IMStateStore:
 
     def _save(self, payload: dict[str, Any]) -> None:
         old = {
-            binding.key: (binding.session_id, binding.updated_at)
+            binding.key: (binding.session_id, binding.updated_at, binding.binding_id)
             for binding in (_binding_from_dict(raw) for raw in self._load()["bindings"])
         }
         new = {
-            binding.key: (binding.session_id, binding.updated_at)
+            binding.key: (binding.session_id, binding.updated_at, binding.binding_id)
             for binding in (_binding_from_dict(raw) for raw in payload["bindings"])
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -269,6 +360,10 @@ def _binding_to_dict(binding: IMSessionBinding) -> dict[str, Any]:
     return {
         **asdict(binding.key),
         "session_id": binding.session_id,
+        "binding_id": binding.binding_id,
+        "session_created_at": (
+            binding.session_created_at.isoformat() if binding.session_created_at else None
+        ),
         "updated_at": binding.updated_at.isoformat(),
         "last_interaction_at": (
             binding.last_interaction_at.isoformat() if binding.last_interaction_at else None
@@ -279,15 +374,31 @@ def _binding_to_dict(binding: IMSessionBinding) -> dict[str, Any]:
 def _binding_from_dict(raw: object) -> IMSessionBinding:
     if not isinstance(raw, dict):
         raise ValueError("binding must be an object")
+    key = IMBindingKey(
+        im_type=str(raw["im_type"]),
+        provider_bind_id=str(raw["provider_bind_id"]),
+        chat_scope=str(raw["chat_scope"]),
+        chat_id=str(raw["chat_id"]),
+    )
+    session_id = str(raw["session_id"])
+    updated_at = datetime.fromisoformat(str(raw["updated_at"]))
+    if "binding_id" in raw:
+        binding_id = UUID(str(raw["binding_id"])).hex
+    else:
+        # v1 routes originally carried only the timestamp. Keep reads stable
+        # across restarts without rewriting the user's file on a read.
+        identity = json.dumps([asdict(key), session_id, updated_at.isoformat()], sort_keys=True)
+        binding_id = uuid5(NAMESPACE_URL, f"agent-friend/im-binding/{identity}").hex
+    created = raw.get("session_created_at")
+    created_at = datetime.fromisoformat(str(created)) if created is not None else None
+    if created_at is not None and created_at.tzinfo is None:
+        raise ValueError("binding session creation must include timezone")
     return IMSessionBinding(
-        key=IMBindingKey(
-            im_type=str(raw["im_type"]),
-            provider_bind_id=str(raw["provider_bind_id"]),
-            chat_scope=str(raw["chat_scope"]),
-            chat_id=str(raw["chat_id"]),
-        ),
-        session_id=str(raw["session_id"]),
-        updated_at=datetime.fromisoformat(str(raw["updated_at"])),
+        key=key,
+        session_id=session_id,
+        updated_at=updated_at,
+        binding_id=binding_id,
+        session_created_at=created_at,
         last_interaction_at=(
             datetime.fromisoformat(str(raw["last_interaction_at"]))
             if raw.get("last_interaction_at") is not None

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as datetime_time
 from pathlib import Path
@@ -66,7 +68,7 @@ class FakeAgentRuntime:
         self.submitted: list[Any] = []
         self.submit_kwargs: list[dict[str, Any]] = []
 
-    def submit(self, event, **kwargs):  # type: ignore[no-untyped-def]
+    def submit(self, event: Any, **kwargs: Any) -> FakeHandle:
         self.submitted.append(event)
         self.submit_kwargs.append(kwargs)
         return FakeHandle(self.response_text)
@@ -83,6 +85,7 @@ class FakeIMRuntime:
         self.outcome = outcome
         self.error_kind = error_kind
         self.sent: list[tuple[str, str, OutboundTextFormat]] = []
+        self.targets: list[tuple[str | None, datetime | None]] = []
         self.response_sent = threading.Event()
 
     def presence_snapshots(self) -> tuple[IMPresenceSnapshot, ...]:
@@ -94,7 +97,15 @@ class FakeIMRuntime:
         text: str,
         *,
         text_format: OutboundTextFormat = "plain_text",
+        expected_binding_id: str | None,
+        expected_created_at: datetime | None,
     ) -> OutboundSendResult:
+        self.targets.append((expected_binding_id, expected_created_at))
+        if not any(
+            item.destination_id == destination_id and item.binding_id == expected_binding_id
+            for item in self.snapshots
+        ):
+            return OutboundSendResult("failed", error_kind="binding_changed")
         self.sent.append((destination_id, text, text_format))
         if text_format == "markdown":
             self.response_sent.set()
@@ -118,6 +129,7 @@ def _im(
         online=online,
         last_interaction_at=last_interaction_at,
         binding_updated_at=binding_updated_at,
+        binding_id=f"{bind}-v1",
     )
 
 
@@ -223,10 +235,19 @@ def _wait_status(store: TodoStore, occurrence_ids: tuple[str, ...], expected: st
         statuses = [
             store.get_occurrence(item).agent_response_status.value for item in occurrence_ids
         ]
-        if statuses == [expected] * len(occurrence_ids):
+        # A completed run can legitimately have a pending IM projection.
+        pending = [
+            delivery
+            for item in occurrence_ids
+            for delivery in store.list_deliveries(item)
+            if delivery.state is ReminderDeliveryState.PENDING
+            or delivery.error_kind == "send_in_progress"
+        ]
+        if statuses == [expected] * len(occurrence_ids) and not pending:
             return
         time.sleep(0.01)
     assert statuses == [expected] * len(occurrence_ids)
+    assert not pending
 
 
 @pytest.mark.parametrize("im_unreadable", [False, True])
@@ -752,6 +773,210 @@ def test_im_unknown_is_recorded_without_pet_fallback_or_agent_message(tmp_path: 
     assert runtime.listeners.ambient == []
     assert len(im_runtime.sent) == 1
     assert todo_store.get_occurrence(occurrence.id).state.value == "delivered"
+
+
+def _all_mode(
+    store: TodoStore, sessions: JsonlSessionStore, im: FakeIMRuntime, runtime: FakeAgentRuntime
+) -> ReminderDeliveryOrchestrator:
+    return ReminderDeliveryOrchestrator(
+        todo_store=store,
+        session_manager=SessionManager(sessions),
+        agent_runtime=cast(AgentRuntime, runtime),
+        presence_registry=PresenceRegistry(),
+        im_runtime=cast(Any, im),
+        notification_mode_provider=lambda: ReminderNotificationMode.ALL,
+        clock=lambda: NOW,
+    )
+
+
+@pytest.mark.parametrize("fixed", [("delivered", "unknown"), ("unknown", "unknown")])
+def test_mixed_reply_never_includes_an_unconfirmed_reminder(
+    tmp_path: Path, fixed: tuple[str, str]
+) -> None:
+    store, occurrences = _claimed_many(tmp_path, ("公开事项", "未确认事项"))
+    sessions = _sessions(tmp_path, "room")
+    runtime = FakeAgentRuntime(response_text="公开事项和未确认事项都在这里。")
+
+    class ScriptedIM(FakeIMRuntime):
+        def send_proactive(self, *args: Any, **kwargs: Any) -> OutboundSendResult:
+            self.outcome = fixed[len(self.sent)] if len(self.sent) < 2 else "delivered"
+            return super().send_proactive(*args, **kwargs)
+
+    im = ScriptedIM((_im("room", bind="a"),))
+    _all_mode(store, sessions, im, runtime).deliver_batch(occurrences)
+    ids = tuple(item.id for item in occurrences)
+    _wait_status(store, ids, "completed")
+    assert len(runtime.submitted) == 1
+    assert [fmt for _, _, fmt in im.sent] == ["plain_text", "plain_text"]
+    for oid, outcome in zip(ids, fixed, strict=True):
+        assert store.get_delivery(oid, ReminderProjectionKind.IM_FIXED).state.value == outcome
+        reply = store.get_delivery(oid, ReminderProjectionKind.IM_AGENT)
+        assert reply.state is ReminderDeliveryState.SKIPPED
+        assert reply.attempt_count == 0
+        assert reply.error_kind == (
+            "im_fixed_unknown" if outcome == "unknown" else "im_batch_ineligible"
+        )
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+@pytest.mark.parametrize(
+    "phase", [ReminderProjectionKind.IM_AGENT, ReminderProjectionKind.IM_FIXED]
+)
+def test_receipt_failure_repairs_same_attempt_without_regenerating_or_resending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: ReminderProjectionKind,
+    after_commit: bool,
+) -> None:
+    store, occurrences = _claimed_many(tmp_path, ("A", "B"))
+    ids = tuple(item.id for item in occurrences)
+    sessions = _sessions(tmp_path, "room")
+    runtime = FakeAgentRuntime(response_text="A 和 B")
+
+    class ConfirmedIM(FakeIMRuntime):
+        def send_proactive(self, *args: Any, **kwargs: Any) -> OutboundSendResult:
+            super().send_proactive(*args, **kwargs)
+            return OutboundSendResult("delivered", f"receipt-{len(self.sent)}")
+
+    im = ConfirmedIM((_im("room", bind="a"),))
+    settle = store.settle_im_delivery
+    interrupted = threading.Event()
+
+    def fail_once(group: tuple[str, ...], kind: ReminderProjectionKind, **kwargs: Any) -> None:
+        if kind is phase and not interrupted.is_set():
+            if after_commit:
+                settle(group, kind, **kwargs)
+            interrupted.set()
+            raise OSError("receipt storage interrupted")
+        settle(group, kind, **kwargs)
+
+    monkeypatch.setattr(store, "settle_im_delivery", fail_once)
+    _all_mode(store, sessions, im, runtime).deliver_batch(occurrences)
+    _wait_status(store, ids, "completed")
+    assert interrupted.is_set()
+    reopened = TodoStore(store.path)
+    _all_mode(reopened, sessions, im, runtime).deliver_batch(occurrences)
+    assert len(runtime.submitted) == 1
+    assert [fmt for _, _, fmt in im.sent] == ["plain_text", "plain_text", "markdown"]
+    for i, oid in enumerate(ids, 1):
+        assert reopened.get_occurrence(oid).agent_response_status.value == "completed"
+        assert reopened.get_delivery(oid, ReminderProjectionKind.IM_FIXED).receipt == f"receipt-{i}"
+        reply = reopened.get_delivery(oid, ReminderProjectionKind.IM_AGENT)
+        assert reply.state is ReminderDeliveryState.DELIVERED
+        assert reply.receipt == "receipt-3"
+        assert reply.attempt_count == 1
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+def test_frozen_binding_survives_restart_but_not_a_switch_away_and_back(
+    tmp_path: Path, rebind: bool
+) -> None:
+    store, occurrence = _claimed(tmp_path)
+    sessions = _sessions(tmp_path, "room")
+    created_at = sessions.reader.identity("room").created_at
+    original = replace(_im("room", bind="a"), session_created_at=created_at)
+    im = FakeIMRuntime((original,))
+    runtime = FakeAgentRuntime()
+    delivery = _all_mode(store, sessions, im, runtime)
+    presence = PresenceRegistry()
+    presence.replace_im((original,))
+    delivery._resolve_or_freeze(
+        occurrence, state=presence.snapshot(now=NOW, pet_available=False), now=NOW
+    )
+    if rebind:
+        im.snapshots = (replace(original, binding_id="a-v2"),)
+    reopened = TodoStore(store.path)
+    frozen = reopened.get_occurrence(occurrence.id)
+    assert frozen.persistence_binding_id == "a-v1"
+    _all_mode(reopened, sessions, im, runtime).deliver(frozen)
+    _wait_status(reopened, (occurrence.id,), "completed")
+    assert im.targets == [("a-v1", created_at)] * (1 if rebind else 2)
+    assert len(im.sent) == (0 if rebind else 2)
+    assert len(runtime.submitted) == 1
+
+
+def test_unconfirmed_shared_receipt_remains_unknown_without_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, occurrences = _claimed_many(tmp_path, ("A", "B"))
+    sessions = _sessions(tmp_path, "room")
+    runtime = FakeAgentRuntime()
+    im = FakeIMRuntime((_im("room", bind="a"),))
+    settle = store.settle_im_delivery
+    failed_twice = threading.Event()
+    writes: list[tuple[str, ...]] = []
+
+    def unavailable(group: tuple[str, ...], kind: ReminderProjectionKind, **kwargs: Any) -> None:
+        if kind is ReminderProjectionKind.IM_AGENT:
+            writes.append(group)
+            if len(writes) == 2:
+                failed_twice.set()
+            raise sqlite3.OperationalError("database is locked")
+        settle(group, kind, **kwargs)
+
+    monkeypatch.setattr(store, "settle_im_delivery", unavailable)
+    _all_mode(store, sessions, im, runtime).deliver_batch(occurrences)
+    assert failed_twice.wait(5)
+    reopened = TodoStore(store.path)
+    _all_mode(reopened, sessions, im, runtime).deliver_batch(occurrences)
+    assert len(writes) == 2
+    assert len(runtime.submitted) == 1
+    assert len(im.sent) == 3
+    for occurrence in occurrences:
+        current = reopened.get_occurrence(occurrence.id)
+        assert current.agent_response_status.value == "completed"
+        reply = reopened.get_delivery(occurrence.id, ReminderProjectionKind.IM_AGENT)
+        assert reply.state is ReminderDeliveryState.UNKNOWN
+        assert reply.attempt_count == 1
+
+
+def test_agent_followup_uses_the_fixed_reminders_original_binding(tmp_path: Path) -> None:
+    store, occurrence = _claimed(tmp_path)
+    sessions = _sessions(tmp_path, "room")
+    original = _im("room", bind="a")
+    im = FakeIMRuntime((original,))
+
+    class SwitchingAgent(FakeAgentRuntime):
+        def submit(self, event: Any, **kwargs: Any) -> FakeHandle:
+            im.snapshots = (replace(original, binding_id="a-v2"),)
+            return super().submit(event, **kwargs)
+
+    _all_mode(store, sessions, im, SwitchingAgent()).deliver(occurrence)
+    _wait_status(store, (occurrence.id,), "completed")
+    assert len(im.sent) == 1
+    assert [binding for binding, _ in im.targets] == ["a-v1", "a-v1"]
+    reply = store.get_delivery(occurrence.id, ReminderProjectionKind.IM_AGENT)
+    assert reply.error_kind == "binding_changed"
+
+
+def test_legacy_frozen_destination_cannot_acquire_a_new_binding(tmp_path: Path) -> None:
+    store, occurrence = _claimed(tmp_path)
+    sessions = _sessions(tmp_path, "room")
+    current = _im("room", bind="a")
+    im = FakeIMRuntime((current,))
+    store.freeze_occurrence_context(
+        occurrence.id,
+        persistence_session_id="room",
+        persistence_destination_id=current.destination_id,
+        persistence_reason="origin_im_session_without_user_interaction",
+        notification_mode=ReminderNotificationMode.ALL,
+        notification_decision_kind="all",
+        now=NOW,
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("ALTER TABLE reminder_occurrences DROP COLUMN persistence_binding_id")
+    reopened = TodoStore(store.path)
+    runtime = FakeAgentRuntime()
+    _all_mode(reopened, sessions, im, runtime).deliver(reopened.get_occurrence(occurrence.id))
+    _wait_status(reopened, (occurrence.id,), "completed")
+    assert im.targets == []
+    assert runtime.submitted[0].session_id == "room"
+    assert reopened.get_occurrence(occurrence.id).persistence_binding_id is None
+    for kind in (ReminderProjectionKind.IM_FIXED, ReminderProjectionKind.IM_AGENT):
+        row = reopened.get_delivery(occurrence.id, kind)
+        assert row.state is ReminderDeliveryState.SKIPPED
+        assert row.attempt_count == 0
+        assert row.error_kind == "im_target_unverified"
 
 
 def test_binding_changed_does_not_retarget_another_im_binding(tmp_path: Path) -> None:

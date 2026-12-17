@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -46,8 +47,27 @@ class SocialAuthOrchestrator:
         self._service = service
         self._agent_runtime = agent_runtime
         self._im_runtime = im_runtime
+        self._service.resolve_auth_binding = self._auth_binding
         self._threads: set[threading.Thread] = set()
         self._threads_lock = threading.RLock()
+
+    def _auth_binding(self, session_id: str, destination_id: str) -> tuple[str, datetime] | None:
+        from .protocols.im.state import IMStateReadError
+
+        if self._im_runtime is None:
+            return None
+        try:
+            for item in self._im_runtime.presence_snapshots():
+                if (
+                    item.destination_id == destination_id
+                    and item.session_id == session_id
+                    and item.binding_id
+                    and item.session_created_at is not None
+                ):
+                    return item.binding_id, item.session_created_at
+        except IMStateReadError:
+            logger.warning("Social auth return binding is unavailable")
+        return None
 
     def get(self, request_id: str) -> SocialAuthRequest:
         return self._service.auth_request(request_id)
@@ -164,6 +184,20 @@ class SocialAuthOrchestrator:
             )
 
     def _start_continuation(self, request: SocialAuthRequest) -> None:
+        # An approval may arrive after a rebind, even when the visible ID is unchanged.
+        if request.origin_surface.startswith("im:") and (
+            not request.origin_destination_id
+            or not request.origin_binding
+            or self._auth_binding(request.session_id, request.origin_destination_id)
+            != request.origin_binding
+        ):
+            self._transition_if_current(
+                request.request_id,
+                expected={"authenticated"},
+                status="continuation_failed",
+                error_kind="binding_changed",
+            )
+            return
         run_id = uuid4().hex
         prompt = _continuation_prompt(request)
         presentation: Literal["conversation", "none"] = (
@@ -241,11 +275,22 @@ class SocialAuthOrchestrator:
             error_kind = terminal.reason_code if terminal is not None else "missing_terminal"
             if success and request.origin_surface.startswith("im:"):
                 text = "".join(parts).strip()
-                if not text or not request.origin_destination_id or self._im_runtime is None:
+                if (
+                    not text
+                    or not request.origin_destination_id
+                    or not request.origin_binding
+                    or self._im_runtime is None
+                ):
                     success = False
                     error_kind = "im_delivery_unavailable"
                 else:
-                    result = self._im_runtime.send_proactive(request.origin_destination_id, text)
+                    binding_id, created_at = request.origin_binding
+                    result = self._im_runtime.send_proactive(
+                        request.origin_destination_id,
+                        text,
+                        expected_binding_id=binding_id,
+                        expected_created_at=created_at,
+                    )
                     success = result.outcome == "delivered"
                     error_kind = result.error_kind or "im_delivery_failed"
             self._transition_if_current(

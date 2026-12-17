@@ -2,18 +2,57 @@
 
 from __future__ import annotations
 
+import errno
+import io
+import os
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier, current_thread
 from threading import Event as ThreadEvent
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 import pytest
 from agent.sessions.query import CancelCheck
 
 from agent import Event, JsonlSessionStore, Session
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range lock enforcement")
+def test_snapshot_permission_retry_respects_original_offset_cancellation_and_bounds() -> None:
+    class Locked(io.BytesIO):
+        def __init__(self, failures: int) -> None:
+            super().__init__(b"prefixbodytail")
+            self.seek(6)
+            self.calls = 0
+            self.failures = failures
+
+        def read(self, size: int | None = -1) -> bytes:
+            self.calls += 1
+            if self.calls <= self.failures:
+                super().read(1)
+                raise PermissionError(errno.EACCES, "locked")
+            return super().read(size)
+
+    read = JsonlSessionStore._read_snapshot_bytes
+    once = Locked(1)
+    assert b"".join(read(cast(BinaryIO, once), 4, None)) == b"body"
+    assert once.tell() == 10
+    blocked = Locked(100)
+    with pytest.raises(PermissionError):
+        list(read(cast(BinaryIO, blocked), 4, None))
+    assert 1 < blocked.calls <= 5
+
+    cancelled = Locked(100)
+
+    def check() -> None:
+        if cancelled.calls:
+            raise RuntimeError("cancel")
+
+    with pytest.raises(RuntimeError, match="cancel"):
+        list(read(cast(BinaryIO, cancelled), 4, check))
+    assert cancelled.calls == 1
 
 
 def _event(event_id: str, text: str) -> Event:

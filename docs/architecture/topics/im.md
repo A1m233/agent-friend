@@ -10,24 +10,28 @@
 | --- | --- |
 | 是否需要保持在线？ | [启动时][py:IMRuntime.start]按已加载的凭据登记期望在线的账号。同一数据目录下，平台和绑定账号相同时用文件锁限制跨进程重复连接。新扫码默认替换同账号连接，指定 `reject` 时发现冲突会在改写前拒绝。单个账号启动失败不阻止其他账号启动。 |
 | 现在能否通信？ | [QQ 适配器][qq]仅转发可解析的私聊消息。网关启动暂时失败会退避重试，永久错误进入 `error`。连接成功为 `active`，断线为 `degraded`。网关恢复记录只保存连接会话和序号，缺失或读坏时重新连接。 |
-| 会话是否选定？ | [绑定状态][py:IMRuntime.list_status]另列 `unbound`、`bound`、`invalid`。[路由表][py:IMStateStore.set_binding]按平台、绑定账号、聊天范围和聊天 ID 指向会话 ID，并记录绑定更新时间。未选择或目标已不存在会提示选择。启动兼容旧数据时，仅在缺少路由且原 `im:qq:<绑定账号>` 会话存在时补回绑定。 |
+| 会话是否选定？ | [绑定状态][py:IMRuntime.list_status]另列 `unbound`、`bound`、`invalid`。[路由表][py:IMStateStore.set_binding]按平台、绑定账号、聊天范围和聊天 ID 保存会话 ID、创建时间和每次实际建立绑定时生成的标识。仅有相同会话 ID 不能证明是原会话。启动兼容旧数据时，仅在缺少路由且原 `im:qq:<绑定账号>` 会话存在时补回绑定。 |
 
-桌面和 [QQ 菜单][control]都通过[绑定协调器][py:IMBindingCoordinator.try_mutation]切换会话。正在处理入站消息或等待附件合并时会拒绝切换。共享执行可以在收件后继续运行，后续回复仍核对原连接实例、会话和绑定更新时间。即使切回同一个会话，旧回复的绑定版本也已失效。
+桌面和 [QQ 菜单][control]通过[绑定协调器][py:IMBindingCoordinator.try_mutation]切换会话。入站处理或合并等待期间有占用时拒绝切换。重复点击同一操作不会重新建立绑定，旧连接的回调不能在解绑后恢复路由。再次浏览菜单可以取得当前绑定下的新选项。
+
+**选择目标和实际发送分开判断。** 普通回复跟随输入，主动分享随提交或首次选定目标，待办随到期触发，定时任务随结果通知准备。选定后，[核对原绑定][py:IMStateStore.binding_guard]及会话创建身份，逐个目标、逐个分项检查。断线重连、服务重启和最近交互更新不会自动改变绑定。切走再切回、解绑重绑、永久删除后同 ID 重建都会使旧投递失效。重连可以接续有充分证据的原投递，旧连接本身不能继续操作。
 
 [解绑][py:IMRuntime.unbind]移除该账号的路由、按钮能力缓存和凭据，取消待合并消息并停止连接，保留会话历史。[凭据、网关恢复记录、绑定和引用索引][settings]分开保存。[绑定文件][state]仅在缺失时按空处理。读取或格式异常会中止解绑，删除凭据遇到 I/O 错误时尝试恢复原路由。文件替换和进程内锁只保护各自操作，凭据、路由、会话日志和 QQ 发送之间没有共同事务。
 
 ## 连发、重连和引用会产生几条输入？
 
-1. **先核对每条平台消息。** [进程内短期去重][dedupe]按平台、绑定账号、聊天范围、聊天 ID 和平台消息 ID 过滤重复。随后 [IMRuntime][runtime]按同一绑定的到达顺序查[持久收件][py:SessionRequestService.lookup_human_source]，已收过的来源在下载附件前就跳过，包含编辑后失活的收件。新消息须有来源标识和带时区的发送时间，且不早于当前绑定。旧消息重放若能在原会话核实收件就忽略，归属不明时拒绝送入新会话。
-2. **再确定一条输入包含什么。** [当前装配][assembly]给[仅含非语音附件的消息][py:QQAttachmentTextCoalescer.offer]留出一段合并等待时间。连续附件刷新等待，窗口内第一条纯文字可并入。超时先提交附件，迟到的文字单独收件。合并保留[所有来源键][py:platform_message_keys]，以最后一条平台消息生成稳定的用户事件 ID 并作为回复对象。待合并内容只在进程内，停机时取消。
-3. **解析媒体和引用。** [语音处理器][voice]接收[转写结果][asr]。识别失败时保留随附文字，纯语音失败直接提示。[普通附件][py:IMAttachmentResolver.resolve]导入[共享附件库][attachments]，遇到下载或校验错误时直接提示，整批不进入会话。绑定的最近交互时间在解析前就可更新，不能证明会话已经收件。
-4. **交给普通收件入口。** [IMRouter][py:IMRouter.handle_inbound]先登记回复对象，再调用 [receive_human][py:SessionRequestService.receive_human]。入口复核附件能力、引用来源和[重复请求的指纹][py:test_platform_source_replay_checks_the_original_input_fingerprint]。回执丢失时按原消息 ID 回查，查到已写入便保留回复对象。收件、采纳与回复分别按[会话语义][meaning]核对，插话截止由[执行者][lifecycle]判定。
+1. **区分网关接收和会话收件。** [QQ 网关][py:QQWebSocket._dispatch_payload]在 SDK 推进重连序号前，先把可解析的私聊消息交给[本机收件记录][py:Inbox.append]，按平台、账号、私聊和平台消息 ID 去重。保存失败时中断本次读取，重连先核对受阻消息。持续写入失败又退出进程时，尚未落盘的消息仍依赖平台重放。[短期缓存][dedupe]不能证明会话已收到。
+2. **确定批次。** [当前装配][assembly]按到达间隔保存合并归属。仅附件消息进入三秒静默窗口，连续合格附件延长窗口，重复来源不延长。首条纯文字可在窗口内并入，迟到则单独处理。保留[所有来源键][py:platform_message_keys]，以末条为回复对象。重开沿用原批次及期限。[内存合并器][py:QQAttachmentTextCoalescer.offer]仍供未装配持久入口的调用使用。
+3. **核对来源再解析。** [IMRuntime][runtime]先查[原会话收件][py:SessionRequestService.lookup_human_source]，跳过已持久化的来源，包括编辑后失活的输入。新输入必须能归到原绑定，带时区的发送时间不得早于绑定。 [语音处理器][voice]接收[转写结果][asr]。识别失败时保留随附文字，纯语音失败直接提示。[普通附件][py:IMAttachmentResolver.resolve]导入[共享附件库][attachments]，遇到下载或校验错误时直接提示，整批不进入会话。绑定的最近交互时间在解析前就可更新，不能证明会话已经收件。
+4. **交给普通收件入口。** [IMRouter][py:IMRouter.handle_inbound]先登记回复对象，再调用 [receive_human][py:SessionRequestService.receive_human]。入口复核附件能力、引用来源和[重复请求的指纹][py:test_platform_source_replay_checks_the_original_input_fingerprint]。回执丢失时保留原回复目标，核对原会话、来源和消息身份。首次到达后十分钟内，[恢复处理][py:IntakeWorker._drain]只在确认未提交且仍有效时继续，未知不重投。原消息完成后清理暂存内容。收件、采纳与回复分别按[会话语义][meaning]核对，插话截止由[执行者][lifecycle]判定。
 
 **引用上一条 QQ 气泡时**，[引用解析][py:QQReferenceResolver.resolve]优先保留平台携带的引用文字。[有容量和时效限制的别名索引][aliases]只提供查找线索。能核实活动来源时可从原事件、成组事件或气泡对应的原文区间恢复缺失正文。缺少可信来源时保留外部引用，作者未知，无正文则标为不可用。解析成会话内引用后还须[在收件会话复核][py:validate_reference_sources]，切换会话后引用旧会话消息可能被拒绝。
 
 ## 同一轮中，QQ 会收到哪些回复？
 
-[回复段监听器][py:IMReplySegments.segment_target]用会话和 `reply_to_user_message_id` 找原输入，再核对 `im:qq` 和完整目的地。监听器按段 ID 收集输出，同一执行的各段顺序发送。收到下一条不同的输入时结束前段。连续修正中没有产生回复段的消息无需补发空回复。进程停止会清空实时对象和发送任务，重开时可以查会话历史，普通回复没有跨重启补发队列。
+[回复段监听器][py:IMReplySegments.segment_target]用会话和 `reply_to_user_message_id` 找原输入，再核对 `im:qq` 和完整目的地。监听器按段 ID 收集输出，同一执行的各段顺序发送。收到下一条不同的输入时结束前段。连续修正中没有产生回复段的消息无需补发空回复。停止生效后不发送队列里的尾文。在途请求按实际结果记录，结束帧只保留已确认前缀和状态。
+
+[普通回复记录][py:ReplyStore]在派发前登记尝试，按目标、执行、回复段和分项独立保存回执。[重连或重开][py:ReplyRecovery.resume]只按顺序续发准备完成后十分钟内、来源仍有效且从未尝试的独立内容。已发部分保留，前项未知不越过，不重建旧流，不重新调用模型改写。
 
 | 发送方式 | 确认与恢复 |
 | --- | --- |
@@ -51,10 +55,11 @@
 | 已取得发送权 `sending` | 同一目的地按会话收件顺序[领取][py:SessionDeliveryStore.claim_im]，再由 [IMRuntime][py:IMRuntime.send_proactive]在发送时复核连接与当前会话映射。首次外发前明确发现连接不可用或运行时已停止且无平台消息 ID，可退回等待。 |
 | 已结算或重启 | `delivered`、`failed`、`unknown` 都不自动重发。重启时遗留的 `sending` 转为 `unknown`。旧记录若可能已经外发，即使过期也可补齐会话副本。失败或结果未知时，普通来源会话可在空闲时收到状态反馈，自主陪伴从近期投递记录读取。 |
 
-这里的目的地由平台、绑定账号、聊天范围、聊天 ID 和会话 ID 组成，未携带绑定更新时间。主动发送核对当前映射，不能据此推断期间从未切换过绑定。待办和定时任务也使用[先领取再发送][py:deliver_once]，各自维护投递记录，去向和重试条件见[待办提醒与定时任务][scheduling]。
+对外目的地仍由平台、绑定账号、聊天范围、聊天 ID 和会话 ID 组成。内部另存原绑定身份和会话创建时间。历史记录缺少可核实依据时，保留原会话事实，不能按当前映射新发。待办和定时任务也使用[先领取再发送][py:deliver_once]，去向和重试条件见[待办提醒与定时任务][scheduling]。
 
 ## 验证入口
 
+- [网关重放与收件确认丢失][intake-tests]、[合并恢复和成本][inbox-tests]、[流式停止、气泡续发和回执争用][reply-tests]。
 - [扫码、解绑与绑定文件异常][binding-tests]、[合并来源重放先于下载][py:test_persisted_component_receipt_precedes_attachment_resolution]、[重绑后旧消息归属][py:test_unattributed_qq_event_cannot_steer_rebound_session]和[引用来源失活][quote-tests]。
 - [桌面与 QQ 交替插话][py:test_switch_reply_surface_on_running_conversation]、[连续修正的回复对象][py:test_shared_inbound_routes_only_segments_owned_by_qq]、[前缀恢复与重复风险][recovery-tests]和[审批竞争][approval-tests]。
 - [QQ 立即回复能读到原分享][py:test_immediate_qq_reply_sees_persisted_share]、[跨连接领取与顺序][store-tests]、[离线、改绑、过期和发送中断][delivery-tests]。这些测试用替身控制外部结果，无法验证真实平台是否展示、用户是否阅读或断线期间的消息是否全部重放。
@@ -72,6 +77,15 @@
 [py:IMRuntime.unbind]: ../../../agent_bridge/src/agent_bridge/protocols/im/runtime.py
 [settings]: ../../../agent_bridge/src/agent_bridge/settings.py
 [state]: ../../../agent_bridge/src/agent_bridge/protocols/im/state.py
+[py:IMStateStore.binding_guard]: ../../../agent_bridge/src/agent_bridge/protocols/im/state.py
+[py:QQWebSocket._dispatch_payload]: ../../../agent_bridge/src/agent_bridge/protocols/im/adapters/qq_gateway.py
+[py:Inbox.append]: ../../../agent_bridge/src/agent_bridge/protocols/im/inbox.py
+[py:IntakeWorker._drain]: ../../../agent_bridge/src/agent_bridge/protocols/im/intake.py
+[py:ReplyStore]: ../../../agent_bridge/src/agent_bridge/protocols/im/delivery/reply_store.py
+[py:ReplyRecovery.resume]: ../../../agent_bridge/src/agent_bridge/protocols/im/delivery/ordinary.py
+[intake-tests]: ../../../agent_bridge/tests/test_qq_reliable_intake.py
+[inbox-tests]: ../../../agent_bridge/tests/test_im_inbox.py
+[reply-tests]: ../../../agent_bridge/tests/test_im_reply_recovery.py
 [dedupe]: ../../../agent_bridge/src/agent_bridge/protocols/im/dedupe.py
 [runtime]: ../../../agent_bridge/src/agent_bridge/protocols/im/runtime.py
 [py:SessionRequestService.lookup_human_source]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py

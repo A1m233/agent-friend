@@ -62,7 +62,9 @@ def pair(store: ScheduledTaskStore) -> ScheduledTaskService:
     return service
 
 
-def submitted(store: ScheduledTaskStore) -> list[ScheduledOccurrence]:
+def submitted(
+    store: ScheduledTaskStore, *, created_at: datetime | None = None
+) -> list[ScheduledOccurrence]:
     return [
         store.mark_submitted(
             claim.occurrence.id,
@@ -70,6 +72,7 @@ def submitted(store: ScheduledTaskStore) -> list[ScheduledOccurrence]:
             skill_source=None,
             skill_version=None,
             claim=claim.occurrence,
+            session_created_at=created_at,
         )
         for claim in store.claim_pending(NOW)
     ]
@@ -183,10 +186,17 @@ def test_ack_lost_after_commit_is_checked_before_rewrite_and_im_send(
 ) -> None:
     store = ScheduledTaskStore(tmp_path / "tasks.db")
     sessions = JsonlSessionStore(tmp_path / "sessions")
-    sessions.create(Session.new("test", "default", "test/model", session_id="session"))
+    sessions.create(
+        Session.new("test", "default", "test/model", session_id="session", created_at=NOW)
+    )
     im = Mock()
     im.presence_snapshots.return_value = [
-        SimpleNamespace(session_id="session", destination_id="qq|bot|c2c|user|session")
+        SimpleNamespace(
+            session_id="session",
+            destination_id="qq|bot|c2c|user|session",
+            binding_id="original",
+            session_created_at=NOW,
+        )
     ]
     im.send_proactive.return_value = OutboundSendResult("delivered")
     worker = ScheduledIMNotifications(store, sessions, im)
@@ -203,7 +213,7 @@ def test_ack_lost_after_commit_is_checked_before_rewrite_and_im_send(
     tracker.start()
     try:
         pair(store)
-        first, second = submitted(store)
+        first, second = submitted(store, created_at=NOW)
         for item in (first, second):
             run = handle(item)
             run.finish_once(RunOutcome.COMPLETED, reason_code="end_turn")

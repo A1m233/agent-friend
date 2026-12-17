@@ -28,6 +28,7 @@ from agent.scheduled_tasks import (
     ScheduledTaskStore,
 )
 from agent.session_requests.errors import SessionRequestError
+from agent.sessions.errors import SessionError, SessionHistoryChanged
 from agent.skills import SkillCatalogService, SkillSelection, SkillTurnSnapshot
 
 from agent import SessionManager
@@ -62,21 +63,32 @@ class ScheduledTaskRunOrchestrator:
 
     def dispatch_batch(self, claims: tuple[ScheduledOccurrenceClaim, ...]) -> None:
         for claim in claims:
+            created_at = None
             try:
-                self._dispatch_one(claim)
+                created_at = self._notification_session(claim.occurrence)
+                self._dispatch_one(claim, created_at)
             except Exception:
                 logger.exception("Failed scheduled dispatch occurrence=%s", claim.occurrence.id)
-                self._fail_pre_submit(claim.occurrence, "occurrence_handler_failed")
+                self._fail_pre_submit(claim.occurrence, "occurrence_handler_failed", created_at)
 
-    def _dispatch_one(self, claim: ScheduledOccurrenceClaim) -> None:
+    def _notification_session(self, occurrence: ScheduledOccurrence) -> datetime | None:
+        # Before skill or admission failures can end this occurrence. The IM
+        # destinations themselves are intentionally selected only at preparation.
+        if occurrence.task_snapshot.notify_bound_im and occurrence.session_id:
+            try:
+                return self._sessions.reader.identity(occurrence.session_id).created_at
+            except (SessionError, SessionHistoryChanged, OSError):
+                # Normal request validation still owns acceptance and pause policy.
+                # No proof here means the notification cannot later inherit a new session.
+                logger.warning("Scheduled IM target unconfirmed occurrence=%s", occurrence.id)
+        return None
+
+    def _dispatch_one(self, claim: ScheduledOccurrenceClaim, created_at: datetime | None) -> None:
         occurrence = claim.occurrence
         if occurrence.state is not ScheduledOccurrenceState.CLAIMED:
             return
         if not occurrence.session_id or not occurrence.run_id:
-            self._fail_pre_submit(
-                occurrence,
-                "missing_run_identity",
-            )
+            self._fail_pre_submit(occurrence, "missing_run_identity", created_at)
             return
 
         selection: SkillSelection | None = None
@@ -86,7 +98,7 @@ class ScheduledTaskRunOrchestrator:
         skill_id = occurrence.task_snapshot.skill_id
         if skill_id is not None:
             if self._skill_service is None:
-                self._fail_pre_submit(occurrence, "skill_service_unavailable")
+                self._fail_pre_submit(occurrence, "skill_service_unavailable", created_at)
                 return
             initial_selection = SkillSelection(id=skill_id)
             skill_snapshot = self._skill_service.begin_turn((initial_selection,))
@@ -96,7 +108,7 @@ class ScheduledTaskRunOrchestrator:
                     if skill_snapshot.activation_issues
                     else "skill_activation_failed"
                 )
-                self._fail_pre_submit(occurrence, code)
+                self._fail_pre_submit(occurrence, code, created_at)
                 return
             activation = skill_snapshot.activations[0]
             selection = SkillSelection(id=activation.record.id, expected_version=activation.version)
@@ -104,13 +116,13 @@ class ScheduledTaskRunOrchestrator:
             skill_version = activation.version
 
         if self._request_service is None:
-            self._fail_pre_submit(occurrence, "request_service_unavailable")
+            self._fail_pre_submit(occurrence, "request_service_unavailable", created_at)
             return
         try:
             self._request_service.validate_target(occurrence.session_id)
         except SessionRequestError as exc:
             self._store.pause_for_target(occurrence.session_id, exc.kind)
-            self._fail_pre_submit(occurrence, exc.kind)
+            self._fail_pre_submit(occurrence, exc.kind, created_at)
             return
 
         from ..session_bridge import PersistentBootstrap
@@ -123,6 +135,7 @@ class ScheduledTaskRunOrchestrator:
                 skill_source=skill_source,
                 skill_version=skill_version,
                 claim=occurrence,
+                session_created_at=created_at,
             )
         except (sqlite3.Error, OSError):
             # Never send on an uncertain commit. A still-claimed row can be
@@ -155,6 +168,7 @@ class ScheduledTaskRunOrchestrator:
                 skill_snapshot=skill_snapshot,
                 supersede_background=False,
                 detached=True,
+                expected_created_at=created_at,
             )
         except SessionRequestError as exc:
             self._tracker.submission_uncertain(occurrence, admission_error=exc.kind)
@@ -165,7 +179,9 @@ class ScheduledTaskRunOrchestrator:
             return
         self._tracker.track(occurrence.id, handle)
 
-    def _fail_pre_submit(self, occurrence: ScheduledOccurrence, reason_code: str) -> None:
+    def _fail_pre_submit(
+        self, occurrence: ScheduledOccurrence, reason_code: str, created_at: datetime | None
+    ) -> None:
         try:
             self._store.mark_terminal(
                 occurrence.id,
@@ -174,6 +190,7 @@ class ScheduledTaskRunOrchestrator:
                 now=self._now(),
                 expected=(ScheduledOccurrenceState.CLAIMED,),
                 claim=occurrence,
+                session_created_at=created_at,
             )
         except Exception:
             logger.exception("Scheduled claim changed or unconfirmed: %s", occurrence.id)

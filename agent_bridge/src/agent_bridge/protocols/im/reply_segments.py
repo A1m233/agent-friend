@@ -51,6 +51,9 @@ class IMReplyTarget:
     current: Callable[[], bool]
     loop: asyncio.AbstractEventLoop
     run_id: str | None = None
+    # Cancellation is published by the runtime thread. It must fence even a
+    # previous segment still waiting on its first network receipt.
+    stopped: threading.Event = field(default_factory=threading.Event)
 
     @property
     def destination_id(self) -> str:
@@ -145,6 +148,8 @@ class IMReplySegments:
                 if item.binding.session_id == session_id and item.run_id == run_id
             ]
             for target in targets:
+                if error is not None:
+                    target.stopped.set()
                 self.discard(target)
             loop = self._loops.pop(run_id, None)
             if loop is not None and not loop.is_closed():
@@ -156,7 +161,9 @@ class IMReplySegments:
             if current is not None and current.segment_id == event.assistant_segment_id:
                 return
             self._finish(run_id, True)
-            if target is None or event.surface != "im:qq" or not target.current():
+            # Queue first: a transient binding read during the writer's append
+            # must not lose the whole segment. The sender checks before dispatch.
+            if target is None or event.surface != "im:qq":
                 return
             segment = ReplySegment(run_id, event.assistant_segment_id, target)
             self._segments[run_id] = segment

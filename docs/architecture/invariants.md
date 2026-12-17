@@ -35,6 +35,7 @@
 | 提醒已记录目标会话的创建时间，重试前该会话被替换 | 复核原身份，保留新会话原状 | [仅凭同 ID 就对新会话执行日志恢复][py:test_frozen_reminder_rejects_recreated_session_before_persisting] | [提醒重试][scheduling] |
 | 同次执行有多条已采纳输入和多段回复，终态又被重放 | 按本次采纳顺序构造任务，符合通知条件时只生成一份结果通知 | [下一轮的“查天气”混进上一轮的“整理照片”][py:test_one_notice_uses_the_applied_inputs_in_order_even_after_another_run] | [结果通知][notifications] |
 | 用户补充要求后中断，显式继续才采纳补充 | 中断通知和此前的审批通知只使用当时已采纳的内容 | [“不要动原图”提前出现在原执行的任务里][py:test_approval_recovery_and_resume_keep_pending_input_separate] | [采纳与通知][notifications] |
+| IM 投递已选定原绑定，用户切走再切回 | 原绑定已失效，保留已发事实，不继续新发 | [同一会话 ID 重新取得旧通知资格][py:test_persisted_targets_follow_binding_only_until_preparation] | [IM 投递][im] |
 | QQ 流式正文已有完整回执，结束信号超时 | 保留正文已送达、结束未确认和重复风险，跳过正文补发 | [为了补结束信号重发整篇回复][py:test_done_failure_after_full_receipt_does_not_duplicate_body] | [IM 投递][im] |
 | 更新 QQ 能力缓存时读取已有绑定失败 | 中止本次写入，保留原绑定 | [短暂读失败后用空状态覆盖绑定][py:test_transient_read_error_preserves_all_bindings] | [IM 状态][im] |
 
@@ -87,6 +88,7 @@
 [py:test_one_notice_uses_the_applied_inputs_in_order_even_after_another_run]: ../../agent_bridge/tests/test_notifications.py
 [py:test_approval_recovery_and_resume_keep_pending_input_separate]: ../../agent_bridge/tests/test_notifications.py
 [py:test_done_failure_after_full_receipt_does_not_duplicate_body]: ../../agent_bridge/tests/test_im_delivery.py
+[py:test_persisted_targets_follow_binding_only_until_preparation]: ../../agent_bridge/tests/test_scheduled_im_notifications.py
 [py:test_transient_read_error_preserves_all_bindings]: ../../agent_bridge/tests/test_im_state.py
 [py:test_voice_hangup_checks_saved_dialog]: ../../agent_bridge/tests/test_meta_channel_routes.py
 [py:TestDeleteSessionEndpoint.test_partly_deleted_batch_retries_exact_selection_after_second_unlink_fails]: ../../agent_bridge/tests/test_meta_channel_routes.py

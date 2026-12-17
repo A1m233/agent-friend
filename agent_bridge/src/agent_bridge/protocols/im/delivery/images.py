@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -24,8 +25,19 @@ async def deliver_images(
     should_stop: Callable[[], bool],
     on_receipt: Callable[[int, OutboundSendResult], None],
     failed_parts: frozenset[int] = frozenset(),
+    send_part: Callable[[int, OutboundContent], Awaitable[OutboundSendResult | None]] | None = None,
+    after_prefix: Callable[[OutboundSendResult], Awaitable[None]] | None = None,
 ) -> None:
     receipts: list[OutboundSendResult] = []
+
+    async def record(index: int, result: OutboundSendResult) -> None:
+        # A subsequent run can already hold the session write lock. Waiting for
+        # the projection must never block the bridge loop or change a receipt.
+        try:
+            await asyncio.to_thread(on_receipt, index, result)
+        except Exception:
+            logger.warning("Image receipt projection failed part=%d", index, exc_info=True)
+
     if should_stop():
         return
     if prefix.text:
@@ -42,17 +54,25 @@ async def deliver_images(
             # A legacy stream has no authoritative receipt. Do not duplicate its body.
             receipt = OutboundSendResult("unknown", error_kind="prefix_receipt_unavailable")
         else:
-            receipt = await send_observed(send, prefix)
+            receipt = await send_observed(
+                (lambda item: send_part(-1, item)) if send_part else send, prefix
+            )
+        if after_prefix is not None:
+            await after_prefix(receipt)
         receipts.append(receipt)
-        on_receipt(-1, receipt)
+        await record(-1, receipt)
     for index, part in enumerate(parts):
         if should_stop():
             return
-        receipt = await send_observed(send, part)
+
+        async def send_item(content: OutboundContent, n: int = index) -> OutboundSendResult | None:
+            return await send_part(n, content) if send_part else await send(content)
+
+        receipt = await send_observed(send_item, part)
         if index in failed_parts:
             receipt = OutboundSendResult("failed", error_kind="image_unavailable")
         receipts.append(receipt)
-        on_receipt(index, receipt)
+        await record(index, receipt)
     if any(item.outcome != "delivered" for item in receipts) and not should_stop():
         await send_observed(
             send,

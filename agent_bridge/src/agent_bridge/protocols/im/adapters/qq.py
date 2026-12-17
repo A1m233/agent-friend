@@ -51,18 +51,18 @@ from qqbot_agent_sdk.dto import (
     QQMessageType,
     parse_interaction_event,
 )
-from qqbot_agent_sdk.event_parser import EventParser, InboundEvent
+from qqbot_agent_sdk.event_parser import EventParser
 from qqbot_agent_sdk.media_loader import MediaUploader
-from qqbot_agent_sdk.websocket import WSCallbacks
 
 from ..content import OutboundAction, OutboundContent, OutboundControls
 from ..credentials import ImCredential
-from ..event import InboundInteraction
+from ..dispatch_guard import dispatch_allowed, dispatch_guard, ready_to_send
+from ..event import InboundEvent, InboundInteraction
 from ..provider import OutboundSendResult, ProviderStatus
 from ..state import ControlCapability, IMStateReadError, IMStateStore
 from ..streaming import IMStreamSession, OutboundStreamContext
-from .qq_delivery_errors import classify_qq_failure
-from .qq_gateway import DISPATCH_EVENT_ID, QQWebSocket
+from .qq_delivery_errors import DispatchRevoked, classify_qq_failure
+from .qq_gateway import DISPATCH_EVENT_ID, GatewayCallbacks, QQWebSocket
 from .qq_media_logging import private_media_transport
 from .qq_streaming import QQC2CStreamSession
 
@@ -81,6 +81,13 @@ _BOOTSTRAP_RETRY_DELAYS = (2.0, 5.0, 10.0, 30.0, 60.0)
 _BOOTSTRAP_RETRY_JITTER = 0.2
 _BOOTSTRAP_READY_TIMEOUT_SECONDS = 30.0
 _TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429})
+
+
+async def _guard_dispatch(request: httpx.Request) -> None:
+    # The SDK may have had to await a token refresh after our last check.
+    # Leave authentication, heartbeats and interaction ACKs alone.
+    if request.method == "POST" and "/v2/users/" in request.url.path and not await ready_to_send():
+        raise DispatchRevoked
 
 
 class _QQInlineKeyboard(InlineKeyboard):
@@ -150,11 +157,14 @@ class QQAdapter:
         self._http_client: httpx.AsyncClient | None = None
         self._ws: QQWebSocket | None = None
         self._ws_generation: object | None = None
+        self._connection = object()
         self._startup_task: asyncio.Task[None] | None = None
         self._startup_loop: asyncio.AbstractEventLoop | None = None
         self._startup_signal: asyncio.Event | None = None
         self._parser = EventParser()
         self._on_inbound: Callable[[InboundEvent], Awaitable[None]] | None = None
+        self._durable_inbound: Callable[[InboundEvent], None] | None = None
+        self._on_online: Callable[[], None] | None = None
         self._on_interaction: Callable[[InboundInteraction], Awaitable[None]] | None = None
         self._status: ProviderStatus = "stopped"
         self._heartbeat_interval: float = 30.0  # SDK 默认值,set_heartbeat_interval 回调更新
@@ -163,6 +173,14 @@ class QQAdapter:
     # ------------------------------------------------------------------
     # IMProvider lifecycle
     # ------------------------------------------------------------------
+
+    def set_durable_inbound(self, callback: Callable[[InboundEvent], None]) -> None:
+        """Install the synchronous inbox commit before starting the WS thread."""
+        self._durable_inbound = callback
+
+    def set_online_callback(self, callback: Callable[[], None]) -> None:
+        """Wake pending delivery on READY and RESUMED, from the WS thread."""
+        self._on_online = callback
 
     def start(
         self,
@@ -179,7 +197,9 @@ class QQAdapter:
         self._on_interaction = on_interaction
 
         # httpx async client 由 adapter 持有 + 管理生命周期
-        self._http_client = httpx.AsyncClient(timeout=30.0)
+        self._http_client = httpx.AsyncClient(
+            timeout=30.0, event_hooks={"request": [_guard_dispatch]}
+        )
 
         self._api = QQApiClient(
             app_id=self._cred.app_id,
@@ -216,7 +236,6 @@ class QQAdapter:
                         callbacks=callbacks,
                         log_tag=f"QQBot:{self.bind_id[:8]}",
                     )
-                    self._ws_generation = generation
                     self._ws = ws
                     ws.start(gateway_url, main_loop)
                     await asyncio.wait_for(
@@ -271,26 +290,45 @@ class QQAdapter:
                 self._startup_signal = None
                 self._startup_loop = None
 
-    def _make_ws_callbacks(self, api: QQApiClient, generation: object) -> WSCallbacks:
-        return WSCallbacks(
-            on_message_event=self._on_message,
+    def _make_ws_callbacks(self, api: QQApiClient, generation: object) -> GatewayCallbacks:
+        self._ws_generation = generation
+        self._connection = object()
+
+        def current() -> bool:
+            return self._ws_generation is generation
+
+        def connection() -> object:
+            # Bound synchronously by the SDK, before scheduling on the main loop.
+            return self._connection if current() else generation
+
+        def save_if_current(session: str | None, seq: int | None) -> None:
+            if current():
+                self._save_resume_token(session, seq)
+
+        return GatewayCallbacks(
+            current=current,
+            persist=self._durable_inbound,
+            on_message_event=lambda kind, raw: self._on_message(kind, raw, connection()),
             on_connected=lambda: self._on_connected(generation),
             on_disconnected=lambda: self._on_disconnected(generation),
             on_fatal_error=lambda code, message: self._on_fatal_error(generation, code, message),
             get_token=api.ensure_token_sync,
             get_session=self._load_resume_token,
-            set_session=self._save_resume_token,
+            set_session=save_if_current,
             set_heartbeat_interval=self._set_heartbeat_interval,
             clear_token=api.clear_token,
             fail_pending=self._fail_pending,
             get_gateway_url=api.get_gateway_url_sync,
-            on_interaction_event=self._on_interaction_event,
+            on_interaction_event=lambda kind, raw: self._on_interaction_event(
+                kind, raw, connection()
+            ),
         )
 
     async def _stop_bootstrap_attempt(self, ws: QQWebSocket, generation: object) -> None:
         if self._ws is ws and self._ws_generation is generation:
             self._ws = None
             self._ws_generation = None
+            self._connection = object()
         try:
             await ws.async_stop()
         except Exception:
@@ -364,6 +402,8 @@ class QQAdapter:
             wire_click_limits,
             wire_visited_labels,
         )
+        if not dispatch_allowed():
+            return OutboundSendResult("failed", error_kind="binding_changed")
         try:
             resp: dict[str, Any] = await self._api.post_c2c_message(
                 content.chat_id,
@@ -443,8 +483,11 @@ class QQAdapter:
             return OutboundSendResult("failed", error_kind="provider_not_started")
         if content.chat_scope != "c2c":
             return OutboundSendResult("failed", error_kind="image_channel_unsupported")
+        if not dispatch_allowed():
+            return OutboundSendResult("failed", error_kind="binding_changed")
+        api = self._api
         try:
-            uploader = MediaUploader(self._api, self._http_client, log_tag="generated-image")
+            uploader = MediaUploader(api, self._http_client, log_tag="generated-image")
             with private_media_transport():
                 file_info = await uploader.upload(
                     chat_type="c2c",
@@ -453,12 +496,16 @@ class QQAdapter:
                     file_type=MEDIA_TYPE_IMAGE,
                     file_name=content.image.display_name,
                 )
+        except DispatchRevoked:
+            return OutboundSendResult("failed", error_kind="binding_changed")
         except Exception:
             # Upload is not a send receipt; SDK exceptions may contain upload URLs.
             return OutboundSendResult("failed", error_kind="image_upload_failed")
+        if self._api is not api or not dispatch_allowed():
+            return OutboundSendResult("failed", error_kind="binding_changed")
         try:
             with private_media_transport():
-                response = await self._api.post_c2c_message(
+                response = await api.post_c2c_message(
                     content.chat_id,
                     MessageToCreate(
                         msg_type=QQMessageType.RICH_MEDIA,
@@ -521,6 +568,13 @@ class QQAdapter:
 
     async def stop(self) -> None:
         """停止长连,释放资源。幂等:重复调用不抛。"""
+        # Revoke callbacks already queued on the Bridge loop before awaiting
+        # bootstrap cleanup, an interaction ACK or the SDK thread's exit.
+        self._ws_generation = None
+        self._connection = object()
+        self._on_inbound = None
+        self._on_interaction = None
+        self._api = None
         startup_task = self._startup_task
         self._startup_task = None
         if startup_task is not None:
@@ -530,7 +584,6 @@ class QQAdapter:
 
         ws = self._ws
         self._ws = None
-        self._ws_generation = None
         if ws is not None:
             try:
                 await ws.async_stop()
@@ -545,7 +598,6 @@ class QQAdapter:
             except Exception:
                 logger.exception("QQ http_client.aclose 失败 (bind=%s)", self.bind_id)
 
-        self._api = None
         self._set_status("stopped")
 
     def status(self) -> ProviderStatus:
@@ -564,8 +616,12 @@ class QQAdapter:
     # SDK callbacks
     # ------------------------------------------------------------------
 
-    async def _on_message(self, event_type: str, raw: dict[str, Any]) -> None:
+    async def _on_message(
+        self, event_type: str, raw: dict[str, Any], connection: object | None = None
+    ) -> None:
         """SDK 每收一条 dispatch payload → parse → 仅 c2c 转发到 router。"""
+        if connection is not None and connection is not self._connection:
+            return
         logger.info(
             "QQ inbound raw event_type=%s bind=%s raw_keys=%s raw_message_id=%s "
             "raw_timestamp=%s raw_scene_ext_count=%d raw_content_len=%d "
@@ -621,11 +677,17 @@ class QQAdapter:
         )
         await self._on_inbound(event)
 
-    async def _on_interaction_event(self, event_type: str, raw: dict[str, Any]) -> None:
+    async def _on_interaction_event(
+        self, event_type: str, raw: dict[str, Any], connection: object | None = None
+    ) -> None:
         """ACK QQ message-button interactions before forwarding validated controls."""
+        if connection is None:
+            connection = self._connection
         api = self._api
+        if api is None or connection is not self._connection:
+            return
         interaction_id = str(raw.get("id", ""))
-        if api is not None and interaction_id:
+        if interaction_id:
             try:
                 await api.acknowledge_interaction(interaction_id, code=0)
             except Exception:
@@ -636,6 +698,8 @@ class QQAdapter:
                     exc_info=True,
                 )
 
+        if api is not self._api or connection is not self._connection:
+            return
         parsed = parse_interaction_event(raw)
         if not parsed.is_c2c or parsed.user_openid != self.bind_id:
             logger.warning(
@@ -649,17 +713,17 @@ class QQAdapter:
             logger.info("QQ interaction ignored without handler (bind=%s)", self.bind_id)
             return
         self._set_controls_capability("supported")
-        await self._on_interaction(
-            InboundInteraction(
-                interaction_id=parsed.id,
-                event_type=event_type,
-                chat_scope="c2c",
-                chat_id=parsed.chat_id,
-                operator_id=parsed.operator_openid,
-                payload=parsed.data.resolved.button_data,
-                reply_event_id=raw.get(DISPATCH_EVENT_ID) or None,
-            )
+        event = InboundInteraction(
+            interaction_id=parsed.id,
+            event_type=event_type,
+            chat_scope="c2c",
+            chat_id=parsed.chat_id,
+            operator_id=parsed.operator_openid,
+            payload=parsed.data.resolved.button_data,
+            reply_event_id=raw.get(DISPATCH_EVENT_ID) or None,
         )
+        with dispatch_guard(lambda: connection is self._connection and api is self._api):
+            await self._on_interaction(event)
 
     def _on_connected(self, generation: object) -> None:
         if self._ws_generation is not generation:
@@ -668,12 +732,18 @@ class QQAdapter:
         logger.info("QQ ws connected (bind=%s)", self.bind_id)
         self._set_status("active")
         self._notify_startup_waiter()
+        if self._on_online is not None:
+            try:
+                self._on_online()
+            except Exception:
+                logger.warning("QQ ready wakeup failed")
 
     def _on_disconnected(self, generation: object) -> None:
         if self._ws_generation is not generation:
             logger.debug("stale QQ disconnected callback ignored (bind=%s)", self.bind_id)
             return
         logger.warning("QQ ws disconnected (bind=%s)", self.bind_id)
+        self._connection = object()
         self._set_status("degraded")
 
     def _on_fatal_error(self, generation: object, code: str, message: str) -> None:
@@ -681,6 +751,7 @@ class QQAdapter:
             logger.debug("stale QQ fatal callback ignored (bind=%s)", self.bind_id)
             return
         logger.error("QQ ws fatal: %s %s (bind=%s)", code, message, self.bind_id)
+        self._connection = object()
         self._set_status("error")
         self._notify_startup_waiter()
 
@@ -721,6 +792,8 @@ class QQAdapter:
             return OutboundSendResult("failed", error_kind="provider_not_started")
         msg_seq = self._next_msg_seq()
         msg = _message_to_create(content, msg_seq=msg_seq)
+        if not dispatch_allowed():
+            return OutboundSendResult("failed", error_kind="binding_changed")
         try:
             response = await api.post_c2c_message(content.chat_id, msg)
         except Exception as exc:
@@ -752,6 +825,10 @@ class QQAdapter:
         )
 
     def _set_controls_capability(self, status: ControlCapability) -> None:
+        # A late HTTP receipt still counts, but must not recreate the button
+        # cache after unbinding the account.
+        if self._api is None or not dispatch_allowed():
+            return
         self._controls_capability = status
         self._controls_checked_at = datetime.now(UTC)
         if self._state_store is not None:
@@ -788,10 +865,12 @@ class QQAdapter:
         """
         try:
             self._resume_path.parent.mkdir(parents=True, exist_ok=True)
-            self._resume_path.write_text(
+            tmp = self._resume_path.with_suffix(".json.tmp")
+            tmp.write_text(
                 json.dumps({"session_id": session_id, "last_seq": last_seq}),
                 encoding="utf-8",
             )
+            tmp.replace(self._resume_path)
         except OSError:
             logger.exception(
                 "QQ resume token save 失败 (bind=%s, path=%s)",

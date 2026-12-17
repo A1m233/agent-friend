@@ -1,4 +1,6 @@
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -215,3 +217,44 @@ def test_claim_order_follows_receipts_and_other_bindings_progress(tmp_path: Path
     assert not store.claim_im(first_queued)
     store.update(first_received, im_state="unknown")
     assert store.claim_im(first_queued)
+
+
+def test_outbox_polling_and_claim_cost_ignore_settled_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def steps(history: int) -> int:
+        store = SessionDeliveryStore(tmp_path / f"outbox-{history}.db")
+        with store.connection() as db:
+            db.executemany(
+                """INSERT INTO deliveries (delivery_id,operation_key,fingerprint,request_json,
+                   conversation_state,im_state,created_at,expires_at,receipt_order)
+                   VALUES (?, ?, ?, '{}', 'committed','delivered','','',?)""",
+                ((i, i, i, i) for i in range(1, history + 1)),
+            )
+        did = store.submit("sending", {"destination_id": "qq"})["delivery_id"]
+        store.update(did, conversation_state="committed", message_id=f"delivery-{did}")
+        queued = store.submit("queued", {"target_session_id": "room"})["delivery_id"]
+        original = store.connection
+        count = 0
+
+        def count_step() -> int:
+            nonlocal count
+            count += 1
+            return 0
+
+        @contextmanager
+        def measured() -> Iterator[sqlite3.Connection]:
+            with original() as db:
+                db.set_progress_handler(count_step, 1)
+                yield db
+
+        monkeypatch.setattr(store, "connection", measured)
+        for send, expected in ((False, queued), (True, did)):
+            heads = store.ready_heads(send=send, after=0, limit=4)
+            assert [row["delivery_id"] for row in heads] == [expected]
+            assert [row["delivery_id"] for row in store.pending_stage(send=send)] == [expected]
+        assert store.pending_feedback() == []
+        assert store.claim_im(did)
+        return count
+
+    assert steps(5000) <= steps(10) + 200

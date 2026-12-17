@@ -30,6 +30,11 @@ def received_user_input(message: UserInput, run_id: str) -> Event:
         event,
         meta={
             **event.meta,
+            **(
+                {"input_session_created_at": message.expected_session_created_at.isoformat()}
+                if message.expected_session_created_at is not None
+                else {}
+            ),
             "input_route": {
                 "surface": message.surface,
                 "interaction_destination_id": message.interaction_destination_id,
@@ -56,6 +61,7 @@ def restore_user_input(event: Event) -> UserInput:
         ):
             raise ValueError("invalid route")
         surface = route.get("surface")
+        created = event.meta.get("input_session_created_at")
         message = UserInput(
             message_id=event.uuid,
             text=event.payload["content"],
@@ -68,6 +74,7 @@ def restore_user_input(event: Event) -> UserInput:
             surface=InteractionSurfaceId(surface) if surface is not None else None,
             interaction_destination_id=route.get("interaction_destination_id"),
             turn_context=route.get("turn_context"),
+            expected_session_created_at=datetime.fromisoformat(created) if created else None,
         )
         if message.fingerprint != event.meta["request_fingerprint"]:
             raise ValueError("input fingerprint mismatch")

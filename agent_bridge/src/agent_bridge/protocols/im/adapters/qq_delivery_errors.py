@@ -11,7 +11,13 @@ _IMMUTABLE_MESSAGE = "已经提交的消息内容不可修改"
 _ENDED_MESSAGES = ("流式消息已经结束，不能继续发送", "同一流式消息发送超过时间限制")
 
 
+class DispatchRevoked(RuntimeError):
+    """The local target check stopped a request before it left this process."""
+
+
 def classify_qq_failure(value: object, *, stream: bool = False) -> DeliveryFailure:
+    if isinstance(value, DispatchRevoked):
+        return DeliveryFailure("failed", "binding_changed", False)
     if isinstance(value, dict):
         if stream and value.get("message") == _IMMUTABLE_MESSAGE and value.get("code"):
             return DeliveryFailure("failed", "stream_immutable", True)

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -128,6 +129,7 @@ class SocialPlatformService:
         self._continuations = continuations or SocialContinuationStore()
         self._auth = auth
         self._auth_requests = auth_requests or SocialAuthRequestStore()
+        self.resolve_auth_binding: Callable[[str, str], tuple[str, datetime] | None] | None = None
         self._auth_challenges: dict[str, SocialAuthChallenge] = {}
         self._auth_challenges_lock = threading.RLock()
 
@@ -426,6 +428,9 @@ class SocialPlatformService:
         origin_surface: str,
         origin_destination_id: str | None,
     ) -> SocialAuthRequest:
+        origin_binding = None
+        if origin_surface.startswith("im:") and origin_destination_id and self.resolve_auth_binding:
+            origin_binding = self.resolve_auth_binding(session_id, origin_destination_id)
         return self._auth_requests.create(
             session_id=session_id,
             platform=platform,
@@ -433,6 +438,7 @@ class SocialPlatformService:
             reason=reason,
             origin_surface=origin_surface,
             origin_destination_id=origin_destination_id,
+            origin_binding=origin_binding,
         )
 
     def auth_request(self, request_id: str) -> SocialAuthRequest:

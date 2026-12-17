@@ -9,23 +9,26 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
+from weakref import ReferenceType, ref
 
 from agent.sessions.reading import SessionState
 from llm_providers.model_identity import is_custom_model_reference
 
 from agent import SessionManager, SessionNotFoundError, SessionSummary
-from llm_providers import public_model_catalog
+from llm_providers import ModelRuntimeConfig, public_model_catalog
 
 from ...errors import map_exception
-from ...session_models import SessionModelService
+from ...session_models import SessionModelConflict, SessionModelService
 from .approvals import IMApprovalService
 from .approvals.service import PAGE_PAYLOAD
 from .content import OutboundAction, OutboundContent, OutboundControls
 from .coordinator import IMBindingBusyError, IMBindingCoordinator
+from .dispatch_guard import dispatch_allowed, dispatch_guard
 from .event import InboundInteraction
 from .provider import IMProvider
-from .state import IMBindingKey, IMStateStore
+from .state import IMBindingKey, IMSessionBinding, IMStateStore
 
 __all__ = ["MENU_PAYLOAD", "IMControlService", "menu_controls"]
 
@@ -50,8 +53,10 @@ class _ControlAction:
     key: IMBindingKey
     target: str = ""
     page: int = 0
-    expected_session_id: str = ""
-    expected_model_id: str = ""
+    binding: IMSessionBinding | None = None
+    provider: ReferenceType[IMProvider] | None = None
+    target_created_at: datetime | None = None
+    expected_config: ModelRuntimeConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,7 @@ class _ControlTokenRegistry:
         self._ttl_seconds = ttl_seconds
         self._max_items = max_items
         self._entries: dict[str, _TokenEntry] = {}
+        self._clicks: dict[tuple[IMBindingKey, str], float] = {}
         self._lock = threading.RLock()
 
     def issue(self, action: _ControlAction) -> str:
@@ -92,6 +98,23 @@ class _ControlTokenRegistry:
         if entry is None or entry.expires_at <= now:
             return None
         return entry.action
+
+    def claim_click(self, key: IMBindingKey, interaction_id: str) -> bool:
+        """Keep a mutation's event identity for at least the remaining token lifetime."""
+        if not interaction_id:
+            return False
+        click = (key, interaction_id)
+        with self._lock:
+            now = time.monotonic()
+            while self._clicks:
+                oldest = next(iter(self._clicks))
+                if self._clicks[oldest] > now:
+                    break
+                del self._clicks[oldest]
+            if click in self._clicks or len(self._clicks) >= self._max_items:
+                return False
+            self._clicks[click] = now + self._ttl_seconds
+            return True
 
     def _prune(self, now: float) -> None:
         expired = [token for token, entry in self._entries.items() if entry.expires_at <= now]
@@ -142,14 +165,19 @@ class IMControlService:
             chat_scope=event.chat_scope,
             chat_id=event.chat_id,
         )
-        if event.operator_id != event.chat_id or event.chat_id != provider.bind_id:
+        if (
+            event.chat_scope != "c2c"
+            or event.operator_id != event.chat_id
+            or event.chat_id != provider.bind_id
+            or not dispatch_allowed()
+        ):
             return
 
-        if event.payload == MENU_PAYLOAD:
-            await self._send_main_menu(provider, key)
-            return
-
-        action = self._tokens.resolve(event.payload)
+        action = (
+            _ControlAction("menu", key)
+            if event.payload == MENU_PAYLOAD
+            else self._tokens.resolve(event.payload)
+        )
         if action is None or action.key != key:
             await self._send_text(
                 provider,
@@ -158,34 +186,41 @@ class IMControlService:
             )
             return
 
-        if action.kind == "menu":
-            await self._send_main_menu(provider, key)
-        elif action.kind == "session_page":
-            await self._send_session_page(provider, key, action.page)
-        elif action.kind == "model_page":
-            await self._send_model_page(provider, key, action.page)
-        elif action.kind == "reasoning_page":
-            await self._send_reasoning_page(provider, key, action.page)
-        elif action.kind == "switch_session":
-            await self._switch_session(provider, key, action.target)
-        elif action.kind == "switch_model":
-            await self._switch_model(
-                provider,
-                key,
-                action.target,
-                expected_session_id=action.expected_session_id,
-            )
-        elif action.kind == "switch_reasoning":
-            await self._switch_reasoning(
-                provider,
-                key,
-                action.target,
-                expected_session_id=action.expected_session_id,
-                expected_model_id=action.expected_model_id,
-            )
+        if action.kind in {"switch_session", "switch_model", "switch_reasoning"}:
+            binding = action.binding
+            if action.provider is None or action.provider() is not provider:
+                return
+            if not self._tokens.claim_click(key, event.interaction_id):
+                return
+            if binding is None or not self._state.matches_binding(binding):
+                await self._send_text(provider, key, "当前绑定会话已变化，请重新打开最新菜单。")
+                return
+            if action.kind == "switch_session":
+                await self._switch_session(provider, binding, action)
+            else:
+                with dispatch_guard(lambda: self._state.matches_binding(binding)):
+                    await self._switch_config(provider, binding, action)
+            return
 
-    async def _send_main_menu(self, provider: IMProvider, key: IMBindingKey) -> None:
-        current = self._bound_session(key)
+        # Browsing an old menu is allowed. The *new* page belongs to the
+        # binding at this click, including any keyboard-free fallback.
+        current = self._state.get_binding(key)
+        if current is None or not self._state.matches_binding(current):
+            await self._send_text(provider, key, "还没有选择会话，请先在桌面端完成选择。")
+            return
+        with dispatch_guard(lambda: self._state.matches_binding(current)):
+            if action.kind == "menu":
+                await self._send_main_menu(provider, current)
+            elif action.kind == "session_page":
+                await self._send_session_page(provider, current, action.page)
+            elif action.kind == "model_page":
+                await self._send_model_page(provider, current, action.page)
+            elif action.kind == "reasoning_page":
+                await self._send_reasoning_page(provider, current, action.page)
+
+    async def _send_main_menu(self, provider: IMProvider, binding: IMSessionBinding) -> None:
+        key = binding.key
+        current = self._bound_session(binding)
         if current is None:
             await self._send_text(
                 provider,
@@ -234,17 +269,17 @@ class IMControlService:
     async def _send_session_page(
         self,
         provider: IMProvider,
-        key: IMBindingKey,
+        current: IMSessionBinding,
         page: int,
     ) -> None:
+        key = current.key
         sessions = self._sessions.list(archived=False)
         total_pages = max(1, (len(sessions) + _PAGE_SIZE - 1) // _PAGE_SIZE)
         page = min(max(page, 0), total_pages - 1)
         start = page * _PAGE_SIZE
-        current = self._state.get_binding(key)
         rows: list[tuple[OutboundAction, ...]] = []
         for summary in sessions[start : start + _PAGE_SIZE]:
-            prefix = "当前 · " if current and current.session_id == summary.session_id else ""
+            prefix = "当前 · " if current.session_id == summary.session_id else ""
             rows.append(
                 (
                     self._token_button(
@@ -253,6 +288,9 @@ class IMControlService:
                         key,
                         "switch_session",
                         target=summary.session_id,
+                        binding=current,
+                        provider=provider,
+                        target_created_at=summary.created_at,
                     ),
                 )
             )
@@ -277,14 +315,15 @@ class IMControlService:
     async def _send_model_page(
         self,
         provider: IMProvider,
-        key: IMBindingKey,
+        binding: IMSessionBinding,
         page: int,
     ) -> None:
+        key = binding.key
         models = _model_options(self._catalog())
         total_pages = max(1, (len(models) + _PAGE_SIZE - 1) // _PAGE_SIZE)
         page = min(max(page, 0), total_pages - 1)
         start = page * _PAGE_SIZE
-        current = self._bound_session(key)
+        current = self._bound_session(binding)
         if current is None:
             await self._send_text(provider, key, "目标会话已经不存在，请重新打开菜单选择。")
             return
@@ -299,7 +338,9 @@ class IMControlService:
                         key,
                         "switch_model",
                         target=model_id,
-                        expected_session_id=current.session_id,
+                        binding=binding,
+                        provider=provider,
+                        expected_config=current.current_model_config,
                     ),
                 )
             )
@@ -320,10 +361,11 @@ class IMControlService:
     async def _send_reasoning_page(
         self,
         provider: IMProvider,
-        key: IMBindingKey,
+        binding: IMSessionBinding,
         page: int,
     ) -> None:
-        current = self._bound_session(key)
+        key = binding.key
+        current = self._bound_session(binding)
         if current is None:
             await self._send_text(provider, key, "目标会话已经不存在，请重新打开菜单选择。")
             return
@@ -360,8 +402,9 @@ class IMControlService:
                         key,
                         "switch_reasoning",
                         target=preset_id,
-                        expected_session_id=current.session_id,
-                        expected_model_id=config.model_id,
+                        binding=binding,
+                        provider=provider,
+                        expected_config=config,
                     ),
                 )
             )
@@ -403,14 +446,23 @@ class IMControlService:
     async def _switch_session(
         self,
         provider: IMProvider,
-        key: IMBindingKey,
-        session_id: str,
+        binding: IMSessionBinding,
+        action: _ControlAction,
     ) -> None:
+        key = binding.key
+        session_id = action.target
         catalog = self._catalog()
         try:
             async with self._coordinator.try_mutation(key):
                 session = self._sessions.reader.state(session_id)
-                self._state.set_binding(key, session_id)
+                if session.created_at != action.target_created_at:
+                    raise SessionNotFoundError(session_id)
+                with self._state.binding_guard(binding) as matches:
+                    if not matches or not dispatch_allowed():
+                        return
+                    selected = self._state.set_binding(
+                        key, session_id, expected_created_at=action.target_created_at
+                    )
         except IMBindingBusyError:
             await self._send_text(provider, key, "请等待当前回复完成后再切换会话。")
             return
@@ -425,100 +477,77 @@ class IMControlService:
         )
         answer = self._sessions.reader.latest(session_id, "assistant_message")
         preview = _truncate(str(answer.payload.get("content", "")), 80) if answer else "暂无"
-        await self._send_text(
-            provider,
-            key,
-            "已切换会话\n"
-            f"标题：{title}\n"
-            f"模型：{_model_label(session.current_model, catalog)}\n"
-            f"最近活跃：{updated_at}\n"
-            f"最近回复：{preview}",
-        )
+        with dispatch_guard(lambda: self._state.matches_binding(selected)):
+            await self._send_text(
+                provider,
+                key,
+                "已切换会话\n"
+                f"标题：{title}\n"
+                f"模型：{_model_label(session.current_model, catalog)}\n"
+                f"最近活跃：{updated_at}\n"
+                f"最近回复：{preview}",
+            )
 
-    async def _switch_model(
+    async def _switch_config(
         self,
         provider: IMProvider,
-        key: IMBindingKey,
-        model_id: str,
-        *,
-        expected_session_id: str,
+        binding: IMSessionBinding,
+        action: _ControlAction,
     ) -> None:
-        binding = self._state.get_binding(key)
-        if binding is None:
-            await self._send_text(provider, key, "还没有选择会话，请先在桌面端完成选择。")
+        key = binding.key
+        reasoning = action.kind == "switch_reasoning"
+        expected = action.expected_config
+        if expected is None:
             return
-        if binding.session_id != expected_session_id:
-            await self._send_text(provider, key, "当前绑定会话已变化，请重新打开最新菜单。")
-            return
+        model_id = expected.model_id if reasoning else action.target
         catalog = self._catalog()
         if not any(reference == model_id for reference, _ in _model_options(catalog)):
             await self._send_text(provider, key, "所选模型已不可用，请重新打开菜单选择。")
             return
-        try:
-            async with self._coordinator.try_mutation(key):
-                config = await asyncio.to_thread(
-                    self._models.update,
-                    binding.session_id,
-                    model=model_id,
-                )
-        except IMBindingBusyError:
-            await self._send_text(provider, key, "请等待当前回复完成后再切换模型。")
-            return
-        except Exception as exc:
-            error = map_exception(exc)
-            await self._send_text(provider, key, f"模型没有切换：{error.message}")
-            return
-        await self._send_text(
-            provider,
-            key,
-            "配置已切换\n"
-            f"模型：{_model_label(config.model_id, catalog)}\n"
-            f"推理强度：{_reasoning_label(config.model_id, config.reasoning_preset, catalog)}\n"
-            "下一条回复开始生效。",
-        )
 
-    async def _switch_reasoning(
-        self,
-        provider: IMProvider,
-        key: IMBindingKey,
-        preset_id: str,
-        *,
-        expected_session_id: str,
-        expected_model_id: str,
-    ) -> None:
-        binding = self._state.get_binding(key)
-        if binding is None:
-            await self._send_text(provider, key, "还没有选择会话，请先在桌面端完成选择。")
-            return
-        if binding.session_id != expected_session_id:
-            await self._send_text(provider, key, "当前绑定会话已变化，请重新打开最新菜单。")
-            return
-        current = self._bound_session(key)
-        if current is None or current.current_model != expected_model_id:
-            await self._send_text(provider, key, "当前模型已变化，请重新打开推理强度菜单。")
-            return
-        catalog = self._catalog()
-        if not any(reference == expected_model_id for reference, _ in _model_options(catalog)):
-            await self._send_text(provider, key, "所选模型已不可用，请重新打开菜单选择。")
-            return
+        def check_config() -> bool:
+            # Called after session mutation reservation, before the model change.
+            if not dispatch_allowed():
+                return False
+            current = self._sessions.reader.state(binding.session_id)
+            return current.current_model_config == expected
+
         try:
             async with self._coordinator.try_mutation(key):
                 config = await asyncio.to_thread(
                     self._models.update,
                     binding.session_id,
-                    reasoning_preset=preset_id,
+                    model=None if reasoning else action.target,
+                    reasoning_preset=action.target if reasoning else None,
+                    expected_created_at=binding.session_created_at,
+                    can_apply=check_config,
                 )
         except IMBindingBusyError:
-            await self._send_text(provider, key, "请等待当前回复完成后再调整推理强度。")
+            message = (
+                "请等待当前回复完成后再调整推理强度。"
+                if reasoning
+                else "请等待当前回复完成后再切换模型。"
+            )
+            await self._send_text(provider, key, message)
+            return
+        except SessionModelConflict:
+            message = (
+                "当前模型已变化，请重新打开推理强度菜单。"
+                if reasoning
+                else "当前模型已变化，请重新打开模型菜单。"
+            )
+            await self._send_text(provider, key, message)
             return
         except Exception as exc:
             error = map_exception(exc)
-            await self._send_text(provider, key, f"推理强度没有切换：{error.message}")
+            label = "推理强度" if reasoning else "模型"
+            await self._send_text(provider, key, f"{label}没有切换：{error.message}")
             return
+        switched = "推理强度已切换" if reasoning else "配置已切换"
         await self._send_text(
             provider,
             key,
-            "推理强度已切换\n"
+            f"{switched}\n"
             f"模型：{_model_label(config.model_id, catalog)}\n"
             f"推理强度：{_reasoning_label(config.model_id, config.reasoning_preset, catalog)}\n"
             "下一条回复开始生效。",
@@ -533,8 +562,10 @@ class IMControlService:
         *,
         target: str = "",
         page: int = 0,
-        expected_session_id: str = "",
-        expected_model_id: str = "",
+        binding: IMSessionBinding | None = None,
+        provider: IMProvider | None = None,
+        target_created_at: datetime | None = None,
+        expected_config: ModelRuntimeConfig | None = None,
     ) -> OutboundAction:
         payload = self._tokens.issue(
             _ControlAction(
@@ -542,8 +573,10 @@ class IMControlService:
                 key=key,
                 target=target,
                 page=page,
-                expected_session_id=expected_session_id,
-                expected_model_id=expected_model_id,
+                binding=binding,
+                provider=ref(provider) if provider is not None else None,
+                target_created_at=target_created_at,
+                expected_config=expected_config,
             )
         )
         return OutboundAction(
@@ -558,10 +591,7 @@ class IMControlService:
             ),
         )
 
-    def _bound_session(self, key: IMBindingKey) -> SessionState | None:
-        binding = self._state.get_binding(key)
-        if binding is None:
-            return None
+    def _bound_session(self, binding: IMSessionBinding) -> SessionState | None:
         try:
             return self._sessions.reader.state(binding.session_id)
         except SessionNotFoundError:
@@ -587,6 +617,8 @@ class IMControlService:
         text: str,
         controls: OutboundControls | None,
     ) -> None:
+        if not dispatch_allowed():
+            return
         await provider.send(
             OutboundContent(
                 chat_id=key.chat_id,

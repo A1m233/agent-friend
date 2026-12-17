@@ -260,8 +260,11 @@ async def test_interrupted_daily_qq_recovery_and_next_fire(
             tool_registry=registry,
         )
         stack.callback(manager.close)
-        for sid in ("daily", "session"):
-            manager.create(persona="default", model=_MODEL, session_id=sid)
+        manager.create(persona="default", model=_MODEL, session_id="daily")
+        # The QQ harness already selected this specific creation before the first input.
+        manager.create(
+            persona="default", model=_MODEL, session_id="session", created_at=h.created_at
+        )
         worker = AgentRuntime(conversation_factory=lambda _: cast(Conversation, None))
         runtime = BridgeRuntime(
             settings=settings,

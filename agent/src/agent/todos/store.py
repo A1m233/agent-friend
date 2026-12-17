@@ -585,6 +585,7 @@ class TodoStore:
         persistence_session_id: str,
         persistence_session_created_at: datetime | None = None,
         persistence_destination_id: str | None,
+        persistence_binding_id: str | None = None,
         persistence_reason: str,
         notification_mode: ReminderNotificationMode,
         notification_decision_kind: str,
@@ -603,7 +604,7 @@ class TodoStore:
                     """
                     UPDATE reminder_occurrences
                     SET persistence_session_id = ?, persistence_session_created_at = ?,
-                        persistence_destination_id = ?,
+                        persistence_destination_id = ?, persistence_binding_id = ?,
                         persistence_reason = ?, notification_mode = ?,
                         notification_decision_kind = ?, updated_at = ?
                     WHERE id = ? AND persistence_session_id IS NULL
@@ -612,6 +613,7 @@ class TodoStore:
                         persistence_session_id,
                         _dump_dt(persistence_session_created_at),
                         persistence_destination_id,
+                        persistence_binding_id,
                         persistence_reason,
                         notification_mode.value,
                         notification_decision_kind,
@@ -709,6 +711,100 @@ class TodoStore:
                 (_dump_dt(now), occurrence_id, projection_kind.value),
             )
         return self.get_delivery(occurrence_id, projection_kind), cursor.rowcount == 1
+
+    def claim_im_delivery(
+        self,
+        occurrence_ids: tuple[str, ...],
+        projection_kind: ReminderProjectionKind,
+        *,
+        destination_id: str,
+        binding_id: str | None,
+        session_created_at: datetime | None,
+        now: datetime,
+    ) -> bool:
+        """A shared reply has one body. Claim every contributing item or send none."""
+        if not occurrence_ids or projection_kind is ReminderProjectionKind.PET_FIXED:
+            raise ValueError("Expected an IM delivery group")
+        with self._transaction() as conn:
+            skip: dict[str, str] = {}
+            for oid in occurrence_ids:
+                row = conn.execute(
+                    """
+                    SELECT o.persistence_binding_id, o.persistence_session_created_at,
+                           o.persistence_destination_id, o.invalidated_at,
+                           d.state, d.destination_id, f.state AS fixed_state,
+                           f.destination_id AS fixed_destination
+                    FROM reminder_occurrences o
+                    JOIN reminder_occurrence_deliveries d
+                        ON d.occurrence_id = o.id AND d.projection_kind = ?
+                    LEFT JOIN reminder_occurrence_deliveries f
+                        ON f.occurrence_id = o.id AND f.projection_kind = 'im_fixed'
+                    WHERE o.id = ?
+                    """,
+                    (projection_kind.value, oid),
+                ).fetchone()
+                if row is None or row["state"] != "pending" or row["invalidated_at"] is not None:
+                    skip[oid] = "im_delivery_ineligible"
+                elif (
+                    not binding_id
+                    or session_created_at is None
+                    or row["persistence_binding_id"] != binding_id
+                    or row["persistence_session_created_at"] != _dump_dt(session_created_at)
+                    or row["persistence_destination_id"] != destination_id
+                    or row["destination_id"] != destination_id
+                    or row["fixed_destination"] != destination_id
+                ):
+                    skip[oid] = "im_target_unverified"
+                elif (
+                    projection_kind is ReminderProjectionKind.IM_AGENT
+                    and row["fixed_state"] != "delivered"
+                ):
+                    skip[oid] = f"im_fixed_{row['fixed_state']}"
+
+            conn.executemany(
+                """
+                UPDATE reminder_occurrence_deliveries SET state = ?, error_kind = ?,
+                    attempt_count = attempt_count + ?, updated_at = ?
+                WHERE occurrence_id = ? AND projection_kind = ? AND state = 'pending'
+                """,
+                (
+                    (
+                        "skipped" if skip else "unknown",
+                        skip.get(oid, "im_batch_ineligible") if skip else "send_in_progress",
+                        0 if skip else 1,
+                        _dump_dt(now),
+                        oid,
+                        projection_kind.value,
+                    )
+                    for oid in occurrence_ids
+                ),
+            )
+        return not skip
+
+    def settle_im_delivery(
+        self,
+        occurrence_ids: tuple[str, ...],
+        projection_kind: ReminderProjectionKind,
+        *,
+        state: ReminderDeliveryState,
+        receipt: str | None,
+        error_kind: str | None,
+        now: datetime,
+    ) -> None:
+        """Atomically save the shared receipt. A retry cannot replace a recorded outcome."""
+        with self._transaction() as conn:
+            conn.executemany(
+                """
+                UPDATE reminder_occurrence_deliveries SET state = ?, receipt = ?,
+                    error_kind = ?, updated_at = ?
+                WHERE occurrence_id = ? AND projection_kind = ?
+                    AND state = 'unknown' AND error_kind = 'send_in_progress'
+                """,
+                (
+                    (state.value, receipt, error_kind, _dump_dt(now), oid, projection_kind.value)
+                    for oid in occurrence_ids
+                ),
+            )
 
     def get_delivery(
         self,
@@ -862,6 +958,7 @@ class TodoStore:
                     persistence_session_id TEXT,
                     persistence_session_created_at TEXT,
                     persistence_destination_id TEXT,
+                    persistence_binding_id TEXT,
                     persistence_reason TEXT,
                     notification_mode TEXT CHECK (
                         notification_mode IS NULL OR notification_mode IN ('smart', 'all')
@@ -924,6 +1021,10 @@ class TodoStore:
             if "persistence_session_created_at" not in columns:
                 conn.execute(
                     "ALTER TABLE reminder_occurrences ADD COLUMN persistence_session_created_at TEXT"
+                )
+            if "persistence_binding_id" not in columns:
+                conn.execute(
+                    "ALTER TABLE reminder_occurrences ADD COLUMN persistence_binding_id TEXT"
                 )
             if "persistence_reason" not in columns:
                 conn.execute("ALTER TABLE reminder_occurrences ADD COLUMN persistence_reason TEXT")
@@ -1100,6 +1201,7 @@ def _occurrence_from_row(row: sqlite3.Row) -> ReminderOccurrence:
             else None
         ),
         persistence_session_created_at=_load_dt(row["persistence_session_created_at"]),
+        persistence_binding_id=row["persistence_binding_id"],
         persistence_reason=(
             str(row["persistence_reason"]) if row["persistence_reason"] is not None else None
         ),

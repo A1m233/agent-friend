@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 from agent.runtime import (
     RunHandle,
     RunOutcome,
@@ -23,7 +24,7 @@ from agent.scheduling import OnceSchedule
 from agent.skills import SkillCatalogService
 from agent_bridge.scheduled_tasks import ScheduledRunTracker, ScheduledTaskRunOrchestrator
 
-from agent import JsonlSessionStore, SessionManager
+from agent import JsonlSessionStore, Session, SessionManager
 
 NOW = datetime(2026, 8, 23, 8, tzinfo=UTC)
 
@@ -90,7 +91,10 @@ def _wait_terminal(store: ScheduledTaskStore, occurrence_id: str) -> None:
     raise AssertionError("occurrence did not become terminal")
 
 
-def test_runner_submits_to_fixed_session_and_persists_terminal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("notify", [False, True])
+def test_runner_submits_to_fixed_session_and_persists_terminal(
+    tmp_path: Path, notify: bool
+) -> None:
     store = ScheduledTaskStore(tmp_path / "scheduled.db")
     service = ScheduledTaskService(store, clock=lambda: NOW)
     task = service.create(
@@ -100,9 +104,14 @@ def test_runner_submits_to_fixed_session_and_persists_terminal(tmp_path: Path) -
         schedule=OnceSchedule(datetime(2026, 8, 24, 9), "UTC"),
         persona_name="default",
         model_id="fake/model",
+        notify_bound_im=notify,
     )
     occurrence = service.run_now(task.id)
     session_store = JsonlSessionStore(tmp_path / "sessions")
+    if notify:
+        session_store.create(
+            Session.new("test", "default", "fake/model", session_id="fixed-session", created_at=NOW)
+        )
     sessions = SessionManager(session_store)
     runtime = _Runtime()
     tracker = ScheduledRunTracker(store, clock=lambda: NOW, poll_seconds=0.01)
@@ -133,7 +142,13 @@ def test_runner_submits_to_fixed_session_and_persists_terminal(tmp_path: Path) -
     assert request_service.calls[0]["source"]["task_id"] == task.id
     assert request_service.calls[0]["source"]["trigger_kind"] == "manual"
     assert request_service.calls[0]["source"]["scheduled_at_utc"] == NOW.isoformat()
-    assert sessions.list() == []  # The producer must never create a replacement session.
+    if notify:
+        assert request_service.calls[0]["expected_created_at"] == NOW
+        assert store.notifications.plan(occurrence.id).session_created_at == NOW
+        assert store.notifications.pending_destinations(occurrence.id) == []
+    else:
+        assert sessions.list() == []  # The producer must never create a replacement session.
+    sessions.close()
 
 
 def test_bound_skill_without_service_fails_before_runtime_submit(tmp_path: Path) -> None:
@@ -147,6 +162,7 @@ def test_bound_skill_without_service_fails_before_runtime_submit(tmp_path: Path)
         persona_name="default",
         model_id="fake/model",
         skill_id="builtin/example",
+        notify_bound_im=True,
     )
     occurrence = service.run_now(task.id)
     runtime = _Runtime()
@@ -154,10 +170,15 @@ def test_bound_skill_without_service_fails_before_runtime_submit(tmp_path: Path)
     tracker.start()
     claim = store.claim_pending(NOW)[0]
     request_service = _RequestService()
+    session_store = JsonlSessionStore(tmp_path / "sessions")
+    session_store.create(
+        Session.new("test", "default", "fake/model", session_id="fixed-session", created_at=NOW)
+    )
+    manager = SessionManager(session_store)
     runner = ScheduledTaskRunOrchestrator(
         request_service=request_service,  # type: ignore[arg-type]
         store=store,
-        sessions=SessionManager(JsonlSessionStore(tmp_path / "sessions")),
+        sessions=manager,
         agent_runtime=runtime,  # type: ignore[arg-type]
         tracker=tracker,
         skill_service=None,
@@ -166,10 +187,12 @@ def test_bound_skill_without_service_fails_before_runtime_submit(tmp_path: Path)
 
     runner.dispatch_batch((claim,))
     tracker.stop()
+    manager.close()
     saved = store.get_occurrence(occurrence.id)
     assert runtime.calls == 0
     assert saved.outcome is ScheduledOccurrenceOutcome.FAILED
     assert saved.reason_code == "skill_service_unavailable"
+    assert store.notifications.plan(occurrence.id).session_created_at == NOW
 
 
 def test_bound_skill_records_frozen_source_and_version(tmp_path: Path) -> None:
