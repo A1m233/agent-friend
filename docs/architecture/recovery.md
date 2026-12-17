@@ -28,7 +28,8 @@
 | 定时任务已结束，历史还停在已提交 | 按 `occurrence_id` 核对[原触发、执行快照、会话终态与请求回执][scheduling] | 结果明确时只补记录。查询失败或身份冲突时暂缓该任务，保留计划点。[补记不会重发已尝试的通知][py:test_ack_lost_after_commit_is_checked_before_rewrite_and_im_send] |
 | 定时任务重启后没再跑 | 查原触发是否已越过[提交边界][py:test_claim_is_recoverable_before_submit_but_not_after] | [启动恢复][py:ScheduledTaskStore.recover_startup]将未提交的 `claimed` 放回待处理队列。`submitted` 和 `running` 沿用可靠结果，确认旧执行失去所有者且查无终态才记中断，不为补记重跑 |
 | 待办已写进会话，QQ 没收到 | 按触发记录查冻结目标、会话创建时间、固定提醒和后续回复各自的投递记录 | [同 ID 会话已重建][py:test_frozen_reminder_rejects_recreated_session_before_persisting]时拒绝沿用原目标。旧记录缺创建时间时只能核对 ID。[固定提醒投递未知][py:test_im_unknown_is_recorded_without_pet_fallback_or_agent_message]时不能据此追加 QQ 回复 |
-| QQ 回复只出现前半段 | 核对[平台回执][im]确认的文字前缀、消息 ID 和错误是否可恢复 | 前缀匹配且允许恢复时，[最多静态补一次剩余正文][py:recover_reply]。全文已确认便不重发。原帧结果未知时，即使补发成功也保留重复风险 |
+| QQ 到达后没有回复 | 在[IM 入站记录][im]和会话中核对原来源、目标和收件结果 | 已经收件的指令不重跑。自动恢复只允许从首次到达起十分钟内、能确认未提交的有效输入。原目标失效后不改投 |
+| QQ 回复只出现前半段 | 核对[平台回执][im]确认的文字前缀、消息 ID 和错误是否可恢复 | 在原活跃流内，前缀匹配且允许恢复时，[最多静态补一次剩余正文][py:recover_reply]。全文已确认便不重发。原帧结果未知时，即使补发成功也保留重复风险。重启不重建旧流，仅按原证据续发未尝试的独立分项 |
 | 主动分享在会话里可见，外发结果不明 | 按 `delivery_id` 分开查[目标会话写入][companionship]和 IM 状态 | 重开投递库时，遗留的 `sending` 转为 `unknown`。[可补来源会话的状态反馈][py:test_uncertain_send_survives_restart_and_reports_once_when_source_idle]，不自动再发给对方 |
 | 有结果却没弹窗，重连后也没响 | 先查[通知][notifications]的来源是否仍有效、桌面是否锁定或正查看该会话，再按通知 ID、版本和展示尝试查回执 | 同一次[展示回执可重复确认][py:test_routes_receipt_is_idempotent_and_memory_is_not_generation]。文案生成不能证明已经展示。[重连不补播到达音][py:test_live_sound_crosses_sse_once_and_reconnection_has_no_replay] |
 

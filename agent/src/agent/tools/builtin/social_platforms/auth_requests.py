@@ -59,6 +59,8 @@ class SocialAuthRequest:
     expires_at: datetime
     continuation_run_id: str | None = None
     error_kind: str | None = None
+    # Internal return route selected with the original request, never supplied by the model.
+    origin_binding: tuple[str, datetime] | None = None
 
     @property
     def is_active(self) -> bool:
@@ -102,6 +104,7 @@ class SocialAuthRequestStore:
         reason: str,
         origin_surface: str,
         origin_destination_id: str | None,
+        origin_binding: tuple[str, datetime] | None = None,
     ) -> SocialAuthRequest:
         now = self._utc_now()
         with self._lock:
@@ -121,6 +124,7 @@ class SocialAuthRequestStore:
                 reason=reason,
                 origin_surface=origin_surface,
                 origin_destination_id=origin_destination_id,
+                origin_binding=origin_binding,
                 status="pending",
                 created_at=now,
                 expires_at=now + self._ttl,

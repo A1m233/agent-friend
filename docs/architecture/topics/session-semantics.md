@@ -29,7 +29,7 @@
 
 1. 首次选择时，对仍有会话的 IM 绑定按会话分组。在每个会话的同一快照中取创建身份和最近真人交互时间。跨会话取时间最新者，同值以会话 ID 决定。绑定最近活跃时间只参与选定会话内的目的地选择。
 2. 候选均无真人交互时，优先选仍在候选中的提醒来源会话，否则按会话 ID 稳定选取。没有有效绑定时只回退到仍存在的来源会话。两者都没有则投递失败。
-3. 按[单次提醒冻结][py:TodoStore.freeze_occurrence_context]会话、创建时间、目的地、通知模式及本次渠道选择。重试复用原选择，遇同 ID 重建或绑定失效不改投。旧冻结记录缺创建时间时只能沿用 ID。下次提醒重新选择。见[收件影响去向][py:test_received_input_routes_both_qq_messages_to_recent_human_session]、[无真人交互回退][py:test_origin_bound_session_is_deterministic_fallback_without_user_history]和[重建后拒投][py:test_frozen_reminder_rejects_recreated_session_before_persisting]。
+3. 按[单次提醒冻结][py:TodoStore.freeze_occurrence_context]会话、创建时间、绑定身份、目的地、通知模式及本次渠道选择。重试复用原选择，遇同 ID 重建或绑定失效不改投。旧冻结记录缺创建时间时，原会话历史落点只能沿用 ID。没有原绑定和会话创建证据时不新发 IM。下次提醒重新选择。见[收件影响去向][py:test_received_input_routes_both_qq_messages_to_recent_human_session]、[无真人交互回退][py:test_origin_bound_session_is_deterministic_fallback_without_user_history]和[重建后拒投][py:test_frozen_reminder_rejects_recreated_session_before_persisting]。
 
 ## 通知、QQ 引用和 Core 行动各用什么证据？
 

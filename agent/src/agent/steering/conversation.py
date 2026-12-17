@@ -16,6 +16,7 @@ from ..conversation_events import (
     InputReceived,
 )
 from ..runtime.steering import RunInputBuffer, SamplingPreempted
+from ..session_requests.errors import InputTargetChanged
 from ..session_requests.user_input import InputReceipt, UserInput
 from ..sessions.events import Event
 from ..sessions.mutations import append_to_session, serialized_session
@@ -62,6 +63,12 @@ class ConversationInputs:
 
     def persist(self, message: UserInput) -> InputReceipt:
         session = self.conv.session
+        if (
+            message.expected_session_created_at is not None
+            and session.created_at != message.expected_session_created_at
+        ):
+            # Reject a stale steer before interpreting its references in a replacement session.
+            raise InputTargetChanged()
         refs = (
             self.conv._validate_references_for_session(
                 list(message.references), events=session.active_events

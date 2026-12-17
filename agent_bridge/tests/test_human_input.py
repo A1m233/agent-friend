@@ -469,6 +469,8 @@ def test_immediate_qq_reply_sees_persisted_share(
         SimpleNamespace(
             destination_id="qq-owner",
             session_id="target",
+            binding_id="original",
+            session_created_at=manager.reader.identity("target").created_at,
             im_type="qq",
             chat_scope="c2c",
             chat_id="owner",

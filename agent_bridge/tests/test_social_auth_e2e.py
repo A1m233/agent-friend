@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
@@ -173,8 +174,28 @@ class _ScriptedLLM:
 class _IMRuntime:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str]] = []
+        self.created_at = datetime.now(UTC)
 
-    def send_proactive(self, destination_id: str, text: str) -> OutboundSendResult:
+    def presence_snapshots(self) -> tuple[SimpleNamespace, ...]:
+        return (
+            SimpleNamespace(
+                session_id="im:qq:chat",
+                destination_id="qq|bind|c2c|chat|im:qq:chat",
+                binding_id="original",
+                session_created_at=self.created_at,
+            ),
+        )
+
+    def send_proactive(
+        self,
+        destination_id: str,
+        text: str,
+        *,
+        expected_binding_id: str,
+        expected_created_at: datetime,
+    ) -> OutboundSendResult:
+        assert expected_binding_id == "original"
+        assert expected_created_at == self.created_at
         self.sent.append((destination_id, text))
         return OutboundSendResult("delivered")
 

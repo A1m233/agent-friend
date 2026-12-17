@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack
+from datetime import datetime
 
 from agent.runtime import AgentRuntime
 from llm_providers.model_identity import is_custom_model_reference
@@ -20,7 +22,11 @@ from .errors import (
 )
 from .session_turns import SessionTurnCoordinator
 
-__all__ = ["SessionModelService"]
+__all__ = ["SessionModelConflict", "SessionModelService"]
+
+
+class SessionModelConflict(RuntimeError):
+    """A deferred operation no longer owns the selected session or configuration."""
 
 
 class SessionModelService:
@@ -40,6 +46,8 @@ class SessionModelService:
         *,
         model: str | None = None,
         reasoning_preset: str | None = None,
+        expected_created_at: datetime | None = None,
+        can_apply: Callable[[], bool] | None = None,
     ) -> ModelRuntimeConfig:
         if model is None and reasoning_preset is None:
             raise InvalidRuntimeConfigError()
@@ -53,9 +61,14 @@ class SessionModelService:
             if self._runtime is not None:
                 stack.enter_context(self._runtime.try_reserve_session_mutation(session_id))
             stack.enter_context(self._turns.try_hold(session_id))
+            if can_apply is not None and not can_apply():
+                raise SessionModelConflict(session_id)
             try:
                 return self._sessions.update_model_config(
-                    session_id, model=model, reasoning_preset=reasoning_preset
+                    session_id,
+                    model=model,
+                    reasoning_preset=reasoning_preset,
+                    expected_created_at=expected_created_at,
                 )
             except ValueError as exc:
                 raise UnsupportedReasoningPresetError(str(exc)) from exc

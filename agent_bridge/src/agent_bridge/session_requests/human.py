@@ -13,6 +13,7 @@ from agent.conversation_events import ConversationEvent
 from agent.message_references import parse_quoted_text_references
 from agent.runtime import RunHandle, RunOutcome
 from agent.runtime.steering import InputNotConfirmed, InputTicket
+from agent.session_requests.errors import InputTargetChanged
 from agent.session_requests.user_input import InputReceipt, UserInput
 from agent.sessions import SessionCorruptError, SessionNotFoundError, SessionPersistError
 from agent.sessions.events import Event
@@ -33,6 +34,7 @@ class HumanInputAdmissions:
         self._condition = threading.Condition()
         self._submitting: Counter[tuple[str, str]] = Counter()
         self._pending: dict[tuple[str, str], tuple[str, UserInput, InputTicket]] = {}
+        self._sources: set[tuple[str, str]] = set()
 
     @contextmanager
     def submitting(self, key: tuple[str, str]) -> Iterator[None]:
@@ -55,9 +57,27 @@ class HumanInputAdmissions:
             with self._condition:
                 pending = self._pending.get(key)
             if pending is None:
-                yield None
+                # A coalesced input can be replayed via any component while the
+                # original writer is validating references or publishing its ticket.
+                sources = {(sid, k) for k in message.source.get("platform_message_keys", ())}
+                if not sources:
+                    yield None
+                    return
+                with self._condition:
+                    if not self._sources.isdisjoint(sources):
+                        raise InputNotConfirmed("input_receipt_temporarily_unavailable")
+                    self._sources.update(sources)
+                try:
+                    yield None
+                finally:
+                    with self._condition:
+                        if key not in self._pending:
+                            self._sources.difference_update(sources)
+                            self._condition.notify_all()
                 return
             fingerprint, normalized, ticket = pending
+            if normalized.expected_session_created_at != message.expected_session_created_at:
+                raise InputTargetChanged()
             if fingerprint != message.fingerprint:
                 raise ValueError("user_input_id_conflict")
         # A matching retry can wait on the same ticket without serializing
@@ -72,17 +92,24 @@ class HumanInputAdmissions:
         def retire() -> None:
             with self._condition:
                 del self._pending[key]
+                for source in message.source.get("platform_message_keys", ()):
+                    self._sources.discard((sid, source))
                 self._condition.notify_all()
 
         ticket.release_after_publication(retire)
 
-    def wait_for_write(self, sid: str, message_id: str) -> None:
+    def wait_for_write(
+        self, sid: str, message_id: str | None, *, source_key: str | None = None
+    ) -> None:
         key = (sid, message_id)
+
+        def finished() -> bool:
+            if source_key is not None and (sid, source_key) in self._sources:
+                return False
+            return message_id is None or (key not in self._submitting and key not in self._pending)
+
         with self._condition:
-            if not self._condition.wait_for(
-                lambda: key not in self._submitting and key not in self._pending,
-                timeout=_RECEIPT_WAIT_SECONDS,
-            ):
+            if not self._condition.wait_for(finished, timeout=_RECEIPT_WAIT_SECONDS):
                 raise InputNotConfirmed("input_receipt_temporarily_unavailable")
 
 

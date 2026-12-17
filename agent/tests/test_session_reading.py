@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from agent.sessions.errors import SessionNotFoundError
 from agent.sessions.reading import EventFilter, session_reader
 
 from agent import Event, JsonlSessionStore, Session
@@ -25,6 +26,25 @@ def history(root: Path, count: int = 150) -> JsonlSessionStore:
 
 def forbidden(*args: object, **kwargs: object) -> None:
     raise AssertionError("ordinary reader hydrated complete history")
+
+
+def test_creation_read_reuses_only_the_original_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = history(tmp_path, count=1)
+    original = store.reader.created_at("one")
+    with monkeypatch.context() as patch:
+        if store._path("one").stat().st_ino:
+            patch.setattr(store, "session_head", forbidden)
+        assert store.reader.created_at("one") == original
+    store.append_events("one", [Event("user_message", "u1", datetime.now(UTC), {"content": "y"})])
+    assert store.reader.created_at("one") == original
+    store.delete("one")
+    with pytest.raises(SessionNotFoundError):
+        store.reader.created_at("one")
+    later = original + timedelta(seconds=1)
+    store.create(Session.new("New", "default", "test/model", session_id="one", created_at=later))
+    assert store.reader.created_at("one") == later
 
 
 def test_cold_bootstrap_streams_once_and_warm_points_deserialize_only_targets(

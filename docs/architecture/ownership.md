@@ -35,7 +35,7 @@
 | 人格和长期资料 | 人格目录与会话切换事件决定生效身份。[记忆库][py:SqliteMemoryStore]保存各类记忆、来源和有效性 | [人格与陪伴][companion]、[记忆召回][memory]按不同范围读取。编辑撤回、归档和永久删除对来源的处理不同 |
 | 自主陪伴的唤醒和分享 | [CompanionshipStore][py:CompanionshipStore]维护运行安排与进展。内心活动正文另属会话日志 | 观察变化、分享操作和目标会话写入分开核实，不按最近一次唤醒时间推断发送成功 |
 | 待办与定时请求 | [TodoStore][py:TodoStore]持有事项、提醒和到期记录。[ScheduledTaskStore][py:ScheduledTaskStore]持有任务版本、触发与执行跟踪 | [调度协调][schedule]决定派发，执行状态和渠道结果分别回填。变更计划不等于取消已开始的操作 |
-| IM 绑定及跨会话投递 | [IMStateStore][py:IMStateStore]管理绑定状态。[跨会话投递账本][py:SessionDeliveryStore]按操作记录会话和 IM 进度 | [QQ 回复和主动投递][im]按各自规则核对目标。待办、定时和自然回复的发送记录不通用 |
+| IM 绑定及跨会话投递 | [IMStateStore][py:IMStateStore]管理绑定状态。[跨会话投递账本][py:SessionDeliveryStore]按操作记录会话和 IM 进度 | [QQ 回复和主动投递][im]共用选定后的资格判定。IM 暂存和会话收件分别核实，普通回复、主动分享、待办和定时各自记录发送进度 |
 | 通知与桌面提示 | [NotificationStore][py:NotificationStore]保存通知及展示变化。[窗口状态][notify-ui]合并版本，原生层消费声音信号 | [气泡确认][notice]依赖窗口及尝试身份，呈现后的记忆处理可单独重试 |
 | 宿主、桌宠和通话 | [桌面宿主][desktop]管理本机服务与窗口。模型资源由[桌宠][pet]相关模块管理，通话控制由[语音服务][voice]协调 | 当前窗口状态、通话状态、会话日志互相校准。窗口关闭不能证明会话为空 |
 | 安装内容与迁移进度 | [安装与更新][package]管理产品载荷，[Windows 迁移][migration]管理用户数据替换与恢复日志 | 重开时先分清哪一类事务尚未完成。诊断包只提供[选定范围的证据][diagnostics]，不能替代原账本 |

@@ -9,6 +9,7 @@ JSONL append-only 实现。
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import os
 import sqlite3
@@ -23,7 +24,7 @@ from hashlib import sha256
 from itertools import chain
 from pathlib import Path
 from threading import Lock
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, TextIO, cast
 
 import portalocker
@@ -1379,12 +1380,30 @@ class JsonlSessionStore:
         binary: BinaryIO, length: int, cancel_check: CancelCheck
     ) -> Iterator[bytes]:
         remaining = length
+        offset = binary.tell() if os.name == "nt" and length else 0
+        delays = iter((0.01, 0.02, 0.04, 0.08))
         while remaining:
             check_cancel(cancel_check)
-            chunk = binary.read(min(1024 * 1024, remaining))
+            try:
+                chunk = binary.read(min(1024 * 1024, remaining))
+            except PermissionError as exc:
+                # On Windows, a concurrent receipt fsync can briefly lock the
+                # pinned bytes after we released the shared lock. Rewind only
+                # the failed chunk on this handle, never reopen by path.
+                if os.name != "nt" or exc.errno != errno.EACCES:
+                    raise
+                check_cancel(cancel_check)
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+                sleep(delay)
+                check_cancel(cancel_check)
+                binary.seek(offset)
+                continue
             if not chunk:
                 raise SessionPersistError("会话快照在读取完成前被截断")
             yield chunk
+            offset += len(chunk)
             remaining -= len(chunk)
 
     @staticmethod

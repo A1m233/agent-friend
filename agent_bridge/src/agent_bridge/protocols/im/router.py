@@ -6,8 +6,9 @@ import asyncio
 import logging
 import threading
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -17,7 +18,9 @@ from agent.conversation_events import AssistantImage, AssistantImageStart
 from agent.latency import RunLatencyContext, log_run_latency, monotonic_ms
 from agent.message_references import QuotedTextReference
 from agent.runtime import RunOutcome
+from agent.runtime.steering import InputNotConfirmed
 from agent.session_requests import RequestOptions
+from agent.session_requests.errors import InputTargetChanged
 from agent.system_prompt import IM_QQ_SURFACE, InteractionSurfaceId
 from llm_providers.catalog import ModelRouteCapabilities
 
@@ -37,10 +40,13 @@ from .content import OutboundContent, OutboundImage, OutboundTextFormat
 from .control import menu_controls
 from .delivery.images import deliver_images
 from .delivery.models import TrackedStream
+from .delivery.ordinary import ObservedStream, ReplyDelivery, ReplyRecovery
 from .delivery.recovery import recover_reply, send_observed
+from .delivery.reply_store import ReplyPart, ReplyRoute, ReplyStore
+from .dispatch_guard import dispatch_guard
 from .event import InboundEvent
 from .media import InboundMedia, render_model_media_context, render_user_media_notice
-from .provider import IMOutboundProvider, OutboundSendResult
+from .provider import IMOutboundProvider, IMProvider, OutboundSendResult
 from .qq_references import qq_current_message_aliases
 from .reference_aliases import IMReferenceAliasIndex
 from .reply_segments import (
@@ -128,6 +134,7 @@ class IMRouter:
         approvals: IMApprovalService | None = None,
         reply_style: IMReplyStyle | None = None,
         request_service: SessionRequestService | None = None,
+        reply_db: Path | None = None,
     ) -> None:
         self._capability_resolver = capability_resolver
         self._session_files_available = session_files_available or (lambda: False)
@@ -138,6 +145,9 @@ class IMRouter:
         self._approvals = approvals
         self._reply_style = reply_style
         self._requests = request_service
+        self._reply_db = reply_db
+        self._recovery: ReplyRecovery | None = None
+        self._opening = asyncio.Lock()
         self._replies = IMReplySegments(self._deliver_segment)
 
     def session_id_for(self, im_type: str, event: InboundEvent) -> str:
@@ -177,6 +187,7 @@ class IMRouter:
         source_message_ids: tuple[str, ...] = (),
         binding: IMSessionBinding | None = None,
         binding_current: Callable[[], bool] | None = None,
+        durable: bool = False,
     ) -> None:
         if self._requests is None:
             await self._run_or_deliver(
@@ -193,6 +204,8 @@ class IMRouter:
         if binding is None or binding.session_id != session_id or binding_current is None:
             raise ValueError("shared IM input requires a validated session binding")
         if not isinstance(provider_or_send, IMOutboundProvider) or not binding_current():
+            if durable:
+                raise InputTargetChanged()
             return
         source_ids = source_message_ids or (event.message_id,)
         keys = platform_message_keys(binding, source_ids)
@@ -220,6 +233,7 @@ class IMRouter:
                 ),
                 run_id=uuid4().hex,
                 user_event_id=target.message_id,
+                expected_session_created_at=binding.session_created_at,
                 options=RequestOptions(attachments=attachments),
                 references=references,
                 source={
@@ -239,28 +253,42 @@ class IMRouter:
         except Exception as exc:
             # A lost ACK can leave the input committed. Keep its live target if so.
             try:
-                recorded = await asyncio.to_thread(
-                    self._requests.lookup_human_input, binding.session_id, target.message_id
-                )
+                if durable:
+                    recorded = await asyncio.to_thread(
+                        self._requests.lookup_human_source,
+                        binding.session_id,
+                        keys[-1],
+                        expected_session_created_at=binding.session_created_at,
+                        message_id=target.message_id,
+                    )
+                else:
+                    recorded = await asyncio.to_thread(
+                        self._requests.lookup_human_input, binding.session_id, target.message_id
+                    )
+            except (InputTargetChanged, ValueError):
+                self._replies.discard(target)
+                raise
             except Exception:
-                recorded = None
-            if recorded is not None:
-                target.run_id = recorded.run_id
-                return
-            self._replies.discard(target)
-            if binding_current():
-                await send_observed(
-                    provider_or_send.send,
-                    OutboundContent(
-                        chat_scope=event.chat_scope,
-                        chat_id=event.chat_id,
-                        reply_to_message_id=event.message_id,
-                        text=map_exception(exc).message,
-                    ),
-                )
-            raise
+                # A live run may already have consumed the message. Leave its
+                # segment listener in place while the inbox checks the receipt.
+                raise InputNotConfirmed("input_receipt_temporarily_unavailable") from exc
+            if recorded is None:
+                self._replies.discard(target)
+                if not durable and binding_current():
+                    await send_observed(
+                        provider_or_send.send,
+                        OutboundContent(
+                            chat_scope=event.chat_scope,
+                            chat_id=event.chat_id,
+                            reply_to_message_id=event.message_id,
+                            text=map_exception(exc).message,
+                        ),
+                    )
+                raise
+            receipt = recorded
         target.run_id = receipt.run_id
-        self._register_user_alias(
+        await asyncio.to_thread(
+            self._register_user_alias,
             provider_or_send,
             im_type=im_type,
             event=event,
@@ -290,18 +318,57 @@ class IMRouter:
             error = RuntimeError(reason or "runtime terminated")
         self._replies.on_terminal(session_id, run_id, error)
 
+    async def _reply_recovery(self) -> ReplyRecovery | None:
+        # A missing/locked channel ledger must not prevent desktop startup.
+        # Do not fall back to untracked delivery if initialization fails.
+        if self._reply_db is None:
+            return None
+        async with self._opening:
+            if self._recovery is None:
+                store = await asyncio.to_thread(ReplyStore, self._reply_db)
+                self._recovery = ReplyRecovery(store, self._bridge, self._reference_aliases)
+            return self._recovery
+
+    async def recover_replies(
+        self, provider: IMProvider, binding_current: Callable[[IMSessionBinding], bool]
+    ) -> None:
+        recovery = await self._reply_recovery()
+        if recovery is not None:
+            await recovery.resume(provider, binding_current)
+
     async def _deliver_segment(self, segment: ReplySegment) -> None:
         target = segment.target
-        if target.current():
-            await self._run_or_deliver(
-                target.binding.key.im_type,
-                target.event,
-                target.provider,
-                media=target.media,
-                session_id=target.binding.session_id,
-                source_message_ids=target.source_ids,
-                segment=segment,
-            )
+        if not await asyncio.to_thread(target.current):
+            return
+        recovery = await self._reply_recovery()
+        delivery = None
+        if recovery is not None:
+            route = ReplyRoute.from_segment(segment)
+            if route.key in recovery.active:
+                return
+            delivery = ReplyDelivery(recovery.store, route, target.current)
+            recovery.active.add(route.key)
+        try:
+            if delivery is not None and not await asyncio.to_thread(
+                delivery.store.begin, delivery.route
+            ):
+                return
+            # Durable sends (including each stream frame) install a final guard
+            # immediately before the HTTP call. Avoid a second identity read.
+            with dispatch_guard(target.current) if delivery is None else nullcontext():
+                await self._run_or_deliver(
+                    target.binding.key.im_type,
+                    target.event,
+                    target.provider,
+                    media=target.media,
+                    session_id=target.binding.session_id,
+                    source_message_ids=target.source_ids,
+                    segment=segment,
+                    delivery=delivery,
+                )
+        finally:
+            if recovery is not None and delivery is not None:
+                recovery.active.discard(delivery.key)
 
     async def _run_or_deliver(
         self,
@@ -315,6 +382,7 @@ class IMRouter:
         session_id: str | None = None,
         source_message_ids: tuple[str, ...] = (),
         segment: ReplySegment | None = None,
+        delivery: ReplyDelivery | None = None,
     ) -> None:
         """处理一条 IM inbound:装配 Conversation → 跑一轮 → 回写 outbound。
 
@@ -335,10 +403,22 @@ class IMRouter:
         def current() -> bool:
             return segment is None or segment.target.current()
 
-        async def send_fn(content: OutboundContent) -> OutboundSendResult | None:
+        def body_allowed() -> bool:
+            return segment is None or not segment.target.stopped.is_set()
+
+        async def send_fn(
+            content: OutboundContent, *, index: int | None = None, status: bool = False
+        ) -> OutboundSendResult | None:
             if not current():
                 return OutboundSendResult("failed", error_kind="binding_changed")
-            return await send(content)
+            if not status and not body_allowed():
+                return OutboundSendResult("failed", error_kind="stopped")
+            if delivery is not None:
+                return await delivery.send(
+                    send, content, index=index, allowed=None if status else body_allowed
+                )
+            with dispatch_guard(lambda: status or body_allowed()):
+                return await send(content)
 
         session_id = session_id or self.session_id_for(im_type, event)
         user_event_id = segment.target.message_id if segment is not None else uuid4().hex
@@ -439,6 +519,10 @@ class IMRouter:
         delivery_loop = asyncio.get_running_loop()
         on_text_delta = publish_delta
         tracked = im_type == "qq" and isinstance(stream_session, TrackedStream)
+        if delivery is not None and stream_session is not None and tracked:
+            stream_session = ObservedStream(
+                stream_session, delivery, lambda: stop_delivery.is_set() or not body_allowed()
+            )
 
         async def send_progress() -> None:
             receipt = await send_observed(
@@ -463,7 +547,13 @@ class IMRouter:
                 stream_session,
                 stream_trace=stream_trace,
                 progress_sender=send_progress if im_type == "qq" else None,
-                should_stop=lambda: stop_delivery.is_set() or not current(),
+                # Checking the session header here on every token would put disk
+                # reads on the model's hot path. ObservedStream checks per frame.
+                should_stop=lambda: (
+                    stop_delivery.is_set()
+                    or not body_allowed()
+                    or (delivery is None and not current())
+                ),
             )
             relay_task = asyncio.create_task(relay.feed_from_queue(delta_queue, _STREAM_END))
             loop = asyncio.get_running_loop()
@@ -528,7 +618,10 @@ class IMRouter:
             logger.info("IM delivery cancelled stream_trace=%s", stream_trace)
             raise
         except Exception as exc:
-            fallback_text = map_exception(exc).message
+            cancelled = isinstance(exc, _IMRunCancelled)
+            if tracked or cancelled:
+                stop_delivery.set()
+            fallback_text = "本轮已取消。" if cancelled else map_exception(exc).message
             log_run_latency(
                 logger,
                 run_latency,
@@ -539,8 +632,7 @@ class IMRouter:
             if not current():
                 return
             if tracked and isinstance(stream_session, TrackedStream):
-                cancelled = isinstance(exc, _IMRunCancelled)
-                status_text = "本轮已取消。" if cancelled else fallback_text
+                status_text = fallback_text
                 state = stream_session.delivery_state()
                 if stream_session.has_started and not stream_session.is_failed:
                     await stream_session.abort(
@@ -553,7 +645,7 @@ class IMRouter:
                     state.failure is None or state.failure.recoverable
                 ):
                     receipt = await send_observed(
-                        send_fn,
+                        lambda content: send_fn(content, status=True),
                         OutboundContent(
                             chat_id=event.chat_id,
                             chat_scope=event.chat_scope,
@@ -569,6 +661,17 @@ class IMRouter:
                     "cancelled" if cancelled else "failed",
                     len(state.accepted_text),
                     status_outcome,
+                )
+                return
+            if segment is not None and (cancelled or not body_allowed()):
+                await send_fn(
+                    OutboundContent(
+                        chat_id=event.chat_id,
+                        chat_scope=event.chat_scope,
+                        reply_to_message_id=event.message_id,
+                        text=fallback_text,
+                    ),
+                    status=True,
                 )
                 return
             logger.exception(
@@ -613,9 +716,10 @@ class IMRouter:
             await _finish_relay(delta_queue, relay_task, relay)
             text = reply_prefix + agent_text
 
-        if not current():
+        if not current() or not body_allowed():
             return
-        self._register_user_alias(
+        await asyncio.to_thread(
+            self._register_user_alias,
             provider_or_send,
             im_type=im_type,
             event=event,
@@ -632,14 +736,25 @@ class IMRouter:
         else:
             image_events = [
                 item
-                for uid in segment.text_item_ids
-                if (item := self._bridge.persistent_event(session_id, uid)) is not None
-                and item.type == "assistant_message"
+                for item in await asyncio.to_thread(
+                    lambda: [
+                        self._bridge.persistent_event(session_id, uid)
+                        for uid in segment.text_item_ids
+                    ]
+                )
+                if item is not None and item.type == "assistant_message"
             ]
             assistant_event = image_events[-1] if image_events else None
             if not agent_text and not image_events and segment.interrupted:
                 return
         assistant_sources = tuple(item.uuid for item in image_events)
+        resumable = (
+            delivery is not None
+            and segment is not None
+            and not segment.interrupted
+            and segment.failure is None
+            and bool(assistant_sources)
+        )
         if any("generated_image" in item.payload for item in image_events):
             base = OutboundContent(
                 chat_id=event.chat_id,
@@ -665,7 +780,9 @@ class IMRouter:
                     try:
                         if im_type != "qq":
                             raise ValueError("image_channel_unsupported")
-                        path, name = self._bridge.generated_image_path(session_id, item.uuid)
+                        path, name = await asyncio.to_thread(
+                            self._bridge.generated_image_path, session_id, item.uuid
+                        )
                         parts.append(replace(base, image=OutboundImage(path, name)))
                     except (OSError, ValueError):
                         failed_parts.add(len(parts))
@@ -725,17 +842,59 @@ class IMRouter:
                         provider_message_id=receipt.provider_message_id,
                     )
 
+            prefix = replace(base, text=reply_prefix + "".join(prefix_text))
+            planned_images = False
+            has_static_prefix = bool(prefix.text and stream_session is None)
+
+            async def plan_images(prefix_receipt: OutboundSendResult | None = None) -> None:
+                nonlocal planned_images
+                if not resumable or delivery is None or failed_parts or planned_images:
+                    return
+                if prefix_receipt is not None and prefix_receipt.outcome != "delivered":
+                    return
+                image_plan = [
+                    ReplyPart(
+                        part.text,
+                        part.text_format,
+                        sources[i],
+                        image=part.image is not None,
+                        image_index=i,
+                    )
+                    for i, part in enumerate(parts)
+                ]
+                if has_static_prefix:
+                    image_plan.insert(
+                        0,
+                        ReplyPart(
+                            prefix.text,
+                            prefix.text_format,
+                            prefix_sources[0] if prefix_sources else sources[0],
+                            sources=tuple(prefix_sources),
+                            image_index=-1,
+                        ),
+                    )
+                await delivery.prepare(image_plan)
+                planned_images = True
+
+            async def send_image_part(
+                idx: int, content: OutboundContent
+            ) -> OutboundSendResult | None:
+                return await send_fn(
+                    content, index=(idx + int(has_static_prefix)) if planned_images else None
+                )
+
+            if not prefix.text or has_static_prefix:
+                await plan_images()
             await deliver_images(
-                replace(
-                    base,
-                    text=reply_prefix + "".join(prefix_text),
-                ),
+                prefix,
                 parts,
                 stream_session,
                 send_fn,
-                should_stop=lambda: stop_delivery.is_set() or not current(),
+                should_stop=lambda: stop_delivery.is_set() or not body_allowed() or not current(),
                 on_receipt=receipt_record,
                 failed_parts=frozenset(failed_parts),
+                send_part=send_image_part,
+                after_prefix=plan_images,
             )
             return
 
@@ -940,19 +1099,33 @@ class IMRouter:
                 )
                 citations = _source_suffix(final.payload.get("content_parts", []))
 
+                planned = [
+                    ReplyPart(
+                        (reply_prefix if i == 0 else "")
+                        + bubble.text
+                        + (citations if i == len(bubbles) - 1 else ""),
+                        text_format,
+                        final.uuid,
+                        menu=i == len(bubbles) - 1,
+                        span=(bubble.start, bubble.end),
+                    )
+                    for i, bubble in enumerate(bubbles)
+                ]
+                if resumable and delivery is not None:
+                    await delivery.prepare(planned)
+
                 async def send_part(index: int, bubble: Bubble) -> OutboundSendResult | None:
-                    last = index == len(bubbles) - 1
+                    part = planned[index]
                     receipt = await send_fn(
                         OutboundContent(
                             chat_id=event.chat_id,
                             chat_scope=event.chat_scope,
-                            text=(reply_prefix if index == 0 else "")
-                            + bubble.text
-                            + (citations if last else ""),
-                            text_format=text_format,
+                            text=part.text,
+                            text_format=part.text_format,
                             reply_to_message_id=event.message_id,
-                            controls=menu_controls() if last else None,
-                        )
+                            controls=menu_controls() if part.menu else None,
+                        ),
+                        index=index if resumable else None,
                     )
                     if receipt is not None and receipt.outcome == "delivered":
                         self._register_outbound_alias(
@@ -966,12 +1139,12 @@ class IMRouter:
                         )
                     return receipt
 
-                delivery = await send_bubbles(bubbles, send_part)
+                outcome = await send_bubbles(bubbles, send_part)
                 log_run_latency(
                     logger,
                     run_latency,
                     "im_turn_done",
-                    outcome=delivery.outcome,
+                    outcome=outcome.outcome,
                     delivery="natural",
                 )
                 return
@@ -980,6 +1153,19 @@ class IMRouter:
             text = reply_prefix + FALLBACK_TEXT
             include_menu = False
 
+        prepare_body = resumable and assistant_event is not None and include_menu
+        if prepare_body and delivery is not None and assistant_event is not None:
+            await delivery.prepare(
+                [
+                    ReplyPart(
+                        text,
+                        text_format,
+                        assistant_event.uuid,
+                        menu=include_menu,
+                        sources=assistant_sources,
+                    )
+                ]
+            )
         send_result = await send_fn(
             OutboundContent(
                 chat_id=event.chat_id,
@@ -988,7 +1174,8 @@ class IMRouter:
                 text_format=text_format,
                 reply_to_message_id=event.message_id,
                 controls=menu_controls() if include_menu else None,
-            )
+            ),
+            index=0 if prepare_body else None,
         )
         if assistant_event is not None and send_result is not None:
             self._register_outbound_alias(

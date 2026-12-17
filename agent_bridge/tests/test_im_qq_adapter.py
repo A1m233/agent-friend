@@ -21,13 +21,15 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from agent_bridge.protocols.im.adapters.qq import QQAdapter
+from agent_bridge.protocols.im.adapters.qq import QQAdapter, _guard_dispatch
+from agent_bridge.protocols.im.adapters.qq_delivery_errors import DispatchRevoked
 from agent_bridge.protocols.im.adapters.qq_media_logging import private_media_transport
 from agent_bridge.protocols.im.content import (
     OutboundAction,
@@ -37,10 +39,28 @@ from agent_bridge.protocols.im.content import (
 )
 from agent_bridge.protocols.im.control import menu_controls
 from agent_bridge.protocols.im.credentials import ImCredential
+from agent_bridge.protocols.im.dispatch_guard import dispatch_guard
 from agent_bridge.protocols.im.event import InboundEvent
 from agent_bridge.protocols.im.state import IMStateStore
 from agent_bridge.protocols.im.streaming import OutboundStreamContext
 from qqbot_agent_sdk.dto import MessageAttachment, QQMessageType
+
+
+@pytest.mark.asyncio
+async def test_last_http_check_yields_for_ledger_and_revalidates_target() -> None:
+    loop_thread = threading.get_ident()
+    active = threading.Event()
+    active.set()
+
+    def check_ledger() -> bool:
+        assert threading.get_ident() != loop_thread
+        active.clear()  # An unbind occurred while reading the business record.
+        return True
+
+    with dispatch_guard(active.is_set, storage_check=check_ledger), pytest.raises(DispatchRevoked):
+        await _guard_dispatch(httpx.Request("POST", "https://example.invalid/v2/users/u/messages"))
+    assert not active.is_set()
+
 
 # ---------- fixtures ----------
 
@@ -165,6 +185,135 @@ def resume_dir(tmp_path: Path) -> Path:
 @pytest.fixture
 def adapter(cred: ImCredential, resume_dir: Path) -> QQAdapter:
     return QQAdapter(cred=cred, resume_base_dir=resume_dir)
+
+
+@pytest.mark.asyncio
+async def test_recheck_target_after_sdk_token_wait(adapter: QQAdapter) -> None:
+    sent: list[str] = []
+    active = True
+
+    async def token() -> str:
+        nonlocal active
+        active = False
+        return "token"
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"id": "sent"})
+
+    client = httpx.AsyncClient
+    with (
+        patch(
+            "agent_bridge.protocols.im.adapters.qq.httpx.AsyncClient",
+            side_effect=lambda **kwargs: client(transport=httpx.MockTransport(transport), **kwargs),
+        ),
+        patch.object(adapter, "_start_websocket", new_callable=AsyncMock),
+    ):
+        adapter.start(AsyncMock())
+        assert adapter._startup_task is not None
+        await adapter._startup_task
+    try:
+        api = adapter._api
+        assert api is not None
+        with patch.object(api, "ensure_token", token), dispatch_guard(lambda: active):
+            result = await adapter.send(OutboundContent(chat_id="user", chat_scope="c2c", text="x"))
+            assert (result.outcome, result.error_kind) == ("failed", "binding_changed")
+            assert sent == []
+            # The same client can still ACK a button independently.
+            await api.acknowledge_interaction("button", code=0)
+            assert len(sent) == 1 and sent[0].endswith("/interactions/button")
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.asyncio
+async def test_late_keyboard_receipt_cannot_restore_cache_after_stop(adapter: QQAdapter) -> None:
+    async def late_receipt(*args: Any, **kwargs: Any) -> dict[str, str]:
+        await adapter.stop()
+        return {"id": "accepted"}
+
+    api = MagicMock()
+    api.post_c2c_message = AsyncMock(side_effect=late_receipt)
+    adapter._api = api
+    result = await adapter.send(
+        OutboundContent(chat_id="user", chat_scope="c2c", text="x", controls=menu_controls())
+    )
+    assert (result.outcome, result.provider_message_id) == ("delivered", "accepted")
+    assert adapter.controls_capability() == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_recheck_target_after_image_upload(adapter: QQAdapter, tmp_path: Path) -> None:
+    api = MagicMock()
+    api.post_c2c_message = AsyncMock()
+    adapter._api = api
+    adapter._http_client = MagicMock()
+    active = True
+
+    async def upload(**_: Any) -> str:
+        nonlocal active
+        active = False
+        return "file-info"
+
+    with (
+        patch("agent_bridge.protocols.im.adapters.qq.MediaUploader") as uploader,
+        dispatch_guard(lambda: active),
+    ):
+        uploader.return_value.upload = upload
+        result = await adapter.send(
+            OutboundContent(
+                chat_id="user",
+                chat_scope="c2c",
+                text="",
+                image=OutboundImage(tmp_path / "photo.png", "photo.png"),
+            )
+        )
+    assert (result.outcome, result.error_kind) == ("failed", "binding_changed")
+    api.post_c2c_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_recheck_target_before_keyboard_fallback(adapter: QQAdapter) -> None:
+    active = True
+
+    async def reject(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal active
+        active = False
+        return {"code": 400, "message": "keyboard rejected"}
+
+    api = MagicMock()
+    api.post_c2c_message = AsyncMock(side_effect=reject)
+    adapter._api = api
+    with dispatch_guard(lambda: active):
+        result = await adapter.send(
+            OutboundContent(chat_id="user", chat_scope="c2c", text="x", controls=menu_controls())
+        )
+    assert (result.outcome, result.error_kind) == ("failed", "binding_changed")
+    api.post_c2c_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_guard_keeps_accepted_prefix_without_further_send(adapter: QQAdapter) -> None:
+    api = MagicMock()
+    api.request = AsyncMock(return_value={"id": "stream"})
+    adapter._api = api
+    stream = adapter.open_text_stream(
+        OutboundStreamContext(
+            chat_id="user",
+            chat_scope="c2c",
+            reply_to_message_id="origin",
+            text_format="markdown",
+            stream_trace="trace",
+        )
+    )
+    assert stream is not None
+    await stream.update("accepted")
+    with dispatch_guard(lambda: False):
+        await stream.update("accepted tail")
+        await stream.finish("accepted tail")
+    api.request.assert_awaited_once()
+    assert stream.is_failed
+    assert not stream.is_completed
 
 
 @pytest.mark.asyncio

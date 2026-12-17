@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from agent.sessions.events import Event
 
     from ..assembly import BridgeRuntime
+    from ..presence import IMPresenceSnapshot
     from ..protocols.im.provider import OutboundSendResult
 
 logger = logging.getLogger(__name__)
@@ -60,30 +61,34 @@ class SessionDeliveryService:
         self._delivery_lock = threading.Lock()
         self.contact_lock = threading.RLock()
 
-    def destinations(self) -> list[dict[str, Any]]:
+    def _presence(self) -> tuple[IMPresenceSnapshot, ...]:
         im = self.runtime.im_runtime
         if im is None:
-            return []
+            return ()
         try:
-            presence = im.presence_snapshots()
+            return im.presence_snapshots()
         except IMStateReadError:
             logger.warning("Session delivery IM destinations are unavailable")
-            return []
+            return ()
+
+    @staticmethod
+    def _is_owner(p: IMPresenceSnapshot) -> bool:
+        return p.im_type == "qq" and p.chat_scope == "c2c" and p.chat_id == p.provider_bind_id
+
+    def destinations(self) -> list[dict[str, Any]]:
         return [
             {
                 "destination_id": p.destination_id,
                 "session_id": p.session_id,
                 "channel": p.im_type,
-                "recipient": "owner"
-                if p.im_type == "qq" and p.chat_scope == "c2c" and p.chat_id == p.provider_bind_id
-                else "unverified",
+                "recipient": "owner" if self._is_owner(p) else "unverified",
                 "online": p.online,
                 "proactive_supported": p.im_type == "qq" and p.chat_scope == "c2c",
                 "last_user_interaction_at": p.last_interaction_at.isoformat()
                 if p.last_interaction_at
                 else None,
             }
-            for p in presence
+            for p in self._presence()
         ]
 
     def submit(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -133,9 +138,9 @@ class SessionDeliveryService:
             raise ConversationAccessError("target_missing", "目标已不可用，请重新列出会话。")
         if not sessions.exists(source):
             raise ConversationAccessError("source_missing", "来源会话已不存在，不能继续投递。")
+        target_created_at = sessions.reader.identity(target).created_at
         destination = args.get("destination_id") if args.get("notify_im") else None
-        if destination:
-            self._validate_destination(target, str(destination), require_online=False)
+        selected = self._validate_destination(target, str(destination)) if destination else None
         attachments = []
         asset_ids = args.get("attachment_asset_ids", [])
         if asset_ids:
@@ -196,56 +201,53 @@ class SessionDeliveryService:
             and (not attachments or (len(attachments) == 1 and attachments[0]["kind"] == "image"))
         ):
             request["auto_qq"] = True
-            request["destination_id"] = self._preferred_qq(target)
+            selected = self._preferred_qq(target)
+            request["destination_id"] = selected.destination_id if selected else None
         with self._publishing_attachments(request):
-            row = self.store.submit(f"{source}:{run_id}:{call_id}", request)
+            row = self.store.submit(
+                f"{source}:{run_id}:{call_id}",
+                request,
+                im_binding_id=self._binding_id(selected, target_created_at),
+                target_created_at=target_created_at,
+            )
         self._wake_receipts.set()
         return self.receipt(row)
 
-    def _preferred_qq(self, target: str) -> str | None:
-        candidates = [
-            p
-            for p in self.destinations()
-            if p["session_id"] == target
-            and p["channel"] == "qq"
-            and p["recipient"] == "owner"
-            and p["proactive_supported"]
-        ]
-        preferred = max(
-            candidates,
+    @staticmethod
+    def _binding_id(selected: IMPresenceSnapshot | None, created_at: datetime) -> str | None:
+        if selected is None or selected.session_created_at != created_at:
+            return None
+        return selected.binding_id
+
+    def _preferred_qq(self, target: str) -> IMPresenceSnapshot | None:
+        return max(
+            (p for p in self._presence() if p.session_id == target and self._is_owner(p)),
             key=lambda p: (
-                p["online"],
-                p["last_user_interaction_at"] or "",
-                p["destination_id"],
+                p.online,
+                p.last_interaction_at.isoformat() if p.last_interaction_at else "",
+                p.destination_id,
             ),
             default=None,
         )
-        return str(preferred["destination_id"]) if preferred else None
 
     @staticmethod
     def receipt(row: dict[str, Any]) -> dict[str, Any]:
         return {k: row[k] for k in ("delivery_id", "conversation_state", "im_state", "error")}
 
-    def _validate_destination(
-        self, target: str, destination: str, *, require_online: bool = True
-    ) -> bool:
+    def _validate_destination(self, target: str, destination: str) -> IMPresenceSnapshot:
         found = next(
             (
                 p
-                for p in self.destinations()
-                if p["destination_id"] == destination and p["session_id"] == target
+                for p in self._presence()
+                if p.destination_id == destination and p.session_id == target
             ),
             None,
         )
-        if not found or found["recipient"] != "owner":
+        if not found or not self._is_owner(found):
             raise ConversationAccessError(
                 "binding_changed", "通知去向不再属于此用户会话，请重新发现绑定；不要猜测接收者。"
             )
-        if not found["proactive_supported"] or (require_online and not found["online"]):
-            raise ConversationAccessError(
-                "destination_unavailable", "所选IM暂不能主动发送，可只投递会话或稍后再决定。"
-            )
-        return bool(found["online"])
+        return found
 
     def start(self) -> None:
         if self._thread is None:
@@ -372,13 +374,20 @@ class SessionDeliveryService:
                     session_id=did,
                     initial_events=tuple(events),
                 ).session_id
-            destination = self._preferred_qq(target) if request["auto_qq"] else None
-            self.store.bind_first_target(did, target, destination)
+            target_created_at = manager.reader.identity(target).created_at
+            selected = self._preferred_qq(target) if request["auto_qq"] else None
+            self.store.bind_first_target(
+                did,
+                target,
+                selected.destination_id if selected else None,
+                self._binding_id(selected, target_created_at),
+                target_created_at,
+            )
             return True
 
     def _deliver_ready(self, row: dict[str, Any]) -> None:
         expected = row["conversation_state"]
-        row = self.store.get(row["delivery_id"])
+        row = self.store.get(row["delivery_id"], include_identity=True)
         if row["conversation_state"] != expected:
             return
         if row["conversation_state"] != "queued" and not (
@@ -394,6 +403,7 @@ class SessionDeliveryService:
             current = self.store.get(did)
             self.store.update(
                 did,
+                expected_im_state=row["im_state"],
                 conversation_state=state
                 if current["conversation_state"] == "queued"
                 else current["conversation_state"],
@@ -429,7 +439,7 @@ class SessionDeliveryService:
             elif not self._resolve_first_target(row):
                 close("only_archived_conversations", "cancelled")
                 return
-            row = self.store.get(did)
+            row = self.store.get(did, include_identity=True)
             request = row["request"]
         target = request["target_session_id"]
         try:
@@ -489,7 +499,13 @@ class SessionDeliveryService:
                     )
                 ):
                     raise _ReceiptClosed()
-                if runtime.persistent_session_manager.is_archived(target):
+                manager = runtime.persistent_session_manager
+                # The target writer already owns this session. Recheck inside that lease.
+                if row["target_created_at"] and manager.reader.identity(target).created_at != (
+                    datetime.fromisoformat(row["target_created_at"])
+                ):
+                    raise ConversationAccessError("target_missing", "目标会话已不可用。")
+                if manager.is_archived(target):
                     raise ConversationAccessError("target_missing", "目标会话已归档。")
                 yield
                 if runtime.notification_service is not None:
@@ -599,24 +615,35 @@ class SessionDeliveryService:
         if im is None or row["im_state"] != "pending" or row["conversation_state"] != "committed":
             return
         request, did = row["request"], row["delivery_id"]
-        if row["message_id"] != f"delivery-{did}":
-            self.store.update(did, im_state="failed", error="delivery_identity_mismatch")
-            return
-        fact = self._received_message(row, active=True)
+
+        def reject(reason: str) -> None:
+            self.store.update(did, expected_im_state="pending", im_state="failed", error=reason)
+
+        fact = (
+            self._received_message(row, active=True)
+            if row["message_id"] == f"delivery-{did}"
+            else None
+        )
         if fact is None:
-            self.store.update(did, im_state="failed", error="delivery_identity_mismatch")
+            reject("delivery_identity_mismatch")
             return
+        binding_id = row["im_binding_id"]
+        if not binding_id or not row["target_created_at"]:
+            reject("binding_changed")
+            return
+        created_at = datetime.fromisoformat(row["target_created_at"])
         try:
-            online = self._validate_destination(
-                request["target_session_id"],
-                request["destination_id"],
-                require_online=False,
+            selected = self._validate_destination(
+                request["target_session_id"], request["destination_id"]
             )
         except ConversationAccessError as exc:
-            self.store.update(did, im_state="failed", error=exc.code)
+            reject(exc.code)
             return
-        if not online:
-            self.store.update(did, error="provider_unavailable")
+        if binding_id != self._binding_id(selected, created_at):
+            reject("binding_changed")
+            return
+        if not selected.online:
+            self.store.update(did, expected_im_state="pending", error="provider_unavailable")
             return
 
         def settle(result: OutboundSendResult) -> None:
@@ -658,7 +685,7 @@ class SessionDeliveryService:
                 )
 
             deliver_once(
-                [DeliveryAttempt(claim, settle)],
+                [DeliveryAttempt(claim, settle, retry_settlement=True)],
                 lambda: im.send_proactive(
                     request["destination_id"],
                     fact.payload["content"],
@@ -676,6 +703,8 @@ class SessionDeliveryService:
                     ),
                     image=image,
                     prepared_event_uuid=row["message_id"],
+                    expected_binding_id=binding_id,
+                    expected_created_at=created_at,
                 ),
             )
         logger.info(

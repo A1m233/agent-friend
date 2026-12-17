@@ -6,6 +6,7 @@ import hashlib
 import json
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from typing import Any
 
 from ..attachments.models import AttachmentRef
@@ -25,6 +26,8 @@ class UserInput:
     surface: InteractionSurfaceId | None = None
     interaction_destination_id: str | None = None
     turn_context: str | None = None
+    # A condition on the write, independent of the original platform fingerprint.
+    expected_session_created_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.message_id.strip():

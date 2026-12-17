@@ -33,6 +33,8 @@ def service(tmp_path: Path) -> SessionDeliveryService:
     presence = SimpleNamespace(
         destination_id="qq-owner",
         session_id="target",
+        binding_id="original",
+        session_created_at=store.session_head("target").created_at,
         im_type="qq",
         chat_scope="c2c",
         chat_id="owner",
@@ -243,6 +245,133 @@ def test_deleted_source_purges_retained_prepared_body(service: SessionDeliverySe
     assert service.store.pending() == []
     with pytest.raises(ValueError, match="delivery_not_found"):
         service.store.get(row["delivery_id"])
+
+
+@pytest.mark.parametrize("change", ["reconnect", "rebound", "recreated", "missing"])
+def test_share_freezes_original_identity_across_restart(
+    service: SessionDeliveryService, change: str
+) -> None:
+    im = cast(Any, service.runtime.im_runtime)
+    presence = im.presence_snapshots()[0]
+    presence.online = False
+    did = submit(service)["delivery_id"]
+    service.deliver_pending()
+    original_created_at = presence.session_created_at
+    if change == "rebound":
+        presence.binding_id = "returned-to-original-account"
+    elif change == "recreated":
+        presence.session_created_at += timedelta(seconds=1)
+    elif change == "missing":
+        presence.binding_id = None
+    presence.online = True
+    restarted = SessionDeliveryService(service.runtime)
+    assert submit(restarted)["delivery_id"] == did
+    restarted.deliver_pending()
+    restarted.deliver_pending()
+    saved = restarted.store.get(did)
+    assert saved["conversation_state"] == "committed"
+    for public in (saved, saved["request"], restarted.store.recent("source")[0]):
+        assert "im_binding_id" not in public and "target_created_at" not in public
+    assert "binding_id" not in restarted.destinations()[0]
+    if change == "reconnect":
+        assert saved["im_state"] == "delivered"
+        im.send_proactive.assert_called_once()
+        assert im.send_proactive.call_args.kwargs["expected_binding_id"] == "original"
+        assert im.send_proactive.call_args.kwargs["expected_created_at"] == original_created_at
+    else:
+        im.send_proactive.assert_not_called()
+        assert (saved["im_state"], saved["error"]) == ("failed", "binding_changed")
+
+
+def test_queued_share_cannot_write_to_recreated_session(service: SessionDeliveryService) -> None:
+    did = submit(service)["delivery_id"]
+    manager = service.runtime.persistent_session_manager
+    manager.delete("target")
+    manager.create("default", "test/model", session_id="target")
+    service.deliver_pending()
+    assert service.store.get(did)["conversation_state"] == "failed"
+    assert not any(e.type == "assistant_message" for e in manager.open("target").events)
+    service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
+
+
+def test_first_contact_freezes_binding_only_when_target_selected(
+    service: SessionDeliveryService,
+) -> None:
+    im = cast(Any, service.runtime.im_runtime)
+    presence = im.presence_snapshots()[0]
+    manager = service.runtime.persistent_session_manager
+    manager.archive("source")
+    manager.create("default", "test/model", session_id="inner", origin_kind="inner_world")
+    service.may_introduce = lambda *_: True
+    did = service.submit(
+        {
+            "__agent_friend_current_session_id": "inner",
+            "__agent_friend_run_id": "wake",
+            "__agent_friend_tool_call_id": "hello",
+            "content": "Hello",
+        }
+    )["delivery_id"]
+    assert service.store.get(did, include_identity=True)["im_binding_id"] is None
+    presence.binding_id = "at-selection"
+    presence.online = False
+    service.deliver_pending()
+    row = service.store.get(did, include_identity=True)
+    assert row["im_binding_id"] == "at-selection"
+    assert row["im_state"] == "pending"
+    presence.binding_id = "rebound"
+    presence.online = True
+    restarted = SessionDeliveryService(service.runtime)
+    restarted.deliver_pending()
+    assert restarted.store.get(did)["error"] == "binding_changed"
+    im.send_proactive.assert_not_called()
+
+
+def test_late_binding_check_cannot_erase_concurrent_delivery(
+    service: SessionDeliveryService,
+) -> None:
+    did = submit(service)["delivery_id"]
+    im = cast(Any, service.runtime.im_runtime)
+
+    def recheck() -> tuple[()]:
+        assert service.store.claim_im(did)
+        service.store.update(did, im_state="delivered", provider_receipt="other-worker")
+        return ()
+
+    im.presence_snapshots = recheck
+    service.deliver_pending()
+    saved = service.store.get(did)
+    assert (saved["im_state"], saved["provider_receipt"], saved["error"]) == (
+        "delivered",
+        "other-worker",
+        None,
+    )
+    im.send_proactive.assert_not_called()
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_platform_receipt_failure_only_retries_recording(
+    service: SessionDeliveryService, monkeypatch: pytest.MonkeyPatch, after_commit: bool
+) -> None:
+    did = submit(service)["delivery_id"]
+    original = service.store.update
+    interrupted = False
+
+    def fail_once(key: str, **values: Any) -> None:
+        nonlocal interrupted
+        if values.get("im_state") == "delivered" and not interrupted:
+            interrupted = True
+            if after_commit:
+                original(key, **values)
+            raise OSError("receipt unavailable")
+        original(key, **values)
+
+    monkeypatch.setattr(service.store, "update", fail_once)
+    service.deliver_pending()
+    assert interrupted
+    restarted = SessionDeliveryService(service.runtime)
+    restarted.deliver_pending()
+    assert restarted.store.get(did)["provider_receipt"] == "provider-id"
+    service.runtime.im_runtime.send_proactive.assert_called_once()  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize("im_state", ["delivered", "unknown"])
@@ -656,9 +785,11 @@ def test_public_markdown_delivery_keeps_body_and_assistant_role_after_reload(
     assert [m.content for m in restored.messages if m.role == "assistant"] == [content]
 
 
+@pytest.mark.parametrize("verified", [True, False])
 def test_legacy_queued_image_survives_service_restart_and_delivers_once(
     service: SessionDeliveryService,
     tmp_path: Path,
+    verified: bool,
 ) -> None:
     assets = AttachmentStore(tmp_path / "assets")
     draft, ref = assets.import_image_bytes(
@@ -678,6 +809,12 @@ def test_legacy_queued_image_survives_service_restart_and_delivers_once(
             "destination_id": "qq-owner",
             "attachments": [ref.to_dict()],
         },
+        im_binding_id="original" if verified else None,
+        target_created_at=(
+            service.runtime.persistent_session_manager.reader.identity("target").created_at
+            if verified
+            else None
+        ),
     )
     cast(SimpleNamespace, service.runtime).attachment_store = AttachmentStore(tmp_path / "assets")
     restarted = SessionDeliveryService(service.runtime)
@@ -700,14 +837,19 @@ def test_legacy_queued_image_survives_service_restart_and_delivers_once(
     settled = reconcile_attachments(restarted.runtime, threading.Event())
     assert settled is not None and settled["removed_assets"] == 0
     receipt = restarted.store.get(row["delivery_id"])
-    assert (receipt["conversation_state"], receipt["im_state"]) == ("committed", "delivered")
+    assert receipt["conversation_state"] == "committed"
     im = service.runtime.im_runtime
     assert im is not None
     send = cast(Mock, im.send_proactive)
-    send.assert_called_once()
-    image = send.call_args.kwargs["image"]
-    assert image.path == assets.verify(ref.asset_id)
-    assert image.display_name == "legacy.png"
+    if verified:
+        assert receipt["im_state"] == "delivered"
+        send.assert_called_once()
+        image = send.call_args.kwargs["image"]
+        assert image.path == assets.verify(ref.asset_id)
+        assert image.display_name == "legacy.png"
+    else:
+        assert (receipt["im_state"], receipt["error"]) == ("failed", "binding_changed")
+        send.assert_not_called()
     restored = JsonlSessionStore(service.runtime.settings.sessions_dir).load("target")
     messages = [e for e in restored.events if e.type == "assistant_message"]
     assert len(messages) == 1

@@ -50,7 +50,7 @@
 
 启用 `notify_bound_im` 的触发记录同时登记通知计划。[定时任务 IM 投递][py:ScheduledIMNotifications.deliver_pending]等待终态，只处理完成、失败、中断和拒绝。准备时取目标会话当时的全部绑定，按目的地去重并[固定正文和收件人][py:ScheduledNotificationStore.prepare]。没有绑定就跳过。[结果正文][py:final_run_text]按[定时 IM 的取文规则][reply-display]选取，不能拿桌面当前可见的末条文字代替。缺少可用正文时可提示查看原会话。读取已完成执行的历史出错时，通知记为失败。
 
-每个目的地[领取发送资格][py:ScheduledNotificationStore.claim]时先持久化 `unknown`，再[复核当前绑定并发送][py:IMRuntime.send_proactive]。发现绑定缺失或指向其他会话时，发送端返回 `binding_changed`，账本[记为跳过][py:ScheduledNotificationStore.settle]。若账号离线，可能在核对绑定前就返回失败。[IM 目的地][im]不含绑定更新时间，切走后再切回原会话仍可能收到通知。
+执行时保留原会话创建身份。准备通知时才按目标冻结绑定，随后每个目的地[领取发送资格][py:ScheduledNotificationStore.claim]时先持久化 `unknown`，再[复核原目标并发送][py:IMRuntime.send_proactive]。准备前切回原会话可选中，准备后切走再切回则旧目标失效。永久删除、同 ID 重建或旧记录缺证时禁止新发。按[投递结果][py:ScheduledNotificationStore.settle]逐目标结算，回执保存出错只补记原事实。[IM 资格规则][im]也适用于重启后的待发项。
 
 重启只继续未尝试的目的地，不重发失败或未知项。通知计划 `settled` 只表示没有待发项，具体结果查[逐目的地回执][py:ScheduledNotificationStore.summary]。这些回执和[桌面通知][notifications]都不改变执行结果。
 
@@ -62,7 +62,7 @@
 - [领取提醒][py:TodoStore.claim_pending]时回收过期领取，并选取未失效且已到重试时间的记录。投递准备失败时由[提醒驱动][py:ReminderDriver.run_due]安排下次尝试。[提醒唤醒时间][py:TodoStore.next_wakeup_at]只计计划、待发和失败重试。若只剩已领取记录，租约到期本身不会唤醒提醒驱动。
 - [投递编排][py:ReminderDeliveryOrchestrator.deliver_batch]按[最近真人交互、回退与冻结规则][meaning]选定本次历史落点和目的地。[智能模式][py:DestinationPolicy.decide]依据前台桌面和在线 IM 活动决定是否额外提醒。优先桌面时不发额外提示，仍写会话。选择全部渠道时，可同时发往选定的一个 IM 目的地和桌宠。每次新触发重新选择。
 - 先用触发 ID 幂等写入 `todo_reminder` 会话事件，再处理固定提醒并记录会话投递 `delivered`。编排器将桌宠提示交给[通知服务][py:NotificationService.on_todo]后，旧渠道记录只留下委托凭据。随后同批同目标的提醒可合并发起一次系统触发。Agent 回复单独记录状态，失败不重跑已投递的提醒。
-- [IM 固定提醒和 Agent 回复][py:TodoStore.list_deliveries]各有记录。只有固定提醒确认送达的项才有资格追加 IM 回复。发送前[登记尝试][py:TodoStore.begin_delivery_attempt]，结果未知时不自动重发或改投。会话已投递、Agent 已完成、IM 固定提醒结果未知可以同时成立。
+- [IM 固定提醒和 Agent 回复][py:TodoStore.list_deliveries]各有记录。按冻结的绑定及创建身份[领取发送资格][py:TodoStore.claim_im_delivery]。合并的 Agent 正文只有在每一项固定提醒都确认送达且仍有资格时才发送，不能拆分时整段跳过。[结算原回执][py:TodoStore.settle_im_delivery]失败不改写生成结果。结果未知不自动重发或改投。
 
 ## 界面上的重试会重做什么？
 
@@ -135,7 +135,8 @@
 [py:DestinationPolicy.decide]: ../../../agent_bridge/src/agent_bridge/presence.py
 [py:NotificationService.on_todo]: ../../../agent_bridge/src/agent_bridge/notifications/service.py
 [py:TodoStore.list_deliveries]: ../../../agent/src/agent/todos/store.py
-[py:TodoStore.begin_delivery_attempt]: ../../../agent/src/agent/todos/store.py
+[py:TodoStore.claim_im_delivery]: ../../../agent/src/agent/todos/store.py
+[py:TodoStore.settle_im_delivery]: ../../../agent/src/agent/todos/store.py
 [coordinator-tests]: ../../../agent/tests/test_scheduling.py
 [time-tests]: ../../../agent/tests/test_todo_recurrence.py
 [task-tests]: ../../../agent/tests/test_scheduled_tasks.py

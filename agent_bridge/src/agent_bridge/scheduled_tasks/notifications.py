@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from agent.scheduled_tasks import ScheduledOccurrence, ScheduledTaskStore
+from agent.sessions.errors import SessionNotFoundError
 from agent.sessions.events import Event
 from agent.sessions.reading import EventFilter, session_reader
 from agent.sessions.store import SessionStore
@@ -123,21 +125,38 @@ class ScheduledIMNotifications:
         if outcome not in _NOTIFIABLE:
             ledger.close_unprepared(occurrence.id, "outcome_not_notified")
             return
-        if ledger.summary(occurrence.id)["state"] == "pending":
+        plan = ledger.plan(occurrence.id)
+        if plan.state not in ("pending", "ready"):
+            return
+        session_id = occurrence.session_id
+        created_at = plan.session_created_at
+        if not session_id or created_at is None:
+            ledger.skip_unsent(occurrence.id, "session_identity_unknown")
+            return
+        try:
+            current = session_reader(self._sessions).identity(session_id)
+        except SessionNotFoundError:
+            ledger.skip_unsent(occurrence.id, "session_missing")
+            return
+        if current.created_at != created_at:
+            ledger.skip_unsent(occurrence.id, "session_changed")
+            return
+        if plan.state == "pending":
             if self._im is None:
                 ledger.close_unprepared(occurrence.id, "im_runtime_unavailable", failed=True)
                 return
-            session_id = occurrence.session_id or occurrence.task_snapshot.target_session_id
-            targets = tuple(
-                item.destination_id
+            targets = {
+                item.destination_id: item.binding_id
+                if item.session_created_at == created_at
+                else None
                 for item in self._im.presence_snapshots()
                 if item.session_id == session_id
-            )
+            }
             if not targets:
                 ledger.close_unprepared(occurrence.id, "no_binding")
                 return
             text = ""
-            if occurrence.run_id and session_id:
+            if occurrence.run_id:
                 try:
                     with session_reader(self._sessions).snapshot(
                         session_id, cancel_check=self._check_stop
@@ -164,8 +183,7 @@ class ScheduledIMNotifications:
                     if outcome == "completed":
                         ledger.close_unprepared(occurrence.id, "result_unavailable", failed=True)
                         return
-                    # A rejected request may have no persisted session/run at all.
-                    # Its known terminal status is still sufficient for a failure notice.
+                    # A rejected request can have a verified target but no run body.
             if not text:
                 text = "请在原会话查看执行记录。"
             ledger.prepare(
@@ -173,15 +191,31 @@ class ScheduledIMNotifications:
                 f"定时任务：{occurrence.task_snapshot.name}\n{_STATUS[outcome]}\n\n{text}",
                 targets,
             )
-        for delivery in ledger.summary(occurrence.id)["deliveries"]:
+            # Another worker may have prepared first. Always use the winning
+            # transaction's text and targets together, never reselect on recovery.
+            plan = ledger.plan(occurrence.id)
+        for destination_id, binding_id in ledger.pending_destinations(occurrence.id):
             if self._stopping.is_set():
                 return
-            if delivery["state"] != "pending":
-                continue
-            self._send(occurrence.id, str(delivery["destination_id"]))
+            try:
+                if not binding_id:
+                    ledger.skip_unsent(
+                        occurrence.id, "binding_identity_unknown", destination_id=destination_id
+                    )
+                    continue
+                self._send(occurrence.id, destination_id, binding_id, created_at, plan.text)
+            except Exception:
+                logger.exception("Scheduled IM delivery unconfirmed occurrence=%s", occurrence.id)
         ledger.finish(occurrence.id)
 
-    def _send(self, occurrence_id: str, destination_id: str) -> None:
+    def _send(
+        self,
+        occurrence_id: str,
+        destination_id: str,
+        binding_id: str,
+        created_at: datetime,
+        text: str,
+    ) -> None:
         from ..protocols.im.delivery.once import DeliveryAttempt, deliver_once
         from ..protocols.im.provider import OutboundSendResult
 
@@ -200,11 +234,22 @@ class ScheduledIMNotifications:
             if self._im is None:
                 return OutboundSendResult("failed", error_kind="im_runtime_unavailable")
             return self._im.send_proactive(
-                destination_id, ledger.text(occurrence_id), text_format="markdown"
+                destination_id,
+                text,
+                text_format="markdown",
+                expected_binding_id=binding_id,
+                expected_created_at=created_at,
             )
 
         deliver_once(
-            [DeliveryAttempt(lambda: ledger.claim(occurrence_id, destination_id), settle)], send
+            [
+                DeliveryAttempt(
+                    lambda: ledger.claim(occurrence_id, destination_id),
+                    settle,
+                    retry_settlement=True,
+                )
+            ],
+            send,
         )
 
     def _check_stop(self) -> None:

@@ -54,6 +54,21 @@ class SessionDeliveryStore:
                 db.execute(
                     "CREATE UNIQUE INDEX delivery_receipt_order ON deliveries(receipt_order)"
                 )
+            # Keep the accepted route separate from the caller's request fingerprint.
+            # Never backfill it from the account that happens to be online at upgrade.
+            if "im_binding_id" not in columns:
+                db.execute("ALTER TABLE deliveries ADD COLUMN im_binding_id TEXT")
+            if "target_created_at" not in columns:
+                db.execute("ALTER TABLE deliveries ADD COLUMN target_created_at TEXT")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS delivery_queued ON deliveries(conversation_state) "
+                "WHERE conversation_state='queued'"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS delivery_im_state ON deliveries(im_state)")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS delivery_feedback ON deliveries(created_at) "
+                "WHERE feedback_state='pending'"
+            )
             db.execute(
                 "UPDATE deliveries SET im_state='unknown',error='interrupted_send', "
                 "feedback_state=CASE WHEN conversation_state='queued' THEN 'none' ELSE 'pending' END, "
@@ -78,7 +93,13 @@ class SessionDeliveryStore:
             return _DELIVERY_REFS.references(db, candidates, check)
 
     def submit(
-        self, operation_key: str, request: dict[str, Any], *, ttl_seconds: int = 1800
+        self,
+        operation_key: str,
+        request: dict[str, Any],
+        *,
+        ttl_seconds: int = 1800,
+        im_binding_id: str | None = None,
+        target_created_at: datetime | None = None,
     ) -> dict[str, Any]:
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True)
         fingerprint = hashlib.sha256(raw.encode()).hexdigest()
@@ -101,7 +122,9 @@ class SessionDeliveryStore:
                 return self._decode(existing)
             delivery_id = str(uuid4())
             db.execute(
-                "INSERT INTO deliveries (delivery_id,operation_key,fingerprint,request_json,im_state,created_at,expires_at) VALUES (?,?,?,?,?,?,?)",
+                """INSERT INTO deliveries (delivery_id,operation_key,fingerprint,request_json,
+                   im_state,created_at,expires_at,im_binding_id,target_created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     delivery_id,
                     operation_key,
@@ -110,14 +133,20 @@ class SessionDeliveryStore:
                     "pending" if request.get("destination_id") else "not_requested",
                     now.isoformat(),
                     (now + timedelta(seconds=ttl_seconds)).isoformat(),
+                    im_binding_id,
+                    target_created_at.isoformat() if target_created_at else None,
                 ),
             )
         return self.get(delivery_id)
 
     @staticmethod
-    def _decode(row: sqlite3.Row) -> dict[str, Any]:
+    def _decode(row: sqlite3.Row, *, include_identity: bool = False) -> dict[str, Any]:
         result = dict(row)
         result["request"] = json.loads(result.pop("request_json"))
+        if not include_identity:
+            # The public receipt and the model's recent delivery view use this projection.
+            result.pop("im_binding_id")
+            result.pop("target_created_at")
         return result
 
     def for_message(self, session_id: str, message_id: str) -> list[dict[str, Any]]:
@@ -143,14 +172,14 @@ class SessionDeliveryStore:
             for r in rows
         ]
 
-    def get(self, delivery_id: str) -> dict[str, Any]:
+    def get(self, delivery_id: str, *, include_identity: bool = False) -> dict[str, Any]:
         with self.connection() as db:
             row = db.execute(
                 "SELECT * FROM deliveries WHERE delivery_id=?", (delivery_id,)
             ).fetchone()
             if row is None:
                 raise ValueError("delivery_not_found")
-            return self._decode(row)
+            return self._decode(row, include_identity=include_identity)
 
     def pending(self) -> list[dict[str, Any]]:
         with self.connection() as db:
@@ -224,15 +253,30 @@ class SessionDeliveryStore:
                 )
             ]
 
-    def bind_first_target(self, delivery_id: str, target: str, destination: str | None) -> None:
+    def bind_first_target(
+        self,
+        delivery_id: str,
+        target: str,
+        destination: str | None,
+        im_binding_id: str | None = None,
+        target_created_at: datetime | None = None,
+    ) -> None:
         with self.connection() as db:
             db.execute(
                 """UPDATE deliveries SET request_json=json_set(request_json,
                    '$.target_session_id', ?, '$.destination_id', ?),
+                   im_binding_id=?, target_created_at=?,
                    im_state=CASE WHEN im_state IN ('not_requested','pending') THEN ? ELSE im_state END
                    WHERE delivery_id=? AND conversation_state='queued'
                    AND json_extract(request_json,'$.target_session_id')=''""",
-                (target, destination, "pending" if destination else "not_requested", delivery_id),
+                (
+                    target,
+                    destination,
+                    im_binding_id,
+                    target_created_at.isoformat() if target_created_at else None,
+                    "pending" if destination else "not_requested",
+                    delivery_id,
+                ),
             )
 
     def recent(self, source_session_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
@@ -261,7 +305,9 @@ class SessionDeliveryStore:
                 (source_session_id,),
             )
 
-    def update(self, delivery_id: str, **values: Any) -> None:
+    def update(
+        self, delivery_id: str, *, expected_im_state: str | None = None, **values: Any
+    ) -> None:
         allowed = {
             "conversation_state",
             "im_state",
@@ -277,7 +323,12 @@ class SessionDeliveryStore:
             row = db.execute(
                 "SELECT * FROM deliveries WHERE delivery_id=?", (delivery_id,)
             ).fetchone()
-            if row is None or all(row[key] == value for key, value in values.items()):
+            # A late preflight must not replace another worker's claim or actual receipt.
+            if (
+                row is None
+                or (expected_im_state is not None and row["im_state"] != expected_im_state)
+                or all(row[key] == value for key, value in values.items())
+            ):
                 return
             current = dict(row) | values
             if values.get("conversation_state") == "committed" and row["receipt_order"] is None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
@@ -151,8 +152,29 @@ class _IMRuntime:
     def __init__(self, *, outcome: str = "delivered") -> None:
         self.outcome = outcome
         self.sent: list[tuple[str, str]] = []
+        self.target = SimpleNamespace(
+            session_id="im:qq:chat",
+            destination_id="qq|bind|c2c|chat|im:qq:chat",
+            binding_id="original",
+            session_created_at=datetime.now(UTC),
+        )
 
-    def send_proactive(self, destination_id: str, text: str) -> OutboundSendResult:
+    def presence_snapshots(self) -> tuple[SimpleNamespace, ...]:
+        return (self.target,)
+
+    def send_proactive(
+        self,
+        destination_id: str,
+        text: str,
+        *,
+        expected_binding_id: str,
+        expected_created_at: datetime,
+    ) -> OutboundSendResult:
+        if (
+            expected_binding_id != self.target.binding_id
+            or expected_created_at != self.target.session_created_at
+        ):
+            return OutboundSendResult("failed", error_kind="binding_changed")
         self.sent.append((destination_id, text))
         return OutboundSendResult(cast(Any, self.outcome))
 
@@ -207,6 +229,51 @@ def test_im_approval_logs_in_continues_same_session_and_returns_to_frozen_destin
     assert kwargs["metadata"]["interaction_destination_id"] == destination
     assert kwargs["conversation_runner"] is not None
     assert completed.continuation_run_id == kwargs["run_id"]
+
+
+@pytest.mark.parametrize("change", ["rebound", "recreated", "during_run"])
+def test_auth_return_cannot_follow_replacement_binding_or_session(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    service = _service(_AuthHandler())
+    runtime = _Runtime()
+    im_runtime = _IMRuntime()
+    orchestrator = SocialAuthOrchestrator(
+        service=service,
+        agent_runtime=cast(AgentRuntime, runtime),
+        im_runtime=cast(Any, im_runtime),
+    )
+    _run_threads_inline(orchestrator, monkeypatch)
+
+    def request_login() -> str:
+        return service.request_auth(
+            session_id=im_runtime.target.session_id,
+            platform="xiaohongshu",
+            missing_capabilities=("note_body",),
+            reason="需要正文",
+            origin_surface="im:qq",
+            origin_destination_id=im_runtime.target.destination_id,
+        ).request_id
+
+    request_id = request_login()
+    if change == "during_run":
+        submit = runtime.submit
+
+        def switch_during_run(event: SystemTriggerEvent, **kwargs: Any) -> RunHandle:
+            im_runtime.target.binding_id = "replacement"
+            return submit(event, **kwargs)
+
+        monkeypatch.setattr(runtime, "submit", switch_during_run)
+    elif change == "rebound":
+        im_runtime.target.binding_id = "replacement"
+    else:
+        im_runtime.target.session_created_at += timedelta(seconds=5)
+    assert request_login() == request_id
+    orchestrator.approve(request_id)
+    final = orchestrator.get(request_id)
+    assert (final.status, final.error_kind) == ("continuation_failed", "binding_changed")
+    assert len(runtime.submissions) == int(change == "during_run")
+    assert im_runtime.sent == []
 
 
 def test_desktop_approval_keeps_continuation_in_conversation(

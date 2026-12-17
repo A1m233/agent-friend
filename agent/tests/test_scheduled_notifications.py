@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,10 +14,75 @@ from agent.scheduled_tasks import (
     ScheduledTaskService,
     ScheduledTaskStore,
 )
+from agent.scheduled_tasks.delivery import ScheduledNotificationStore
 from agent.scheduling import FixedIntervalSchedule
 from agent.tools.builtin.scheduled_task_manage import ScheduledTaskManageTool
 
 NOW = datetime(2026, 10, 27, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_recovery_poll_cost_ignores_settled_history(tmp_path: Path, analyzed: bool) -> None:
+    store = ScheduledTaskStore(tmp_path / "tasks.db")
+    service = ScheduledTaskService(store, clock=lambda: NOW)
+    task = service.create(
+        name="test",
+        instruction="work",
+        persona_name="default",
+        model_id="fake",
+        target_session_id="s",
+        schedule=FixedIntervalSchedule(NOW + timedelta(hours=1), 3600),
+        notify_bound_im=True,
+    )
+    key = service.run_now(task.id).id
+    store.claim_pending(NOW)
+    store.mark_terminal(
+        key,
+        outcome=ScheduledOccurrenceOutcome.COMPLETED,
+        reason_code="test",
+        now=NOW,
+        session_created_at=NOW,
+    )
+    store.notifications.prepare(key, "result", {"qq": "binding"})
+    steps = 0
+
+    def step() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    @contextmanager
+    def measured() -> Iterator[sqlite3.Connection]:
+        with store._connect() as conn:
+            conn.set_progress_handler(step, 1)
+            yield conn
+
+    ledger = ScheduledNotificationStore(measured, store._transaction)
+    costs = []
+    old = 0
+    for size in (10, 1000):
+        with store._transaction() as conn:
+            conn.executemany(
+                """INSERT INTO scheduled_occurrences(
+                     id, task_id, task_revision, trigger_kind, scheduled_at_utc, task_snapshot_json,
+                     state, outcome, reason_code, coalesced_count, created_at, updated_at, finished_at)
+                   SELECT ?, task_id, task_revision, trigger_kind, scheduled_at_utc, task_snapshot_json,
+                     state, outcome, reason_code, coalesced_count, created_at, updated_at, finished_at
+                   FROM scheduled_occurrences WHERE id=?""",
+                [(str(i), key) for i in range(old, size)],
+            )
+            conn.executemany(
+                "INSERT INTO scheduled_notifications(occurrence_id,state) VALUES (?,'settled')",
+                [(str(i),) for i in range(old, size)],
+            )
+            if analyzed:
+                conn.execute("ANALYZE")
+        old = size
+        steps = 0
+        assert ledger.pending_ids() == [key]
+        assert ledger.pending_destinations(key) == [("qq", "binding")]
+        costs.append(steps)
+    assert costs[1] <= costs[0] + 100
 
 
 def test_flag_updates_snapshots_and_legacy_migration(tmp_path: Path) -> None:

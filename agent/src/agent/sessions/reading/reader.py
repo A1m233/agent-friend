@@ -7,6 +7,8 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from datetime import datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 from ..business_index.admission import ReceiptRead
@@ -30,6 +32,39 @@ if TYPE_CHECKING:
 class SessionReader:
     def __init__(self, store: JsonlSessionStore) -> None:
         self._store = store
+        self._cached_creation = lru_cache(maxsize=128)(self._read_creation)
+
+    def _file_identity(self, session_id: str) -> tuple[int, int, int]:
+        from ..errors import SessionNotFoundError
+
+        path = self._store._existing_path(session_id)
+        if path is None:
+            raise SessionNotFoundError(f"会话不存在: {session_id}")
+        try:
+            device, inode, _, _, birth = self._store._version(path.stat())
+        except FileNotFoundError as exc:
+            raise SessionNotFoundError("会话文件已删除") from exc
+        return device, inode, birth
+
+    def _read_creation(self, session_id: str, identity: tuple[int, int, int]) -> datetime:
+        head = self._store.session_head(session_id)
+        if head.session_id != session_id:
+            raise SessionCorruptError("session identity mismatch")
+        if self._file_identity(session_id) != identity:
+            raise SessionHistoryChanged()
+        return head.created_at
+
+    def created_at(self, session_id: str) -> datetime:
+        """Recheck file identity without rereading the immutable header on every output.
+
+        A Windows writer may exclusively lock a journal *after* admission.
+        Appending changes its size and mtime, but cannot change its creation event.
+        A missing or replaced file must never reuse the original creation time.
+        """
+        identity = self._file_identity(session_id)
+        if not identity[1]:
+            return self._read_creation(session_id, identity)
+        return self._cached_creation(session_id, identity)
 
     def raw_asset_marks(self, candidates: set[str] | None, check: Callable[[], None]) -> set[str]:
         from .asset_marks import collect

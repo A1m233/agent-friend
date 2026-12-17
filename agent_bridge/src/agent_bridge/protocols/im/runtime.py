@@ -29,21 +29,27 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import portalocker
+from agent.attachments import AttachmentError
+from agent.session_requests.errors import InputTargetChanged, SessionRequestError
 from portalocker.exceptions import LockException
 
+from ...errors import map_exception
 from ...presence import IMPresenceSnapshot
 from .adapters.qq import QQAdapter
 from .approvals import IMApprovalService
-from .coalescing import CoalescingDecision, QQAttachmentTextCoalescer
+from .coalescing import CoalescingDecision, QQAttachmentTextCoalescer, combine_events
 from .content import OutboundContent, OutboundImage, OutboundTextFormat
 from .coordinator import IMBindingCoordinator
 from .credentials import CredentialStore, ImCredential
 from .dedupe import MessageDedupeKey, RecentMessageDeduper
-from .event import InboundEvent, InboundInteraction
+from .dispatch_guard import dispatch_guard
+from .event import InboundEvent, InboundInteraction, platform_timestamp
 from .inbound_resolver import InboundResolver, InboundResolveResult, NoopInboundResolver
+from .inbox import RECOVERY_SECONDS, Inbox, Intake
+from .intake import IntakeWorker
 from .provider import IMProvider, OutboundSendResult, ProviderStatus
 from .reference_aliases import IMReferenceAliasIndex
-from .reply_segments import platform_message_keys
+from .reply_segments import platform_message_keys, user_message_id
 from .reply_style import Bubble, IMReplyStyle, send_bubbles
 from .state import ControlCapability, IMBindingKey, IMSessionBinding, IMStateStore
 
@@ -124,12 +130,16 @@ class IMRuntime:
         approvals: IMApprovalService | None = None,
         reply_style: IMReplyStyle | None = None,
         reference_aliases: IMReferenceAliasIndex | None = None,
-        lookup_input_source: Callable[[str, str], object | None] | None = None,
+        lookup_input_source: Callable[..., object | None] | None = None,
+        inbox_path: Path | None = None,
     ) -> None:
         self._router = router
         self._reply_style = reply_style
         self._reference_aliases = reference_aliases
         self._lookup_input_source = lookup_input_source
+        self._inbox_path = inbox_path
+        self._inbox: Inbox | None = None
+        self._workers: dict[tuple[str, str], IntakeWorker] = {}
         self._credentials = credentials
         self._resume_base_dir = resume_base_dir
         self._lock_base_dir = lock_base_dir or resume_base_dir.parent / "im_provider_locks"
@@ -180,6 +190,10 @@ class IMRuntime:
 
         幂等:无 provider 时静默 return。
         """
+        jobs = [job for worker in self._workers.values() for job in worker.halt()]
+        self._workers.clear()
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
         if self._inbound_coalescer is not None:
             cancelled = await self._inbound_coalescer.cancel_all()
             if cancelled:
@@ -225,6 +239,8 @@ class IMRuntime:
     def presence_snapshots(self) -> tuple[IMPresenceSnapshot, ...]:
         result: list[IMPresenceSnapshot] = []
         for binding in self._state.list_bindings():
+            if not self._state.session_matches(binding):
+                continue
             key = binding.key
             provider = self._providers.get((key.im_type, key.provider_bind_id))
             result.append(
@@ -237,6 +253,8 @@ class IMRuntime:
                     online=provider is not None and provider.status() == "active",
                     last_interaction_at=binding.last_interaction_at,
                     binding_updated_at=binding.updated_at,
+                    binding_id=binding.binding_id,
+                    session_created_at=binding.session_created_at,
                 )
             )
         return tuple(result)
@@ -251,6 +269,8 @@ class IMRuntime:
         can_send: Callable[[], bool] | None = None,
         image: OutboundImage | None = None,
         prepared_event_uuid: str | None = None,
+        expected_binding_id: str | None = None,
+        expected_created_at: datetime | None = None,
     ) -> OutboundSendResult:
         parts = destination_id.split("|", 4)
         if len(parts) != 5:
@@ -262,7 +282,20 @@ class IMRuntime:
         binding = self._state.get_binding(
             IMBindingKey(im_type, provider_bind_id, chat_scope, chat_id)
         )
-        if binding is None or binding.session_id != session_id:
+        if (
+            binding is None
+            or binding.session_id != session_id
+            or (expected_binding_id is not None and binding.binding_id != expected_binding_id)
+            or (
+                expected_created_at is not None
+                and binding.session_created_at != expected_created_at
+            )
+            or (
+                binding.session_created_at is not None
+                and (not expected_binding_id or expected_created_at is None)
+            )
+            or not self._state.matches_binding(binding)
+        ):
             return OutboundSendResult("failed", error_kind="binding_changed")
         loop = self._event_loop
         if loop is None or loop.is_closed():
@@ -277,28 +310,35 @@ class IMRuntime:
         ):
             bubbles = self._reply_style.prepare(session_id, text, proactive=True)
 
+        def eligible() -> bool:
+            return (
+                self._providers.get((im_type, provider_bind_id)) is provider
+                and provider.status() == "active"
+                and self._state.matches_binding(binding)
+            )
+
         async def dispatch_part(_index: int, bubble: Bubble) -> OutboundSendResult | None:
             # Recheck on the sending loop, after any queued work or binding change.
-            current = self._state.get_binding(binding.key)
-            if can_send is not None and not can_send():
+            if can_send is not None and not await asyncio.to_thread(can_send):
                 return OutboundSendResult("failed", error_kind="contact_paused")
-            if current is None or current.session_id != session_id:
+            if not self._state.matches_binding(binding):
                 return OutboundSendResult("failed", error_kind="binding_changed")
             if (
                 self._providers.get((im_type, provider_bind_id)) is not provider
                 or provider.status() != "active"
             ):
                 return OutboundSendResult("failed", error_kind="provider_unavailable")
-            receipt = await provider.send(
-                OutboundContent(
-                    chat_id=chat_id,
-                    chat_scope=chat_scope,
-                    text=bubble.text,
-                    reply_to_message_id=None,
-                    text_format=text_format,
-                    image=image,
+            with dispatch_guard(eligible, storage_check=can_send):
+                receipt = await provider.send(
+                    OutboundContent(
+                        chat_id=chat_id,
+                        chat_scope=chat_scope,
+                        text=bubble.text,
+                        reply_to_message_id=None,
+                        text_format=text_format,
+                        image=image,
+                    )
                 )
-            )
 
             if (
                 prepared_event_uuid
@@ -308,7 +348,8 @@ class IMRuntime:
                 and receipt.provider_message_id
             ):
                 try:
-                    self._reference_aliases.put(
+                    await asyncio.to_thread(
+                        self._reference_aliases.put,
                         im_type=im_type,
                         provider_bind_id=provider_bind_id,
                         chat_scope=chat_scope,
@@ -402,6 +443,13 @@ class IMRuntime:
             self._cancel_provider_pending(provider, reason="provider_unbound")
             try:
                 await self._stop_one_silent(provider)
+                if self._inbox is not None:
+                    try:
+                        await asyncio.to_thread(self._inbox.retire, im_type, bind_id)
+                    except Exception:
+                        # The route is already gone. Its old token is invalid even
+                        # when cleanup has to wait for a subsequent restart.
+                        logger.warning("IM unbound intake cleanup deferred", exc_info=True)
             finally:
                 self._release_provider_lock(lock, provider.type, provider.bind_id)
         with self._desired_bindings_lock:
@@ -421,7 +469,11 @@ class IMRuntime:
             session_id: str | None = None
             if binding is not None:
                 session_id = binding.session_id
-                binding_status = "bound" if self._session_exists(session_id) else "invalid"
+                binding_status = (
+                    "bound"
+                    if self._session_exists(session_id) and self._state.matches_binding(binding)
+                    else "invalid"
+                )
             result.append(
                 ProviderInfo(
                     im_type=provider.type,
@@ -505,13 +557,17 @@ class IMRuntime:
         on_inbound = self._make_inbound_cb(provider)
         on_interaction = self._make_interaction_cb(provider)
         try:
+            self._providers[key] = provider
+            if isinstance(provider, QQAdapter) and self._inbox_path is not None:
+                self._attach_inbox(provider)
             provider.start(on_inbound=on_inbound, on_interaction=on_interaction)
         except Exception:
+            if worker := self._workers.pop(key, None):
+                worker.halt()
             self._providers.pop(key, None)
             self._provider_locks.pop(key, None)
             self._release_provider_lock(lock, provider.type, provider.bind_id)
             raise
-        self._providers[key] = provider
         if self._approvals is not None:
             self._approvals.activate(provider)
         logger.info(
@@ -567,6 +623,118 @@ class IMRuntime:
             )
         raise ValueError(f"unsupported IM type: {cred.im_type}")
 
+    def _attach_inbox(self, provider: QQAdapter) -> None:
+        assert self._inbox_path is not None
+        if self._inbox is None:
+            self._inbox = Inbox(self._inbox_path)
+        key = (provider.type, provider.bind_id)
+
+        def current() -> bool:
+            return self._providers.get(key) is provider
+
+        worker = IntakeWorker(
+            self._inbox,
+            provider,
+            self._state,
+            self._coordinator,
+            current,
+            lambda item: self._admit_durable(provider, item),
+            lambda: self._router.recover_replies(
+                provider, lambda binding: current() and self._state.matches_binding(binding)
+            ),
+        )
+        self._workers[key] = worker
+        provider.set_durable_inbound(worker.accept)
+        provider.set_online_callback(worker.online)
+
+    async def _admit_durable(self, provider: IMProvider, item: Intake) -> str:
+        """The provider worker owns the turn lock. Resolve only uncommitted components."""
+        inbox = self._inbox
+        lookup = self._lookup_input_source
+        assert inbox is not None and lookup is not None
+        binding = self._state.get_binding(item.key)
+        if not item.matches(binding):
+            return "binding_changed"
+        if item.phase == "feedback":
+            return "feedback_unknown"
+        if binding is None:
+            if not 0 <= inbox.clock() - item.arrived < RECOVERY_SECONDS:
+                return "expired"
+            await asyncio.to_thread(inbox.before_feedback, item.id)
+            with dispatch_guard(
+                lambda: (
+                    self._providers.get((provider.type, provider.bind_id)) is provider
+                    and self._state.get_binding(item.key) is None
+                )
+            ):
+                await self._handle_bound_inbound(
+                    provider, item.events[-1], item.key, expected_binding=None
+                )
+            return "unbound"
+        if not self._state.matches_binding(binding):
+            return "target_invalid"
+
+        def current() -> bool:
+            return self._providers.get(
+                (provider.type, provider.bind_id)
+            ) is provider and self._state.matches_binding(binding)
+
+        fresh = []
+        for event in item.events:
+            keys = platform_message_keys(binding, (event.message_id,))
+            if keys:
+                confirmed = await asyncio.to_thread(
+                    lookup,
+                    binding.session_id,
+                    keys[0],
+                    expected_session_created_at=binding.session_created_at,
+                    message_id=user_message_id(keys[0])
+                    if (item.phase == "checking" and event is item.events[-1])
+                    else None,
+                )
+                if confirmed is not None:
+                    continue
+            sent = platform_timestamp(event)
+            if not keys or sent is None or sent < binding.updated_at:
+                if event.message_id and current():
+                    await asyncio.to_thread(inbox.before_feedback, item.id)
+                    with dispatch_guard(current):
+                        await self._accept_platform_event(provider, event, binding)
+                return "unattributed"
+            fresh.append(event)
+        if not fresh:
+            return "received"
+        if not current():
+            return "binding_changed"
+        if not 0 <= inbox.clock() - item.arrived < RECOVERY_SECONDS:
+            return "expired"
+        with dispatch_guard(current):
+            try:
+                return await self._handle_bound_inbound(
+                    provider,
+                    combine_events(fresh),
+                    item.key,
+                    expected_binding=binding,
+                    source_message_ids=tuple(event.message_id for event in fresh),
+                    intake=item,
+                )
+            except InputTargetChanged:
+                return "binding_changed"
+            except (SessionRequestError, AttachmentError) as exc:
+                # A definitive rejection must not starve subsequent inputs or
+                # repeatedly download the same unsupported attachment.
+                await asyncio.to_thread(inbox.before_feedback, item.id)
+                if current():
+                    await provider.send(
+                        OutboundContent(
+                            chat_id=item.key.chat_id,
+                            chat_scope=item.key.chat_scope,
+                            text=map_exception(exc).message,
+                            reply_to_message_id=fresh[-1].message_id,
+                        )
+                    )
+                return "rejected"
+
     def _make_inbound_cb(self, provider: IMProvider) -> Callable[[InboundEvent], Awaitable[None]]:
         """构造 provider 用的 on_inbound 回调:转发到 router。
 
@@ -589,6 +757,7 @@ class IMRuntime:
                 _attachment_count(event),
                 self._deduper is not None,
             )
+            key = None
             if self._deduper is not None:
                 key = self._deduper.key_for(provider.type, event, provider_bind_id=provider.bind_id)
                 if self._deduper.seen_or_mark(key):
@@ -610,7 +779,12 @@ class IMRuntime:
                 chat_scope=event.chat_scope,
                 chat_id=event.chat_id,
             )
-            await self._handle_or_coalesce_inbound(provider, event, binding_key)
+            try:
+                await self._handle_or_coalesce_inbound(provider, event, binding_key)
+            except BaseException:
+                if self._deduper is not None and key is not None:
+                    self._deduper.forget(key)
+                raise
 
         return cb
 
@@ -684,7 +858,7 @@ class IMRuntime:
         keys = platform_message_keys(binding, (event.message_id,))
         if keys and await asyncio.to_thread(lookup, binding.session_id, keys[0]) is not None:
             return False
-        sent_at = _platform_timestamp(event)
+        sent_at = platform_timestamp(event)
         if keys and sent_at is not None and sent_at >= binding.updated_at:
             return True
         # An alias is a hint about where to check a committed receipt. Expiration
@@ -840,7 +1014,8 @@ class IMRuntime:
         *,
         expected_binding: IMSessionBinding | None,
         source_message_ids: tuple[str, ...] = (),
-    ) -> None:
+        intake: Intake | None = None,
+    ) -> str:
         binding = self._state.get_binding(binding_key)
         if binding is None:
             await provider.send(
@@ -851,7 +1026,7 @@ class IMRuntime:
                     reply_to_message_id=event.message_id,
                 )
             )
-            return
+            return "unbound"
         if expected_binding is None or not self._state.matches_binding(expected_binding):
             logger.info(
                 "IM inbound stale binding ignored im_type=%s provider_bind=%s chat_id=%s "
@@ -863,7 +1038,7 @@ class IMRuntime:
                 expected_binding.session_id if expected_binding else None,
                 binding.session_id,
             )
-            return
+            return "binding_changed"
         if not self._session_exists(binding.session_id):
             await provider.send(
                 OutboundContent(
@@ -873,7 +1048,7 @@ class IMRuntime:
                     reply_to_message_id=event.message_id,
                 )
             )
-            return
+            return "target_missing"
 
         observed_at = (
             datetime.fromisoformat(event.timestamp.replace("Z", "+00:00"))
@@ -884,7 +1059,12 @@ class IMRuntime:
             observed_at = observed_at.replace(tzinfo=UTC)
         self._state.record_interaction(binding_key, observed_at)
 
-        result = await self._resolve_inbound(provider, event)
+        if intake is not None:
+            result = await self._inbound_resolver.resolve(
+                provider.type, event, provider_bind_id=provider.bind_id
+            )
+        else:
+            result = await self._resolve_inbound(provider, event)
         resolved_event = result.event or event
         logger.info(
             "IM inbound resolver result im_type=%s action=%s reason=%s "
@@ -910,7 +1090,7 @@ class IMRuntime:
                 event.message_id,
                 _text_len(event.content),
             )
-            return
+            return "ignored"
         if result.action == "reply":
             if result.reply is not None:
                 logger.info(
@@ -920,8 +1100,10 @@ class IMRuntime:
                     event.message_id,
                     _text_len(result.reply.text),
                 )
+                if intake is not None and self._inbox is not None:
+                    await asyncio.to_thread(self._inbox.before_feedback, intake.id)
                 await provider.send(result.reply)
-            return
+            return "direct_reply"
 
         if (
             not (resolved_event.content or "").strip()
@@ -939,7 +1121,7 @@ class IMRuntime:
                 _text_len(event.content),
                 _attachment_count(resolved_event),
             )
-            return
+            return "empty"
 
         logger.info(
             "IM inbound routing to router im_type=%s chat_scope=%s chat_id=%s "
@@ -953,6 +1135,10 @@ class IMRuntime:
             _attachment_count(resolved_event),
         )
         source_ids = source_message_ids or (event.message_id,)
+        if intake is not None and self._inbox is not None:
+            if not 0 <= self._inbox.clock() - intake.arrived < RECOVERY_SECONDS:
+                return "expired"
+            await asyncio.to_thread(self._inbox.before_submit, intake.id)
         try:
             await self._router.handle_inbound(
                 provider.type,
@@ -964,12 +1150,16 @@ class IMRuntime:
                 session_id=binding.session_id,
                 source_message_ids=source_ids,
                 binding=binding,
+                durable=intake is not None,
                 binding_current=lambda: (
                     self._providers.get((provider.type, provider.bind_id)) is provider
                     and self._state.matches_binding(binding)
                 ),
             )
+            return "received"
         except Exception:
+            if intake is not None:
+                raise
             if self._deduper is not None:
                 for source_id in source_ids:
                     self._deduper.forget(
@@ -982,8 +1172,11 @@ class IMRuntime:
                         )
                     )
             logger.exception("IM input admission failed im_type=%s", provider.type)
+            return "rejected"
 
     def _cancel_provider_pending(self, provider: IMProvider, *, reason: str) -> None:
+        if worker := self._workers.pop((provider.type, provider.bind_id), None):
+            worker.halt()
         if self._approvals is not None:
             self._approvals.deactivate(provider)
         coalescer = self._inbound_coalescer
@@ -1008,7 +1201,12 @@ class IMRuntime:
             return None
 
         async def cb(event: InboundInteraction) -> None:
-            await control_service.handle(provider, event)
+            def active() -> bool:
+                return self._providers.get((provider.type, provider.bind_id)) is provider
+
+            if active():
+                with dispatch_guard(active):
+                    await control_service.handle(provider, event)
 
         return cb
 
@@ -1089,18 +1287,6 @@ def _provider_bind_id(cred: ImCredential) -> str:
     if cred.im_type == "qq":
         return cred.user_openid or cred.bind_id
     return cred.bind_id
-
-
-def _platform_timestamp(event: InboundEvent) -> datetime | None:
-    try:
-        value = (
-            datetime.fromisoformat(event.timestamp)
-            if isinstance(event.timestamp, str)
-            else event.timestamp
-        )
-    except ValueError:
-        return None
-    return value if isinstance(value, datetime) and value.tzinfo is not None else None
 
 
 def _text_len(value: object) -> int:

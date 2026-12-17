@@ -13,6 +13,7 @@ from agent.latency import RunLatencyContext, log_run_latency
 from qqbot_agent_sdk.api_client import QQApiClient
 
 from ..delivery.models import DeliveryFailure, StreamDeliveryState
+from ..dispatch_guard import dispatch_allowed
 from ..streaming import OutboundStreamContext
 from .qq_delivery_errors import classify_qq_failure
 
@@ -127,6 +128,9 @@ class QQC2CStreamSession:
 
         request_started = time.monotonic()
         phase = "finish" if terminal else "update"
+        if not dispatch_allowed():
+            self._record_failure(DeliveryFailure("failed", "binding_changed", False))
+            return
         try:
             response = await self._api.request(
                 "POST",
