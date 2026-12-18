@@ -14,6 +14,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from agent.conversation_engine.context import ContextBuilder
 from agent.scheduled_tasks import ScheduledTaskService, ScheduledTaskStatus, ScheduledTaskStore
 from agent.scheduling import OnceSchedule
 from agent.sessions.changes import SessionChangeBroker, SessionRevisionStore
@@ -1749,15 +1750,15 @@ class TestAgUiRunChannelBoundary:
         sid = client.post("/v1/sessions", json={}).json()["session_id"]
 
         def _fail_context_build(
-            self: Conversation, *args: Any, **kwargs: Any
+            self: ContextBuilder, *args: Any, **kwargs: Any
         ) -> Generator[Any, None, list[dict[str, Any]]]:
             del self, args, kwargs
             raise RuntimeError("attachment provider render failed")
             yield  # pragma: no cover
 
         monkeypatch.setattr(
-            Conversation,
-            "_build_openai_messages_first_turn_stream",
+            ContextBuilder,
+            "build_openai_messages_first_turn_stream",
             _fail_context_build,
         )
 

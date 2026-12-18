@@ -186,11 +186,11 @@ def test_old_native_usage_cannot_be_reused_for_new_pdf_projection(tmp_path: Path
         tmp_path, fake_llm=MeasuredLLM(), context_manager=SummarizingContextManager()
     )
     native = [{"role": "user", "content": [{"type": "input_file", "file_id": "old"}]}]
-    conv._usage_anchor = UsageAnchor.from_usage(
+    conv.measurements.usage_anchor = UsageAnchor.from_usage(
         RequestMeasurement.capture(native, "old", compatibility_scope="pre-projection", tools=None),
         LLMUsage(prompt_tokens=385602, input_token_accounting="inclusive_total"),
     )
-    result = conv._estimate_context_input(
+    result = conv.execution().usage.estimate_context_input(
         [Message(role="user", content="read", attachments=[ref(b"%PDF-fixture")])], None
     )
     assert result.reason == "request_scope_changed"
@@ -226,5 +226,6 @@ def test_calibration_is_shared_by_file_types_and_separate_from_plain_text(tmp_pa
     plain = Message(role="user", content="read")
     pdf = replace(plain, attachments=[ref(b"pdf")])
     image = replace(plain, attachments=[ref(b"image", "image/png")])
-    assert conv._input_calibration_key([pdf]) == conv._input_calibration_key([image])
-    assert conv._input_calibration_key([plain]) != conv._input_calibration_key([pdf])
+    usage = conv.execution().usage
+    assert usage.input_calibration_key([pdf]) == usage.input_calibration_key([image])
+    assert usage.input_calibration_key([plain]) != usage.input_calibration_key([pdf])

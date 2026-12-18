@@ -23,7 +23,7 @@
 
 ## Agent 想核对过去的内容，该用哪种读取？
 
-[工具装配][py:make_default_registry]决定有哪些读取能力，宿主在[调用时][py:Conversation._tool_args_with_invocation_context]补入当前会话等身份。读取本机其他会话的原话不会授予本轮新的操作权限。判断发言是否已采纳、行动是否有依据，另查[执行归属与采纳][meaning]。
+[工具装配][py:make_default_registry]决定有哪些读取能力，宿主在[调用时][py:ToolProposals.tool_args_with_invocation_context]补入当前会话等身份。读取本机其他会话的原话不会授予本轮新的操作权限。判断发言是否已采纳、行动是否有依据，另查[执行归属与采纳][meaning]。
 
 | 已有线索 | 读取范围与下一步 |
 | --- | --- |
@@ -34,7 +34,7 @@
 
 普通消息页按[消息可见性][visibility]排除失活记录、残段、`request_source.kind` 存在且不为 `null` 的 `user_message` 和被非对话触发标记隐藏的执行。活动 `user_input_received` 可以先于采纳出现。不要从消息数推算执行次数。
 
-例如，[定时任务][py:ScheduledTaskRunOrchestrator.dispatch_batch]仍会[写入带来源的用户消息][py:Conversation._user_event]。普通消息页会跳过这条指令，[原文检索][py:conversation_event]却可能命中其正文，且不保留 `request_source`。检索结果标作用户发言时，仍需按[原事件的来源][meaning]核实是否来自真人。
+例如，[定时任务][py:ScheduledTaskRunOrchestrator.dispatch_batch]仍会[写入带来源的用户消息][py:TurnInputs.user_event]。普通消息页会跳过这条指令，[原文检索][py:conversation_event]却可能命中其正文，且不保留 `request_source`。检索结果标作用户发言时，仍需按[原事件的来源][meaning]核实是否来自真人。
 
 `latest` 读最近消息，`older_cursor` 向前翻。[当前唤醒快照][py:CompanionshipService.current_snapshot]可用时，`changed_since_wake` 列出有变化的会话，`since_wake` 在冻结区间内用 `next_cursor` 向后读。单条长文本另用 `content_cursor` 续读。游标只定位读取范围。目录变化时重新列举，消息游标无效或历史改写时从最新消息重新读。对照[追加、改写与无唤醒快照][access-tests]、[标题歧义与空结果][recall-tests]、[工具关联冲突][call-tests]和[跨会话结果拒绝][recovery-tests]。
 
@@ -68,7 +68,7 @@
 [py:test_history_page_route_preserves_full_read_and_rejects_rewritten_cursor]: ../../../agent_bridge/tests/test_session_history_pages.py
 [navigation-tests]: ../../../frontend/src/stores/conversation.test.ts
 [py:make_default_registry]: ../../../agent/src/agent/tools/factory.py
-[py:Conversation._tool_args_with_invocation_context]: ../../../agent/src/agent/conversation.py
+[py:ToolProposals.tool_args_with_invocation_context]: ../../../agent/src/agent/conversation_engine/calls.py
 [meaning]: session-semantics.md
 [py:ConversationHistoryTool.invoke]: ../../../agent/src/agent/tools/builtin/conversation_history/tool.py
 [memory]: memory.md
@@ -83,7 +83,7 @@
 [tools]: tools-approvals.md
 [visibility]: ../../../agent/src/agent/sessions/business_index/text_views.py
 [py:ScheduledTaskRunOrchestrator.dispatch_batch]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/runner.py
-[py:Conversation._user_event]: ../../../agent/src/agent/conversation.py
+[py:TurnInputs.user_event]: ../../../agent/src/agent/conversation_engine/inputs.py
 [py:conversation_event]: ../../../agent/src/agent/sessions/recall/snapshot.py
 [py:CompanionshipService.current_snapshot]: ../../../agent_bridge/src/agent_bridge/companionship/service.py
 [access-tests]: ../../../agent/tests/test_conversation_access.py

@@ -61,7 +61,7 @@ sequenceDiagram
 | --- | --- | --- |
 | [桌面收件][ag-ui] `POST /ag-ui/input/targeted` | 明确新建或指定原会话创建时间。[AG-UI 解码][py:decode_run_agent_input]只取末条用户消息，历史由服务端提供。`inputTarget.purpose=ordinary` 允许附件、引用与技能，图片和文档使用本机托管草稿。[启动首发][performance]沿用不带用途的纯文字格式。 | JSON 回执包含原会话创建时间。携原请求调用 `POST /ag-ui/input/targeted/receipt` 只[核对创建身份和请求指纹][py:SessionRequestService.lookup_target_input]，不提交。 |
 | 兼容入口 `POST /ag-ui/input` | 仍接受不带目标的请求。 | `GET /v1/sessions/{id}/inputs/{messageId}` 仅按 ID 查收件，无法证明同名会话仍为原目标。 |
-| 独立执行 `POST /ag-ui/run` | [按执行提交][py:SessionRequestService.submit]，保留服务器历史，拒绝 `inputTarget`。重复提交已登记的执行 ID 会收到 409。 | 默认以 SSE 传递本次执行。指定 `enqueue=true` 后，执行可独立于连接继续，返回 202 和当时的执行快照。 |
+| 独立执行 `POST /ag-ui/run` | [按执行提交][py:SessionRequestService.submit]，保留服务器历史，拒绝 `inputTarget`。重复提交已登记的执行 ID 会收到 409。新执行 ID 引用已有消息时，按[原消息回放规则][replay]复核。 | 默认以 SSE 传递结果。指定 `enqueue=true` 后返回 202 和当时的快照。已知回放只按其请求 ID 查询、取消和读取事件。排队后才识别的回放会结束原等待状态，不向其他窗口广播一次新对话。 |
 | [OpenAI 兼容请求][openai] `POST /v1/chat/completions` | 未指定会话时，[过滤后的客户端历史][py:decode_chat_completion_request]写入[临时会话][py:SessionBridge.start_transient]，会话日志不落盘。携带 `X-Agent-Friend-Session-Id` 时先查[可用会话][py:SessionBridge.session_exists]，缺失或内部会话返回 404。通过后[绑定持久历史][py:SessionBridge.bind_persistent]，只采用请求中的最新用户输入。 | 按 `stream` 返回文本增量 SSE 或汇总 JSON。响应的 `chatcmpl-` ID 只标识本次回包。 |
 
 OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非空用户输入。多段内容只拼接文本。服务端负责系统指令和工具执行，忽略客户端的系统、工具消息。[语音通话][voice]的追踪 ID、通话 ID 和可解析的轮次头共同选择通话入口，单传会话 ID 仍走文本。
@@ -162,6 +162,7 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 [py:HumanInputAdmissions.wait_for_write]: ../../../agent_bridge/src/agent_bridge/session_requests/human.py
 [py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]: ../../../agent_bridge/tests/test_input_stop.py
 [py:SessionRequestService.submit]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
+[replay]: conversation.md
 [openai]: ../../../agent_bridge/src/agent_bridge/protocols/openai/routes.py
 [py:decode_chat_completion_request]: ../../../agent_bridge/src/agent_bridge/protocols/openai/decoders.py
 [py:SessionBridge.start_transient]: ../../../agent_bridge/src/agent_bridge/session_bridge.py

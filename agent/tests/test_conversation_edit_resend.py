@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import pytest
 from agent.context import BuildResult, CompactionRecord, PriorSummary, assemble_messages
+from agent.conversation_engine.context import ContextBuilder
+from agent.conversation_engine.skills import TurnSkills
 from agent.sessions import Event
 
 from agent import (
@@ -217,12 +219,13 @@ def test_memory_scope_freezes_business_boundary_independently_of_model_override(
         memory=memory,
     )
 
-    conv._build_openai_messages_first_turn(
+    context = conv.execution().context
+    context.build_openai_messages_first_turn(
         "no checkpoint",
         prior_summary_override=None,
         recall_boundary_override=None,
     )
-    conv._build_openai_messages_first_turn(
+    context.build_openai_messages_first_turn(
         "prefix checkpoint",
         prior_summary_override=PriorSummary(
             summary="prefix",
@@ -253,7 +256,9 @@ def test_valid_business_checkpoint_is_used_when_model_view_cannot_restore_it(
     )
     for event in (user, assistant, checkpoint):
         conv.session.append(event)
-    conv._build_openai_messages_first_turn("next", history_override=[], prior_summary_override=None)
+    conv.execution().context.build_openai_messages_first_turn(
+        "next", history_override=[], prior_summary_override=None
+    )
     assert (
         memory.retrieve_kwargs[0]["automatic_recall_scope"].recall_through_event_uuid
         == assistant.uuid
@@ -990,7 +995,7 @@ def test_edit_resend_latest_commits_new_branch_before_context_build(
         store=store,
         llm=fake,
     )
-    original_build = conv._build_openai_messages_first_turn_stream
+    original_build = ContextBuilder.build_openai_messages_first_turn_stream
 
     def assert_committed_before_build(
         *args: Any, **kwargs: Any
@@ -1005,8 +1010,8 @@ def test_edit_resend_latest_commits_new_branch_before_context_build(
         return (yield from original_build(*args, **kwargs))
 
     monkeypatch.setattr(
-        conv,
-        "_build_openai_messages_first_turn_stream",
+        ContextBuilder,
+        "build_openai_messages_first_turn_stream",
         assert_committed_before_build,
     )
 
@@ -1043,7 +1048,9 @@ def test_edit_refuses_an_append_after_planning_without_touching_the_new_turn(
     def append_before_publication() -> None:
         _append(store, conv.session, arrived)
 
-    monkeypatch.setattr(conv, "_skill_catalog_state_event", append_before_publication)
+    monkeypatch.setattr(
+        TurnSkills, "skill_catalog_state_event", staticmethod(append_before_publication)
+    )
     with pytest.raises(AgentError, match="历史已变化"):
         list(conv.edit_resend_latest("replacement", expected_user_content="original"))
     reopened = store.load(conv.session.session_id)

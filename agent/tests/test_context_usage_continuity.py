@@ -208,11 +208,12 @@ def test_attachment_candidate_preserves_plain_history_without_upload(tmp_path: P
         tmp_path, fake_llm=MeasuredLLM(), context_manager=SummarizingContextManager()
     )
     history = [{"role": "user", "content": "a" * 40000}]
-    conv._usage_anchor = UsageAnchor.from_usage(
+    usage = conv.execution().usage
+    conv.measurements.usage_anchor = UsageAnchor.from_usage(
         RequestMeasurement.capture(
             history,
-            conv._usage_scope(None),
-            compatibility_scope=conv._usage_scope(None, compatibility_only=True),
+            usage.usage_scope(None),
+            compatibility_scope=usage.usage_scope(None, compatibility_only=True),
         ),
         LLMUsage(prompt_tokens=5000, input_token_accounting="inclusive_total"),
     )
@@ -222,7 +223,7 @@ def test_attachment_candidate_preserves_plain_history_without_upload(tmp_path: P
         return message.to_openai()
 
     conv._message_renderer = renderer
-    result = conv._estimate_context_input(
+    result = conv.execution().usage.estimate_context_input(
         [
             Message(role="user", content=history[0]["content"]),
             Message(
@@ -247,20 +248,21 @@ def test_same_length_summary_replacement_can_release_retained_slack(tmp_path: Pa
         context_manager=SummarizingContextManager(),
     )
     old = [{"role": "system", "content": "rules"}, {"role": "user", "content": "x" * 16000}]
-    conv._usage_anchor = UsageAnchor.from_usage(
+    execution = conv.execution()
+    conv.measurements.usage_anchor = UsageAnchor.from_usage(
         RequestMeasurement.capture(
             old,
-            conv._usage_scope(None),
-            compatibility_scope=conv._usage_scope(None, compatibility_only=True),
+            execution.usage.usage_scope(None),
+            compatibility_scope=execution.usage.usage_scope(None, compatibility_only=True),
         ),
         LLMUsage(prompt_tokens=9000, input_token_accounting="inclusive_total"),
     )
     summary = [old[0], {"role": "system", "content": "summary"}]
-    result = conv._estimate_rendered_input(summary, None)
+    result = execution.usage.estimate_rendered_input(summary, None)
     assert result.tokens < 100
     assert result.reason == "rewritten_candidate"
     # Sending this rewritten candidate must not resurrect the old input floor.
-    assert list(conv._iter_model_stream(summary, tools=None))
+    assert list(execution.sampling.stream(summary, tools=None))
 
 
 def test_full_candidate_estimate_never_prices_reasoning_by_ciphertext_length() -> None:

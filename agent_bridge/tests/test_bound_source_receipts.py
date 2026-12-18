@@ -195,7 +195,7 @@ def test_stale_bound_steer_cannot_interrupt_current_owner(tmp_path: Path) -> Non
     try:
         conversation = manager.start_conversation(session)
         buffer = RunInputBuffer("room", "owner")
-        inputs = ConversationInputs(conversation, buffer, None)
+        inputs = ConversationInputs(conversation.execution().inputs, buffer, None)
         first = buffer.offer(UserInput("first", "ordinary desktop input"))
         assert first is not None
         inputs.pump()

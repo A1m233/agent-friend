@@ -171,23 +171,24 @@ def test_candidate_images_read_once_but_final_and_next_search_refresh(
     conv._message_budget_renderer = adapter.render_budget_message
     conv._message_renderer = lambda *_: pytest.fail("candidate invoked general renderer")
     messages = [Message(role="tool", content="look", meta={"tool_call_id": "call"}, images=(ref,))]
-    expected = conv._estimate_context_input(messages, None)
+    usage = conv.execution().usage
+    expected = usage.estimate_context_input(messages, None)
     reads = 0
-    assess = conv._candidate_context_assessor(None)
+    assess = usage.candidate_context_assessor(None)
     for _ in range(20):
         assert assess(messages) == expected
     assert reads == 1
     changed = [replace(messages[0], content="new text with same UUID")]
-    assert assess(changed) == conv._estimate_context_input(changed, None)
+    assert assess(changed) == usage.estimate_context_input(changed, None)
     assert reads == 3
     missing = True
-    final = conv._estimate_context_input(messages, None)
+    final = usage.estimate_context_input(messages, None)
     assert final != expected
-    assert conv._candidate_context_assessor(None)(messages) == final
+    assert usage.candidate_context_assessor(None)(messages) == final
     assert reads == 5
     # A route modality change within the same scope must invalidate rendered input.
     client.tool_images_rejected = True
-    assert assess(messages) == conv._estimate_context_input(messages, None)
+    assert assess(messages) == usage.estimate_context_input(messages, None)
     assert reads == 5
 
 
@@ -209,26 +210,27 @@ def test_candidate_config_change_invalidates_preparation(
 
     conv._message_budget_renderer = render
     messages = [Message(role="user", content="same history")]
-    assess = conv._candidate_context_assessor(None)
+    execution = conv.execution()
+    assess = execution.usage.candidate_context_assessor(None)
     assess(messages)
     assess(messages)
     assert count == 1
-    conv._run_id_override = "another-run"
+    execution.run.run_id = "another-run"
     assess(messages)
     assert count == 2
-    conv._usage_anchor = UsageAnchor(digest("scope"), digest("prefix"), 1, 100)
+    conv.measurements.usage_anchor = UsageAnchor(digest("scope"), digest("prefix"), 1, 100)
     assess(messages)
     assert count == 3
-    runtime = conv._build_runtime_context(history=messages)
+    runtime = execution.context.build_runtime_context(history=messages)
     assert runtime.candidate_assessment_factory is not None
     runtime.candidate_assessment_factory()(messages)
     assert count == 4
-    config = conv._active_model_config()
+    config = execution.run.model_config()
     monkeypatch.setattr(
-        conv, "_active_model_config", lambda: replace(config, reasoning_preset="off")
+        execution.run, "model_config", lambda: replace(config, reasoning_preset="off")
     )
     assess(messages)
     assert count == 5
-    monkeypatch.setattr(conv, "_active_model_config", lambda: replace(config, model_id="changed"))
+    monkeypatch.setattr(execution.run, "model_config", lambda: replace(config, model_id="changed"))
     assess(messages)
     assert count == 6

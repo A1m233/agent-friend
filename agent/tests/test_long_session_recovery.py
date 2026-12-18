@@ -177,12 +177,13 @@ def test_source_change_during_summary_preserves_new_input_and_discards_candidate
 def test_same_source_reuses_budget_but_real_input_starts_new_cycle(tmp_path: Path) -> None:
     conv, session, store = setup_task(tmp_path, RecoveringModel(context_window=20000))
     conv._session_model_history.reconcile(session)
-    first = conv._build_runtime_context().compaction_control
+    context = conv.execution().context
+    first = context.build_runtime_context().compaction_control
     assert first is not None
     first.summary_requests = 3
-    assert conv._build_runtime_context().compaction_control is first
+    assert context.build_runtime_context().compaction_control is first
     append(session, store, "user_message", "new-goal", content="只整理结果")
-    updated = conv._build_runtime_context().compaction_control
+    updated = context.build_runtime_context().compaction_control
     assert updated is not None and updated is not first and updated.summary_requests == 0
     assert updated.current_user is not None and updated.current_user.uuid == "new-goal"
 
@@ -209,6 +210,7 @@ def test_recovery_replaces_old_opaque_group_in_the_final_model_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agent.context.usage_anchor import RequestMeasurement, UsageAnchor
+    from agent.conversation_engine.run import RunScope
     from llm_providers.reasoning import ProviderReasoningState
 
     from llm_providers import ModelRuntimeConfig
@@ -216,7 +218,7 @@ def test_recovery_replaces_old_opaque_group_in_the_final_model_request(
     model = RecoveringModel(context_window=20000)
     conv, session, _ = setup_task(tmp_path, model)
     monkeypatch.setattr(
-        conv, "_active_model_config", lambda: ModelRuntimeConfig(session.current_model, "medium")
+        RunScope, "model_config", lambda self: ModelRuntimeConfig(session.current_model, "medium")
     )
     conv._session_model_history.reconcile(session)
     assistant = next(
@@ -229,17 +231,18 @@ def test_recovery_replaces_old_opaque_group_in_the_final_model_request(
         replay_scope="conversation",
         payload=({"encrypted_content": "synthetic-opaque"},),
     ).to_event_payload()
-    original = [conv._render_context_message(m) for m in conv._session_model_history.items]
+    usage = conv.execution().usage
+    original = [usage.render_context_message(m) for m in conv._session_model_history.items]
     assert any(m.get("reasoning_details") for m in original)
-    conv._usage_anchor = UsageAnchor.from_usage(
+    conv.measurements.usage_anchor = UsageAnchor.from_usage(
         RequestMeasurement.capture(
             original,
-            conv._usage_scope(None),
-            compatibility_scope=conv._usage_scope(None, compatibility_only=True),
+            usage.usage_scope(None),
+            compatibility_scope=usage.usage_scope(None, compatibility_only=True),
         ),
         LLMUsage(prompt_tokens=15000, input_token_accounting="inclusive_total"),
     )
-    assert conv._usage_anchor is not None
+    assert conv.measurements.usage_anchor is not None
     list(
         conv.continue_after_tool_error(
             run_id="retry", source_run_id="old", recovery_mode="compact_then_resume"

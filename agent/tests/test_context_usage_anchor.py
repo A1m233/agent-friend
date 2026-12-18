@@ -232,10 +232,11 @@ def test_request_scope_covers_tools_settings_and_reasoning(tmp_path: Path) -> No
         fake_llm=MeasuredLLM(),
         context_manager=SummarizingContextManager(),
     )
-    original = conv._usage_scope(None)
-    assert original == conv._usage_scope([], {})
-    assert original != conv._usage_scope([{"type": "function", "function": {"name": "new"}}])
-    assert original != conv._usage_scope(None, {"temperature": 0.1})
+    usage = conv.execution().usage
+    original = usage.usage_scope(None)
+    assert original == usage.usage_scope([], {})
+    assert original != usage.usage_scope([{"type": "function", "function": {"name": "new"}}])
+    assert original != usage.usage_scope(None, {"temperature": 0.1})
 
 
 def test_final_oversized_request_is_rebuilt_before_any_provider_call(tmp_path: Path) -> None:
@@ -245,10 +246,13 @@ def test_final_oversized_request_is_rebuilt_before_any_provider_call(tmp_path: P
         fake_llm=llm,
         context_manager=SummarizingContextManager(),
     )
-    conv._last_context_notes = {"context_strategy": "summarizing", "trigger_threshold": 100}
+    conv.measurements.last_context_notes = {
+        "context_strategy": "summarizing",
+        "trigger_threshold": 100,
+    }
     repaired = [{"role": "user", "content": "small"}]
     list(
-        conv._iter_model_stream(
+        conv.execution().sampling.stream(
             [{"role": "user", "content": "x" * 1000}],
             tools=None,
             recovery_builder=lambda: repaired,
@@ -265,10 +269,10 @@ def test_missing_new_usage_cannot_persist_a_previous_request_anchor(tmp_path: Pa
         context_manager=SummarizingContextManager(),
     )
     conv.send("first")
-    assert conv._usage_anchor is not None
+    assert conv.measurements.usage_anchor is not None
     llm.prompt_tokens = None
     conv.send("second")
-    assert conv._usage_anchor is None
+    assert conv.measurements.usage_anchor is None
     assistant = next(e for e in reversed(session.events) if e.type == "assistant_message")
     assert assistant.meta["context_usage"]["input_anchor"] is None
 
@@ -301,7 +305,7 @@ def test_attachment_candidates_do_not_invoke_uploading_renderer(tmp_path: Path) 
 
     conv._message_renderer = forbidden
     attachment = AttachmentRef("asset", "image.png", "image", "image/png", 100, "a" * 64)
-    estimate = conv._estimate_context_input(
+    estimate = conv.execution().usage.estimate_context_input(
         [
             Message(role="user", content="look", attachments=[attachment]),
         ],
@@ -322,17 +326,18 @@ def test_opaque_provider_state_and_route_change_do_not_reuse_anchor(
         context_manager=SummarizingContextManager(),
     )
     messages = [{"role": "user", "content": "hi"}]
-    conv._usage_anchor = UsageAnchor.from_usage(
-        RequestMeasurement.capture(messages, conv._usage_scope(None)),
+    usage = conv.execution().usage
+    conv.measurements.usage_anchor = UsageAnchor.from_usage(
+        RequestMeasurement.capture(messages, usage.usage_scope(None)),
         LLMUsage(prompt_tokens=5000, input_token_accounting="inclusive_total"),
     )
     monkeypatch.setattr(
         llm, "spec", SimpleNamespace(api_base="https://other.invalid"), raising=False
     )
-    assert conv._estimate_rendered_input(messages, None).reason == "request_scope_changed"
+    assert usage.estimate_rendered_input(messages, None).reason == "request_scope_changed"
     monkeypatch.setattr(llm, "spec", SimpleNamespace(responses="server-owned"))
     monkeypatch.setattr(llm, "capabilities", LanguageModelCapabilities(input_usage_scope="opaque"))
-    assert conv._estimate_rendered_input(messages, None).reason == "opaque_provider_continuation"
+    assert usage.estimate_rendered_input(messages, None).reason == "opaque_provider_continuation"
 
 
 def test_tool_loop_uses_latest_input_usage_and_counts_results(tmp_path: Path) -> None:
@@ -377,12 +382,16 @@ def test_final_budget_recovery_is_bounded(tmp_path: Path) -> None:
         fake_llm=llm,
         context_manager=SummarizingContextManager(),
     )
-    conv._last_context_notes = {"context_strategy": "summarizing", "trigger_threshold": 100}
+    conv.measurements.last_context_notes = {
+        "context_strategy": "summarizing",
+        "trigger_threshold": 100,
+    }
+    execution = conv.execution()
     oversized = [{"role": "user", "content": "x" * 1000}]
     with pytest.raises(LLMContextWindowError, match="final_request_budget_exceeded"):
-        list(conv._iter_model_stream(oversized, tools=None, recovery_builder=lambda: oversized))
+        list(execution.sampling.stream(oversized, tools=None, recovery_builder=lambda: oversized))
     assert not llm.received
-    assert conv._pending_request_measurement is None
+    assert execution.usage.measurement is None
 
 
 def test_native_document_cost_is_unknown_and_image_file_id_stays_image(tmp_path: Path) -> None:
@@ -391,7 +400,8 @@ def test_native_document_cost_is_unknown_and_image_file_id_stays_image(tmp_path:
         fake_llm=MeasuredLLM(),
         context_manager=SummarizingContextManager(),
     )
-    conv._last_built_model_messages = [
+    execution = conv.execution()
+    execution.usage.built_messages = [
         Message(
             role="user",
             content="",
@@ -404,11 +414,11 @@ def test_native_document_cost_is_unknown_and_image_file_id_stays_image(tmp_path:
     def request(file: dict[str, Any]) -> list[dict[str, Any]]:
         return [{"role": "user", "content": [{"type": "file", "file": file}]}]
 
-    by_id = conv._estimate_rendered_input(request({"file_id": "abc"}), None)
-    by_data = conv._estimate_rendered_input(request({"file_data": "A" * 1_000_000}), None)
+    by_id = execution.usage.estimate_rendered_input(request({"file_id": "abc"}), None)
+    by_data = execution.usage.estimate_rendered_input(request({"file_data": "A" * 1_000_000}), None)
     assert by_id.tokens == 1536
     assert by_id.unknown_components == 0
-    assert by_data.tokens >= conv._active_llm_client().context_window
+    assert by_data.tokens >= execution.run.client().context_window
     assert by_data.unknown_components == 1
     assert by_data.notes()["input_cost_known"] is False
 

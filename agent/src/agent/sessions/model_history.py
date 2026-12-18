@@ -138,10 +138,22 @@ class SessionModelHistory:
         new cache generation instead of guessing item placement around model-only data.
         """
 
-        if session.committed_event_generation is not None and (
-            model_relevant_event_uuids(session) == self.active_event_uuids
-        ):
-            return HistoryUpdate("unchanged", len(self.items), len(self.items))
+        if session.committed_event_generation is not None:
+            identities = model_relevant_event_uuids(session)
+            if identities == self.active_event_uuids:
+                return HistoryUpdate("unchanged", len(self.items), len(self.items))
+            if (
+                len(identities) == len(self.active_event_uuids) + 1
+                and identities[:-1] == self.active_event_uuids
+                and (message := session.projected_input_tail(identities[-1])) is not None
+                and all(item.uuid != message.uuid for item in self.items)
+            ):
+                previous = len(self.items)
+                self.append([message])
+                self.active_event_uuids = identities
+                self.last_relation = "append"
+                self.last_reason = None
+                return HistoryUpdate("append", previous, len(self.items))
         current_events = [
             event
             for event in events_at_application(session.active_events)

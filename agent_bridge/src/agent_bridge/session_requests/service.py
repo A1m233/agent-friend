@@ -27,7 +27,7 @@ from agent.runtime import (
     RunStatus,
     UserEvent,
 )
-from agent.runtime.models import RunOutcome, RunRequest, RunTerminal
+from agent.runtime.models import ReplayCheck, RunOutcome, RunRequest, RunTerminal
 from agent.runtime.steering import InputNotConfirmed, InputTicket, RunControl, RunInputBuffer
 from agent.session_requests import RequestOptions, SessionRequestStore
 from agent.session_requests.errors import InputTargetChanged, SessionRequestError
@@ -598,6 +598,10 @@ class SessionRequestService:
             raise SessionRequestError(
                 "target_session_missing", "目标会话已不存在，请选择其它会话。"
             ) from exc
+        self._require_writable_target(session_id)
+
+    def _require_writable_target(self, session_id: str) -> None:
+        manager = self.runtime.persistent_session_manager
         if manager.is_archived(session_id):
             raise SessionRequestError(
                 "target_session_archived", "目标会话已归档，请先取消归档再恢复任务。"
@@ -606,6 +610,40 @@ class SessionRequestService:
             raise SessionRequestError(
                 "target_session_read_only", "内心活动会话只读，不能作为用户请求或定时任务目标。"
             )
+
+    def _independent_target(
+        self, sid: str, expected: datetime | None, message_id: str, run_id: str
+    ) -> tuple[datetime, bool]:
+        """Pin the creation and check for a possible replay on the same admission view."""
+        manager = self.runtime.persistent_session_manager
+
+        def inspect() -> tuple[datetime, bool]:
+            with manager.reader.input_snapshot(sid) as read:
+                head = read.event(sid, active=False)
+                if head is None or head.type != "session_meta":
+                    raise InputTargetChanged()
+                if expected is not None and head.ts != expected:
+                    raise InputTargetChanged()
+                if (
+                    read.latest(
+                        "run_started",
+                        "run_terminal",
+                        "user_input_received",
+                        run_id=run_id,
+                        active=False,
+                    )
+                    is not None
+                ):
+                    raise ValueError("request_id_conflict")
+                return head.ts, read.event(message_id, active=False) is not None
+
+        facts = self._read(sid, inspect)
+        if facts is None:
+            raise SessionRequestError(
+                "target_session_missing", "目标会话已不存在，请选择其它会话。"
+            )
+        self._require_writable_target(sid)
+        return facts
 
     def submit(
         self,
@@ -638,6 +676,7 @@ class SessionRequestService:
         }
         # Only the transaction inserting the original receipt may submit. A
         # separate handle registry races runs that finish before submit returns.
+        known_input = False
         try:
             existing = self.store.get(run_id)
             if existing is None:
@@ -648,9 +687,11 @@ class SessionRequestService:
                     or not allow_create
                     or runtime.persistent_session_manager.exists(boot.thread_id)
                 ):
-                    self.validate_target(boot.thread_id, expected_created_at=expected_created_at)
+                    expected_created_at, known_input = self._independent_target(
+                        boot.thread_id, expected_created_at, user_event_id, run_id
+                    )
             admitted = self.store.admit(run_id, boot.thread_id, user_event_id, payload)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, InputNotConfirmed) as exc:
             raise SessionRequestError(
                 "request_admission_unconfirmed", "暂时无法确认执行请求的登记状态。"
             ) from exc
@@ -675,7 +716,8 @@ class SessionRequestService:
             skill_snapshot=skill_snapshot,
             allow_create=allow_create,
             latency_started_ms=latency_started_ms,
-            supersede_background=supersede_background,
+            supersede_background=supersede_background and not known_input,
+            known_input=known_input,
             detached=detached,
             expected_created_at=expected_created_at,
         )
@@ -699,6 +741,7 @@ class SessionRequestService:
         input_buffer: RunInputBuffer | None = None,
         input_target: DesktopInputTarget | None = None,
         expected_created_at: datetime | None = None,
+        known_input: bool = False,
     ) -> RunHandle:
         """Start the session's one execution owner, shared by both submission protocols."""
         runtime = self.runtime
@@ -830,6 +873,21 @@ class SessionRequestService:
             )
             return conv
 
+        def replay(
+            conv: Conversation, check: Callable[[], None]
+        ) -> Iterator[ConversationEvent] | None:
+            return conv.replay_if_known(
+                boot.new_user_input,
+                user_event_id=user_event_id,
+                attachments=list(options.attachments),
+                references=list(references),
+                run_id=run_id,
+                cancel_check=check,
+                skill_selections=skills,
+                skill_turn_snapshot=skill_snapshot,
+                request_source=source,
+            )
+
         def run(conv: Conversation, request: RunRequest, token: Any) -> Iterator[ConversationEvent]:
             broker = runtime.approval_broker
             scope = (
@@ -908,6 +966,7 @@ class SessionRequestService:
             latency_started_ms=latency_started_ms,
             conversation_preparer=prepare,
             conversation_runner=run,
+            replay_check=ReplayCheck(known_input, replay) if human is None else None,
             error_callback=persist_error,
             unbound_terminal_callback=persist_unbound_terminal
             if input_buffer is not None

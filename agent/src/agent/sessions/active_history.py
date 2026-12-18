@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .events import ROLLOUT_EVENT_TYPES, USER_INPUT_EVENT_TYPES, Event, EventType
 from .steering import active_application, iter_application_events
 from .tool_pairing import ToolPairing
+
+if TYPE_CHECKING:
+    from ..context.checkpoints import SummarySource
 
 _MODEL_RELEVANT_EVENT_TYPES = frozenset(
     {
@@ -32,6 +36,55 @@ _MODEL_RELEVANT_EVENT_TYPES = frozenset(
     }
 )
 
+REVIEW_EVENT_TYPES = frozenset(
+    {"user_message", "assistant_message", "tool_call_request", "tool_call_result", "system_trigger"}
+)
+_COMPACTION_EVENT_TYPES = frozenset(
+    {
+        "user_message",
+        "assistant_message",
+        "tool_call_request",
+        "tool_call_result",
+        "provider_reasoning_state",
+        "turn_rewrite",
+        "system_trigger",
+    }
+)
+
+
+@dataclass
+class AppliedHistory:
+    """Different selections of the same stream, in adoption rather than receipt order."""
+
+    position: int = 0
+    pending: dict[str, Event] = field(default_factory=dict)
+    model_ids: tuple[str, ...] = ()
+    compaction_ids: tuple[str, ...] = ()
+    boundary: Event | None = None
+    review: list[Event] = field(default_factory=list)
+    failed_runs: set[str] = field(default_factory=set)
+
+    def extend(self, active: list[Event]) -> None:
+        if self.position == len(active):
+            return
+        suffix = (active[i] for i in range(self.position, len(active)))
+        model: list[str] = []
+        compaction: list[str] = []
+        for row in iter_application_events(suffix, self.pending):
+            if row.type in _MODEL_RELEVANT_EVENT_TYPES:
+                model.append(row.uuid)
+            if row.type in _COMPACTION_EVENT_TYPES:
+                compaction.append(row.uuid)
+            if row.type in {"user_message", "system_trigger"}:
+                self.boundary = row
+            if row.type == "run_error" and isinstance(run_id := row.payload.get("run_id"), str):
+                self.failed_runs.add(run_id)
+            if row.type in REVIEW_EVENT_TYPES:
+                self.review.append(row)
+        self.model_ids += tuple(model)
+        self.compaction_ids += tuple(compaction)
+        self.position = len(active)
+
 
 @dataclass
 class ActiveHistory:
@@ -41,10 +94,15 @@ class ActiveHistory:
     inactive: set[str] = field(default_factory=set)
     groups: dict[frozenset[EventType], list[Event]] = field(default_factory=dict)
     subscribers: dict[EventType, list[list[Event]]] = field(default_factory=dict)
-    input_sources: dict[str, Event] | None = None
-    applied_position: int = 0
-    pending: dict[str, Event] = field(default_factory=dict)
-    model_ids: tuple[str, ...] = ()
+    input_sources: dict[str, Event] = field(default_factory=dict)
+    ambiguous_inputs: set[str] = field(default_factory=set)
+    applied: AppliedHistory = field(default_factory=AppliedHistory)
+    latest_compaction: Event | None = None
+    summary_source: SummarySource | None = None
+    latest_tool_edit: Event | None = None
+    tool_results: set[str] = field(default_factory=set)
+    raw_by_id: dict[str, int] = field(default_factory=dict)
+    raw_position: int = 0
     tool_pairs: ToolPairing = field(default_factory=ToolPairing)
 
     @classmethod
@@ -56,6 +114,19 @@ class ActiveHistory:
                 if isinstance(raw, list):
                     inactive.update(it for it in raw if isinstance(it, str))
         return cls(generation, inactive=inactive)
+
+    def first(self, events: list[Event], uid: str) -> tuple[int, Event] | None:
+        """Include inactive and internal rows. A duplicate cannot supersede its original."""
+        if (position := self.raw_by_id.get(uid)) is not None:
+            return position, events[position]
+        for pos in range(self.raw_position, len(events)):
+            row = events[pos]
+            self.raw_by_id.setdefault(row.uuid, pos)
+            if row.uuid == uid:
+                self.raw_position = pos + 1
+                return pos, row
+        self.raw_position = len(events)
+        return None
 
     def active(self, events: list[Event]) -> list[Event]:
         # Ordinary execution loads already exclude rollout. Reuse their source
@@ -75,8 +146,19 @@ class ActiveHistory:
                     self.filtered.append(visible)
                 for bucket in self.subscribers.get(visible.type, ()):
                     bucket.append(visible)
-                if self.input_sources is not None and visible.type in USER_INPUT_EVENT_TYPES:
+                if visible.type in USER_INPUT_EVENT_TYPES:
+                    if visible.uuid in self.input_sources:
+                        # Older journals can reuse an identity excluded by failure
+                        # normalization. Do not project the newer body in isolation.
+                        self.ambiguous_inputs.add(visible.uuid)
                     self.input_sources[visible.uuid] = visible
+                if visible.type == "compaction":
+                    self.latest_compaction = visible
+                    self.summary_source = None
+                elif visible.type == "tool_context_edit":
+                    self.latest_tool_edit = visible
+                elif visible.type == "tool_call_result":
+                    self.tool_results.add(visible.uuid)
         self.position = len(events)
         return events if self.filtered is None else self.filtered
 
@@ -89,29 +171,15 @@ class ActiveHistory:
         return bucket.copy()
 
     def inputs(self, events: list[Event], ids: set[str]) -> list[Event]:
-        active = self.active(events)
-        if self.input_sources is None:
-            self.input_sources = {
-                row.uuid: row for row in active if row.type in USER_INPUT_EVENT_TYPES
-            }
+        self.active(events)
         return [self.input_sources[uid] for uid in ids if uid in self.input_sources]
 
-    def identities(self, events: list[Event]) -> tuple[str, ...]:
-        active = self.active(events)
-        if self.applied_position < len(active):
-            suffix = (active[i] for i in range(self.applied_position, len(active)))
-            try:
-                added = tuple(
-                    row.uuid
-                    for row in iter_application_events(suffix, self.pending)
-                    if row.type in _MODEL_RELEVANT_EVENT_TYPES
-                )
-            except Exception:
-                # A bad checkpoint can consume part of the pending batch before raising.
-                self.pending.clear()
-                self.applied_position = 0
-                self.model_ids = ()
-                raise
-            self.model_ids += added
-            self.applied_position = len(active)
-        return self.model_ids
+    def application(self, events: list[Event]) -> AppliedHistory:
+        try:
+            self.applied.extend(self.active(events))
+        except Exception:
+            # A bad checkpoint may have consumed part of its batch. Invalidate
+            # every selection together, leaving previously issued iterators intact.
+            self.applied = AppliedHistory()
+            raise
+        return self.applied

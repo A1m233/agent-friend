@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
@@ -23,11 +22,8 @@ from .reading.turns import RecoveredEvents
 from .recovery_scan import RecoverySource
 from .session import Session
 from .store import SessionStore, acquire_session_writer_lease, recovery_sources
-from .tool_execution_evidence import (
-    ToolExecutionEvidenceError,
-    ToolExecutionEvidenceStore,
-    render_interrupted_evidence,
-)
+from .tool_execution_evidence import ToolExecutionEvidenceStore
+from .tool_transactions import interrupted_evidence, tool_transaction_key
 
 logger = logging.getLogger(__name__)
 
@@ -341,7 +337,6 @@ class ToolTransactionReconciler:
         active = session.active_events
         for event in active:
             check_cancel(cancel_check)
-            run_id = self._run_id(event)
             if event.type == "run_started":
                 started = event.payload.get("run_id")
                 owner = event.meta.get("owner_runtime_instance_id")
@@ -355,31 +350,23 @@ class ToolTransactionReconciler:
                 if isinstance(payload_run_id, str) and payload_run_id:
                     terminal_runs.add(payload_run_id)
                 continue
-            if event.type != "tool_call_request" or not run_id:
+            if event.type != "tool_call_request":
                 continue
-            provider_call_id = event.payload.get("tool_call_id")
-            event_call_id = event.payload.get("event_tool_call_id")
-            transaction_id = event_call_id or provider_call_id
-            if not isinstance(transaction_id, str) or not transaction_id:
+            key = tool_transaction_key(event)
+            if key is None or not key[0]:
                 continue
-            key = (run_id, transaction_id)
             requests[key] = event
+            provider_call_id = event.payload.get("tool_call_id")
             if isinstance(provider_call_id, str) and provider_call_id:
-                request_aliases[(run_id, provider_call_id)] = key
+                request_aliases[(key[0], provider_call_id)] = key
 
         for event in active:
             check_cancel(cancel_check)
             if event.type not in {"tool_call_result", "tool_execution_checkpoint"}:
                 continue
-            run_id = self._run_id(event)
-            transaction_id = (
-                event.payload.get("event_tool_call_id")
-                if event.type == "tool_call_result"
-                else None
-            ) or event.payload.get("tool_call_id")
-            if not run_id or not isinstance(transaction_id, str) or not transaction_id:
+            raw_key = tool_transaction_key(event)
+            if raw_key is None or not raw_key[0]:
                 continue
-            raw_key = (run_id, transaction_id)
             key = raw_key if raw_key in requests else request_aliases.get(raw_key, raw_key)
             if event.type == "tool_call_result":
                 results.add(key)
@@ -597,70 +584,29 @@ class ToolTransactionReconciler:
         request: Event,
         checkpoint: Event | None,
     ) -> RecoveredToolResult | None:
-        evidence_store = self._tool_execution_evidence_store
-        if evidence_store is None or checkpoint is None:
+        proof = interrupted_evidence(
+            self._tool_execution_evidence_store, session_id, request, checkpoint
+        )
+        if proof is None:
             return None
-        evidence_ref = checkpoint.payload.get("evidence_ref")
-        operation_id = checkpoint.payload.get("operation_id")
-        tool_name = request.payload.get("tool_name")
-        run_id = self._run_id(request)
-        tool_call_ids = {
-            value
-            for value in (
-                request.payload.get("event_tool_call_id"),
-                request.payload.get("tool_call_id"),
-            )
-            if isinstance(value, str) and value
-        }
-        if (
-            not isinstance(evidence_ref, str)
-            or not isinstance(operation_id, str)
-            or not isinstance(tool_name, str)
-            or tool_name not in {"exec_command", "host_process_start", "launch_desktop_application"}
-            or not run_id
-        ):
-            return None
-        try:
-            evidence = evidence_store.load_for_transaction(
-                session_id=session_id,
-                evidence_ref=evidence_ref,
-                run_id=run_id,
-                tool_call_ids=tool_call_ids,
-                operation_id=operation_id,
-                tool_name=tool_name,
-            )
-        except ToolExecutionEvidenceError:
-            logger.warning(
-                "startup tool evidence rejected run_id=%s tool_call_id=%s evidence_ref=%s",
-                run_id,
-                next(iter(tool_call_ids), ""),
-                evidence_ref,
-                exc_info=True,
-            )
-            return None
-        rendered = render_interrupted_evidence(evidence) if evidence is not None else None
-        if rendered is None:
-            return None
-        if evidence is not None and evidence.kind == "application_launch":
-            value = json.loads(rendered)
-            accepted = value.get("status") == "accepted"
+        if proof.kind == "application_launch":
             return RecoveredToolResult(
-                content=rendered,
-                is_error=not accepted,
+                content=proof.content,
+                is_error=not proof.accepted,
                 process_status="not_managed",
                 semantic_status="not_verified",
-                executed=True if accepted else None,
+                executed=True if proof.accepted else None,
                 reason_code="persisted_application_launch",
-                evidence_ref=evidence_ref,
+                evidence_ref=proof.evidence_ref,
             )
         return RecoveredToolResult(
-            content=rendered,
+            content=proof.content,
             is_error=True,
             process_status="runtime_lost",
             semantic_status="unknown",
             executed=None,
             reason_code="computer_or_owner_runtime_lost",
-            evidence_ref=evidence_ref,
+            evidence_ref=proof.evidence_ref,
         )
 
     def _result_event(

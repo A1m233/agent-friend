@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, cached_property
@@ -27,7 +28,7 @@ from ..attachments.models import parse_image_refs
 from ..message_references import parse_quoted_text_references
 from ..messages import Message
 from ..request_context.source import request_source_meta
-from .active_history import ActiveHistory
+from .active_history import ActiveHistory, AppliedHistory
 from .errors import SessionCorruptError
 from .event_positions import RawEventPositions, ReceiptKind
 from .events import (
@@ -45,6 +46,7 @@ from .store_types import SessionLoadDiagnostics, SourceVersion
 from .tool_pairing import stable_tool_key
 
 if TYPE_CHECKING:
+    from ..context.checkpoints import PriorSummaryResolution, SummarySource
     from .rollout import RolloutRestoreResult
 
 Channel = Literal["voice", "text"]
@@ -230,7 +232,7 @@ class Session:
         protect, immutable_top = _event_value_owners()
 
         # Preserve the structural inputs read by a cached projection even when
-        # the author of an event later reuses its metadata or application IDs.
+        # a writer later reuses its metadata, application IDs or checkpoint.
         # Rollout and opaque tool payloads do not affect these decisions.
         if event.type in {
             "session_meta",
@@ -240,7 +242,9 @@ class Session:
             "input_applied",
             "delivery_applied",
             "run_started",
+            "run_error",
             "system_trigger",
+            "compaction",
         } or event.meta.get("deferred_delivery"):
             payload = protect(event.payload)
         elif event.type in {"tool_call_request", "tool_call_result"}:
@@ -453,6 +457,19 @@ class Session:
             self._raw_positions = RawEventPositions(events.generation)
         return self._raw_positions
 
+    def original_event(self, uid: str) -> tuple[int, Event] | None:
+        """Get the first position and row together, including identities invalidated by edits."""
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._view_for(events).first(events, uid)
+        return next(((i, row) for i, row in enumerate(events) if row.uuid == uid), None)
+
+    def raw_event_by_id(self, uid: str) -> Event | None:
+        found = self.original_event(uid)
+        return found[1] if found is not None else None
+
     def events_in_range(
         self,
         start: int,
@@ -508,20 +525,85 @@ class Session:
             if row.type in USER_INPUT_EVENT_TYPES and row.uuid in ids
         ]
 
-    def model_event_uuids(self) -> tuple[str, ...]:
+    @contextmanager
+    def _application_history(self) -> Iterator[AppliedHistory]:
         events = self.events
         if isinstance(events, HistorySequence):
             with events.lock:
                 if events.owned:
-                    return self._view_for(events).identities(events)
-        from .active_history import _MODEL_RELEVANT_EVENT_TYPES
-        from .steering import events_at_application
+                    yield self._view_for(events).application(events)
+                    return
+        applied = AppliedHistory()
+        applied.extend(self.active_events)
+        yield applied
 
-        return tuple(
-            event.uuid
-            for event in events_at_application(self.active_events)
-            if event.type in _MODEL_RELEVANT_EVENT_TYPES
-        )
+    def model_event_uuids(self) -> tuple[str, ...]:
+        with self._application_history() as applied:
+            return applied.model_ids
+
+    def projected_input_tail(self, uid: str) -> Message | None:
+        """Project one newly accepted input only when it is the entire model suffix.
+
+        The receipt itself may have arrived much earlier. Use the applied row, with
+        the same routing redaction as full replay. Edits, mixed suffixes and old
+        failed runs require the usual business history normalization.
+        """
+        events = self.events
+        if not isinstance(events, HistorySequence):
+            return None
+        with events.lock:
+            if not events.owned:
+                return None
+            view = self._view_for(events)
+            applied = view.application(events)
+            row = applied.boundary
+            if (
+                row is None
+                or row.type != "user_message"
+                or row.uuid != uid
+                or not applied.model_ids
+                or applied.model_ids[-1] != uid
+                or uid in view.ambiguous_inputs
+            ):
+                return None
+            run_id = row.meta.get("run_id")
+            if run_id is not None and (
+                not isinstance(run_id, str) or run_id in applied.failed_runs
+            ):
+                return None
+        return self._project_messages([row], include_model_only=False)[0]
+
+    def compaction_source(self) -> tuple[tuple[str, ...], Event | None]:
+        """Take the ordered fingerprint input and the current task from one prefix."""
+        with self._application_history() as applied:
+            return applied.compaction_ids, applied.boundary
+
+    def tool_evidence_events(self) -> list[Event]:
+        """Only applied user text and prior tool results can restore tool evidence."""
+        with self._application_history() as applied:
+            return [
+                row for row in applied.review if row.type in {"user_message", "tool_call_result"}
+            ]
+
+    def reversed_review_events(self) -> Iterator[Event]:
+        """Read only the visible part of a proposal's prefix, newest first."""
+        with self._application_history() as applied:
+            # The list only grows by append. Replacements use a new list. Capture
+            # its end now and let the caller serialize outside the session lock.
+            return reversed(applied.review)
+
+    def active_tool_result_ids(self, ids: Iterable[str]) -> tuple[str, ...]:
+        """Keep valid cleanup targets in the checkpoint's original order."""
+        wanted = dict.fromkeys(ids)
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    view = self._view_for(events)
+                    view.active(events)
+                    return tuple(uid for uid in wanted if uid in view.tool_results)
+        results = {row.uuid for row in self.active_events_of_type("tool_call_result")}
+        return tuple(uid for uid in wanted if uid in results)
 
     @property
     def current_persona(self) -> str:
@@ -1222,7 +1304,7 @@ class Session:
     def latest_compaction(self) -> Event | None:
         """最近一次上下文摘要折叠点（009 M3）；无则 ``None``。
 
-        反向扫事件流找最后一条 ``compaction`` 事件。多次压缩天然叠加——最新
+        驻留会话按追加顺序维护最近一条活动 ``compaction``，普通历史按需逆序查找。最新
         compaction 的 summary 已蒸馏了此前全部内容，折叠永远只认最近一条。
         老文件（无 compaction 事件）返回 ``None``，自然退化为全量上下文。
 
@@ -1233,13 +1315,52 @@ class Session:
         Returns:
             最近一条 ``compaction`` 事件，或 ``None``。
         """
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    view = self._view_for(events)
+                    view.active(events)
+                    return view.latest_compaction
         for ev in reversed(self.active_events):
             if ev.type == "compaction":
                 return ev
         return None
 
+    def _summary_source(self) -> SummarySource | PriorSummaryResolution:
+        from ..context.checkpoints import SummarySource, summary_source
+
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    view = self._view_for(events)
+                    active = view.active(events)
+                    if view.summary_source is not None:
+                        return view.summary_source
+                    evidence = summary_source(active, view.latest_compaction)
+                    if isinstance(evidence, SummarySource) and evidence.reusable_on_append:
+                        view.summary_source = evidence
+                    return evidence
+        active = self.active_events
+        latest = next((row for row in reversed(active) if row.type == "compaction"), None)
+        return summary_source(active, latest)
+
+    def model_summary(self, history: list[Message]) -> PriorSummaryResolution:
+        """Reuse the business proof, never the model-side validation result."""
+        from ..context.checkpoints import resolve_summary_source
+
+        return resolve_summary_source(self._summary_source(), history, scope="model")
+
     def latest_tool_context_edit(self) -> Event | None:
         """最近一次 tool result 模型视图清理点；无则 ``None``。"""
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    view = self._view_for(events)
+                    view.active(events)
+                    return view.latest_tool_edit
         for ev in reversed(self.active_events):
             if ev.type == "tool_context_edit":
                 return ev

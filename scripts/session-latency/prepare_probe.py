@@ -33,6 +33,10 @@ def main() -> None:
         relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
         for relative in (
             "agent/src/agent/conversation.py",
+            *sorted(
+                path.relative_to(root).as_posix()
+                for path in (root / "agent/src/agent/conversation_engine").glob("*.py")
+            ),
             "agent/src/agent/sessions/manager.py",
             "agent/src/agent/sessions/session.py",
             "agent/src/agent/sessions/store.py",

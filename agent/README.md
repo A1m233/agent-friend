@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 为什么新消息排队，或被当前执行接收？ | [AgentRuntime](src/agent/runtime/__init__.py) 接收工作，[调度器](src/agent/runtime/scheduler.py) 安排执行，[输入缓冲](src/agent/runtime/steering.py) 处理插话与停止 | [调度与取消](tests/test_runtime_scheduler.py)、[收件与采纳](tests/test_runtime_steering.py) |
 | 编辑、提醒要取哪条输入？ | [SessionManager](src/agent/sessions/manager.py) 管理会话。用 [session_reader](src/agent/sessions/reading/reader.py) 取得快照，按问题选择 [SessionRead](src/agent/sessions/reading/snapshot.py) 的查询 | [输入查询与索引](tests/test_session_input_queries.py) |
-| 一条输入为什么触发多次模型请求？ | [Conversation](src/agent/conversation.py) 组织模型请求和工具往返。[工具注册](src/agent/tools/factory.py) 与 [批次执行](src/agent/tool_runtime/executor.py) 分开处理 | [工具循环](tests/test_tool_calling_integration.py)、[批次执行](tests/test_tool_batch_executor.py) |
+| 一条输入为什么触发多次模型请求？ | [Conversation](src/agent/conversation.py) 为一次新执行装配[执行对象](src/agent/conversation_engine/execution.py)。[对话循环](src/agent/conversation_engine/loop.py)决定何时采样、使用工具或收尾。重复独立输入先[核对原答复](src/agent/sessions/replay.py) | [执行隔离](tests/test_conversation_execution_contract.py)、[工具循环](tests/test_tool_calling_integration.py)、[回放](tests/test_session_replay.py) |
 | 本次请求里有哪些材料？ | [提示片段与消费者](src/agent/prompt_sections/README.md)、[系统提示装配](src/agent/system_prompt/composer.py)、[上下文管理](src/agent/context/) | [请求材料与顺序](tests/test_context_assembly.py) |
 | 哪些内容会交给记忆模块？ | [记忆素材投影](src/agent/memory_feed.py) 从事件选取证据，交给 [memory](../memory/README.md) | [素材选择](tests/test_memory_feed.py)、[运行时接管轮后处理](tests/test_runtime_observe_migration.py) |
 

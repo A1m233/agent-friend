@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from llm_providers import LanguageModel, ModelCallControl, ModelCallTraceContext, ModelRequest
+
+if TYPE_CHECKING:
+    from ..sessions.session import Session
 
 ReviewRisk = Literal["low", "medium", "high", "critical"]
 Authorization = Literal["unknown", "low", "medium", "high"]
@@ -36,20 +40,21 @@ class ReviewContext:
     transcript: list[dict[str, Any]]
 
 
-def visible_review_transcript(events: list[Any]) -> list[dict[str, Any]]:
+def visible_review_transcript(events: Session | list[Any]) -> list[dict[str, Any]]:
     """Keep provenance, omit hidden reasoning, bound public evidence without inventing consent."""
+    from ..sessions.active_history import REVIEW_EVENT_TYPES
+    from ..sessions.session import Session
     from ..sessions.steering import events_at_application
 
     output: list[dict[str, Any]] = []
     used = 0
-    for event in reversed(events_at_application(events)):
-        if event.type not in {
-            "user_message",
-            "assistant_message",
-            "tool_call_request",
-            "tool_call_result",
-            "system_trigger",
-        }:
+    rows = (
+        events.reversed_review_events()
+        if isinstance(events, Session)
+        else reversed(events_at_application(events))
+    )
+    for event in rows:
+        if event.type not in REVIEW_EVENT_TYPES:
             continue
         payload = event.payload
         item = {
@@ -79,7 +84,9 @@ def visible_review_transcript(events: list[Any]) -> list[dict[str, Any]]:
         if used > 30000:
             output.append({"omitted": "<guardian_truncated prior_history />"})
             break
-        output.append(item)
+        # Nested tool arguments may still be mutable. Keep only this bounded
+        # proposal's evidence, independent of later changes to the source.
+        output.append(copy.deepcopy(item))
     return list(reversed(output))
 
 

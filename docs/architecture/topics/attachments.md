@@ -37,7 +37,7 @@
 
 ## 生成的图片保存了吗？对方收到了吗？
 
-[模型流中的图片结果][py:Conversation._track_assistant_stream]和当前连接启用的[独立生图工具][py:ImagegenTool.invoke]共用[图片校验与保存][py:save_generated_image]。编辑图片时，工具可从会话文件、授权文件或最近的会话图片取参考图。保存成功后，助手消息用 `generated_image` 和 `attachments` 记录结果。[桌面][assistant-images]按消息 ID 更新同一图片块，按输出序号排列图文。开始事件只表示等待。流中断或图片损坏时可保留带错误码的失败项，生图工具失败通过工具错误返回。见[图文顺序与中断重放][generation-tests]及[同轮重复请求][py:test_same_turn_duplicate_produces_one_image]。
+[模型流中的图片结果][py:AssistantOutput.track_assistant_stream]和当前连接启用的[独立生图工具][py:ImagegenTool.invoke]共用[图片校验与保存][py:save_generated_image]。编辑图片时，工具可从会话文件、授权文件或最近的会话图片取参考图。保存成功后，助手消息用 `generated_image` 和 `attachments` 记录结果。[桌面][assistant-images]按消息 ID 更新同一图片块，按输出序号排列图文。开始事件只表示等待。流中断或图片损坏时可保留带错误码的失败项，生图工具失败通过工具错误返回。见[图文顺序与中断重放][generation-tests]及[同轮重复请求][py:test_same_turn_duplicate_produces_one_image]。
 
 [QQ 回复][im-router]从[本会话仍有效的生成消息][py:SessionBridge.generated_image_path]取单张原件并校验摘要，再[按图文顺序投递][py:deliver_images]。[分段回执][py:SessionBridge.record_image_delivery]记录来源消息、分段序号和送达、失败或未知结果。迟到的回执在共享事件循环之外补记，不能占着事件循环等待同会话后继释放。投递结果不明时保留原图，不重新生图。见[原件篡改与迟到回执][delivery-tests]。
 
@@ -103,7 +103,7 @@
 [py:ToolResultRecoveryTool.invoke]: ../../../agent/src/agent/tools/builtin/tool_result_recovery/tool.py
 [image-limits]: ../../../llm_providers/src/llm_providers/multimodal/limits.py
 [tool-images]: ../../../frontend/src/stores/toolImages.ts
-[py:Conversation._track_assistant_stream]: ../../../agent/src/agent/conversation.py
+[py:AssistantOutput.track_assistant_stream]: ../../../agent/src/agent/conversation_engine/output.py
 [py:ImagegenTool.invoke]: ../../../agent/src/agent/tools/builtin/image_gen/tool.py
 [py:save_generated_image]: ../../../agent/src/agent/generated_images/service.py
 [assistant-images]: ../../../frontend/src/stores/assistantImages.ts

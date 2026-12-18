@@ -11,6 +11,8 @@ def test_phase_consumers_do_not_branch_on_provider_or_api() -> None:
     root = Path(__file__).resolve().parents[2]
     python = [
         root / "agent/src/agent/conversation.py",
+        *sorted((root / "agent/src/agent/conversation_engine").glob("*.py")),
+        root / "agent/src/agent/sessions/replay.py",
         root / "agent/src/agent/assistant_phase/state.py",
         root / "agent_bridge/src/agent_bridge/protocols/ag_ui/encoders.py",
     ]

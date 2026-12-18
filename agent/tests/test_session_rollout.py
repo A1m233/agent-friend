@@ -1415,7 +1415,9 @@ def test_host_append_preserves_journal_order_while_resident_advance_is_paused(
                 assert conv._rollout_recorder is not None
                 conv._rollout_recorder._append([first])
             elif writer == "steering":
-                ConversationInputs(conv, RunInputBuffer(sid, "run"), None)._append(first)
+                ConversationInputs(
+                    conv.execution().inputs, RunInputBuffer(sid, "run"), None
+                )._append(first)
             else:
                 conv.append_run_started_event(
                     run_id="run", started_at=first.ts, owner_runtime_instance_id="owner"

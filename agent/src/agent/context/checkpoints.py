@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
@@ -205,6 +206,33 @@ def resolve_prior_summary(
 ) -> PriorSummaryResolution:
     """Resolve without crossing identity domains or guessing legacy summary matches."""
     comp = next((event for event in reversed(events) if event.type == "compaction"), None)
+    return resolve_summary_source(summary_source(events, comp), messages, scope=scope)
+
+
+@dataclass(frozen=True)
+class SummarySource:
+    """Business evidence for a checkpoint, independent of the current model messages."""
+
+    checkpoint: Event
+    version: int
+    prompt_version: int
+    omitted: int
+    business_covered: str
+    task_anchor: Message | None
+
+    @property
+    def reusable_on_append(self) -> bool:
+        # Legacy membership checks and unproven boundaries may change on append.
+        return self.version >= 3 and (
+            not self.checkpoint.payload.get("business_covered_through_uuid")
+            or bool(self.business_covered)
+        )
+
+
+def summary_source(
+    events: list[Event], comp: Event | None
+) -> SummarySource | PriorSummaryResolution:
+    """Verify membership, receipt order and the digest of the original business prefix."""
     if comp is None:
         return PriorSummaryResolution(None, "none")
     summary = comp.payload.get("summary", "")
@@ -219,22 +247,42 @@ def resolve_prior_summary(
         return _invalid("invalid_checkpoint_version")
     if version not in {1, 2, 3, 4}:
         return _invalid("unsupported_checkpoint_version")
-    source = str(comp.payload.get("summary_source_from_uuid", ""))
-    retained = str(comp.payload.get("retained_from_uuid", ""))
-    business_covered = ""
-    message_uuid = ""
-    materialized = False
     applied = _applied_receipts(events, before=comp) if version >= 3 else set()
     task_anchor = _restore_task_anchor(comp, events, applied) if version == 4 else None
     if version == 4 and task_anchor is None:
         return _invalid("task_anchor_source_mismatch")
+    if version < 3:
+        business_covered = covered if any(event.uuid == covered for event in events) else ""
+    else:
+        business_covered = _business_boundary(comp, events, applied)
+    return SummarySource(comp, version, prompt_version, omitted, business_covered, task_anchor)
+
+
+def resolve_summary_source(
+    evidence: SummarySource | PriorSummaryResolution,
+    messages: list[Message],
+    *,
+    scope: Literal["business", "model"],
+) -> PriorSummaryResolution:
+    """Recheck the supplied history even when the business evidence is unchanged."""
+    if isinstance(evidence, PriorSummaryResolution):
+        return evidence
+    comp = evidence.checkpoint
+    version = evidence.version
+    summary = comp.payload["summary"]
+    covered = comp.payload["covered_through_uuid"]
+    source = str(comp.payload.get("summary_source_from_uuid", ""))
+    retained = str(comp.payload.get("retained_from_uuid", ""))
+    business_covered = evidence.business_covered
+    task_anchor = evidence.task_anchor
+    message_uuid = ""
+    materialized = False
     indices = {message.uuid: index for index, message in enumerate(messages)}
     if len(indices) != len(messages):
         return _invalid("duplicate_message_identities")
     if version >= 3:
         if comp.payload.get("scope") != "model":
             return _invalid("invalid_checkpoint_scope")
-        business_covered = _business_boundary(comp, events, applied)
         if comp.payload.get("business_covered_through_uuid") and not business_covered:
             return _invalid("business_prefix_mismatch")
         if scope == "business":
@@ -305,17 +353,15 @@ def resolve_prior_summary(
             )
             if digest != comp.payload.get("model_prefix_sha256"):
                 return _invalid("model_prefix_mismatch")
-    if version < 3:
-        business_covered = covered if any(event.uuid == covered for event in events) else ""
     return PriorSummaryResolution(
         PriorSummary(
             summary=summary,
             covered_through_uuid=covered,
             checkpoint_version=version,
-            summary_prompt_version=prompt_version,
+            summary_prompt_version=evidence.prompt_version,
             summary_source_from_uuid=source,
             retained_from_uuid=retained,
-            omitted_before_count=omitted,
+            omitted_before_count=evidence.omitted,
             scope=scope,
             summary_message_uuid=message_uuid,
             checkpoint_id=comp.uuid,
@@ -326,7 +372,7 @@ def resolve_prior_summary(
             source_user_sha256=str(comp.payload.get("source_user_sha256", "")),
             task_anchor_sha256=str(comp.payload.get("task_anchor_sha256", "")),
             task_anchor_version=TASK_ANCHOR_VERSION if task_anchor else 0,
-            task_anchor=task_anchor,
+            task_anchor=copy.deepcopy(task_anchor),
         ),
         "materialized" if materialized else "legacy_revalidated" if version == 1 else "valid",
     )

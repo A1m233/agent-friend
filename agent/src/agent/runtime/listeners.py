@@ -309,6 +309,15 @@ class ListenerRegistry:
         with self._lock:
             return len(self._subs)
 
+    def record_replay(self, session_id: str, run_id: str, event: ConversationEvent) -> None:
+        """Retain the request stream for polling without announcing a new reply."""
+        with self._lock:
+            self._record_run_event_locked(
+                session_id=session_id,
+                run_id=run_id,
+                event=_serialize_conversation_event(event),
+            )
+
     def fan_out_event(
         self,
         agent_event: AgentEvent,
