@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from datetime import datetime
 from threading import Event
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -83,6 +84,10 @@ class EmptyVoiceCleanup(BaseModel):
     operation_id: UUID
 
 
+class OwnedVoiceCleanup(EmptyVoiceCleanup):
+    expected_session_created_at: datetime
+
+
 def _receipt(operation: DeleteOperation) -> dict[str, Any]:
     if operation.kind in {"single", "empty_voice"}:
         (target,) = operation.targets
@@ -104,10 +109,15 @@ def register_delete_routes(
     manager = runtime.persistent_session_manager
 
     def execute(
-        kind: str, selection: str, operation_id: UUID | None, expected_creation: UUID | None = None
+        kind: str,
+        selection: str,
+        operation_id: UUID | None,
+        expected_creation: UUID | None = None,
+        voice_created_at: datetime | None = None,
     ) -> Any:
         try:
             with ExitStack() as stack:
+                reserved: list[str] = []
 
                 def reserve(sid: str) -> None:
                     if runtime.agent_runtime is not None:
@@ -118,6 +128,18 @@ def register_delete_routes(
                         )
                     stack.enter_context(runtime.turn_coordinator.try_hold(sid))
                     stack.enter_context(title_edits.try_hold(sid))
+                    reserved.append(sid)
+                    if kind == "empty_voice":
+                        owners = runtime.voice_calls
+                        valid = (
+                            not owners.has_owner(sid)
+                            if voice_created_at is None
+                            else owners.matches(sid, voice_created_at, str(operation_id))
+                        )
+                        if not valid:
+                            # The deletion journal is already owned and reserved by run().
+                            manager.deletions.journal.reject_selection(str(operation_id))
+                            raise DeletionRejectedError("原通话已失效")
 
                 operation = manager.deletions.run(
                     kind,
@@ -127,6 +149,8 @@ def register_delete_routes(
                     reserve=reserve,
                     cleanup=cleanup_steps(runtime),
                 )
+                for sid in reserved:
+                    runtime.voice_calls.forget(sid)
             result = _receipt(operation)
             if operation_id:
                 result["operation_id"] = operation.operation_id
@@ -158,6 +182,16 @@ def register_delete_routes(
     @router.post("/sessions/{session_id}/cleanup-empty-voice")
     def cleanup_empty_voice(session_id: str, body: EmptyVoiceCleanup) -> Any:
         return execute("empty_voice", session_id, body.operation_id, body.creation_identity)
+
+    @router.post("/voice/sessions/{session_id}/cleanup-empty-voice")
+    def cleanup_owned_voice(session_id: str, body: OwnedVoiceCleanup) -> Any:
+        return execute(
+            "empty_voice",
+            session_id,
+            body.operation_id,
+            body.creation_identity,
+            body.expected_session_created_at,
+        )
 
     @router.get("/session-deletions/{operation_id}")
     def status(operation_id: UUID) -> Any:

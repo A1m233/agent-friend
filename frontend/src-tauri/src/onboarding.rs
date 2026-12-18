@@ -204,6 +204,7 @@ pub async fn select_onboarding_model(
             value: json!(selection),
         },
     )
+    .map(|_| ())
 }
 
 fn valid_action(args: &[String]) -> bool {

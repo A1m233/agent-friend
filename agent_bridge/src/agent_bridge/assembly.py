@@ -142,6 +142,7 @@ from .session_requests import SessionRequestService
 from .session_turns import SessionTurnCoordinator
 from .settings import BridgeSettings
 from .social_auth import SocialAuthOrchestrator
+from .voice_calls import VoiceCallOwners
 
 if TYPE_CHECKING:
     from agent.session_workspaces.recovery import WorkspaceRecoveryService
@@ -256,6 +257,7 @@ class BridgeRuntime:
     """092：固定首方 Skill 的低频 release updater；源码运行时默认禁用网络。"""
     turn_coordinator: SessionTurnCoordinator = field(default_factory=SessionTurnCoordinator)
     """Per-session turn coordinator for persistent mutating channels."""
+    voice_calls: VoiceCallOwners = field(default_factory=VoiceCallOwners)
     agent_runtime: AgentRuntime | None = None
     """014 起新增：进程级 :class:`AgentRuntime`，main loop 调度内核。
 
@@ -522,7 +524,10 @@ def build_migration_runtime(
         im_runtime=IMRuntime(
             router=IMRouter(SessionBridge(runtime), runtime.default_persona, runtime.default_model),
             credentials=CredentialStore(base_dir=settings.im_credentials_dir),
-            state_store=IMStateStore(settings.im_state_path),
+            state_store=IMStateStore(
+                settings.im_state_path,
+                session_created_at=runtime.persistent_session_manager.reader.created_at,
+            ),
             resume_base_dir=settings.im_resume_dir,
         ),
     )
@@ -708,6 +713,10 @@ def _assemble_runtime(
         settings.im_credentials_dir,
         settings.im_resume_dir,
         settings.im_state_path,
+        settings.im_reference_alias_path,
+        settings.im_resume_dir.parent / "im-inbox",
+        settings.im_resume_dir.parent / "im-replies",
+        settings.sessions_dir.parent / "migration-local",
         settings.todos_db or settings.sessions_dir.parent / "todos" / "todos.db",
         settings.scheduled_tasks_db
         or settings.sessions_dir.parent / "scheduled-tasks" / "scheduled-tasks.db",

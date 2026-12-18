@@ -190,6 +190,7 @@ def test_existing_start_applies_selected_model_but_steering_preserves_it(
     def on_offer(sid: str, message: UserInput) -> Any:
         ticket = offer(sid, message)
         if ticket and message.message_id == "second-input":
+            assert message.expected_session_created_at == session.created_at
             release.set()
         return ticket
 
@@ -200,10 +201,13 @@ def test_existing_start_applies_selected_model_but_steering_preserves_it(
         start = http.post("/ag-ui/input/targeted", json=first)
         assert start.status_code == 200, start.text
         assert entered.wait(8)
+        assert engine.can_offer_user_input("target")
+        assert not engine.can_offer_user_input("other")
         reply = http.post("/ag-ui/input/targeted", json=other)
         assert reply.status_code == 200, reply.text
         assert reply.json()["ownerRunId"] == "startup-run"
         assert finished.wait(8)
+        assert not engine.can_offer_user_input("target")
         assert len(calls) == 2
         assert manager.composer_session("target").current_model_config.reasoning_preset == "off"
         assert http.post("/ag-ui/input/targeted/receipt", json=other).json() == reply.json()

@@ -458,9 +458,11 @@ impl AvatarModelManager {
         app: AppHandle,
         supervisor: &RuntimeServiceSupervisor,
     ) -> Result<(), String> {
+        let permit = crate::maintenance::admit()?;
         let manager = self.clone();
         supervisor
             .with_avatar_seeds(move |root| {
+                let _permit = permit;
                 let data = paths::user_data_dir();
                 let repaired = manager.builtin_copy.prepare(
                     || builtin_copy_matches(&data, BUILTIN_DIGESTS),
@@ -540,12 +542,20 @@ impl AvatarModelManager {
             loop {
                 manager.dirty_again.store(false, Ordering::Release);
                 let scanning = manager.clone();
-                let result = supervisor
-                    .with_avatar_data(move || {
-                        scanning.restore_catalog();
-                        scan_user_models(&scanning.state)
-                    })
-                    .await;
+                // The watcher can fire while migration rotates directories.
+                // Hold admission through the blocking sidecar/catalog writes.
+                let result = match crate::maintenance::admit() {
+                    Ok(permit) => {
+                        supervisor
+                            .with_avatar_data(move || {
+                                let _permit = permit;
+                                scanning.restore_catalog();
+                                scan_user_models(&scanning.state)
+                            })
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
                 match result {
                     Ok((snapshot, catalog_changed)) => {
                         let _ = app.emit(EVENT_SCAN_UPDATED, &snapshot);
@@ -915,6 +925,7 @@ pub fn rescan_user_avatar_models(app: AppHandle, manager: State<'_, Arc<AvatarMo
 
 #[tauri::command]
 pub fn open_user_spine38_models_directory(app: AppHandle) -> Result<(), String> {
+    let _permit = crate::maintenance::admit()?;
     let root = ensure_user_model_root()?;
     app.opener()
         .open_path(root.to_string_lossy(), None::<&str>)
@@ -927,6 +938,7 @@ pub fn complete_user_avatar_model_validation(
     manager: State<'_, Arc<AvatarModelManager>>,
     result: ValidationResult,
 ) -> Result<(), String> {
+    let _permit = crate::maintenance::admit()?;
     let mut state = manager
         .state
         .write()

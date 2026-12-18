@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from agent.paths import sessions_dir
+from agent.paths import sessions_dir, user_data_dir
 from agent.sessions.events import ROLLOUT_EVENT_TYPES
+from runtime_config.maintenance import data_access
 
 from agent import JsonlSessionStore, Session
 
@@ -26,7 +27,8 @@ def recover(
     client = GameClient(root)
     supervisor = root / "supervisor"
     supervisor.mkdir(exist_ok=True)
-    with controller_lock(supervisor):
+    data_root = session_root.parent if session_root else user_data_dir()
+    with data_access(data_root), controller_lock(supervisor):
         client.supervisor_owned = True
         client.pause()
         if (root / "recovery_pending.json").exists():

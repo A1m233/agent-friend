@@ -1,6 +1,4 @@
 import { useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { Button } from "@/components/ui";
 import { ModelResponseStatus } from "./ModelResponseStatus";
@@ -14,34 +12,13 @@ import {
   advanceStartupText, dismissStartupText, failWaitingText,
   restoreStartupDraft, startupWorkspace, useStartupTextStore, type StartupText,
 } from "@/stores/startupText";
-import { isTauri } from "@/utils/tauri";
-
-type ServiceSnapshot = { service: string; phase: string; error?: { message?: string } | null };
-
-function watchBridgeFailure(entry: StartupText) {
-  let active = true;
-  let events = 0;
-  const apply = (snapshot: ServiceSnapshot) => {
-    if (active && snapshot.service === "bridge" && ["blocked", "unavailable", "failed"].includes(snapshot.phase)) {
-      failWaitingText(entry, snapshot.error?.message || "对话服务启动失败");
-    }
-  };
-  const subscription = listen<ServiceSnapshot>("runtime-service://changed", ({ payload }) => {
-    if (payload.service === "bridge") { events++; apply(payload); }
-  });
-  void subscription.then(async () => {
-    if (!active) return;
-    const before = events;
-    const snapshot = await invoke<ServiceSnapshot>("get_runtime_service_snapshot", { service: "bridge" });
-    if (before === events) apply(snapshot);
-  }).catch(() => {});
-  return () => { active = false; void subscription.then((unlisten) => unlisten()).catch(() => {}); };
-}
+import { serviceFailureMessage } from "./ServiceRecoveryNotice";
 
 export function useStartupTextMode() {
   const { available, entry } = useStartupTextStore();
   const { target, restoringSessionId, restoreRejected } = useStartupChatTargetStore();
   const online = useConnectionStore((state) => state.status === "online");
+  const failure = useConnectionStore((state) => serviceFailureMessage(state.bridge));
   const catalog = useModelCatalogStore((state) => state.catalog);
   const error = useModelCatalogStore((state) => state.error);
   const current = useConversationStore((state) => state.currentSessionId);
@@ -61,8 +38,8 @@ export function useStartupTextMode() {
     else if (entry?.phase === "waiting") void advanceStartupText();
   }, [available, entry, ready, online, catalog, error, calibration, runtime, preparation, target, restoringSessionId]);
   useEffect(() => {
-    if (isTauri() && !online && entry?.phase === "waiting") return watchBridgeFailure(entry);
-  }, [entry, online]);
+    if (!online && entry?.phase === "waiting" && failure) failWaitingText(entry, failure);
+  }, [entry, failure, online]);
   if (entry && ["waiting", "submitting", "unknown", "received"].includes(entry.phase) &&
       (entry.target === target || entry.sessionId === current)) return "locked";
   if (!resolved && available) return "unresolved";

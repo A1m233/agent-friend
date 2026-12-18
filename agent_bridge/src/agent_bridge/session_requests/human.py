@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 
+from agent.attachments.models import AttachmentRef
 from agent.conversation_events import ConversationEvent
 from agent.message_references import parse_quoted_text_references
 from agent.runtime import RunHandle, RunOutcome
@@ -152,6 +153,15 @@ def receipt_for(session_id: str, event: Event) -> InputReceipt:
 
 def verified_receipt(session_id: str, event: Event, message: UserInput) -> InputReceipt:
     receipt = receipt_for(session_id, event)
+    if not message.attachments and "attachment_request_hash" in message.source:
+        # Drafts may have expired. The fingerprint below still checks the original
+        # ordered draft IDs and kinds as well as the persisted attachment metadata.
+        message = replace(
+            message,
+            attachments=tuple(
+                AttachmentRef.from_dict(item) for item in event.payload.get("attachments", ())
+            ),
+        )
     if message.references:
         # Local source roles were derived on admission. A later edit can invalidate
         # the old anchor without changing what this message originally referenced.

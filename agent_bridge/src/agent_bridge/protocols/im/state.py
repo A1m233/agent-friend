@@ -349,11 +349,47 @@ def _normalize_payload(raw: object) -> dict[str, Any]:
         _binding_from_dict(binding)
     for capability in capabilities:
         _capability_from_dict(capability)
+    if not isinstance(raw.get("legacy_lookup_disabled", False), bool):
+        raise ValueError("invalid legacy lookup flag")
     return {
         "schema_version": _SCHEMA_VERSION,
         "bindings": bindings,
         "capabilities": capabilities,
+        **({"legacy_lookup_disabled": True} if raw.get("legacy_lookup_disabled") else {}),
     }
+
+
+def imported_binding_id(operation: str, original_id: str) -> str:
+    return uuid5(NAMESPACE_URL, f"agent-friend/import/{operation}/{original_id}").hex
+
+
+def imported_routes(
+    payload: dict[str, Any] | None, *, operation: str, activated: datetime
+) -> dict[str, Any]:
+    """Rotate previously proven routes only. A missing legacy identity cannot be inferred
+    from a same-named session in the replacement files.
+    """
+    state = _normalize_payload(payload) if payload is not None else _empty_payload()
+    fresh = []
+    keys: set[IMBindingKey] = set()
+    for raw in state["bindings"]:
+        route = _binding_from_dict(raw)
+        if route.key in keys:
+            raise ValueError("ambiguous imported IM binding")
+        keys.add(route.key)
+        if route.session_created_at is None or route.updated_at.tzinfo is None:
+            continue
+        fresh.append(
+            _binding_to_dict(
+                replace(
+                    route,
+                    binding_id=imported_binding_id(operation, route.binding_id),
+                    updated_at=activated,
+                    last_interaction_at=None,
+                )
+            )
+        )
+    return {**state, "bindings": fresh, "legacy_lookup_disabled": True}
 
 
 def _binding_to_dict(binding: IMSessionBinding) -> dict[str, Any]:

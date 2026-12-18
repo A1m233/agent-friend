@@ -10,13 +10,19 @@
 | --- | --- |
 | 是否需要保持在线？ | [启动时][py:IMRuntime.start]按已加载的凭据登记期望在线的账号。同一数据目录下，平台和绑定账号相同时用文件锁限制跨进程重复连接。新扫码默认替换同账号连接，指定 `reject` 时发现冲突会在改写前拒绝。单个账号启动失败不阻止其他账号启动。 |
 | 现在能否通信？ | [QQ 适配器][qq]仅转发可解析的私聊消息。网关启动暂时失败会退避重试，永久错误进入 `error`。连接成功为 `active`，断线为 `degraded`。网关恢复记录只保存连接会话和序号，缺失或读坏时重新连接。 |
-| 会话是否选定？ | [绑定状态][py:IMRuntime.list_status]另列 `unbound`、`bound`、`invalid`。[路由表][py:IMStateStore.set_binding]按平台、绑定账号、聊天范围和聊天 ID 保存会话 ID、创建时间和每次实际建立绑定时生成的标识。仅有相同会话 ID 不能证明是原会话。启动兼容旧数据时，仅在缺少路由且原 `im:qq:<绑定账号>` 会话存在时补回绑定。 |
+| 会话是否选定？ | [绑定状态][py:IMRuntime.list_status]另列 `unbound`、`bound`、`invalid`。[路由表][py:IMStateStore.set_binding]按平台、绑定账号、聊天范围和聊天 ID 保存会话 ID、创建时间和每次实际建立绑定时生成的标识。仅有相同会话 ID 不能证明是原会话。普通启动兼容旧数据时，仅在允许旧版查找、缺少路由且原 `im:qq:<绑定账号>` 会话存在时补回绑定。 |
 
 桌面和 [QQ 菜单][control]通过[绑定协调器][py:IMBindingCoordinator.try_mutation]切换会话。入站处理或合并等待期间有占用时拒绝切换。重复点击同一操作不会重新建立绑定，旧连接的回调不能在解绑后恢复路由。再次浏览菜单可以取得当前绑定下的新选项。
 
 **选择目标和实际发送分开判断。** 普通回复跟随输入，主动分享随提交或首次选定目标，待办随到期触发，定时任务随结果通知准备。选定后，[核对原绑定][py:IMStateStore.binding_guard]及会话创建身份，逐个目标、逐个分项检查。断线重连、服务重启和最近交互更新不会自动改变绑定。切走再切回、解绑重绑、永久删除后同 ID 重建都会使旧投递失效。重连可以接续有充分证据的原投递，旧连接本身不能继续操作。
 
 [解绑][py:IMRuntime.unbind]移除该账号的路由、按钮能力缓存和凭据，取消待合并消息并停止连接，保留会话历史。[凭据、网关恢复记录、绑定和引用索引][settings]分开保存。[绑定文件][state]仅在缺失时按空处理。读取或格式异常会中止解绑，删除凭据遇到 I/O 错误时尝试恢复原路由。文件替换和进程内锁只保护各自操作，凭据、路由、会话日志和 QQ 发送之间没有共同事务。
+
+## 恢复备份后会接着收发旧消息吗？
+
+[主动导入或恢复备份][migration]会替换会话和 IM 状态，目的机的收件与回复账本仍留在本机。[导入路由][py:imported_routes]按本次操作和原绑定标识生成新的绑定身份，清空最近交互，禁止按同名旧会话补绑。缺少会话创建身份的路由不迁入。即使用户看到相同的 QQ 账号和会话名称，也不能让原来的菜单、审批或待发消息继续生效。
+
+进入提交阶段后，[本机旧记录处理][local-work]保留来源去重、已送达和结果未知的证据，结束旧待处理批次及未尝试的回复，取消尚未选定目标的排队分享。正在发送却无法确认的分享记为未知。[收尾][py:LocalWork.retire]还会清理旧网关续连记录和引用别名。普通重连、仅导出和[同次事务完整回滚][py:test_rollback_and_reopen_preserve_existing_delivery_rights]保留已核实的原资格。
 
 ## 连发、重连和引用会产生几条输入？
 
@@ -59,12 +65,19 @@
 
 ## 验证入口
 
+- [恢复旧绑定后不重放收件和回复][py:test_replaced_binding_does_not_reactivate_inbox_or_reply]，对照普通重连和原事务回滚。
 - [网关重放与收件确认丢失][intake-tests]、[合并恢复和成本][inbox-tests]、[流式停止、气泡续发和回执争用][reply-tests]。
 - [扫码、解绑与绑定文件异常][binding-tests]、[合并来源重放先于下载][py:test_persisted_component_receipt_precedes_attachment_resolution]、[重绑后旧消息归属][py:test_unattributed_qq_event_cannot_steer_rebound_session]和[引用来源失活][quote-tests]。
 - [桌面与 QQ 交替插话][py:test_switch_reply_surface_on_running_conversation]、[连续修正的回复对象][py:test_shared_inbound_routes_only_segments_owned_by_qq]、[前缀恢复与重复风险][recovery-tests]和[审批竞争][approval-tests]。
 - [QQ 立即回复能读到原分享][py:test_immediate_qq_reply_sees_persisted_share]、[跨连接领取与顺序][store-tests]、[离线、改绑、过期和发送中断][delivery-tests]。这些测试用替身控制外部结果，无法验证真实平台是否展示、用户是否阅读或断线期间的消息是否全部重放。
 
 [panel]: ../../../frontend/src/components/im/IMConnectPanel.tsx
+[migration]: migration.md
+[py:imported_routes]: ../../../agent_bridge/src/agent_bridge/protocols/im/state.py
+[local-work]: ../../../agent_bridge/src/agent_bridge/migration_local/ledgers.py
+[py:LocalWork.retire]: ../../../agent_bridge/src/agent_bridge/migration_local/operation.py
+[py:test_rollback_and_reopen_preserve_existing_delivery_rights]: ../../../agent_bridge/tests/test_migration_local_work.py
+[py:test_replaced_binding_does_not_reactivate_inbox_or_reply]: ../../../agent_bridge/tests/test_migration_local_work.py
 [routes]: ../../../agent_bridge/src/agent_bridge/protocols/im/routes.py
 [py:IMRuntime.register_after_onboard]: ../../../agent_bridge/src/agent_bridge/protocols/im/runtime.py
 [py:IMRuntime.bind_session]: ../../../agent_bridge/src/agent_bridge/protocols/im/runtime.py

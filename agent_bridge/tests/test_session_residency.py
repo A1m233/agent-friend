@@ -77,12 +77,9 @@ async def test_usage_stream_holds_session_until_connection_closes() -> None:
     register_routes(app, runtime)
     route = next(route for route in app.routes if getattr(route, "path", "").endswith("/usage"))
 
-    async def disconnected() -> bool:
-        return False
-
-    response = await cast(Any, route).endpoint("s", SimpleNamespace(is_disconnected=disconnected))
+    response = await cast(Any, route).endpoint("s")
     stream = response.body_iterator
-    assert await anext(stream) == "data: ready\n\n"
+    assert await anext(stream) == b"data: ready\n\n"
 
     def reclaim() -> tuple[str, ...]:
         return policy.sweep(

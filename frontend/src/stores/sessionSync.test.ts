@@ -20,7 +20,7 @@ vi.mock("@/services", () => ({
     runtimeSnapshot: vi.fn(),
   },
 }));
-vi.mock("@/lib/persistence/chatUi", () => ({ setLastChatSessionId: vi.fn() }));
+vi.mock("@/lib/persistence/chatUi", () => ({ setLastChatSessionId: vi.fn(async () => {}) }));
 
 import { runsApi, sessionsApi } from "@/services";
 import { resetConversationCoordinatorsForTests, useConversationStore } from "./conversation";
@@ -34,11 +34,13 @@ import {
   startSessionSyncSubscriber,
 } from "./sessionSync";
 import { useSessionsStore } from "./sessions";
+import { useConnectionStore } from "./connection";
 import { useCommandRuntimeStore } from "./commandRuntime";
 import { useFilesystemApprovalsStore } from "./filesystemApprovals";
 import { emptySnapshotFence } from "./snapshotFence";
 import { isSessionBusy, sessionActiveRun } from "./runPresentation";
 import type { PushEnvelope } from "@/types/push";
+import type { RunEventJournalResponse, RunSnapshot } from "@/types/run";
 
 function activeRun(runId = "run-active", sessionId = "s1") {
   return {
@@ -69,12 +71,32 @@ function changed(sessionId: string, revision: number, fields: Partial<PushEnvelo
   };
 }
 
+function runtime(bridgeInstanceId: string, supervisorGeneration = 1) {
+  return { bridgeInstanceId, supervisorGeneration, startedAt: "2026-08-18T00:00:00Z", startReason: "desktop_start" };
+}
+
+function snapshot(id: string, runs: RunSnapshot[] = []) {
+  return { runtime: runtime(id), sessionRuntime: null, runs, approvals: [], commandProcesses: [] };
+}
+
+function delta(text: string, seq: number): PushEnvelope {
+  return {
+    ...changed("s1", seq), kind: "run_event", run_id: "r1", runtime_instance_id: "first",
+    presentation: "conversation", run_event_seq: seq, events: [{ type: "text_delta", text }],
+  };
+}
+
 describe("sessionSync", () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     resetConversationCoordinatorsForTests();
     resetSessionSyncForTests();
+    useConnectionStore.setState({ ...useConnectionStore.getInitialState(), bridge: undefined });
+    useConversationStore.setState(useConversationStore.getInitialState());
+    useCommandRuntimeStore.setState(useCommandRuntimeStore.getInitialState());
+    useFilesystemApprovalsStore.setState(useFilesystemApprovalsStore.getInitialState());
     useConversationStore.getState().invalidateBackgroundRefreshes();
     useSessionsStore.setState({ list: [], loading: false, loaded: true, error: false });
     useConversationStore.setState({
@@ -94,6 +116,9 @@ describe("sessionSync", () => {
       unreadRunOutcomeBySession: {},
     });
     vi.mocked(sessionsApi.list).mockResolvedValue([]);
+    vi.mocked(runsApi.list).mockReset().mockResolvedValue({ runs: [] });
+    vi.mocked(runsApi.runtimeSnapshot).mockReset();
+    vi.mocked(runsApi.events).mockReset();
     vi.mocked(sessionsApi.getApprovalMode).mockImplementation(async (sessionId) => ({
       session_id: sessionId, approval_mode: "per_request", approval_mode_version: 0,
     }));
@@ -214,6 +239,183 @@ describe("sessionSync", () => {
     expect(sessionsApi.list).toHaveBeenCalledTimes(1);
     expect(sessionsApi.get).toHaveBeenCalledTimes(1);
     expect(sessionsApi.getApprovalMode).toHaveBeenCalledExactlyOnceWith("s1");
+  });
+
+  it("recalibrates a blank home on reconnect and observes replacement even from an empty list", async () => {
+    useConversationStore.setState({ currentSessionId: null, runtimeInstanceId: "first" });
+    const empty = { runs: [], runtime: runtime("second", 2) };
+    vi.mocked(runsApi.list).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(empty);
+    const stop = startSessionSyncSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useConversationStore.getState().runCalibrationPhase).toBe("calibrating");
+      handlePushReconnectedForSync();
+      handlePushReconnectedForSync();
+      await vi.runAllTimersAsync();
+      expect(runsApi.list).toHaveBeenCalledTimes(2);
+      expect(useConversationStore.getState()).toMatchObject({
+        runtimeInstanceId: "second", runCalibrationPhase: "ready", currentSessionId: null,
+      });
+      expect(runsApi.runtimeSnapshot).not.toHaveBeenCalled();
+    } finally { stop(); }
+  });
+
+  it("bounds automatic retries after persistent failure and lets a later signal recover", async () => {
+    useConversationStore.setState({ currentSessionId: null });
+    vi.mocked(runsApi.list).mockRejectedValue(new Error("busy"));
+    const stop = startSessionSyncSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      const calls = vi.mocked(runsApi.list).mock.calls.length;
+      expect(calls).toBeGreaterThan(1);
+      expect(calls).toBeLessThanOrEqual(4);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(runsApi.list).toHaveBeenCalledTimes(calls);
+      expect(useConversationStore.getState().runCalibrationPhase).toBe("degraded");
+      vi.mocked(runsApi.list).mockResolvedValue({ runs: [] });
+      handlePushReconnectedForSync();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useConversationStore.getState().runCalibrationPhase).toBe("ready");
+    } finally { stop(); }
+  });
+
+  it("replaces a pending global read on a new boot and refuses old or mixed identity snapshots", async () => {
+    const ready = (id: string, boot: number) => ({
+      service: "bridge" as const, phase: "ready" as const, instanceId: id, desired: true,
+      hostId: "host", generation: boot + 2, revision: 5, bootGeneration: boot,
+      operationId: null, recovering: false, lastError: null, error: null,
+    });
+    useConversationStore.setState({ currentSessionId: null, runtimeInstanceId: "first" });
+    useConnectionStore.setState({ status: "online", bridge: ready("first", 1) });
+    let old!: (result: Awaited<ReturnType<typeof runsApi.list>>) => void;
+    vi.mocked(runsApi.list).mockReturnValueOnce(new Promise((resolve) => { old = resolve; }))
+      .mockResolvedValue({ ...snapshot("second"), runtime: runtime("second", 2) });
+    const stop = startSessionSyncSubscriber();
+    try {
+      useConnectionStore.setState({ status: "unknown", bridge: ready("second", 2) });
+      useConnectionStore.setState({ status: "online" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useConversationStore.getState()).toMatchObject({ runtimeInstanceId: "second", runCalibrationPhase: "ready" });
+      old(snapshot("first", [{ ...activeRun("old"), runtime_instance_id: "first" }]));
+      await vi.advanceTimersByTimeAsync(0);
+      handleRunChangedForSync({ ...changed("s1", 1), kind: "run_changed",
+        run: { ...activeRun("old"), runtime_instance_id: "first" } });
+      expect(useConversationStore.getState().runSnapshots.old).toBeUndefined();
+      expect(runsApi.runtimeSnapshot).not.toHaveBeenCalled();
+      expect(useConversationStore.getState().runtimeInstanceId).toBe("second");
+    } finally { stop(); }
+  });
+
+  it("recovers a transient list failure while the same session remains open", async () => {
+    vi.mocked(runsApi.list).mockRejectedValueOnce(new Error("busy")).mockResolvedValue(snapshot("first"));
+    vi.mocked(runsApi.runtimeSnapshot).mockResolvedValue(snapshot("first"));
+    const stop = startSessionSyncSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      useConnectionStore.setState({ status: "online" });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(runsApi.runtimeSnapshot).toHaveBeenCalledExactlyOnceWith("s1");
+      expect(sessionsApi.get).toHaveBeenCalledExactlyOnceWith("s1");
+      expect(useConversationStore.getState()).toMatchObject({
+        currentSessionId: "s1", runCalibrationPhase: "ready", runtimeInstanceId: "first",
+      });
+    } finally { stop(); }
+  });
+
+  it("retains a batch queued just before reconnect and deduplicates its overlapping journal", async () => {
+    const run = { ...activeRun("r1"), runtime_instance_id: "first" };
+    vi.mocked(runsApi.list).mockResolvedValue({ runs: [run] });
+    vi.mocked(runsApi.runtimeSnapshot).mockResolvedValue(snapshot("first", [run]));
+    vi.mocked(runsApi.events).mockImplementation(async (_, after = 0) => ({
+      runtime_instance_id: "first", session_id: "s1", run_id: "r1", first_seq: 1, next_seq: 3,
+      truncated: false, gap_before_requested_seq: false,
+      events: ["前", "后"].map((text, k) => ({ event_seq: k + 1, event: { type: "text_delta", text } }))
+        .filter((record) => record.event_seq > after),
+    }));
+    handleRunChangedForSync({ ...changed("s1", 1), kind: "run_changed", run });
+    handleRunEventForSync(delta("前", 1));
+    handlePushReconnectedForSync();
+    await vi.advanceTimersByTimeAsync(70);
+    expect(useConversationStore.getState().messages.at(-1)?.blocks).toEqual([
+      expect.objectContaining({ text: "前后" }),
+    ]);
+  });
+
+  it.each(["resolve", "reject"])("fences a late journal %s after a second session replaces the runtime", async (outcome) => {
+    const run = { ...activeRun("r1"), runtime_instance_id: "first" };
+    let resolve!: (response: RunEventJournalResponse) => void;
+    let reject!: (error: Error) => void;
+    const pending = new Promise<RunEventJournalResponse>((yes, no) => { resolve = yes; reject = no; });
+    vi.mocked(runsApi.runtimeSnapshot).mockResolvedValueOnce(snapshot("first", [run]))
+      .mockResolvedValueOnce(snapshot("second"));
+    vi.mocked(runsApi.events).mockReturnValueOnce(pending);
+    vi.spyOn(useCommandRuntimeStore.getState(), "refresh").mockResolvedValue();
+    vi.spyOn(useFilesystemApprovalsStore.getState(), "refresh").mockResolvedValue();
+    const calibrate = vi.spyOn(useConversationStore.getState(), "calibrateRuns").mockResolvedValue();
+    const old = reattachSessionRuntimeForSync("s1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(runsApi.events).toHaveBeenCalled();
+    useConversationStore.getState().newSession();
+    useConversationStore.setState({ currentSessionId: "s2" });
+    await reattachSessionRuntimeForSync("s2");
+    const calls = calibrate.mock.calls.length;
+    if (outcome === "reject") reject(new Error("stale"));
+    else resolve({
+      runtime_instance_id: "first", session_id: "s1", run_id: "r1", first_seq: 1, next_seq: 2,
+      truncated: false, gap_before_requested_seq: false,
+      events: [{ event_seq: 1, event: { type: "text_delta", text: "过期" } }],
+    });
+    await old;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(useConversationStore.getState().runtimeInstanceId).toBe("second");
+    expect(useConversationStore.getState().sessionViews.s1?.messages).toEqual([]);
+    expect(calibrate).toHaveBeenCalledTimes(calls);
+  });
+
+  it("does not release approvals on a stale terminal", () => {
+    const run = { ...activeRun("r1"), version: 5 };
+    useConversationStore.getState().applyRunSnapshot(run);
+    const finish = vi.spyOn(useCommandRuntimeStore.getState(), "finishRun");
+    handleRunChangedForSync({ ...changed("s1", 3), kind: "run_changed",
+      run: { ...run, version: 4, status: "terminal", outcome: "cancelled" } });
+    expect(finish).not.toHaveBeenCalled();
+    expect(useConversationStore.getState().runSnapshots.r1).toEqual(run);
+  });
+
+  it("switching back to the same session in a new instance does not wait for old history", async () => {
+    type Detail = Awaited<ReturnType<typeof sessionsApi.get>>;
+    let finish!: (value: Detail) => void;
+    vi.mocked(sessionsApi.get).mockReturnValueOnce(new Promise<Detail>((resolve) => { finish = resolve; }));
+    const store = useConversationStore.getState();
+    store.observeRuntimeIdentity("first");
+    const old = store.openSession("s1");
+    store.observeRuntimeIdentity("second");
+    const fresh = store.openSession("s1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionsApi.get).toHaveBeenCalledTimes(2);
+    expect(await fresh).toBe(true);
+    finish({ session_id: "s1", title: "old", model: "fake", persona: "test", read_only: true, events: [] });
+    expect(await old).toBe(false);
+    expect(useConversationStore.getState().readOnlySessionIds.s1).toBe(false);
+  });
+
+  it("resumes after an event gap from a successfully refreshed history without polling the same gap", async () => {
+    const run = { ...activeRun("r1"), runtime_instance_id: "first" };
+    vi.mocked(runsApi.runtimeSnapshot).mockResolvedValue(snapshot("first", [run]));
+    vi.mocked(runsApi.events).mockResolvedValue({
+      runtime_instance_id: "first", session_id: "s1", run_id: "r1", first_seq: 10, next_seq: 11,
+      truncated: true, gap_before_requested_seq: true,
+      events: [{ event_seq: 10, event: { type: "text_delta", text: "残片" } }],
+    });
+    await reattachSessionRuntimeForSync("s1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionsApi.get).toHaveBeenCalledTimes(1);
+    handleRunEventForSync(delta("继续", 11));
+    await vi.advanceTimersByTimeAsync(33);
+    expect(runsApi.events).toHaveBeenCalledTimes(1);
+    expect(useConversationStore.getState().messages.at(-1)?.blocks).toEqual([
+      expect.objectContaining({ text: "继续" }),
+    ]);
   });
 
   it("calibrates active runs immediately after the subscriber starts", async () => {

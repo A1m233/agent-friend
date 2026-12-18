@@ -1420,6 +1420,17 @@ class _FakeCredentialStore:
         self.values.pop(name, None)
 
 
+def test_runtime_seed_refuses_unresolved_restore(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("AGENT_FRIEND_DATA_DIR", str(tmp_path))
+    pending = tmp_path / "migration" / "test" / "journal.json"
+    pending.parent.mkdir(parents=True)
+    pending.write_text('{"schemaVersion":1,"phase":"filesSwapping"}', encoding="utf-8")
+    entry = _load("runtime_entry_seed_blocked", PACKAGE_DIR / "runtime_entry.py")
+    monkeypatch.setattr(entry, "_seed_credentials", lambda *_: pytest.fail("unsafe write"))
+    assert entry.main(["seed-credentials", "--payload", "seed.bin", "--key-file", "seed.key"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "migration_recovery_required"
+
+
 def test_runtime_seed_command_imports_without_printing_values(tmp_path, capsys) -> None:
     runtime_entry = _load("runtime_entry_seed", PACKAGE_DIR / "runtime_entry.py")
     credentials = {

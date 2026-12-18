@@ -17,6 +17,7 @@ pub(super) struct BridgeBoot {
 }
 
 pub(super) struct Readiness {
+    pub(super) instance_id: String,
     pub(super) bridge_boot: Option<BridgeBoot>,
 }
 
@@ -36,7 +37,7 @@ impl Readiness {
             return Err("runtime_identity_mismatch: unexpected admission state".into());
         }
         validate_readiness_identity(body, service, context)?;
-        let bridge_boot = if service == RuntimeServiceKind::Bridge {
+        if service == RuntimeServiceKind::Bridge {
             let runtime = &body["runtime"];
             let id = runtime["bridgeInstanceId"]
                 .as_str()
@@ -45,15 +46,28 @@ impl Readiness {
             if runtime["supervisorGeneration"] != generation {
                 return Err("runtime_identity_mismatch: unexpected Bridge generation".into());
             }
-            Some(BridgeBoot {
+            let boot = BridgeBoot {
                 id: id.to_owned(),
                 generation,
                 maintenance,
-            })
+            };
+            Ok(Some(Self {
+                instance_id: boot.id.clone(),
+                bridge_boot: Some(boot),
+            }))
         } else {
-            None
-        };
-        Ok(Some(Self { bridge_boot }))
+            if body["supportsTargetedCalls"] != true || body["supervisorGeneration"] != generation {
+                return Err("runtime_identity_mismatch: unsupported Voice call ownership".into());
+            }
+            let id = body["voiceInstanceId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("runtime_identity_mismatch: missing Voice instance")?;
+            Ok(Some(Self {
+                instance_id: id.to_owned(),
+                bridge_boot: None,
+            }))
+        }
     }
 }
 
@@ -81,6 +95,8 @@ pub(super) struct StopRequest {
     pub(super) service: RuntimeServiceKind,
     pub(super) purpose: StopPurpose,
     pub(super) generation: u64,
+    pub(super) boot_generation: u64,
+    pub(super) instance_id: Option<String>,
     pub(super) bridge_boot: Option<BridgeBoot>,
     pub(super) token: String,
 }
@@ -223,7 +239,7 @@ impl RuntimeServiceSupervisor {
         } else {
             // Voice refuses before quiescing when a call is active. It has no
             // resume operation. Check actual readiness separately from Bridge.
-            request.generation
+            request.boot_generation
         };
         self.discovery.check_open()?;
         let ready = tokio::time::timeout(
@@ -233,8 +249,10 @@ impl RuntimeServiceSupervisor {
         .await
         .map_err(|_| "readiness probe timed out")??
         .ok_or("service did not confirm admission")?;
-        if ready.bridge_boot != request.bridge_boot {
-            return Err("bridge instance changed during resume".into());
+        if ready.bridge_boot != request.bridge_boot
+            || request.instance_id.as_ref() != Some(&ready.instance_id)
+        {
+            return Err("service instance changed during resume".into());
         }
         context.validate_activation()
     }

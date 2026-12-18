@@ -70,6 +70,114 @@ def client(runtime: VoiceBridgeRuntime) -> TestClient:
     return TestClient(app)
 
 
+async def test_dial_reservation_precedes_session_creation(
+    runtime: VoiceBridgeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voice_bridge.clients.agent_bridge import CreateSessionResult
+    from voice_bridge.errors import AgentBridgeUnreachableError
+
+    started, release = asyncio.Event(), asyncio.Event()
+    attempts = 0
+
+    async def create(**kwargs: object) -> CreateSessionResult:
+        nonlocal attempts
+        attempts += 1
+        started.set()
+        await release.wait()
+        raise AgentBridgeUnreachableError(detail="fixture")
+
+    monkeypatch.setattr(runtime.agent_bridge, "create_session", create)
+    headers = {"X-Agent-Friend-Lifecycle-Token": "secret"}
+    app = create_app_with_runtime(runtime, lifecycle_token="secret")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://voice.test"
+    ) as http:
+        dial = asyncio.create_task(http.post("/voice/calls", json={"defer_start": True}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            blocked = await http.post("/internal/lifecycle/quiesce", headers=headers)
+            assert blocked.status_code == 409
+            assert len(blocked.json()["detail"]["pendingCallIds"]) == 1
+        finally:
+            release.set()
+            response = await dial
+        assert response.status_code == 502
+        assert (await http.post("/internal/lifecycle/quiesce", headers=headers)).is_success
+        for path in ("/voice/calls", "/voice/calls/targeted"):
+            assert (await http.post(path, json={"defer_start": True})).status_code == 503
+        assert attempts == 1
+
+
+@respx.mock
+def test_targeted_call_does_not_fall_back_to_unguarded_bridge(
+    client: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    url = "/voice/calls/targeted"
+    assert client.post(url, json={"session_id": "existing"}).status_code == 422
+    assert client.post(url, json={"expected_voice_instance_id": "former"}).status_code == 409
+    assert not respx_mock.calls
+    binding = respx_mock.post("http://test-agent-bridge/v1/voice/sessions/bind").mock(
+        return_value=httpx.Response(404)
+    )
+    legacy = _mock_agent_bridge_create_session(respx_mock)
+    assert client.post(url, json={"defer_start": True}).status_code == 502
+    assert binding.called and not legacy.called
+
+
+async def test_hangup_during_start_stops_the_same_task_once(
+    runtime: VoiceBridgeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voice_bridge.clients.agent_bridge import CreateSessionResult
+
+    started, release = asyncio.Event(), asyncio.Event()
+    actions: list[str] = []
+
+    async def bind(*args: object) -> CreateSessionResult:
+        return CreateSessionResult("test", "voice", session_created_at="2026-01-02T00:00:00+00:00")
+
+    async def check(sid: str, created_at: str, call_id: str, *, release: bool = False) -> None:
+        actions.append("release" if release else "check")
+
+    async def start(body: dict[str, Any]) -> None:
+        actions.append(f"start-{body['TaskId']}")
+        started.set()
+        await release.wait()
+
+    async def stop(**kwargs: str) -> None:
+        actions.append(f"stop-{kwargs['task_id']}")
+
+    monkeypatch.setattr(runtime.agent_bridge, "bind_call", bind)
+    monkeypatch.setattr(runtime.agent_bridge, "check_call", check)
+    monkeypatch.setattr(runtime.rtc_client, "start_voice_chat", start)
+    monkeypatch.setattr(runtime.rtc_client, "stop_voice_chat", stop)
+    app = create_app_with_runtime(runtime)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://voice.test"
+    ) as http:
+        response = await http.post(
+            "/voice/calls/targeted",
+            json={
+                "defer_start": True,
+                "expected_voice_instance_id": runtime.call_registry.instance_id,
+            },
+        )
+        call_id = response.json()["call_id"]
+        base = f"/voice/calls/{call_id}"
+        first = asyncio.create_task(http.post(base + "/start-agent"))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        ends = [asyncio.create_task(http.post(base + "/stop")) for _ in range(2)]
+        await asyncio.sleep(0)
+        assert runtime.call_registry.activity_snapshot().blocks_restart
+        release.set()
+        results = await asyncio.gather(first, *ends)
+        assert all(r.is_success for r in results)
+        assert (await http.get(base)).json()["state"] == "stopped"
+        assert not runtime.call_registry.activity_snapshot().blocks_restart
+        assert actions == ["check", f"start-{call_id}", f"stop-{call_id}", "release"]
+        late = await http.post(f"/voice/llm/{call_id}/v1/chat/completions", json={})
+        assert late.status_code == 404
+
+
 # ----------------------------------------------------------------------------
 # Mock helpers
 # ----------------------------------------------------------------------------
@@ -383,6 +491,53 @@ class TestAC4LLMProxySessionInject:
             assert timeline == ["open", "read-0", "closed"]
         else:
             assert timeline == ["open", "read-0", "read-1", "closed"]
+
+    @respx.mock
+    def test_guarded_proxy_uses_the_saved_call_not_forwarded_headers(
+        self, client: TestClient, respx_mock: respx.MockRouter
+    ) -> None:
+        created_at = "2026-01-02T00:00:00+00:00"
+
+        def bind(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "call_id": body["call_id"],
+                    "session_id": "stored-session",
+                    "session_created_at": created_at,
+                },
+            )
+
+        respx_mock.post("http://test-agent-bridge/v1/voice/sessions/bind").mock(side_effect=bind)
+        forwarded = respx_mock.post("http://test-agent-bridge/v1/voice/chat/completions").mock(
+            return_value=httpx.Response(200, content=b"data: [DONE]\n\n")
+        )
+        call = client.post(
+            "/voice/calls/targeted",
+            json={
+                "session_id": "stored-session",
+                "expected_session_created_at": created_at,
+                "defer_start": True,
+            },
+        ).json()
+        assert call["session_created_at"] == created_at
+        payload = {"messages": [{"role": "user", "content": "hello"}], "stream": True}
+        response = client.post(
+            f"/voice/llm/{call['call_id']}/v1/chat/completions",
+            json=payload,
+            headers={
+                "X-Agent-Friend-Session-Id": "other",
+                "X-Agent-Friend-Voice-Call-Id": "stale",
+                "X-Agent-Friend-Session-Created-At": "older",
+            },
+        )
+        assert response.is_success and len(forwarded.calls) == 1
+        request = forwarded.calls[0].request
+        assert json.loads(request.content) == payload
+        assert request.headers["X-Agent-Friend-Session-Id"] == "stored-session"
+        assert request.headers["X-Agent-Friend-Voice-Call-Id"] == call["call_id"]
+        assert request.headers["X-Agent-Friend-Session-Created-At"] == created_at
 
     @respx.mock
     def test_proxy_injects_session_header_and_streams(

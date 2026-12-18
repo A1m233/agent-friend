@@ -69,7 +69,10 @@ fn collect_file_assets_from(root: &Path) -> Result<Vec<ArchiveSource>, String> {
         &|path| is_temporary(path),
     )?;
     let cli_history = root.join(".cli_history");
-    if cli_history.is_file() {
+    if cli_history
+        .try_exists()
+        .map_err(|e| format!("migration_history_read_failed: {e}"))?
+    {
         sources.push(ArchiveSource {
             source: ArchivePayload::File(cli_history),
             archive_path: "assets/.cli_history".to_string(),
@@ -87,7 +90,11 @@ fn collect_tree(
     output: &mut Vec<ArchiveSource>,
     excluded: &impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
-    if !root.exists() {
+    super::journal::reject_link(root)?;
+    if !root
+        .try_exists()
+        .map_err(|e| format!("migration_asset_read_failed: {e}"))?
+    {
         return Ok(());
     }
     let canonical_root = root
@@ -114,6 +121,7 @@ fn collect_directory(
         if excluded(&path) {
             continue;
         }
+        super::journal::reject_link(&path)?;
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| format!("migration_asset_metadata_failed: {error}"))?;
         if metadata.file_type().is_symlink() {

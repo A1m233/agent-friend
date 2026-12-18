@@ -164,14 +164,20 @@ def _input_target(props: dict[str, Any]) -> dict[str, str] | None:
     if "inputTarget" not in props:
         return None
     target = props["inputTarget"]
+    # Keep the ordinary marker inside the strictly decoded target. An older Bridge
+    # must reject the request rather than discard its destination precondition.
+    purpose: dict[str, str] = {}
+    if isinstance(target, dict) and target.get("purpose") == "ordinary":
+        purpose = {"purpose": "ordinary"}
+        target = {key: value for key, value in target.items() if key != "purpose"}
     if target == {"kind": "new"}:
-        return {"kind": "new"}
+        return {"kind": "new", **purpose}
     if isinstance(target, dict) and set(target) == {"kind", "createdAt"}:
         created = target["createdAt"]
         if target["kind"] == "existing" and isinstance(created, str):
             try:
                 if datetime.fromisoformat(created).tzinfo is not None:
-                    return {"kind": "existing", "createdAt": created}
+                    return {"kind": "existing", "createdAt": created, **purpose}
             except ValueError:
                 pass
     raise DecodeError("inputTarget 必须指定新会话或带创建时间的原会话")
@@ -256,7 +262,7 @@ def decode_run_agent_input(payload: RunAgentInput) -> DecodedRequest:
         apply_config and (not input_target or not isinstance(props.get("modelConfig"), dict))
     ):
         raise DecodeError("applyModelConfig 需要指定目标和模型配置")
-    if input_target and (drafts or skills or references):
+    if input_target and "purpose" not in input_target and (drafts or skills or references):
         raise DecodeError("启动待发送只接受普通文字")
     return DecodedRequest(
         thread_id=payload.thread_id,

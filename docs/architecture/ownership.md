@@ -39,6 +39,7 @@
 | 通知与桌面提示 | [NotificationStore][py:NotificationStore]保存通知及展示变化。[窗口状态][notify-ui]合并版本，原生层消费声音信号 | [气泡确认][notice]依赖窗口及尝试身份，呈现后的记忆处理可单独重试 |
 | 宿主、桌宠和通话 | [桌面宿主][desktop]管理本机服务与窗口。模型资源由[桌宠][pet]相关模块管理，通话控制由[语音服务][voice]协调 | 当前窗口状态、通话状态、会话日志互相校准。窗口关闭不能证明会话为空 |
 | 安装内容与迁移进度 | [安装与更新][package]管理产品载荷，[Windows 迁移][migration]管理用户数据替换与恢复日志 | 重开时先分清哪一类事务尚未完成。诊断包只提供[选定范围的证据][diagnostics]，不能替代原账本 |
+| 替换用户数据期间的写入 | [桌面维护准入][desktop-admission]协调本机窗口，独立进程通过[数据根许可][root-admission]与维护互斥 | 服务退出、独占数据和完成恢复分别核对。用户导入旧数据后，本机保留的任务和待投递记录需要重新确认执行资格 |
 
 ## 修改前怎么找完整影响面
 
@@ -102,5 +103,7 @@
 [voice]: topics/voice.md
 [package]: topics/packaging.md
 [migration]: topics/migration.md
+[desktop-admission]: ../../frontend/src-tauri/src/maintenance.rs
+[root-admission]: ../../runtime_config/src/runtime_config/maintenance.py
 [diagnostics]: topics/diagnostics.md
 [invariants]: invariants.md

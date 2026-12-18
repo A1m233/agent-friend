@@ -151,6 +151,27 @@ describe("filesystem approvals store", () => {
     ).toEqual(new Set());
   });
 
+  it("never revives an unseen approval from a response started before disconnect", async () => {
+    const gate = deferred<FilesystemApprovalRequest[]>();
+    vi.mocked(filesystemApprovalsApi.pending).mockReturnValueOnce(gate.promise);
+    const store = useFilesystemApprovalsStore.getState();
+    const reading = store.refresh();
+    store.markDisconnected();
+    gate.resolve([request("old", "a")]);
+    await reading;
+    expect(useFilesystemApprovalsStore.getState().entries).toEqual({});
+  });
+
+  it("a lost decision response cannot undo a newer terminal push", async () => {
+    const store = useFilesystemApprovalsStore.getState();
+    store.merge(request("one", "a"));
+    vi.mocked(filesystemApprovalsApi.decide).mockRejectedValueOnce(new Error("network"));
+    const decision = store.decide("one", true);
+    store.merge(request("one", "a", { version: 2, status: "approved" }));
+    await decision;
+    expect(useFilesystemApprovalsStore.getState().entries.one.status).toBe("approved");
+  });
+
   it("recovers a disconnected card only when REST still reports the pending broker request", async () => {
     const pending = request("one", "session-a");
     vi.mocked(filesystemApprovalsApi.pending).mockResolvedValue([pending]);

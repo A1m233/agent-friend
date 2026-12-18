@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal
+from uuid import uuid4
 
 CallState = Literal["pending", "active", "stopped", "error"]
 """通话状态机本期 3 态。``pending`` / ``ai_joined`` 等细分留给未来订阅
@@ -26,6 +28,7 @@ CallState = Literal["pending", "active", "stopped", "error"]
 class VoiceActivitySnapshot:
     pending_call_ids: tuple[str, ...]
     active_call_ids: tuple[str, ...]
+    accepting: bool
 
     @property
     def blocks_restart(self) -> bool:
@@ -62,6 +65,11 @@ class CallBinding:
     round_seq: int = 0
     """同一通话内 LLM proxy inbound 的轮次计数。"""
     creation_identity: str | None = None
+    session_created_at: str | None = None
+    """Present on calls whose ownership was accepted by the guarded Bridge route."""
+    control: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    """Serialize RTC start and stop for this call only, shared across state revisions."""
+    stopping: bool = False
 
 
 class CallRegistry:
@@ -73,8 +81,23 @@ class CallRegistry:
     """
 
     def __init__(self) -> None:
+        self.instance_id = uuid4().hex
         self._bindings: dict[str, CallBinding] = {}
         self._lock = threading.RLock()
+        self._dialing: set[str] = set()
+        self._accepting = True
+
+    def reserve_dial(self, call_id: str) -> bool:
+        """Prevent shutdown before the first asynchronous session mutation."""
+        with self._lock:
+            if not self._accepting or call_id in self._bindings or call_id in self._dialing:
+                return False
+            self._dialing.add(call_id)
+            return True
+
+    def release_dial(self, call_id: str) -> None:
+        with self._lock:
+            self._dialing.discard(call_id)
 
     def bind(self, binding: CallBinding) -> None:
         """登记一通新通话。
@@ -85,7 +108,10 @@ class CallRegistry:
         with self._lock:
             if binding.call_id in self._bindings:
                 raise KeyError(f"call_id 重复: {binding.call_id!r}")
+            if not self._accepting:
+                raise RuntimeError("voice is no longer accepting calls")
             self._bindings[binding.call_id] = binding
+            self._dialing.discard(binding.call_id)
 
     def lookup(self, call_id: str) -> CallBinding | None:
         """按 call_id 查找；不存在时返回 ``None``。"""
@@ -105,6 +131,11 @@ class CallRegistry:
             updated = replace(current, state=state)
             self._bindings[call_id] = updated
             return updated
+
+    def begin_stop(self, call_id: str) -> None:
+        """Close proxy admission before waiting for the RTC stop acknowledgement."""
+        with self._lock:
+            self._bindings[call_id] = replace(self._bindings[call_id], stopping=True)
 
     def next_round(self, call_id: str) -> CallBinding:
         """Increment and return the binding for the next voice LLM round."""
@@ -126,19 +157,18 @@ class CallRegistry:
         with self._lock:
             return [b for b in self._bindings.values() if b.state == "active"]
 
-    def activity_snapshot(self) -> VoiceActivitySnapshot:
-        """Return the call activity that must block an ordinary service restart."""
+    def activity_snapshot(self, *, quiesce: bool = False) -> VoiceActivitySnapshot:
+        """Decide quiescence under the same lock used to reserve and publish calls."""
         with self._lock:
-            pending = tuple(
-                sorted(b.call_id for b in self._bindings.values() if b.state == "pending")
-            )
+            pending = self._dialing | {
+                b.call_id for b in self._bindings.values() if b.state == "pending"
+            }
             active = tuple(
                 sorted(b.call_id for b in self._bindings.values() if b.state == "active")
             )
-        return VoiceActivitySnapshot(
-            pending_call_ids=pending,
-            active_call_ids=active,
-        )
+            if quiesce and not pending and not active:
+                self._accepting = False
+            return VoiceActivitySnapshot(tuple(sorted(pending)), active, self._accepting)
 
     @staticmethod
     def now() -> datetime:

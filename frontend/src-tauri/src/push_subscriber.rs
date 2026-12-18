@@ -5,15 +5,13 @@
 //
 // 详见 015 design §3 / §4。
 //
-// 本期范围（明确不做）：
-// - 断线自动重连（Tier 1 `bridge 连接连续性` 留下个需求）
-// - HTTP 4xx/5xx 重试（dev 期能立刻发现；脚本会保证 bridge 先于 frontend 起）
-// - 背压（envelope 频率分钟级，无需处理）
-
+// 只订阅主管确认的普通实例。切换服务时撤销旧连接和正在等待的重试。
+use crate::runtime_services::{RuntimeServicePhase, RuntimeServiceSnapshot};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::watch;
 
 /// 与 `agent_bridge/src/agent_bridge/push/protocol.py` 的 `PushEnvelope` schema 对齐。
 ///
@@ -55,6 +53,8 @@ pub struct PushEnvelope {
     pub approval: Option<serde_json::Value>,
     #[serde(default)]
     pub command_process: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_capability: Option<serde_json::Value>,
     #[serde(default)]
     pub notification: Option<serde_json::Value>,
     #[serde(default)]
@@ -75,6 +75,10 @@ pub struct RunSnapshot {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub version: u64,
+    // Public run fields (input_accepted, source_run_id, counters, etc.) must
+    // survive forwarding even if this shell does not consume them directly.
+    #[serde(flatten)]
+    pub details: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub runtime_instance_id: Option<String>,
 }
@@ -114,33 +118,76 @@ fn jitter(base: Duration) -> Duration {
     base.saturating_add(Duration::from_millis(nanos % spread_ms))
 }
 
-/// 启动 push channel 长 SSE 订阅；放在独立 tokio task 跑，app 退出时随 runtime drop。
-///
-/// 失败（HTTP / 网络 / 解码）即终结、log warn，不重连——见模块顶 docstring。
-pub fn spawn_push_subscriber(app: &AppHandle, bridge_base_url: String) {
+fn ready_id(snapshot: &RuntimeServiceSnapshot) -> Option<&str> {
+    if snapshot.phase == RuntimeServicePhase::Ready {
+        snapshot.instance_id.as_deref().filter(|id| !id.is_empty())
+    } else {
+        None
+    }
+}
+
+fn for_instance(mut env: PushEnvelope, expected: &str) -> Option<PushEnvelope> {
+    let run_id = env
+        .run
+        .as_ref()
+        .and_then(|run| run.runtime_instance_id.as_deref());
+    if [env.runtime_instance_id.as_deref(), run_id]
+        .into_iter()
+        .flatten()
+        .any(|id| !id.is_empty() && id != expected)
+    {
+        return None;
+    }
+    env.runtime_instance_id = Some(expected.to_owned());
+    Some(env)
+}
+
+type ServiceUpdates = watch::Receiver<RuntimeServiceSnapshot>;
+
+async fn until_replaced(mut updates: ServiceUpdates, owner: &str) {
+    while ready_id(&updates.borrow_and_update()) == Some(owner) {
+        if updates.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+pub fn spawn_push_subscriber(app: &AppHandle, bridge_base_url: String, updates: ServiceUpdates) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        run_reconnecting(handle, bridge_base_url).await;
+        run_reconnecting(handle, bridge_base_url, updates).await;
     });
 }
 
-async fn run_reconnecting(app: AppHandle, base_url: String) {
+async fn run_reconnecting(app: AppHandle, base_url: String, mut updates: ServiceUpdates) {
     let url = format!(
         "{}/push/subscribe?kinds=agent_turn,run_event,session_changed,run_changed,filesystem_approval_changed,approval_changed,command_process_changed,sandbox_capability_changed,notification_changed,scheduled_tasks_changed",
         base_url.trim_end_matches('/')
     );
     let client = reqwest::Client::new();
     let mut backoff = ReconnectBackoff::new();
-    let mut recovering = false;
     loop {
-        match run_connection(&app, &client, &url, recovering, &mut backoff).await {
-            Ok(()) => log::warn!("push_subscriber stream ended; reconnecting"),
-            Err(error) => log::warn!("push_subscriber disconnected: {error}"),
+        let active = ready_id(&updates.borrow_and_update()).map(str::to_owned);
+        let Some(owner) = active else {
+            if updates.changed().await.is_err() {
+                break;
+            }
+            continue;
+        };
+        tokio::select! {
+            biased;
+            _ = until_replaced(updates.clone(), &owner) => {
+                if updates.has_changed().is_err() { break; }
+                backoff.reset();
+            },
+            _ = async {
+                match run_connection(&app, &client, &url, &owner, &updates, &mut backoff).await {
+                    Ok(()) => log::warn!("push_subscriber stream ended; reconnecting"),
+                    Err(error) => log::warn!("push_subscriber disconnected: {error}"),
+                }
+                tokio::time::sleep(backoff.take_delay()).await;
+            } => {}
         }
-        recovering = true;
-        let delay = backoff.take_delay();
-        log::info!("push_subscriber retry in {}ms", delay.as_millis());
-        tokio::time::sleep(delay).await;
     }
 }
 
@@ -148,7 +195,8 @@ async fn run_connection(
     app: &AppHandle,
     client: &reqwest::Client,
     url: &str,
-    recovering: bool,
+    owner: &str,
+    updates: &ServiceUpdates,
     backoff: &mut ReconnectBackoff,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log::info!("push_subscriber 启动: {url}");
@@ -162,14 +210,22 @@ async fn run_connection(
     if !status.is_success() {
         return Err(format!("push subscribe failed: HTTP {status}").into());
     }
+    if resp
+        .headers()
+        .get("X-Bridge-Instance-Id")
+        .and_then(|h| h.to_str().ok())
+        != Some(owner)
+        || ready_id(&updates.borrow()) != Some(owner)
+    {
+        return Err("push subscriber instance changed".into());
+    }
     backoff.reset();
-    if recovering {
-        if let Err(error) = app.emit_to("bubble", "notification://push-reconnected", ()) {
-            log::warn!("emit_to(bubble, reconnected) failed: {error}");
-        }
-        if let Err(error) = app.emit_to("chat", "session://push-reconnected", ()) {
-            log::warn!("emit_to(chat, reconnected) failed: {error}");
-        }
+    let identity = serde_json::json!({"runtimeInstanceId":owner});
+    if let Err(error) = app.emit_to("bubble", "notification://push-reconnected", &identity) {
+        log::warn!("emit_to(bubble, reconnected) failed: {error}");
+    }
+    if let Err(error) = app.emit_to("chat", "session://push-reconnected", &identity) {
+        log::warn!("emit_to(chat, reconnected) failed: {error}");
     }
 
     let mut stream = resp.bytes_stream();
@@ -181,7 +237,10 @@ async fn run_connection(
         while let Some((idx, sep_len)) = find_frame_sep(&buf) {
             let drained: Vec<u8> = buf.drain(..idx + sep_len).collect();
             let frame = &drained[..idx];
-            match parse_envelope_frame(frame) {
+            if ready_id(&updates.borrow()) != Some(owner) {
+                return Ok(());
+            }
+            match parse_envelope_frame(frame).and_then(|env| for_instance(env, owner)) {
                 Some(env) if env.kind == "heartbeat" => {
                     log::trace!("push heartbeat seq={}", env.seq);
                 }
@@ -426,6 +485,7 @@ data: {"kind":"heartbeat","session_id":"","seq":0,"source_kind":null,"events":[]
             filesystem_approval: None,
             approval: None,
             command_process: None,
+            sandbox_capability: None,
             notification: None,
             notification_sound: false,
         };
@@ -441,6 +501,20 @@ data: {"kind":"heartbeat","session_id":"","seq":0,"source_kind":null,"events":[]
         assert_eq!(parsed.run_event_seq, original.run_event_seq);
         assert_eq!(parsed.outcome, original.outcome);
         assert_eq!(parsed.events.len(), 1);
+    }
+
+    #[test]
+    fn run_forwarding_keeps_ownership_and_rejects_old_instances() {
+        let frame = br#"data: {"kind":"run_changed","session_id":"s1","seq":3,"events":[],"run":{"run_id":"r","session_id":"s1","status":"running","reason_code":"","created_at":"now","version":5,"runtime_instance_id":"one","input_accepted":true,"source_run_id":"old","total_tool_calls":3}}"#;
+        let env = parse_envelope_frame(frame).unwrap();
+        assert!(for_instance(env.clone(), "two").is_none());
+        let out = serde_json::to_value(for_instance(env, "one").unwrap()).unwrap();
+        assert_eq!(out["runtime_instance_id"], "one");
+        assert_eq!(out["run"]["input_accepted"], true);
+        assert_eq!(out["run"]["source_run_id"], "old");
+        assert_eq!(out["run"]["total_tool_calls"], 3);
+        let stale = br#"data: {"kind":"notification_changed","runtime_instance_id":"old","session_id":"s1","seq":9,"events":[],"notification_sound":true}"#;
+        assert!(for_instance(parse_envelope_frame(stale).unwrap(), "new").is_none());
     }
 
     #[test]

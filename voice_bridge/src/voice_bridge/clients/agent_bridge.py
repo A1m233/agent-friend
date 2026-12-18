@@ -9,6 +9,7 @@ voice_bridge **不**直接 import agent / agent_bridge 内部对象，所有跟 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 import httpx
 
@@ -23,6 +24,7 @@ class CreateSessionResult:
     session_id: str
     channel: str
     creation_identity: str | None = None
+    session_created_at: str | None = None
 
 
 class AgentBridgeClient:
@@ -42,6 +44,63 @@ class AgentBridgeClient:
         self._base_url = base_url.rstrip("/")
         self._http_client = http_client
         self._timeout = timeout
+
+    async def bind_call(
+        self,
+        call_id: str,
+        session_id: str | None,
+        expected_created_at: str | None,
+        persona: str | None,
+        model: str | None,
+    ) -> CreateSessionResult:
+        """Only this endpoint establishes a call owner. Legacy servers must fail closed."""
+        body = {"call_id": call_id}
+        if session_id is not None and expected_created_at:
+            body.update(session_id=session_id, expected_session_created_at=expected_created_at)
+        elif session_id is not None or expected_created_at is not None:
+            raise SessionBindFailedError(detail="missing voice session identity")
+        if persona:
+            body["persona"] = persona
+        if model:
+            body["model"] = model
+        data = await self._post_json("/v1/voice/sessions/bind", body)
+        sid = data.get("session_id")
+        created_at = data.get("session_created_at")
+        identity = data.get("creation_identity")
+        if (
+            data.get("call_id") != call_id
+            or not isinstance(sid, str)
+            or not sid
+            or not isinstance(created_at, str)
+            or (session_id is not None and (sid != session_id or expected_created_at != created_at))
+        ):
+            raise SessionBindFailedError(detail="invalid voice binding receipt")
+        try:
+            if datetime.fromisoformat(created_at).tzinfo is None:
+                raise ValueError("timezone required")
+        except ValueError as exc:
+            raise SessionBindFailedError(detail="invalid voice session time") from exc
+        return CreateSessionResult(
+            sid,
+            "voice",
+            identity if isinstance(identity, str) and identity else None,
+            created_at,
+        )
+
+    async def check_call(
+        self, session_id: str, created_at: str, call_id: str, *, release: bool = False
+    ) -> None:
+        action = "release" if release else "check"
+        data = await self._post_json(
+            f"/v1/voice/sessions/{action}",
+            {
+                "session_id": session_id,
+                "expected_session_created_at": created_at,
+                "call_id": call_id,
+            },
+        )
+        if data.get("call_id") != call_id:
+            raise SessionBindFailedError(detail="unconfirmed voice ownership")
 
     async def create_session(
         self,
@@ -92,13 +151,19 @@ class AgentBridgeClient:
         return value
 
     async def cleanup_empty_voice(
-        self, session_id: str, *, creation_identity: str, operation_id: str
+        self,
+        session_id: str,
+        *,
+        creation_identity: str,
+        operation_id: str,
+        session_created_at: str | None = None,
     ) -> None:
         """The Bridge rechecks the original session and its history under the deletion lease."""
-        data = await self._post_json(
-            f"/v1/sessions/{session_id}/cleanup-empty-voice",
-            {"creation_identity": creation_identity, "operation_id": operation_id},
-        )
+        prefix = "/v1/voice" if session_created_at else "/v1"
+        body = {"creation_identity": creation_identity, "operation_id": operation_id}
+        if session_created_at:
+            body["expected_session_created_at"] = session_created_at
+        data = await self._post_json(f"{prefix}/sessions/{session_id}/cleanup-empty-voice", body)
         if data.get("deleted") is not True or data.get("operation_id") != operation_id:
             raise SessionBindFailedError(detail="voice cleanup was not confirmed")
 

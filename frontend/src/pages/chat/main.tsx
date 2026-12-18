@@ -11,6 +11,7 @@ import { registerSettingsListener } from "@/lib/settings/listen";
 import { startSessionsChangedSubscriber } from "@/stores";
 import { startVoiceStateSubscriber } from "@/stores/voice";
 import { ChatApp } from "./App";
+import { MigrationRecoveryBoundary } from "@/pages/settings/data-migration/MigrationRecoveryBoundary";
 import { recordStartupMilestone } from "@/lib/startup-evidence";
 import "./layout.css";
 
@@ -18,16 +19,19 @@ recordStartupMilestone("module-loaded");
 installProductContextMenuPolicy();
 const settingsReady = registerSettingsListener();
 startSessionsChangedSubscriber();
-startVoiceStateSubscriber();
+const stopVoiceState = startVoiceStateSubscriber();
+if (import.meta.hot) import.meta.hot.dispose(stopVoiceState);
 
 void initializePermissionSync();
 
 void settingsReady.then(() => {
   recordStartupMilestone("settings-ready");
   createRoot(document.getElementById("root")!).render(
-    <StrictMode>
-      <ChatApp />
-      <AppToaster />
-    </StrictMode>,
+    <MigrationRecoveryBoundary>
+      <StrictMode>
+        <ChatApp />
+        <AppToaster />
+      </StrictMode>
+    </MigrationRecoveryBoundary>,
   );
 });

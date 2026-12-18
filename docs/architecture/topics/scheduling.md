@@ -46,6 +46,16 @@
 
 [Bridge][app]要等定时恢复流程完成且允许接收工作才启动调度。停收暂停新的领取，已提交的仍可跟踪。
 
+### 还原旧数据后，今天已执行的任务会重跑吗？
+
+[换机导入或主动恢复旧备份][migration]会替换会话和绑定，本机的定时任务、待办和触发记录独立留存。普通启动的补做规则不能直接用于这次替换。
+
+- **历史触发。** 替换前按原执行核对[请求、触发和会话终态][py:original_results]。提交替换后沿用已确认结果，已提交但无法找回终态的记为中断，未提交的旧触发跳过。旧提醒、待发通知和未选定去向的旧工作不再取用新绑定。
+- **后续计划。** [核对目标与绑定][py:LocalWork.retire]时，定时任务要求原会话的创建身份仍有效，开启 IM 通知的任务还需核对该会话的路由。提醒可能在多个会话中选择去向，因此要比较全部有效路由，并核实原始会话或无来源时的可用绑定。无法核实的任务暂停，提醒停用。原已停用的计划不自动开启。
+- **下一次时间。** 仍有资格的计划按[同一截止时间][local-ledgers]跳过已过期的计划点，沿用原有次数上限。未来仍有计划点才继续调度。一次提交中断后，重复核对不会让过期的计划点重新生效。
+
+见[有效计划、失效目标和未选定去向的对照][py:test_local_schedule_and_unselected_delivery_cannot_follow_import]。
+
 ### 会话里有结果，IM 会收到几条？
 
 启用 `notify_bound_im` 的触发记录同时登记通知计划。[定时任务 IM 投递][py:ScheduledIMNotifications.deliver_pending]等待终态，只处理完成、失败、中断和拒绝。准备时取目标会话当时的全部绑定，按目的地去重并[固定正文和收件人][py:ScheduledNotificationStore.prepare]。没有绑定就跳过。[结果正文][py:final_run_text]按[定时 IM 的取文规则][reply-display]选取，不能拿桌面当前可见的末条文字代替。缺少可用正文时可提示查看原会话。读取已完成执行的历史出错时，通知记为失败。
@@ -81,6 +91,11 @@
 [py:ScheduledTaskStore.update_task]: ../../../agent/src/agent/scheduled_tasks/store.py
 [py:append_change]: ../../../agent/src/agent/todos/history.py
 [app]: ../../../agent_bridge/src/agent_bridge/app.py
+[migration]: migration.md
+[py:original_results]: ../../../agent_bridge/src/agent_bridge/migration_local/ledgers.py
+[local-ledgers]: ../../../agent_bridge/src/agent_bridge/migration_local/ledgers.py
+[py:LocalWork.retire]: ../../../agent_bridge/src/agent_bridge/migration_local/operation.py
+[py:test_local_schedule_and_unselected_delivery_cannot_follow_import]: ../../../agent_bridge/tests/test_migration_local_work.py
 [py:ScheduledTaskDriver.run_due]: ../../../agent/src/agent/scheduled_tasks/scheduler.py
 [py:ReminderDriver.run_due]: ../../../agent/src/agent/todos/scheduler.py
 [py:ScheduleCoordinator]: ../../../agent/src/agent/scheduling/coordinator.py

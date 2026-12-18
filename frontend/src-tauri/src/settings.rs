@@ -3,13 +3,16 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 use tauri::{
     plugin::{Builder as PluginBuilder, TauriPlugin},
     AppHandle, Emitter, Manager, Runtime,
 };
-use tauri_plugin_store::StoreExt;
+use tauri_plugin_store::{Store, StoreExt};
 
 use crate::paths;
 use crate::power_policy::{BackgroundOnlinePolicy, PowerPolicyManager};
@@ -373,32 +376,59 @@ pub(crate) fn save_connection_settings(
     next.memory_model = memory;
     persist_snapshot(app, &current, &next)?;
     *current = next.clone();
-    for (key, value) in [
-        ("modelConnections", next.model_connections.clone()),
-        ("chatModel", serde_json::json!(next.chat_model)),
-        ("memoryModel", serde_json::json!(next.memory_model)),
-    ] {
-        let _ = app.emit(EVENT_CHANGED, serde_json::json!({"key":key,"value":value}));
-    }
+    publish_commit(
+        app,
+        &current,
+        &["modelConnections", "chatModel", "memoryModel"],
+    );
     Ok(next)
 }
 
-fn persist_snapshot(app: &AppHandle, current: &Settings, next: &Settings) -> Result<(), String> {
+/// The plugin tolerates missing or unreadable files on open and saves every
+/// registered resource again at exit. Verify first and never retain the resource
+/// past the operation that owns the maintenance permit. Credential journals use
+/// the same file and must be serialized with preference writes.
+pub(crate) fn with_settings_store<R: Runtime, T>(
+    app: &AppHandle<R>,
+    operation: impl FnOnce(&Store<R>) -> Result<T, String>,
+) -> Result<T, String> {
+    static ACCESS: Mutex<()> = Mutex::new(());
+    let _access = ACCESS.lock().map_err(|_| "settings_access_failed")?;
+    let path = paths::settings_store_path().ok_or("settings_path_unavailable")?;
+    let existing = read_settings_file_with_presence(&path)?.is_some();
     let store = app
-        .store(paths::SETTINGS_STORE_PATH)
+        .store_builder(paths::SETTINGS_STORE_PATH)
+        .disable_auto_save()
+        .build()
         .map_err(|_| "settings_store_failed")?;
-    store.set(
-        "settings",
-        serde_json::to_value(&next).map_err(|_| "settings_serialize_failed")?,
-    );
-    if store.save().is_err() {
+    let result = if existing && store.reload_ignore_defaults().is_err() {
+        Err("settings_reload_failed".into())
+    } else {
+        operation(&store)
+    };
+    store.close_resource();
+    result
+}
+
+fn persist_snapshot<R: Runtime>(
+    app: &AppHandle<R>,
+    current: &Settings,
+    next: &Settings,
+) -> Result<(), String> {
+    with_settings_store(app, |store| {
         store.set(
             "settings",
-            serde_json::to_value(&*current).map_err(|_| "settings_serialize_failed")?,
+            serde_json::to_value(next).map_err(|_| "settings_serialize_failed")?,
         );
-        return Err("settings_save_failed".into());
-    }
-    Ok(())
+        if store.save().is_err() {
+            store.set(
+                "settings",
+                serde_json::to_value(current).map_err(|_| "settings_serialize_failed")?,
+            );
+            return Err("settings_save_failed".into());
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn save_first_model_defaults(
@@ -414,14 +444,7 @@ pub(crate) fn save_first_model_defaults(
     };
     persist_snapshot(app, &current, &next)?;
     *current = next;
-    if model.is_some() {
-        for (key, value) in [
-            ("chatModel", &current.chat_model),
-            ("memoryModel", &current.memory_model),
-        ] {
-            let _ = app.emit(EVENT_CHANGED, serde_json::json!({"key":key,"value":value}));
-        }
-    }
+    publish_commit(app, &current, &["chatModel", "memoryModel"]);
     Ok(())
 }
 
@@ -465,6 +488,65 @@ impl Settings {
 
 const EVENT_CHANGED: &str = "settings://changed";
 
+// All snapshots and increments are taken under the same Settings mutex. A revision
+// is local to the desktop process and must never enter a user backup.
+static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    #[serde(flatten)]
+    settings: Settings,
+    settings_revision: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsReceipt {
+    snapshot: SettingsSnapshot,
+    notified: bool,
+    application_failed: bool,
+}
+
+fn publish_commit<R: Runtime>(
+    app: &AppHandle<R>,
+    current: &Settings,
+    keys: &[&str],
+) -> SettingsReceipt {
+    let revision = SETTINGS_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    notify_commit(current, keys, revision, |event| {
+        app.emit(EVENT_CHANGED, event).map_err(|e| e.to_string())
+    })
+}
+
+fn notify_commit(
+    current: &Settings,
+    keys: &[&str],
+    revision: u64,
+    mut emit: impl FnMut(serde_json::Value) -> Result<(), String>,
+) -> SettingsReceipt {
+    let snapshot = SettingsSnapshot {
+        settings: current.clone(),
+        settings_revision: revision,
+    };
+    let mut notified = true;
+    // Preserve the legacy key/value fields. A full snapshot covers missed changes,
+    // computed fields and multi-key saves in one revision in each WebView.
+    let body = serde_json::json!(snapshot);
+    for &key in keys {
+        let event = serde_json::json!({"key": key, "value": body[key], "snapshot": body});
+        if let Err(error) = emit(event) {
+            notified = false;
+            log::warn!("settings: saved revision {revision}, broadcast failed for {key}: {error}");
+        }
+    }
+    SettingsReceipt {
+        snapshot,
+        notified,
+        application_failed: false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsLoadSource {
     Canonical,
@@ -477,6 +559,7 @@ struct LoadedSettings {
     source: SettingsLoadSource,
     path: Option<PathBuf>,
     presence: SettingsPresence,
+    needs_write: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -492,6 +575,17 @@ struct SettingsPresence {
 fn parse_settings(raw: &str, path: &Path) -> Result<(Settings, SettingsPresence), String> {
     let value = serde_json::from_str::<serde_json::Value>(raw)
         .map_err(|e| format!("settings: parse {path:?} failed: {e}"))?;
+    // Credential cleanup can save the plugin-store container before the first
+    // preference is ever set. Only these known empty containers are legitimate.
+    if let Some(container) = value.as_object() {
+        let journal = container.get(crate::model_connections::PENDING_CREDENTIALS);
+        if let Some(entries) = journal {
+            crate::model_connections::pending_credential_names(entries)?;
+        }
+        if container.is_empty() || (container.len() == 1 && journal.is_some()) {
+            return Ok((Settings::default(), SettingsPresence::default()));
+        }
+    }
     let inner = value.get("settings").unwrap_or(&value);
     let presence = SettingsPresence {
         chat_model: inner.get("chatModel").is_some(),
@@ -519,12 +613,17 @@ fn read_settings_file(path: &Path) -> Result<Settings, String> {
     parse_settings(&raw, path).map(|(settings, _)| settings)
 }
 
-fn read_settings_file_with_presence(path: &Path) -> Result<(Settings, SettingsPresence), String> {
-    let raw =
-        fs::read_to_string(path).map_err(|e| format!("settings: read {path:?} failed: {e}"))?;
-    parse_settings(&raw, path)
+fn read_settings_file_with_presence(
+    path: &Path,
+) -> Result<Option<(Settings, SettingsPresence)>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_settings(&raw, path).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("settings: read {path:?} failed: {error}")),
+    }
 }
 
+#[cfg(test)]
 fn write_settings_file(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -650,50 +749,33 @@ fn migrate_pet_avatar_size(settings: &mut Settings, presence: SettingsPresence) 
     true
 }
 
-fn load_from_paths(canonical: Option<PathBuf>, legacy_local: Option<PathBuf>) -> LoadedSettings {
-    let mut loaded = if let Some(path) = canonical.as_ref() {
-        match read_settings_file_with_presence(path) {
-            Ok((settings, presence)) => LoadedSettings {
-                settings,
-                source: SettingsLoadSource::Canonical,
-                path: Some(path.clone()),
-                presence,
-            },
-            Err(e) => {
-                log::info!("{e}");
-                LoadedSettings {
-                    settings: Settings::default(),
-                    source: SettingsLoadSource::Default,
-                    path: None,
-                    presence: SettingsPresence::default(),
-                }
-            }
-        }
-    } else {
-        log::warn!("settings: cannot resolve canonical settings store path");
-        LoadedSettings {
-            settings: Settings::default(),
-            source: SettingsLoadSource::Default,
-            path: None,
-            presence: SettingsPresence::default(),
-        }
+/// Read-only bootstrap. Never fall back to an older file if the canonical one
+/// exists but cannot be read or decoded, even before maintenance has finished.
+fn load_from_paths(
+    canonical: &Path,
+    legacy_local: Option<&Path>,
+) -> Result<LoadedSettings, String> {
+    let mut loaded = LoadedSettings {
+        settings: Settings::default(),
+        source: SettingsLoadSource::Default,
+        path: None,
+        presence: SettingsPresence::default(),
+        needs_write: false,
     };
-
-    if loaded.path.is_none() {
-        if let Some(path) = legacy_local.as_ref() {
-            if canonical.as_ref() != Some(path) {
-                match read_settings_file_with_presence(path) {
-                    Ok((settings, presence)) => {
-                        loaded = LoadedSettings {
-                            settings,
-                            source: SettingsLoadSource::LegacyLocal,
-                            path: Some(path.clone()),
-                            presence,
-                        };
-                    }
-                    Err(e) => log::info!("{e}"),
-                }
-            }
+    for (source, path) in [
+        (SettingsLoadSource::Canonical, Some(canonical)),
+        (
+            SettingsLoadSource::LegacyLocal,
+            legacy_local.filter(|path| *path != canonical),
+        ),
+    ] {
+        let Some(path) = path else { continue };
+        if let Some((settings, presence)) = read_settings_file_with_presence(path)? {
+            loaded.settings = settings;
+            loaded.presence = presence;
+            loaded.source = source;
+            loaded.path = Some(path.to_owned());
+            break;
         }
     }
 
@@ -704,67 +786,71 @@ fn load_from_paths(canonical: Option<PathBuf>, legacy_local: Option<PathBuf>) ->
         legacy_deepseek_memory_model(),
     );
     let migrated_pet_avatar_size = migrate_pet_avatar_size(&mut loaded.settings, loaded.presence);
-
-    if (loaded.source == SettingsLoadSource::LegacyLocal
+    loaded.needs_write = loaded.source == SettingsLoadSource::LegacyLocal
         || migrated_chat_model
         || migrated_memory_model
-        || migrated_pet_avatar_size)
-        && canonical.is_some()
-    {
-        let canonical_path = canonical.as_ref().expect("checked");
-        match write_settings_file(canonical_path, &loaded.settings) {
-            Ok(()) => {
-                if loaded.source == SettingsLoadSource::LegacyLocal {
-                    log::info!(
-                        "settings: migrated legacy settings from {:?} to {:?}",
-                        loaded.path,
-                        canonical_path
-                    );
-                }
-                if migrated_memory_model {
-                    log::info!("settings: migrated legacy DEEPSEEK_MEMORY_MODEL into settings");
-                }
-                if migrated_chat_model {
-                    log::info!("settings: migrated legacy deepseekModel into chatModel");
-                }
-                if migrated_pet_avatar_size {
-                    log::info!("settings: migrated legacy petDisplayMode into petAvatarSize");
-                }
-            }
-            Err(e) => log::warn!("{e}"),
-        }
-    }
-
-    loaded
+        || migrated_pet_avatar_size;
+    Ok(loaded)
 }
 
-/// 028 · 用统一 paths 模块拼出 tauri-plugin-store settings 文件路径。
-///
-/// 当前项目沿用 `dirs::config_dir() / bundle_id / settings.json`（Windows 上对应
-/// `%APPDATA%/com.agentfriend.desktop/settings.json`）。
-/// 启动期（plugin builder 阶段）同步读盘，所有错误路径返回默认值，不阻断启动。
-pub fn load_from_disk_or_default() -> Settings {
-    let canonical = paths::settings_store_path();
-    let legacy_local = paths::legacy_local_settings_store_path();
-    log::info!(
-        "settings: bootstrap loading canonical={:?} legacy_local={:?}",
-        canonical,
-        legacy_local
-    );
+fn load_from_disk() -> Result<LoadedSettings, String> {
+    let canonical = paths::settings_store_path().ok_or("settings_path_unavailable")?;
+    load_from_paths(
+        &canonical,
+        paths::legacy_local_settings_store_path().as_deref(),
+    )
+}
 
-    let loaded = load_from_paths(canonical, legacy_local);
-    log::info!(
-        "settings: bootstrap resolved source={:?} path={:?} theme={} voiceTunnelConsentAccepted={} chatModel={:?} memoryModel={:?} avatarModelId={} petAvatarSize={}",
-        loaded.source,
-        loaded.path,
-        loaded.settings.theme_attr(),
-        loaded.settings.voice_tunnel_consent_accepted,
-        loaded.settings.chat_model,
-        loaded.settings.memory_model,
-        loaded.settings.avatar_model_id,
-        loaded.settings.pet_avatar_size.attr()
-    );
-    loaded.settings
+/// Recovery cannot rely on the display fallback used before the first frame.
+pub(crate) fn migration_read_settings() -> Result<Settings, String> {
+    Ok(load_from_disk()?.settings)
+}
+
+/// Only seed the window for its first frame. This runs before migration recovery.
+pub fn load_from_disk_or_default() -> Settings {
+    match load_from_disk() {
+        Ok(loaded) => {
+            log::info!(
+                "settings: read-only bootstrap source={:?} path={:?}",
+                loaded.source,
+                loaded.path
+            );
+            loaded.settings
+        }
+        Err(error) => {
+            log::warn!("settings: bootstrap unavailable, using display defaults: {error}");
+            Settings::default()
+        }
+    }
+}
+
+/// Re-read after recovery so a stale bootstrap value cannot overwrite a restored
+/// one. The caller holds ordinary startup closed until this succeeds.
+pub(crate) fn finish_settings_bootstrap<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &Arc<Mutex<Settings>>,
+) -> Result<(), String> {
+    let mut current = state.lock().map_err(|_| "settings_lock_failed")?;
+    let loaded = finish_loading(load_from_disk(), |next| {
+        persist_snapshot(app, &current, next)
+    })?;
+    if *current != loaded.settings {
+        *current = loaded.settings;
+        publish_commit(app, &current, &["*"]);
+        request_power_policy_refresh(app);
+    }
+    Ok(())
+}
+
+fn finish_loading(
+    loaded: Result<LoadedSettings, String>,
+    save: impl FnOnce(&Settings) -> Result<(), String>,
+) -> Result<LoadedSettings, String> {
+    let loaded = loaded?;
+    if loaded.needs_write {
+        save(&loaded.settings)?;
+    }
+    Ok(loaded)
 }
 
 /// 把当前 settings 拼成 webview 初始化脚本。会在每个 webview 加载 HTML 之前同步执行，
@@ -779,14 +865,6 @@ pub fn build_init_script(s: &Settings) -> String {
     )
 }
 
-/// 启动期已加载的 settings 缓存在 state 中，供 command 快速读取。
-fn current_state(state: tauri::State<'_, Arc<Mutex<Settings>>>) -> Result<Settings, String> {
-    state
-        .lock()
-        .map(|s| s.clone())
-        .map_err(|e| format!("settings state poisoned: {e}"))
-}
-
 pub(crate) fn migration_snapshot(state: &Arc<Mutex<Settings>>) -> Result<Settings, String> {
     state
         .lock()
@@ -799,21 +877,10 @@ pub(crate) fn migration_replace<R: Runtime>(
     state: &Arc<Mutex<Settings>>,
     next: Settings,
 ) -> Result<Settings, String> {
-    let previous = migration_snapshot(state)?;
-    let store = app
-        .store(paths::SETTINGS_STORE_PATH)
-        .map_err(|error| format!("migration_settings_store_failed: {error}"))?;
-    store.set(
-        "settings",
-        serde_json::to_value(&next)
-            .map_err(|error| format!("migration_settings_serialize_failed: {error}"))?,
-    );
-    store
-        .save()
-        .map_err(|error| format!("migration_settings_save_failed: {error}"))?;
-    *state
-        .lock()
-        .map_err(|error| format!("migration_settings_lock_failed: {error}"))? = next;
+    let mut current = state.lock().map_err(|_| "migration_settings_lock_failed")?;
+    persist_snapshot(app, &current, &next)?;
+    let previous = std::mem::replace(&mut *current, next);
+    publish_commit(app, &current, &["*"]);
     request_power_policy_refresh(app);
     Ok(previous)
 }
@@ -825,8 +892,14 @@ fn request_power_policy_refresh<R: Runtime>(app: &AppHandle<R>) {
 }
 
 #[tauri::command]
-pub fn get_setting(state: tauri::State<'_, Arc<Mutex<Settings>>>) -> Result<Settings, String> {
-    current_state(state)
+pub fn get_setting(
+    state: tauri::State<'_, Arc<Mutex<Settings>>>,
+) -> Result<SettingsSnapshot, String> {
+    let current = state.lock().map_err(|_| "settings_lock_failed")?;
+    Ok(SettingsSnapshot {
+        settings: current.clone(),
+        settings_revision: SETTINGS_REVISION.load(Ordering::Relaxed),
+    })
 }
 
 #[derive(Deserialize)]
@@ -880,7 +953,8 @@ pub fn set_setting(
     app: AppHandle,
     state: tauri::State<'_, Arc<Mutex<Settings>>>,
     payload: SetPayload,
-) -> Result<(), String> {
+) -> Result<SettingsReceipt, String> {
+    let _permit = crate::maintenance::admit()?;
     if payload.key == "notificationSound" {
         return Err("请通过提示音导入或恢复默认操作更换音源".into());
     }
@@ -890,7 +964,6 @@ pub fn set_setting(
     let mut s = current.clone();
 
     let mut event_key = payload.key.clone();
-    let mut event_value = payload.value.clone();
 
     match payload.key.as_str() {
         "theme" => {
@@ -973,14 +1046,12 @@ pub fn set_setting(
                 .map_err(|e| format!("invalid deepseekModel: {e}"))?;
             s.chat_model = model_selection_from_deepseek(model);
             event_key = "chatModel".to_string();
-            event_value = serde_json::to_value(&s.chat_model).map_err(|e| e.to_string())?;
         }
         "deepseekMemoryModel" => {
             let model: DeepseekModel = serde_json::from_value(payload.value.clone())
                 .map_err(|e| format!("invalid deepseekMemoryModel: {e}"))?;
             s.memory_model = model_selection_from_deepseek(model);
             event_key = "memoryModel".to_string();
-            event_value = serde_json::to_value(&s.memory_model).map_err(|e| e.to_string())?;
         }
         "avatarModelId" => {
             let model_id: String = serde_json::from_value(payload.value.clone())
@@ -1021,48 +1092,18 @@ pub fn set_setting(
                 LegacyPetDisplayMode::EdgeRecall => PetAvatarSize::Mini,
             };
             event_key = "petAvatarSize".to_string();
-            event_value = serde_json::to_value(&s.pet_avatar_size).map_err(|e| e.to_string())?;
         }
         _ => return Err(format!("unknown setting key: {}", payload.key)),
     }
 
-    let store = app
-        .store(paths::SETTINGS_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    store.set(
-        "settings",
-        serde_json::to_value(&s).map_err(|e| e.to_string())?,
-    );
-    if let Err(error) = store.save() {
-        store.set(
-            "settings",
-            serde_json::to_value(&*current).map_err(|e| e.to_string())?,
-        );
-        return Err(error.to_string());
-    }
+    persist_snapshot(&app, &current, &s)?;
     *current = s;
     let recovery_disabled = !current.display_recovery_protection_enabled;
-
-    log::info!(
-        "settings: store saved to {:?}",
-        paths::settings_store_path()
-    );
-
-    log::info!(
-        "settings: emitting {} key={} value={}",
-        EVENT_CHANGED,
-        event_key,
-        event_value
-    );
-
-    app.emit(
-        EVENT_CHANGED,
-        serde_json::json!({ "key": event_key, "value": event_value }),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut receipt = publish_commit(&app, &current, &[&event_key]);
 
     if event_key == "displayRecoveryProtectionEnabled" && recovery_disabled {
         if let Err(error) = crate::pet_display_recovery::disable_protection(&app) {
+            receipt.application_failed = true;
             log::warn!("pet display recovery: failed to apply disabled setting: {error}");
         }
     }
@@ -1071,7 +1112,7 @@ pub fn set_setting(
         request_power_policy_refresh(&app);
     }
 
-    Ok(())
+    Ok(receipt)
 }
 
 fn commit_notification_sound(
@@ -1092,28 +1133,11 @@ pub(crate) fn save_notification_sound(
     source: NotificationSoundSource,
 ) -> Result<(), String> {
     let mut current = state.lock().map_err(|_| "设置不可用")?;
-    let previous = serde_json::to_value(&*current).map_err(|e| e.to_string())?;
-    let store = app
-        .store(paths::SETTINGS_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    commit_notification_sound(&mut current, source.clone(), |next| {
-        store.set(
-            "settings",
-            serde_json::to_value(next).map_err(|e| e.to_string())?,
-        );
-        if let Err(error) = store.save() {
-            store.set("settings", previous);
-            return Err(format!("无法保存提示音设置：{error}"));
-        }
-        Ok(())
+    let previous = current.clone();
+    commit_notification_sound(&mut current, source, |next| {
+        persist_snapshot(app, &previous, next)
     })?;
-    // Persistence is authoritative; event failure must not pretend the import failed.
-    if let Err(error) = app.emit(
-        EVENT_CHANGED,
-        serde_json::json!({"key":"notificationSound", "value":source}),
-    ) {
-        log::warn!("notification sound settings event failed: {error}");
-    }
+    publish_commit(app, &current, &["notificationSound"]);
     Ok(())
 }
 
@@ -1436,6 +1460,77 @@ mod tests {
     }
 
     #[test]
+    fn saved_snapshot_survives_broadcast_failure_and_covers_all_fields() {
+        let current = Settings {
+            theme: ThemeMode::Dark,
+            authorization_policy_version: 8,
+            ..Settings::default()
+        };
+        let mut sent = Vec::new();
+        let receipt = notify_commit(&current, &["chatModel", "memoryModel"], 13, |payload| {
+            sent.push(payload);
+            if sent.len() == 1 {
+                Err("window closed".into())
+            } else {
+                Ok(())
+            }
+        });
+        let result = serde_json::json!(receipt);
+        assert_eq!(result["notified"], false);
+        assert_eq!(result["snapshot"]["settingsRevision"], 13);
+        assert_eq!(result["snapshot"]["authorizationPolicyVersion"], 8);
+        assert_eq!(result["snapshot"]["theme"], "dark");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["snapshot"], sent[1]["snapshot"]);
+        assert_eq!(sent[1]["snapshot"], result["snapshot"]);
+        assert_eq!(sent[1]["value"], result["snapshot"]["memoryModel"]);
+        assert!(serde_json::json!(current).get("settingsRevision").is_none());
+    }
+
+    #[test]
+    fn empty_plugin_store_with_a_credential_journal_is_a_valid_first_launch() {
+        let path = Path::new("settings.json");
+        for raw in [r#"{}"#, r#"{"modelConnectionPendingCredentials":[]}"#] {
+            assert_eq!(parse_settings(raw, path).unwrap().0, Settings::default());
+        }
+        for raw in [
+            r#"{"settings":{}}"#,
+            r#"{"modelConnectionPendingCredentials":"oops"}"#,
+            r#"{"modelConnectionPendingCredentials":[123],"settings":{"theme":"light"}}"#,
+            r#"{"modelConnectionPendingCredentials":[],"unrecognized":42}"#,
+        ] {
+            assert!(parse_settings(raw, path).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_or_unreadable_settings_never_fall_back_or_migrate() {
+        let dir = temp_settings_dir("unreadable-settings");
+        let canonical = dir.join("settings.json");
+        let legacy = dir.join("legacy.json");
+        write_raw(&legacy, r#"{"settings":{"theme":"dark"}}"#);
+        write_raw(&canonical, "{");
+        let check = || {
+            assert!(
+                finish_loading(load_from_paths(&canonical, Some(&legacy)), |_| {
+                    panic!("invalid settings must never be overwritten")
+                })
+                .is_err()
+            );
+        };
+        check();
+        assert_eq!(fs::read_to_string(&canonical).unwrap(), "{");
+        fs::remove_file(&canonical).unwrap();
+        fs::create_dir(&canonical).unwrap();
+        check();
+        fs::remove_dir(&canonical).unwrap();
+        write_raw(&legacy, "invalid legacy");
+        check();
+        assert!(!canonical.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn load_from_paths_reads_legacy_local_and_migrates_to_canonical() {
         let dir = temp_settings_dir("legacy-migration");
         let canonical = dir.join("roaming").join("settings.json");
@@ -1450,7 +1545,12 @@ mod tests {
 }"#,
         );
 
-        let loaded = load_from_paths(Some(canonical.clone()), Some(legacy.clone()));
+        let loaded = load_from_paths(&canonical, Some(&legacy));
+        assert!(
+            !canonical.exists(),
+            "bootstrap must not migrate while recovery is pending"
+        );
+        let loaded = finish_loading(loaded, |next| write_settings_file(&canonical, next)).unwrap();
 
         assert_eq!(loaded.source, SettingsLoadSource::LegacyLocal);
         assert_eq!(loaded.path, Some(legacy));
@@ -1487,7 +1587,7 @@ mod tests {
 }"#,
         );
 
-        let loaded = load_from_paths(Some(canonical.clone()), Some(legacy));
+        let loaded = load_from_paths(&canonical, Some(&legacy)).unwrap();
 
         assert_eq!(loaded.source, SettingsLoadSource::Canonical);
         assert_eq!(loaded.path, Some(canonical));
@@ -1501,9 +1601,10 @@ mod tests {
     fn load_from_paths_returns_default_when_no_store_exists() {
         let dir = temp_settings_dir("missing");
         let loaded = load_from_paths(
-            Some(dir.join("roaming").join("settings.json")),
-            Some(dir.join("local").join("settings.json")),
-        );
+            &dir.join("roaming").join("settings.json"),
+            Some(&dir.join("local").join("settings.json")),
+        )
+        .unwrap();
 
         assert_eq!(loaded.source, SettingsLoadSource::Default);
         assert_eq!(loaded.settings, Settings::default());
@@ -1680,7 +1781,10 @@ mod tests {
 }"#,
         );
 
-        let loaded = load_from_paths(Some(canonical.clone()), None);
+        let loaded = finish_loading(load_from_paths(&canonical, None), |next| {
+            write_settings_file(&canonical, next)
+        })
+        .unwrap();
 
         assert_eq!(loaded.settings.pet_avatar_size, PetAvatarSize::Mini);
         let migrated = fs::read_to_string(&canonical).expect("read migrated");
@@ -1747,7 +1851,10 @@ mod tests {
 }"#,
         );
 
-        let loaded = load_from_paths(Some(canonical.clone()), None);
+        let loaded = finish_loading(load_from_paths(&canonical, None), |next| {
+            write_settings_file(&canonical, next)
+        })
+        .unwrap();
 
         assert_eq!(
             loaded.settings.chat_model,

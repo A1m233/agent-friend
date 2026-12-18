@@ -3,7 +3,7 @@ import type {
   VoiceInputAudioOptions,
 } from "@/services/voiceInput/types";
 import { localServiceAbsoluteBaseUrl } from "@/constants";
-import { ensureLocalServiceReady } from "@/services/runtime";
+import { ensureLocalServiceReady, probeLocalService } from "@/services/runtime";
 
 interface ConnectVoiceInputOptions {
   traceId: string;
@@ -56,7 +56,7 @@ function parseServerEvent(raw: string): ServerVoiceInputEvent | null {
 export async function connectVoiceInput(
   options: ConnectVoiceInputOptions,
 ): Promise<VoiceInputConnection> {
-  await ensureLocalServiceReady("voice");
+  const target = await ensureLocalServiceReady("voice");
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(voiceInputWsUrl(options.traceId));
     let opened = false;
@@ -65,6 +65,7 @@ export async function connectVoiceInput(
       if (settled) return;
       settled = true;
       ws.close();
+      if (target) void probeLocalService(target);
       reject(new Error("语音输入服务连接超时"));
     }, VOICE_INPUT_CONNECT_TIMEOUT_MS);
 
@@ -120,6 +121,7 @@ export async function connectVoiceInput(
       }
     };
     ws.onerror = (event) => {
+      if (target) void probeLocalService(target);
       options.onError?.(event);
       if (!settled) {
         clearConnectTimeout();
@@ -130,6 +132,7 @@ export async function connectVoiceInput(
     ws.onclose = () => {
       if (opened) options.onClose?.();
       if (!opened && !settled) {
+        if (target) void probeLocalService(target);
         clearConnectTimeout();
         settled = true;
         reject(new Error("语音输入服务没有响应"));
@@ -141,7 +144,7 @@ export async function connectVoiceInput(
 export async function prewarmVoiceInput(
   options: PrewarmVoiceInputOptions,
 ): Promise<VoiceInputPrewarmResult> {
-  await ensureLocalServiceReady("voice");
+  const target = await ensureLocalServiceReady("voice");
   const url = new URL(
     "/voice/transcriptions/prewarm",
     localServiceAbsoluteBaseUrl("voice"),
@@ -151,6 +154,9 @@ export async function prewarmVoiceInput(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ traceId: options.traceId, reason: options.reason }),
     signal: options.signal,
+  }).catch((error) => {
+    if (target && !options.signal?.aborted) void probeLocalService(target);
+    throw error;
   });
   if (!response.ok) {
     throw new Error(`voice input prewarm failed: ${response.status}`);

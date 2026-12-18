@@ -152,6 +152,12 @@ class RunInputBuffer:
         with self._condition:
             return self._first_confirmed
 
+    @property
+    def accepting(self) -> bool:
+        """Report the admission boundary without reserving a position in the buffer."""
+        with self._condition:
+            return not self._sealed
+
     def offer(self, message: UserInput) -> InputTicket | None:
         fingerprint = message.fingerprint
         with self._condition:

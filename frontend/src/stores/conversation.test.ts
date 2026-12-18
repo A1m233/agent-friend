@@ -21,7 +21,7 @@ vi.mock("@/services", () => ({
   continueToolResultStream: vi.fn(),
   editResendLatestStream: vi.fn(),
   modelsApi: { validate: vi.fn() },
-  chatInputsApi: { submit: vi.fn(), get: vi.fn() },
+  chatInputsApi: { submit: vi.fn(), get: vi.fn(), targetedReceipt: vi.fn() },
   runsApi: {
     events: vi.fn(),
     get: vi.fn(async (runId: string) => ({
@@ -87,14 +87,20 @@ import { isSessionBusy, sessionActiveRun, sessionRunPresentation } from "./runPr
 import { buildMessagePresentationSegments } from "@/pages/chat/components/toolActivityPresentation";
 
 const mockSubmit = vi.mocked(chatInputsApi.submit);
-const mockReceipt = vi.mocked(chatInputsApi.get);
+const mockReceipt = vi.mocked(chatInputsApi.targetedReceipt);
 const mockJournal = vi.mocked(runsApi.events);
 
 type SubmittedInput = Parameters<typeof chatInputsApi.submit>[0];
 type InputReceipt = Awaited<ReturnType<typeof chatInputsApi.submit>>;
 
 function inputReceipt(input: SubmittedInput, ownerRunId = input.runId): InputReceipt {
-  return { sessionId: input.threadId, messageId: input.messageId, ownerRunId, accepted: true, previousEventId: null };
+  return { sessionId: input.threadId, sessionCreatedAt: "2026-07-25T00:00:00Z",
+    messageId: input.messageId, ownerRunId, accepted: true, previousEventId: null };
+}
+
+function verifiedComposer(sessionId: string) {
+  // openComposerSession is mocked above. Supply its confirmed creation identity before sending.
+  selectStartupChatTarget({ kind: "existing", sessionId, createdAt: "2026-07-25T00:00:00Z" });
 }
 
 function accepted(result: SendStartResult) {
@@ -1566,12 +1572,10 @@ describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
 
   it("recovers a broken receipt connection using the submitted identity", async () => {
     mockSubmit.mockRejectedValue(new Error("connection reset"));
-    mockReceipt.mockImplementation(async (sessionId, messageId) => ({
-      accepted: true, sessionId, messageId, previousEventId: null, ownerRunId: "existing-owner",
-    }));
+    mockReceipt.mockImplementation(async (input) => inputReceipt(input, "existing-owner"));
     const send = accepted(useConversationStore.getState().send("继续后台运行"));
     await expect(send.completion).resolves.toBe("completed");
-    expect(mockReceipt).toHaveBeenCalledWith(send.sessionId, send.messageId);
+    expect(mockReceipt).toHaveBeenCalledWith(mockSubmit.mock.calls[0]![0]);
     expect(useConversationStore.getState().messages.filter((m) => m.id === send.messageId)).toHaveLength(1);
     expect(mockSubmit).toHaveBeenCalledTimes(1);
   });
@@ -1875,6 +1879,28 @@ describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
     expect(useDraftStore.getState().workspaces[draftKey].text).toBe("还要继续改");
     expect(messageTexts()).toEqual(["旧问题"]);
     expect(isSessionBusy(useConversationStore.getState(), "sid-1")).toBe(false);
+  });
+
+  it("does not admit an edit into a replacement runtime from a delayed stream", async () => {
+    mockGet.mockResolvedValue({ ...historyPage(["source"], null), session_id: "source" });
+    const gate = deferred<void>();
+    mockEditStream.mockImplementation((_input, opts) => (async function* () {
+      await gate.promise;
+      opts?.onAdmitted?.();
+      yield ev({ type: EventType.RUN_FINISHED });
+    })());
+    const chat = () => useConversationStore.getState();
+    chat().observeRuntimeIdentity("first");
+    await chat().openSession("source");
+    expect(chat().beginEditingMessage("source:user")).toBe(true);
+    const send = chat().editResendLatest("旧操作", [], []);
+    chat().observeRuntimeIdentity("replacement");
+    gate.resolve();
+    await send;
+    expect(chat().pendingEditRuns.source).toBeUndefined();
+    expect(chat().runSnapshots).toEqual({});
+    expect(mockRunGet).not.toHaveBeenCalled();
+    expect(chat().messages[0].id).toBe("source:user");
   });
 
   it.each(["accepted", "rejected"] as const)(
@@ -2325,6 +2351,7 @@ describe("conversation store · background detail refresh", () => {
     await useConversationStore.getState().openSession("sid-external");
 
     expect(isSessionBusy(useConversationStore.getState(), "sid-external")).toBe(true);
+    verifiedComposer("sid-external");
     const sent = accepted(useConversationStore.getState().send("补充信息"));
     await expect(sent.completion).resolves.toBe("completed");
     expect(mockSubmit).toHaveBeenCalledWith(expect.objectContaining({ text: "补充信息", threadId: "sid-external" }));
@@ -2643,6 +2670,7 @@ describe("conversation store · session model selection", () => {
     expect(useConversationStore.getState().currentModel).toBe("deepseek/old");
     expect(useDraftStore.getState().workspaces["sid-1"].runtimeConfig).toEqual(config);
     mockSubmit.mockImplementationOnce(async (input) => inputReceipt(input, "active"));
+    verifiedComposer("sid-1");
     await finishAcceptedSend(useConversationStore.getState().send("next"));
     expect(mockUpdateRuntimeConfig).not.toHaveBeenCalled();
     expect(useConversationStore.getState().currentModel).toBe("deepseek/old");
@@ -2655,26 +2683,30 @@ describe("conversation store · session model selection", () => {
     expect(useDraftStore.getState().workspaces["sid-2"]?.runtimeConfig).toBeUndefined();
   });
 
-  it.each([false, true])("applies a captured draft model before sending and preserves later drafts (failure=%s)", async (failure) => {
+  it.each([false, true])("guards a captured draft model with the original submission and preserves later drafts (failure=%s)", async (failure) => {
     mockGet.mockResolvedValue(sessionDetail("sid-1", "history", "deepseek/old"));
     await useConversationStore.getState().openSession("sid-1");
     const config = { model: "kimi/kimi-k2.6", reasoningPreset: "high" };
     useDraftStore.getState().setRuntimeConfig("sid-1", config);
     useDraftStore.getState().setText("sid-1", "submitted");
-    const applying = deferred<{ sessionId: string; runtimeConfig: typeof config }>();
-    mockUpdateRuntimeConfig.mockReturnValueOnce(applying.promise);
+    const applying = deferred<InputReceipt>();
+    verifiedComposer("sid-1");
+    mockSubmit.mockReturnValueOnce(applying.promise);
     const result = useConversationStore.getState().send("submitted");
     if (!result.accepted) throw new Error("send unexpectedly rejected");
     useDraftStore.getState().beginSubmission("sid-1", "sid-1", result.messageId);
     useDraftStore.getState().setText("sid-1", "later draft");
-    expect(mockSubmit).not.toHaveBeenCalled();
-    expect(mockUpdateRuntimeConfig).toHaveBeenCalledWith("sid-1", config);
-    if (failure) applying.reject(new Error("config unavailable"));
-    else applying.resolve({ sessionId: "sid-1", runtimeConfig: config });
+    expect(mockUpdateRuntimeConfig).not.toHaveBeenCalled();
+    expect(mockSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      inputTarget: { kind: "existing", createdAt: "2026-07-25T00:00:00Z", purpose: "ordinary" },
+      modelConfig: config, applyModelConfig: true,
+    }));
+    if (failure) applying.reject({ status: 409, code: "model_unavailable" });
+    else applying.resolve(inputReceipt(mockSubmit.mock.calls[0]![0]));
     expect(await result.completion).toBe(failure ? "rejected" : "completed");
     expect(useDraftStore.getState().workspaces["sid-1"].text).toBe("later draft");
     if (failure) {
-      expect(mockSubmit).not.toHaveBeenCalled();
+      expect(mockSubmit).toHaveBeenCalledOnce();
       expect(useDraftStore.getState().submissions[result.messageId]).toMatchObject({ runtimeConfig: config, text: "submitted" });
       expect(useConversationStore.getState().messages.find((message) => message.id === result.messageId)?.inputDelivery).toBe("rejected");
       expect(isSessionBusy(useConversationStore.getState(), "sid-1")).toBe(false);
@@ -2683,19 +2715,23 @@ describe("conversation store · session model selection", () => {
     }
   });
 
-  it("does not send after cancellation while applying the next-turn config", async () => {
+  it("does not resubmit after cancellation while checking a lost next-turn config acknowledgement", async () => {
     mockGet.mockResolvedValue(sessionDetail("sid-1", "history", "deepseek/old"));
     await useConversationStore.getState().openSession("sid-1");
     useDraftStore.getState().setRuntimeConfig("sid-1", { model: "next", reasoningPreset: "high" });
-    const applying = deferred<{ sessionId: string; runtimeConfig: { model: string; reasoningPreset: string } }>();
-    mockUpdateRuntimeConfig.mockReturnValueOnce(applying.promise);
+    const applying = deferred<InputReceipt>();
+    verifiedComposer("sid-1");
+    mockSubmit.mockRejectedValueOnce({ status: 503 });
+    mockReceipt.mockReturnValueOnce(applying.promise);
     const result = useConversationStore.getState().send("hello");
     if (!result.accepted) throw new Error("send unexpectedly rejected");
     mockRunCancel.mockRejectedValueOnce(new Error("not admitted yet"));
     await useConversationStore.getState().stop();
-    applying.resolve({ sessionId: "sid-1", runtimeConfig: { model: "next", reasoningPreset: "high" } });
+    applying.reject({ status: 404, code: "input_not_found" });
     await result.completion;
-    expect(mockSubmit).not.toHaveBeenCalled();
+    expect(mockSubmit).toHaveBeenCalledOnce();
+    expect(mockReceipt).toHaveBeenCalledOnce();
+    expect(mockUpdateRuntimeConfig).not.toHaveBeenCalled();
     expect(useConversationStore.getState().stopRequestsByRun[result.runId]).toBeUndefined();
   });
 

@@ -12,44 +12,62 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, State};
-use tauri_plugin_store::StoreExt;
 
-const PENDING_CREDENTIALS: &str = "modelConnectionPendingCredentials";
+pub(crate) const PENDING_CREDENTIALS: &str = "modelConnectionPendingCredentials";
+
+pub(crate) fn pending_credential_names(names: &Value) -> Result<Vec<&str>, String> {
+    names
+        .as_array()
+        .ok_or("invalid_credential_journal")?
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .filter(|name| name.starts_with("CUSTOM_LLM_"))
+                .ok_or_else(|| "invalid_credential_journal".into())
+        })
+        .collect()
+}
+
+fn unreferenced_credentials<'a>(
+    connections: &Value,
+    journal: &'a Value,
+) -> Result<Vec<&'a str>, String> {
+    let mut names = pending_credential_names(journal)?;
+    // Validate every reference before deleting even the first credential.
+    let current = connections["connections"]
+        .as_array()
+        .ok_or("invalid_connection")?
+        .iter()
+        .map(secret_name)
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    names.retain(|name| !current.contains(*name));
+    Ok(names)
+}
 
 pub(crate) fn cleanup_pending_credentials(
     app: &AppHandle,
     state: &Arc<Mutex<Settings>>,
 ) -> Result<(), String> {
     let current = settings::migration_snapshot(state)?;
-    let store = app
-        .store(crate::paths::SETTINGS_STORE_PATH)
-        .map_err(|_| "credential_journal_unavailable")?;
-    let mut remaining = Vec::new();
-    if let Some(Value::Array(names)) = store.get(PENDING_CREDENTIALS) {
-        for value in names {
-            let Some(name) = value.as_str() else {
-                return Err("invalid_credential_journal".into());
-            };
-            if !name.starts_with("CUSTOM_LLM_") {
-                return Err("invalid_credential_journal".into());
-            }
-            let referenced = current.model_connections["connections"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|item| secret_name(item).ok().as_deref() == Some(name));
-            if !referenced && runtime_config::delete_managed_secret(name).is_err() {
-                remaining.push(value);
-            }
+    settings::with_settings_store(app, |store| {
+        let Some(journal) = store.get(PENDING_CREDENTIALS) else {
+            return Ok(());
+        };
+        if journal.as_array().is_some_and(Vec::is_empty) {
+            return Ok(());
         }
-    }
-    store.set(PENDING_CREDENTIALS, json!(remaining));
-    store.save().map_err(|_| "credential_journal_save_failed")?;
-    if remaining.is_empty() {
-        Ok(())
-    } else {
-        Err("credential_cleanup_pending".into())
-    }
+        let remaining: Vec<_> = unreferenced_credentials(&current.model_connections, &journal)?
+            .into_iter()
+            .filter(|name| runtime_config::delete_managed_secret(name).is_err())
+            .collect();
+        store.set(PENDING_CREDENTIALS, json!(remaining));
+        store.save().map_err(|_| "credential_journal_save_failed")?;
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            Err("credential_cleanup_pending".into())
+        }
+    })
 }
 
 #[derive(Default)]
@@ -107,6 +125,7 @@ pub async fn save_model_connections(
     supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
     payload: SaveConnections,
 ) -> Result<Value, String> {
+    let _permit = crate::maintenance::admit()?;
     crate::onboarding::defaults::before_change(&app).await?;
     let mut operation = coordinator.operation.lock().await;
     if operation.is_some() {
@@ -141,11 +160,12 @@ pub async fn save_model_connections(
                 .map(secret_name)
                 .collect::<Result<Vec<_>, _>>()?,
         );
-        let store = app
-            .store(crate::paths::SETTINGS_STORE_PATH)
-            .map_err(|_| "credential_journal_unavailable")?;
-        store.set(PENDING_CREDENTIALS, json!(journal));
-        store.save().map_err(|_| "credential_journal_save_failed")?;
+        settings::with_settings_store(&app, |store| {
+            store.set(PENDING_CREDENTIALS, json!(journal));
+            store
+                .save()
+                .map_err(|_| "credential_journal_save_failed".into())
+        })?;
         for connection in &payload.connections {
             let name = secret_name(connection)?;
             let id = connection["id"].as_str().ok_or("invalid_connection")?;
@@ -204,6 +224,7 @@ pub async fn retry_model_connections(
     coordinator: State<'_, ModelConnectionCoordinator>,
     supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<(), String> {
+    let _permit = crate::maintenance::admit()?;
     let mut operation = coordinator.operation.lock().await;
     if let Some(token) = operation.as_ref() {
         supervisor
@@ -227,4 +248,23 @@ pub async fn inspect_model_connection(
     supervisor
         .model_connection_operation("inspect", payload)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_requires_a_complete_journal_and_all_references() {
+        let current = json!({"connections": [{"id":"a", "credentialRevision":"1"}]});
+        let pending = json!(["CUSTOM_LLM_a_1_API_KEY", "CUSTOM_LLM_b_2_API_KEY"]);
+        assert_eq!(
+            unreferenced_credentials(&current, &pending).unwrap(),
+            ["CUSTOM_LLM_b_2_API_KEY"]
+        );
+        assert!(
+            unreferenced_credentials(&current, &json!(["CUSTOM_LLM_b_2_API_KEY", null])).is_err()
+        );
+        assert!(unreferenced_credentials(&json!({"connections":[{"id":"b"}]}), &pending).is_err());
+    }
 }

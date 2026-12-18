@@ -1,12 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import {
-  DEFAULT_SETTINGS,
-  applySettingCache,
-  getSettingsSnapshot,
-  replaceSettingsCache,
-  type Settings,
-} from "@/lib/settings";
+import { getSettingsSnapshot, refreshSettings, subscribeSettings } from "@/lib/settings";
 import {
   syncDocumentTheme,
   type ThemeRoot,
@@ -20,7 +12,7 @@ export function syncDocumentThemeFromSettingsSnapshot(root?: ThemeRoot): void {
 }
 
 let registration: Promise<void> | null = null;
-let unlistenSettings: UnlistenFn | null = null;
+let unlistenSettings: (() => void) | null = null;
 let generation = 0;
 
 /** Release the page subscription during HMR; a disposed bootstrap cannot update a new page. */
@@ -43,48 +35,30 @@ export function registerSettingsListener(): Promise<void> {
   syncDocumentThemeFromSettingsSnapshot();
   if (!isTauri()) return Promise.resolve();
   const token = ++generation;
-  let changeVersion = 0;
+  const listener = subscribeSettings();
+  const current = () => token === generation;
+  let refreshing = false;
+  const resume = () => {
+    if (!current() || refreshing || (typeof document !== "undefined" && document.hidden)) return;
+    refreshing = true;
+    void refreshSettings(current).finally(() => { refreshing = false; });
+  };
+  window.addEventListener?.("focus", resume);
+  window.addEventListener?.("pageshow", resume);
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", resume);
+  unlistenSettings = () => {
+    listener.dispose();
+    window.removeEventListener?.("focus", resume);
+    window.removeEventListener?.("pageshow", resume);
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", resume);
+  };
   registration = (async () => {
     try {
-      const stop = await listen<{ key: string; value: unknown }>("settings://changed", (event) => {
-        if (token !== generation) return;
-        const key = event.payload.key as keyof Settings;
-        if (key in DEFAULT_SETTINGS) {
-          changeVersion += 1;
-          applySettingCache(key, event.payload.value as Settings[typeof key]);
-        }
-
-        if (event.payload.key === "theme") syncDocumentTheme(event.payload.value);
-      });
-      if (token !== generation) {
-        stop();
-        return;
-      }
-      unlistenSettings = stop;
+      await listener.ready;
     } catch (error) {
       console.warn("settings change subscription unavailable", error);
     }
-    if (token !== generation) return;
-
-    // Subscribe first, then read the authoritative in-process state. The injected
-    // initialization script contains app-start values even on WebView reload.
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const beforeRead = changeVersion;
-      try {
-        const settings = await invoke<Settings>("get_setting");
-        if (token !== generation) return;
-        // A concurrently received change must not be overwritten by an older
-        // response; reread instead of guessing which unversioned snapshot is newer.
-        if (beforeRead !== changeVersion) continue;
-        replaceSettingsCache(settings);
-        syncDocumentThemeFromSettingsSnapshot();
-        return;
-      } catch (error) {
-        console.warn("current settings unavailable; using cached bootstrap settings", error);
-        return; // A failed local IPC must not leave every page permanently blank.
-      }
-    }
-    console.warn("settings changed during bootstrap; retaining the latest received cache");
+    if (current()) await refreshSettings(current);
   })();
   return registration;
 }

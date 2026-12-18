@@ -1,4 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
@@ -7,6 +9,61 @@ use crate::paths;
 const CHAT_UI_KEY: &str = "chatUi";
 const PET_UI_KEY: &str = "petUi";
 const MIGRATION_RESULT_KEY: &str = "migrationResult";
+
+// Load errors are ignored when the plugin opens a store, and open stores are
+// saved again on Exit. Check the file independently, serialize each complete
+// mutation and release the resource while the caller still holds admission.
+static UI_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_ui_file(path: &std::path::Path) -> Result<HashMap<String, Value>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "ui_state_invalid".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(_) => Err("ui_state_read_failed".into()),
+    }
+}
+
+pub(crate) fn read_ui_value<R: Runtime>(
+    app: &AppHandle<R>,
+    key: &str,
+) -> Result<Option<Value>, String> {
+    let _lock = UI_ACCESS.lock().map_err(|_| "ui_state_lock_failed")?;
+    let path = tauri_plugin_store::resolve_store_path(app, paths::UI_STATE_STORE_PATH)
+        .map_err(|e| e.to_string())?;
+    Ok(read_ui_file(&path)?.remove(key))
+}
+
+fn update_ui_value<R: Runtime>(
+    app: &AppHandle<R>,
+    key: &str,
+    update: impl FnOnce(Option<Value>) -> Result<Option<Value>, String>,
+) -> Result<(), String> {
+    let _lock = UI_ACCESS.lock().map_err(|_| "ui_state_lock_failed")?;
+    let path = tauri_plugin_store::resolve_store_path(app, paths::UI_STATE_STORE_PATH)
+        .map_err(|e| e.to_string())?;
+    let original = read_ui_file(&path)?;
+    let next = update(original.get(key).cloned())?;
+    if original.get(key) == next.as_ref() {
+        return Ok(());
+    }
+    let store = app
+        .store_builder(paths::UI_STATE_STORE_PATH)
+        .disable_auto_save()
+        .build()
+        .map_err(|e| e.to_string())?;
+    if store.entries().into_iter().collect::<HashMap<_, _>>() != original {
+        store.close_resource();
+        return Err("ui_state_changed".into());
+    }
+    if let Some(value) = next {
+        store.set(key, value);
+    } else {
+        store.delete(key);
+    }
+    let result = store.save().map_err(|e| e.to_string());
+    store.close_resource();
+    result
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -133,10 +190,7 @@ fn update_pet_facing(
 
 #[tauri::command]
 pub fn get_chat_ui_persistence<R: Runtime>(app: AppHandle<R>) -> Result<ChatUiPersistence, String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    parse_chat_ui(store.get(CHAT_UI_KEY))
+    parse_chat_ui(read_ui_value(&app, CHAT_UI_KEY)?)
 }
 
 #[tauri::command]
@@ -144,28 +198,19 @@ pub fn set_last_chat_session_id<R: Runtime>(
     app: AppHandle<R>,
     payload: SetLastChatSessionPayload,
 ) -> Result<(), String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
+    let _permit = crate::maintenance::admit()?;
     let id = normalize_session_id(payload.session_id);
     let created_at = id.as_ref().and(payload.created_at);
     let state = ChatUiPersistence {
         last_chat_session_id: id,
         last_chat_session_created_at: created_at,
     };
-    store.set(
-        CHAT_UI_KEY,
-        serde_json::to_value(state).map_err(|e| e.to_string())?,
-    );
-    store.save().map_err(|e| e.to_string())
+    write_chat_ui(&app, state)
 }
 
 #[tauri::command]
 pub fn get_pet_ui_persistence<R: Runtime>(app: AppHandle<R>) -> Result<PetUiPersistence, String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    parse_pet_ui(store.get(PET_UI_KEY))
+    parse_pet_ui(read_ui_value(&app, PET_UI_KEY)?)
 }
 
 #[tauri::command]
@@ -173,15 +218,14 @@ pub fn set_pet_monitor_anchor<R: Runtime>(
     app: AppHandle<R>,
     payload: SetPetMonitorAnchorPayload,
 ) -> Result<(), String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    let state = update_pet_monitor_anchor(parse_pet_ui(store.get(PET_UI_KEY))?, payload.anchor);
-    store.set(
-        PET_UI_KEY,
-        serde_json::to_value(state).map_err(|e| e.to_string())?,
-    );
-    store.save().map_err(|e| e.to_string())
+    // All three commands save the same file, including the selected chat.
+    let _permit = crate::maintenance::admit()?;
+    update_ui_value(&app, PET_UI_KEY, |previous| {
+        let state = update_pet_monitor_anchor(parse_pet_ui(previous)?, payload.anchor);
+        serde_json::to_value(state)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
 }
 
 #[tauri::command]
@@ -189,79 +233,95 @@ pub fn set_pet_facing<R: Runtime>(
     app: AppHandle<R>,
     payload: SetPetFacingPayload,
 ) -> Result<(), String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    let state = update_pet_facing(parse_pet_ui(store.get(PET_UI_KEY))?, payload.facing);
-    store.set(
-        PET_UI_KEY,
-        serde_json::to_value(state).map_err(|e| e.to_string())?,
-    );
-    store.save().map_err(|e| e.to_string())
+    let _permit = crate::maintenance::admit()?;
+    update_ui_value(&app, PET_UI_KEY, |previous| {
+        let state = update_pet_facing(parse_pet_ui(previous)?, payload.facing);
+        serde_json::to_value(state)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
 }
 
 pub fn migration_snapshot<R: Runtime>(app: &AppHandle<R>) -> Result<ChatUiPersistence, String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    parse_chat_ui(store.get(CHAT_UI_KEY))
+    parse_chat_ui(read_ui_value(app, CHAT_UI_KEY)?)
 }
 
 pub fn migration_replace<R: Runtime>(
     app: &AppHandle<R>,
-    mut state: ChatUiPersistence,
+    state: ChatUiPersistence,
 ) -> Result<(), String> {
-    if let Some(session_id) = state.last_chat_session_id.as_deref() {
-        let exists = std::fs::read_dir(paths::user_data_dir().join("sessions"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .any(|entry| {
-                entry.path().extension().and_then(|value| value.to_str()) == Some("jsonl")
-                    && entry.path().file_stem().and_then(|value| value.to_str()) == Some(session_id)
-            });
-        if !exists {
-            state.last_chat_session_id = None;
-            state.last_chat_session_created_at = None;
+    migration_restore(app, normalize_imported_selection(state)?)
+}
+
+pub(crate) fn normalize_imported_selection(
+    state: ChatUiPersistence,
+) -> Result<ChatUiPersistence, String> {
+    selection_for_directory(state, &paths::user_data_dir().join("sessions"))
+}
+
+fn selection_for_directory(
+    state: ChatUiPersistence,
+    directory: &std::path::Path,
+) -> Result<ChatUiPersistence, String> {
+    let Some(session_id) = state.last_chat_session_id.as_deref() else {
+        return Ok(ChatUiPersistence::default());
+    };
+    let read_error = |e| format!("migration_session_directory_read_failed: {e}");
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err("migration_session_directory_invalid".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ChatUiPersistence::default());
+        }
+        Err(e) => return Err(read_error(e)),
+    }
+    let target = std::ffi::OsString::from(format!("{session_id}.jsonl"));
+    for entry in std::fs::read_dir(directory).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        if entry.file_name() == target {
+            if !entry.file_type().map_err(read_error)?.is_file() {
+                return Err("migration_session_not_file".into());
+            }
+            return Ok(state);
         }
     }
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    store.set(
-        CHAT_UI_KEY,
-        serde_json::to_value(state).map_err(|e| e.to_string())?,
-    );
-    store.save().map_err(|e| e.to_string())
+    Ok(ChatUiPersistence::default())
+}
+
+/// A rollback restores the exact pre-operation selection, even if it was
+/// already stale. Only a newly imported selection is filtered by file name.
+pub(crate) fn migration_restore<R: Runtime>(
+    app: &AppHandle<R>,
+    state: ChatUiPersistence,
+) -> Result<(), String> {
+    write_chat_ui(app, state)
+}
+
+fn write_chat_ui<R: Runtime>(app: &AppHandle<R>, state: ChatUiPersistence) -> Result<(), String> {
+    update_ui_value(app, CHAT_UI_KEY, |previous| {
+        parse_chat_ui(previous)?;
+        serde_json::to_value(state)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
 }
 
 pub fn migration_result<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    Ok(store.get(MIGRATION_RESULT_KEY))
+    read_ui_value(app, MIGRATION_RESULT_KEY)
 }
 
 pub fn set_migration_result<R: Runtime>(
     app: &AppHandle<R>,
     result: serde_json::Value,
 ) -> Result<(), String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    store.set(MIGRATION_RESULT_KEY, result);
-    store.save().map_err(|e| e.to_string())
+    update_ui_value(app, MIGRATION_RESULT_KEY, |_| Ok(Some(result)))
 }
 
 pub fn clear_migration_result<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    store.delete(MIGRATION_RESULT_KEY);
-    store.save().map_err(|e| e.to_string())
+    let _permit = crate::maintenance::admit()?;
+    update_ui_value(app, MIGRATION_RESULT_KEY, |_| Ok(None))
 }
 
 #[cfg(test)]
@@ -276,6 +336,17 @@ mod tests {
         );
         assert_eq!(normalize_session_id(Some("   ".to_string())), None);
         assert_eq!(normalize_session_id(None), None);
+    }
+
+    #[test]
+    fn only_missing_ui_state_is_empty() {
+        let path =
+            std::env::temp_dir().join(format!("af-ui-state-{:032x}", rand::random::<u128>()));
+        assert!(read_ui_file(&path).unwrap().is_empty());
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(read_ui_file(&path).unwrap_err(), "ui_state_invalid");
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -315,6 +386,29 @@ mod tests {
         })))
         .expect("parse");
         assert_eq!(no_target, ChatUiPersistence::default());
+    }
+
+    #[test]
+    fn import_clears_a_missing_target_but_does_not_mask_directory_errors() {
+        let root = std::env::temp_dir().join(format!("af-chat-ui-{:032x}", rand::random::<u128>()));
+        let original = ChatUiPersistence {
+            last_chat_session_id: Some("chat".into()),
+            last_chat_session_created_at: Some("2026-12-17T00:00:00Z".into()),
+        };
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(
+            selection_for_directory(original.clone(), &root).unwrap(),
+            ChatUiPersistence::default()
+        );
+        let file = root.join("chat.jsonl");
+        std::fs::write(&file, b"{}").unwrap();
+        assert_eq!(
+            selection_for_directory(original.clone(), &root).unwrap(),
+            original
+        );
+        assert!(selection_for_directory(original, &file).is_err());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

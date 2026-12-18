@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import AsyncIterator
-from typing import Any
+from collections.abc import AsyncGenerator
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any
 
 from agent.runtime import AgentRuntime, RunCancelResult, RunSnapshot
-from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from ..assembly import BridgeRuntime
+from ..protocols.streaming import BridgeStream
+
+if TYPE_CHECKING:
+    from ..lifecycle import BridgeLifecycleController
 
 DESKTOP_TEXT_CONTROL_SCOPE = "desktop_text"
 
@@ -24,24 +29,33 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     router = APIRouter(prefix="/v1", tags=["runs"])
 
     @router.get("/sessions/{session_id}/usage")
-    async def session_usage(session_id: str, request: Request) -> StreamingResponse:
-        async def events() -> AsyncIterator[str]:
+    async def session_usage(session_id: str) -> StreamingResponse:
+        # A hidden WebView can retain EventSource while the desktop is already
+        # waiting for this service to exit. Wake the connection on its own loop.
+        loop = asyncio.get_running_loop()
+        stopping = asyncio.Event()
+
+        def wake() -> None:
+            with suppress(RuntimeError):  # An already closed loop has no live connection.
+                loop.call_soon_threadsafe(stopping.set)
+
+        async def events() -> AsyncGenerator[bytes, None]:
             # The connection itself owns this token. Late disconnects cannot
             # release a newer connection, and multiple windows hold separate tokens.
             with runtime.session_residency.using(session_id):
-                yield "data: ready\n\n"
-                while not await request.is_disconnected():
-                    await asyncio.sleep(5)
-                    yield ": keepalive\n\n"
+                if not stopping.is_set():
+                    yield b"data: ready\n\n"
+                while not stopping.is_set():
+                    try:
+                        await asyncio.wait_for(stopping.wait(), timeout=5)
+                    except TimeoutError:
+                        yield b": keepalive\n\n"
 
-        return StreamingResponse(
-            events(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
+        controller: BridgeLifecycleController | None = getattr(
+            app.state, "lifecycle_controller", None
         )
+        release = controller.track_subscription(wake) if controller is not None else lambda: None
+        return BridgeStream(events(), on_close=release)
 
     def _agent_runtime() -> AgentRuntime:
         if runtime.agent_runtime is None:
@@ -67,10 +81,12 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     def list_runs(
         include_recent_terminal: bool = Query(True, alias="includeRecentTerminal"),
     ) -> dict[str, Any]:
-        snapshots = _agent_runtime().list_run_snapshots(
-            include_recent_terminal=include_recent_terminal
-        )
-        return {"runs": [_snapshot_payload(snapshot) for snapshot in snapshots]}
+        engine = _agent_runtime()
+        snapshots = engine.list_run_snapshots(include_recent_terminal=include_recent_terminal)
+        return {
+            "runtime": engine.runtime_identity.to_public_dict(),
+            "runs": [_snapshot_payload(snapshot) for snapshot in snapshots],
+        }
 
     @router.get("/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:

@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from voice_bridge.assembly import VoiceBridgeRuntime
@@ -68,3 +69,19 @@ def test_inactive_calls_allow_shutdown() -> None:
     )
     assert response.status_code == 200
     assert shutdown == ["called"]
+
+
+def test_voice_startup_identity_and_stop_before_dial(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_FRIEND_BRIDGE_SUPERVISOR_GENERATION", "5")
+    registry = CallRegistry()
+    client = make_client(registry, [])
+    headers = {"X-Agent-Friend-Lifecycle-Token": "secret-token"}
+    url = "/internal/lifecycle/readiness"
+    ready = client.get(url, headers=headers).json()
+    assert ready["supervisorGeneration"] == 5
+    assert ready["voiceInstanceId"] and ready["supportsTargetedCalls"] is True
+    assert client.post("/internal/lifecycle/quiesce", headers=headers).status_code == 200
+    later = client.get(url, headers=headers).json()
+    assert later["voiceInstanceId"] == ready["voiceInstanceId"]
+    assert later["accepting"] is False
+    assert not registry.reserve_dial("after-stop")

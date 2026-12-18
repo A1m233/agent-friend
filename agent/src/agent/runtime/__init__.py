@@ -424,6 +424,10 @@ class AgentRuntime:
     def wait_for_stopping_owner(self, session_id: str, timeout: float) -> bool:
         return self._scheduler.wait_for_stopping_owner(session_id, timeout)
 
+    def can_offer_user_input(self, session_id: str) -> bool:
+        """Check which model policy to use before resolving attachments for a steer."""
+        return self._scheduler.can_offer_user_input(session_id)
+
     def offer_user_input(self, session_id: str, message: UserInput) -> InputTicket | None:
         """Return the writer's confirmation ticket, or None to start a successor."""
         return self._scheduler.offer_user_input(session_id, message)

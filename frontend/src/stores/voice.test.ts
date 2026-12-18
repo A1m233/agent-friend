@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const browserGlobals = vi.hoisted(() => {
   class TestCustomEvent<T = unknown> {
@@ -57,11 +57,28 @@ const rtcMocks = vi.hoisted(() => {
   };
 });
 
+const selected = { sessionId: "session-1", expectedSessionCreatedAt: "2026-12-01T00:00:00Z" };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function call(id: string) {
+  return {
+    callId: id, sessionId: "session-1", state: "pending", rtcAppId: "app",
+    roomId: "room", userId: "user", token: "token", traceId: id,
+    sessionCreatedAt: selected.expectedSessionCreatedAt,
+  };
+}
+
 import { DEFAULT_SETTINGS } from "@/lib/settings";
 import { voiceApi } from "@/services/api/voice";
 import { activityFromBackendEvent, startVoiceOwnerCommandListener, useVoiceStore } from "./voice";
 import { invoke } from "@tauri-apps/api/core";
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
+import { subscribeLocalService, type LocalServiceSnapshot } from "@/services/runtime";
 
 interface RtcClientOptionsForTest {
   onRemoteAudioVolume?: (event: { userId: string; volume: number }) => void;
@@ -85,6 +102,11 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 vi.mock("@/utils/tauri", () => ({
   isTauri: tauriMocks.isTauri,
+}));
+
+vi.mock("@/services/runtime", () => ({
+  getLocalServiceSnapshot: vi.fn(async () => ({ hostId: "host", instanceId: "voice", revision: 1 })),
+  subscribeLocalService: vi.fn(() => vi.fn()),
 }));
 
 vi.mock("@/lib/permissions", () => ({
@@ -126,11 +148,15 @@ function resetVoiceStore(): void {
     diagnostic: null,
     isOwner: false,
     pendingStart: null,
-    activeChatSessionId: null,
+    sessionCreatedAt: null,
   });
 }
 
 describe("voice store", () => {
+  afterEach(async () => {
+    if (useVoiceStore.getState().isOwner) await useVoiceStore.getState().hangUp();
+    vi.restoreAllMocks();
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     tauriMocks.isTauri.mockReturnValue(false);
@@ -152,12 +178,43 @@ describe("voice store", () => {
   });
 
   it("拨号前读取 settings 快照，未同意公网穿透时进入确认态", async () => {
-    await useVoiceStore.getState().requestStart({ sessionId: "session-1" });
+    await useVoiceStore.getState().requestStart(selected);
 
     expect(useVoiceStore.getState().phase).toBe("confirming_tunnel");
     expect(useVoiceStore.getState().isOwner).toBe(true);
-    expect(useVoiceStore.getState().pendingStart).toEqual({
-      sessionId: "session-1",
+    expect(useVoiceStore.getState().pendingStart).toMatchObject(selected);
+    expect(voiceApi.startCall).not.toHaveBeenCalled();
+  });
+
+  it("缺少会话身份不能退成新通话，只有明确新建才继续", async () => {
+    const store = useVoiceStore.getState();
+    for (const req of [{ sessionId: selected.sessionId }, { newSession: false }]) {
+      await store.requestStart(req);
+      expect(useVoiceStore.getState()).toMatchObject({ phase: "error", isOwner: false });
+    }
+    await store.requestStart({ newSession: true });
+    expect(useVoiceStore.getState()).toMatchObject({
+      phase: "confirming_tunnel", pendingStart: { newSession: true },
+    });
+    expect(voiceApi.startCall).not.toHaveBeenCalled();
+  });
+
+  it("迟到的隧道确认不能消费另一笔拨号请求", async () => {
+    const pending = deferred<void>();
+    const store = useVoiceStore.getState();
+    tauriMocks.isTauri.mockReturnValue(true);
+    vi.mocked(emit).mockResolvedValue();
+    vi.mocked(invoke).mockImplementation(async (name) =>
+      name === "set_setting" ? pending.promise : undefined);
+    await store.requestStart(selected);
+    const confirming = store.confirmTunnelConsent();
+    store.cancelTunnelConsent();
+    browserGlobals.testWindow.__AGENT_FRIEND_SETTINGS__ = { ...DEFAULT_SETTINGS, voiceTunnelConsentAccepted: false };
+    await store.requestStart({ ...selected, sessionId: "b" });
+    pending.resolve();
+    await confirming;
+    expect(useVoiceStore.getState()).toMatchObject({
+      phase: "confirming_tunnel", pendingStart: { sessionId: "b" },
     });
     expect(voiceApi.startCall).not.toHaveBeenCalled();
   });
@@ -170,10 +227,10 @@ describe("voice store", () => {
     permissionMocks.hasPermissions.mockReturnValueOnce(false).mockReturnValue(true);
     permissionMocks.waitForFeaturePermissions.mockReturnValueOnce(permission);
 
-    await useVoiceStore.getState().requestStart({ sessionId: "session-1" });
+    await useVoiceStore.getState().requestStart(selected);
 
     expect(useVoiceStore.getState().phase).toBe("waiting_permission_flow");
-    expect(useVoiceStore.getState().pendingStart).toEqual({ sessionId: "session-1" });
+    expect(useVoiceStore.getState().pendingStart).toMatchObject(selected);
     expect(voiceApi.startCall).not.toHaveBeenCalled();
     expect(permissionMocks.waitForFeaturePermissions).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -214,12 +271,10 @@ describe("voice store", () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
     vi.mocked(emit).mockResolvedValue(undefined);
 
-    await useVoiceStore.getState().requestStartFromAnyWindow({
-      sessionId: "session-1",
-    });
+    await useVoiceStore.getState().requestStartFromAnyWindow(selected);
 
     expect(invoke).toHaveBeenCalledWith("open_voice_call_with_start", {
-      req: { sessionId: "session-1" },
+      req: selected,
     });
     expect(emit).not.toHaveBeenCalledWith(
       "voice://start-request",
@@ -230,18 +285,54 @@ describe("voice store", () => {
   it("语音窗口 owner ready 后消费 pending start 并进入公网穿透确认", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "consume_pending_voice_start") return { sessionId: "session-1" };
+      if (command === "consume_pending_voice_start") return selected;
       return undefined;
     });
 
-    startVoiceOwnerCommandListener();
-    await Promise.resolve();
-    await Promise.resolve();
+    const stop = startVoiceOwnerCommandListener();
+    await vi.waitFor(() => expect(useVoiceStore.getState().phase).toBe("confirming_tunnel"));
+    stop();
 
     expect(invoke).toHaveBeenCalledWith("consume_pending_voice_start");
     expect(useVoiceStore.getState().phase).toBe("confirming_tunnel");
-    expect(useVoiceStore.getState().pendingStart).toEqual({ sessionId: "session-1" });
+    expect(useVoiceStore.getState().pendingStart).toMatchObject(selected);
     expect(voiceApi.startCall).not.toHaveBeenCalled();
+  });
+
+  it("旧控制不影响新通话，挂断和隧道释放始终携带原身份", async () => {
+    const ready: LocalServiceSnapshot = {
+      service: "voice", hostId: "host", instanceId: "voice", phase: "ready", revision: 2,
+      generation: 1, operationId: null, desired: true, recovering: false, error: null, lastError: null,
+    };
+    browserGlobals.testWindow.__AGENT_FRIEND_SETTINGS__ = { ...DEFAULT_SETTINGS, voiceTunnelConsentAccepted: true };
+    tauriMocks.isTauri.mockReturnValue(true);
+    vi.mocked(emit).mockResolvedValue();
+    vi.mocked(invoke).mockImplementation(async (command) => command === "prepare_voice_runtime" ? ready : undefined);
+    vi.mocked(voiceApi.startCall).mockResolvedValueOnce(call("b"));
+    vi.mocked(voiceApi.startAgent).mockResolvedValue(undefined);
+    const stop = startVoiceOwnerCommandListener();
+    try {
+      await useVoiceStore.getState().requestStart({ ...selected, traceId: "b" });
+      expect(invoke).toHaveBeenCalledWith("prepare_voice_runtime", {
+        requestId: "b", expected: expect.objectContaining({ instanceId: "voice", revision: 1 }),
+      });
+      expect(voiceApi.startCall).toHaveBeenCalledWith(expect.objectContaining({
+        ...selected, traceId: "b", expectedVoiceInstanceId: ready.instanceId,
+      }));
+      const hangup = vi.mocked(listen).mock.calls.find(([event]) => event === "voice://hangup-request")![1];
+      hangup({ event: "voice://hangup-request", id: 1, payload: { callId: "a", traceId: "a" } });
+      hangup({ event: "voice://hangup-request", id: 2, payload: {} });
+      const observe = vi.mocked(subscribeLocalService).mock.calls[0]![1];
+      observe({ ...ready, phase: "blocked", revision: 3 });
+      expect(useVoiceStore.getState().phase).toBe("active");
+      observe({ ...ready, instanceId: "changed", revision: 4 });
+      expect(useVoiceStore.getState().phase).toBe("ended");
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("stop_voice_tunnel", { requestId: "b" }));
+      expect(voiceApi.stopCall).not.toHaveBeenCalled();
+      expect(voiceApi.startCall).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
   });
 
   it("挂断时立即进入结束态，不等待后端断连完成", async () => {
@@ -276,6 +367,65 @@ describe("voice store", () => {
     expect(voiceApi.stopCall).toHaveBeenCalledWith("call-1");
   });
 
+  it("旧通话的停止回执迟到，只能清理旧 RTC", async () => {
+    browserGlobals.testWindow.__AGENT_FRIEND_SETTINGS__ = {
+      ...DEFAULT_SETTINGS, voiceTunnelConsentAccepted: true,
+    };
+    const stop = deferred<string>();
+    const cleanupA = vi.fn().mockResolvedValue(undefined);
+    const cleanupB = vi.fn().mockResolvedValue(undefined);
+    rtcMocks.createVolcRtcClient
+      .mockReturnValueOnce({ ...rtcMocks.client, cleanup: cleanupA })
+      .mockReturnValueOnce({ ...rtcMocks.client, cleanup: cleanupB });
+    vi.mocked(voiceApi.startCall).mockResolvedValueOnce(call("a")).mockResolvedValueOnce(call("b"));
+    vi.mocked(voiceApi.startAgent).mockResolvedValue(undefined);
+    vi.mocked(voiceApi.stopCall).mockReturnValueOnce(stop.promise);
+    const store = useVoiceStore.getState();
+    await store.requestStart(selected);
+    const stopping = store.hangUp();
+    await store.requestStart(selected);
+    stop.resolve("ended");
+    await stopping;
+    expect(useVoiceStore.getState()).toMatchObject({ phase: "active", callId: "b" });
+    expect(cleanupA).toHaveBeenCalledTimes(1);
+    expect(cleanupB).not.toHaveBeenCalled();
+    await store.toggleMute();
+    expect(rtcMocks.client.setMuted).toHaveBeenCalledWith(true);
+  });
+
+  it("挂断后才完成的麦克风预检不能再发起通话", async () => {
+    browserGlobals.testWindow.__AGENT_FRIEND_SETTINGS__ = {
+      ...DEFAULT_SETTINGS, voiceTunnelConsentAccepted: true,
+    };
+    const preflight = deferred<void>();
+    rtcMocks.client.preflight.mockReturnValueOnce(preflight.promise);
+    const store = useVoiceStore.getState();
+    const starting = store.requestStart(selected);
+    await vi.waitFor(() => expect(rtcMocks.client.preflight).toHaveBeenCalledOnce());
+    await store.hangUp();
+    preflight.resolve();
+    await starting;
+    expect(voiceApi.startCall).not.toHaveBeenCalled();
+    expect(useVoiceStore.getState().phase).toBe("ended");
+  });
+
+  it("请求创建后挂断，迟到的通话 ID 必须精确停止一次", async () => {
+    browserGlobals.testWindow.__AGENT_FRIEND_SETTINGS__ = {
+      ...DEFAULT_SETTINGS, voiceTunnelConsentAccepted: true,
+    };
+    const started = deferred<ReturnType<typeof call>>();
+    vi.mocked(voiceApi.startCall).mockReturnValueOnce(started.promise);
+    const store = useVoiceStore.getState();
+    const starting = store.requestStart(selected);
+    await vi.waitFor(() => expect(voiceApi.startCall).toHaveBeenCalledOnce());
+    const stopping = store.hangUp();
+    started.resolve(call("a"));
+    await Promise.all([starting, stopping]);
+    expect(voiceApi.stopCall).toHaveBeenCalledExactlyOnceWith("a");
+    expect(voiceApi.startAgent).not.toHaveBeenCalled();
+    expect(useVoiceStore.getState().phase).toBe("ended");
+  });
+
   it("保留 Tauri runtime 准备失败的字符串诊断和准确阶段", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     browserGlobals.testWindow.__AGENT_FRIEND_SETTINGS__ = {
@@ -289,7 +439,7 @@ describe("voice store", () => {
       return undefined;
     });
 
-    await useVoiceStore.getState().requestStart({ sessionId: "session-1" });
+    await useVoiceStore.getState().requestStart(selected);
 
     expect(useVoiceStore.getState().phase).toBe("error");
     expect(useVoiceStore.getState().diagnostic).toEqual({
@@ -310,6 +460,7 @@ describe("voice store", () => {
       return {
         callId: "call-1",
         sessionId: "session-1",
+        sessionCreatedAt: selected.expectedSessionCreatedAt,
         state: "pending",
         rtcAppId: "app",
         roomId: "room",
@@ -337,7 +488,7 @@ describe("voice store", () => {
       order.push("publishAudio");
     });
 
-    await useVoiceStore.getState().requestStart({ sessionId: "session-1" });
+    await useVoiceStore.getState().requestStart(selected);
 
     expect(order).toEqual([
       "preflight",
@@ -370,6 +521,7 @@ describe("voice store", () => {
     vi.mocked(voiceApi.startCall).mockResolvedValue({
       callId: "call-1",
       sessionId: "session-1",
+      sessionCreatedAt: selected.expectedSessionCreatedAt,
       state: "pending",
       rtcAppId: "app",
       roomId: "room",
@@ -379,7 +531,7 @@ describe("voice store", () => {
     });
     vi.mocked(voiceApi.startAgent).mockResolvedValue(undefined);
 
-    await useVoiceStore.getState().requestStart({ sessionId: "session-1" });
+    await useVoiceStore.getState().requestStart(selected);
 
     const createRtcClientMock = rtcMocks.createVolcRtcClient as unknown as {
       mock: { calls: Array<[RtcClientOptionsForTest]> };

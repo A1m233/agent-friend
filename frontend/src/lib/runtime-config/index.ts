@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
-import { restartLocalService } from "@/services/runtime";
+import { getLocalServiceSnapshot, restartLocalService, type LocalServiceSnapshot } from "@/services/runtime";
+import { isTauri } from "@/utils/tauri";
 
 export type RuntimeConfigGroup =
   | "amap"
@@ -225,11 +226,15 @@ function replaceItem(
 
 export function applyRuntimeConfigEffect(
   effect: RuntimeConfigEffect,
+  expected?: LocalServiceSnapshot | null,
 ): Promise<void> {
-  return restartLocalService(
-    effect === "restartBridge" ? "bridge" : "voice",
-    "request_settings_changed",
-  );
+  if (expected === null) {
+    return Promise.reject(new Error("未能确认原服务状态，请重新核对配置是否生效。"));
+  }
+  const service = effect === "restartBridge" ? "bridge" : "voice";
+  return expected
+    ? restartLocalService(service, "request_settings_changed", expected)
+    : restartLocalService(service, "request_settings_changed");
 }
 
 /**
@@ -238,17 +243,25 @@ export function applyRuntimeConfigEffect(
  */
 export function persistRuntimeConfigChange<T>(
   persist: () => Promise<T>,
-  effectFor: (persisted: T) => RuntimeConfigEffect,
+  effectFor: RuntimeConfigEffect | ((persisted: T) => RuntimeConfigEffect),
   applyBlockReason?: (persisted: T) => string | null,
 ): Promise<RuntimeConfigChangeResult<T>> {
+  // Pin the process seen by this action before waiting for an earlier save or
+  // writing any credentials. The native mutation determines which service applies.
+  const originals = isTauri() ? {
+    restartBridge: effectFor === "restartVoice" ? null : getLocalServiceSnapshot("bridge").catch(() => null),
+    restartVoice: effectFor === "restartBridge" ? null : getLocalServiceSnapshot("voice").catch(() => null),
+  } : undefined;
   const run = runtimeConfigMutationTail.then(async () => {
+    if (originals) await Promise.all(Object.values(originals));
     const persisted = await persist();
     const blocked = applyBlockReason?.(persisted) ?? null;
     if (blocked) {
       return { persisted, applied: false, applyError: blocked };
     }
     try {
-      await applyRuntimeConfigEffect(effectFor(persisted));
+      const effect = typeof effectFor === "string" ? effectFor : effectFor(persisted);
+      await applyRuntimeConfigEffect(effect, await originals?.[effect]);
       return { persisted, applied: true, applyError: null };
     } catch (error) {
       return { persisted, applied: false, applyError: String(error) };
@@ -264,20 +277,7 @@ export function persistRuntimeConfigChange<T>(
 export function persistBridgeRuntimeSetting(
   persist: () => Promise<void>,
 ): Promise<RuntimeConfigChangeResult<void>> {
-  const run = runtimeConfigMutationTail.then(async () => {
-    await persist();
-    try {
-      await restartLocalService("bridge", "request_settings_changed");
-      return { persisted: undefined, applied: true, applyError: null };
-    } catch (error) {
-      return { persisted: undefined, applied: false, applyError: String(error) };
-    }
-  });
-  runtimeConfigMutationTail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+  return persistRuntimeConfigChange(persist, "restartBridge");
 }
 
 export function describeRuntimeConfigEffect(effect: RuntimeConfigEffect): string {

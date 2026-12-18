@@ -21,6 +21,7 @@ export function notificationDisplayText(text: string, expanded: boolean) {
 interface VisualRow {
   id: string;
   source: "notification" | "legacy";
+  delivery?: { generation: number; attempt: number };
   sourceTitle: string | null;
   text: string;
   expanded: boolean;
@@ -46,8 +47,9 @@ export function PetBubble() {
   const expanded = useNotificationStore((state) => state.expanded);
   const ready = useNotificationStore((state) => state.ready);
   const ownedAttempts = useNotificationStore((state) => state.ownedAttempts);
+  const deliveryGeneration = useNotificationStore((state) => state.deliveryGeneration);
   const [closing, setClosing] = useState<ReadonlySet<string>>(() => new Set());
-  const closingIds = useRef(new Set<string>());
+  const closingIds = useRef(new Map<string, VisualRow>());
   const viewport = useRef<HTMLElement>(null);
   const alive = useRef(true);
 
@@ -55,6 +57,14 @@ export function PetBubble() {
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
+
+  useLayoutEffect(() => {
+    const before = closingIds.current.size;
+    for (const [id, row] of closingIds.current) {
+      if (row.delivery && row.delivery.generation !== deliveryGeneration) closingIds.current.delete(id);
+    }
+    if (before !== closingIds.current.size) setClosing(new Set(closingIds.current.keys()));
+  }, [deliveryGeneration]);
 
   const notifications = useMemo(() => ready ? selectBubbleNotifications(candidates, closing) : [],
     [candidates, ready, closing]);
@@ -67,6 +77,7 @@ export function PetBubble() {
     return [
       ...prepared.map((item): VisualRow => ({
         id: item.notificationId, source: "notification", text: item.text,
+        delivery: { generation: deliveryGeneration, attempt: item.delivery.attempt },
         sourceTitle: item.title
           ? item.kind === "todo_due" ? `待办 · ${item.title}` : item.sessionId ? item.title : null
           : null,
@@ -78,7 +89,7 @@ export function PetBubble() {
         sessionId: null, state: "present",
       })),
     ];
-  }, [notifications, ownedAttempts, items, expanded, closing]);
+  }, [notifications, ownedAttempts, items, expanded, closing, deliveryGeneration]);
   const [visualRows, setVisualRows] = useState<VisualRow[]>(() => desired);
 
   useLayoutEffect(() => {
@@ -92,10 +103,12 @@ export function PetBubble() {
   useBubblePresentation({ onExitComplete });
 
   useEffect(() => {
+    if (useNotificationStore.getState().deliveryGeneration !== deliveryGeneration) return;
     for (const item of notifications) void prepareNotification(item.notificationId);
-  }, [notifications, ownedAttempts]);
+  }, [notifications, ownedAttempts, deliveryGeneration]);
 
   const close = (row: VisualRow) => {
+    if (row.delivery && row.delivery.generation !== useNotificationStore.getState().deliveryGeneration) return;
     if (row.state === "exiting" || closingIds.current.has(row.id)) return;
     const current = [...(viewport.current?.querySelectorAll<HTMLElement>(
       '[data-bubble-item][data-state="present"]',
@@ -106,8 +119,8 @@ export function PetBubble() {
     const nextFocus = remaining[0]?.querySelector<HTMLButtonElement>("button:not(:disabled)");
     (nextFocus ?? viewport.current)?.focus({ preventScroll: true });
 
-    closingIds.current.add(row.id);
-    setClosing(new Set(closingIds.current));
+    closingIds.current.set(row.id, row);
+    setClosing(new Set(closingIds.current.keys()));
     void (async () => {
       try {
         if (row.source === "legacy") dismissLegacy(row.id);
@@ -117,8 +130,10 @@ export function PetBubble() {
       } finally {
         // A successful request leaves a terminal ledger row. If it failed, the
         // active row becomes eligible again even if its exit has already ended.
-        closingIds.current.delete(row.id);
-        if (alive.current) setClosing(new Set(closingIds.current));
+        if (closingIds.current.get(row.id) === row) {
+          closingIds.current.delete(row.id);
+          if (alive.current) setClosing(new Set(closingIds.current.keys()));
+        }
       }
     })();
   };
@@ -147,6 +162,8 @@ export function PetBubble() {
             >{row.sourceTitle}</span>}
             <span
               data-notification-id={row.source === "notification" ? row.id : undefined}
+              data-notification-generation={row.delivery?.generation}
+              data-notification-attempt={row.delivery?.attempt}
               data-truncated={String(display.truncated)}
               className="min-w-0 whitespace-pre-wrap break-words"
             >{display.text}</span>

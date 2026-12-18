@@ -126,6 +126,21 @@ class CredentialStore:
         """删除一条凭据。目标不存在时静默。"""
         self._path_for(im_type, bind_id).unlink(missing_ok=True)
 
+    def migration_snapshot(self) -> list[ImCredential]:
+        """An incomplete snapshot must never become a rollback backup."""
+        try:
+            paths = sorted(self._base_dir.iterdir())
+        except FileNotFoundError:
+            return []
+        result = []
+        for path in paths:
+            if path.name.endswith(_FILE_SUFFIX):
+                item = self._load(path)
+                if self._path_for(item.im_type, item.bind_id) != path:
+                    raise ValueError("IM credential identity mismatch")
+                result.append(item)
+        return result
+
     def replace_all(self, credentials: list[ImCredential]) -> None:
         """用一组已验证凭据整体替换当前目录。
 
@@ -139,13 +154,16 @@ class CredentialStore:
         previous = parent / f".{self._base_dir.name}.previous-{nonce}"
         staging_store = CredentialStore(staging)
         expected = sorted((cred.im_type, cred.bind_id) for cred in credentials)
+        # An empty source is a valid complete inventory. save() is never
+        # called in that case, yet the empty directory must still be swapped.
+        staging.mkdir()
         try:
             for credential in credentials:
                 staging_store.save(credential)
-            actual = sorted(
-                (credential.im_type, credential.bind_id) for credential in staging_store.list_all()
-            )
-            if actual != expected:
+            staged = staging_store.migration_snapshot()
+            if sorted((item.im_type, item.bind_id) for item in staged) != expected or any(
+                item not in credentials for item in staged
+            ):
                 raise ValueError("IM credential staging verification failed")
 
             if self._base_dir.exists():
@@ -157,8 +175,8 @@ class CredentialStore:
                 previous.replace(self._base_dir)
             raise
         finally:
+            # If even the reverse rename failed, previous may be the only original copy.
             shutil.rmtree(staging, ignore_errors=True)
-            shutil.rmtree(previous, ignore_errors=True)
 
     # ---- internals ----
 

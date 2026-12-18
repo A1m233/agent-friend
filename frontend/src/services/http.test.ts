@@ -14,6 +14,15 @@ describe("requireJsonRestResponse", () => {
 });
 
 describe("toFriendlyError", () => {
+  it("distinguishes a guarded negative receipt from a missing endpoint", () => {
+    expect(toFriendlyError({
+      isAxiosError: true, response: { status: 404, data: { detail: { error: "input_not_found" } } },
+    })).toMatchObject({ status: 404, code: "input_not_found" });
+    expect(toFriendlyError({
+      isAxiosError: true, response: { status: 404, data: { detail: "Not Found" } },
+    })).toMatchObject({ status: 404, code: "http_error" });
+  });
+
   it("preserves backend detail message and error code", () => {
     const error = {
       isAxiosError: true,

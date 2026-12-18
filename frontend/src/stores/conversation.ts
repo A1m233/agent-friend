@@ -25,7 +25,6 @@ import {
   continueToolResultStream,
   editResendLatestStream,
   modelsApi,
-  chatInputsApi,
   runsApi,
   sessionsApi,
   StreamAdmissionError,
@@ -56,7 +55,8 @@ import type { SearchNavigationTarget, SessionSearchResult } from "@/types/search
 import { applyTimelineEvent, placeReceivedMessage, retainLiveSegments } from "./chatTimeline";
 import { appendTimelineRow } from "./messageReplacements";
 import { updateRunRows } from "./timelineLookup";
-import { createWebRunObserver, inputRefused, lookupInputReceipt, submitWithReceipt } from "./chatInputTransport";
+import { createWebRunObserver } from "./chatInputTransport";
+import { createChatInputDelivery, inputConflict, type PendingInput } from "./chatInputDelivery";
 import { applyAguiEvent } from "./conversationReducer";
 import { continuationRecoveryMode } from "./taskRecovery";
 import { useSessionsStore } from "./sessions";
@@ -68,6 +68,8 @@ import {
   useDraftStore,
 } from "./drafts";
 import { createStreamUpdateScheduler } from "./streamUpdateScheduler";
+import { createRunEventQueue } from "./sessionSync/runEventQueue";
+import { currentBridgeOwner } from "./sessionSync/bridgeOwner";
 import { createSessionDetailReads } from "./sessionDetailReads";
 import { createSessionHistoryPages } from "./sessionHistoryPages";
 import { findMessageAnchorIndex } from "./messageNavigation";
@@ -145,19 +147,6 @@ const detailReads = createSessionDetailReads(
   (sessionId) => { void useConversationStore.getState().refreshCurrentSession(sessionId); },
 );
 let appliedDetails = new WeakSet<SessionDetail>();
-interface PendingInput {
-  input: ChatInput;
-  userMessage: ChatMessage;
-  applyConfig: boolean;
-  epoch: number;
-  confirmation: Promise<InputReceipt>;
-  receipt?: InputReceipt;
-  confirm: (receipt: InputReceipt) => void;
-  onDelivery?: (state: "received" | "unknown" | "rejected", reason?: string, receipt?: InputReceipt) => void;
-  credential?: { group: NonNullable<ReturnType<typeof runtimeCredentialGroupForModel>>; revision: string };
-}
-const pendingInputs = new Map<string, PendingInput>();
-const sendTails = new Map<string, Promise<SendOutcome>>();
 const runCredentials = new Map<string, NonNullable<PendingInput["credential"]>>();
 let modelMutationSeq = 0;
 let approvalModeMutationSeq = 0;
@@ -248,7 +237,7 @@ export interface ConversationState {
   observeRuntimeIdentity: (runtimeId: string) => void;
   applyRunEvents: (sessionId: string, runId: string, events: PushEvent[]) => void;
   applyRunSnapshot: (snapshot: RunSnapshot) => void;
-  calibrateRuns: () => Promise<void>;
+  calibrateRuns: (options?: { retrying: boolean }) => Promise<void>;
   markSessionViewed: (sessionId: string) => void;
   pruneCaches: () => void;
   selectModel: (modelId: string) => Promise<ModelSelectionOutcome>;
@@ -286,6 +275,8 @@ export interface ConversationState {
 }
 
 interface SessionConversationView {
+  /** Verified creation identity, independent from the history paging epoch. */
+  createdAt?: string;
   messages: ChatMessage[];
   currentModel: string | null;
   currentReasoningPreset: string | null;
@@ -423,18 +414,20 @@ function projectSessionDetail(detail: SessionDetail) {
   detail = historyPages.accept(detail);
   let messages = historyPages.rows(detail);
   for (const pending of pendingInputs.values()) {
-    // The visible startup row is projected only into its original workspace.
-    // A timeline from a recreated ID cannot settle a guarded submission.
-    if (pending.input.inputTarget) continue;
-    if (pending.input.threadId === detail.session_id && !messages.some((m) => m.id === pending.input.messageId)) {
+    // Startup previews are attached to the exact navigation target by startupText.
+    if (pending.origin === "startup" || pending.input.threadId !== detail.session_id || !matchesSelection(pending)) continue;
+    const index = messages.findIndex((m) => m.id === pending.input.messageId);
+    if (index < 0) {
       messages = [...messages, pending.userMessage];
-    } else if (pending.input.threadId === detail.session_id) {
-      const received = messages.find((m) => m.role === "user" && m.id === pending.input.messageId);
-      if (received?.runId) {
-        const receipt: InputReceipt = { sessionId: detail.session_id, messageId: received.id,
-          ownerRunId: received.runId, previousEventId: received.previousEventId ?? null, accepted: true };
-        queueMicrotask(() => acceptInput(receipt));
+    } else {
+      // History alone has no request fingerprint. Verify the original before settling its draft.
+      const existing = messages[index];
+      if (existing.inputStatus === "applied" && existing.runId) {
+        delivery.observeAdoption(existing.id, detail.session_id, existing.runId);
       }
+      messages = messages.slice();
+      messages[index] = pending.userMessage;
+      queueMicrotask(() => delivery.reconcile(pending));
     }
   }
   const store = useConversationStore.getState();
@@ -516,7 +509,9 @@ async function markCompletedRunUnread(snapshot: RunSnapshot): Promise<void> {
   let messages = initial.sessionViews[snapshot.session_id]?.messages;
   if (!messages || !hasVisibleRunMessage(messages, snapshot.run_id)) {
     try {
-      messages = projectSessionDetail(await detailReads.read(snapshot.session_id));
+      const detail = await detailReads.read(snapshot.session_id);
+      if (epoch !== runtimeGeneration) return;
+      messages = projectSessionDetail(detail);
     } catch {
       return;
     }
@@ -556,13 +551,13 @@ function dropOptimisticRun(runId: string): void {
   });
 }
 
-function updateSessionMessages(sessionId: string, update: (messages: ChatMessage[]) => ChatMessage[]) {
+function updateSessionMessages(sessionId: string, update: (messages: ChatMessage[]) => ChatMessage[], createdAt?: string) {
   useConversationStore.setState((state) => {
     // An HTTP receipt can beat both push and the first history page during restore.
     const view = state.sessionViews[sessionId] ?? (state.currentSessionId === sessionId ? currentViewSnapshot(state) : undefined);
-    if (!view) return state;
+    if (!view || (createdAt && view.createdAt && view.createdAt !== createdAt)) return state;
     const messages = update(view.messages);
-    return { sessionViews: { ...state.sessionViews, [sessionId]: { ...view, messages } },
+    return { sessionViews: { ...state.sessionViews, [sessionId]: { ...view, messages, createdAt: createdAt ?? view.createdAt } },
       ...(state.currentSessionId === sessionId ? { messages } : {}) };
   });
 }
@@ -584,25 +579,45 @@ export function stopWebChatObservation(): void {
   webRunObserver.clear();
 }
 
-function withReceivedInput(messages: ChatMessage[], user: ChatMessage, receipt: InputReceipt) {
+function withReceivedInput(messages: ChatMessage[], user: ChatMessage, receipt: InputReceipt, applied = false) {
   const row = messages.find((m) => m.id === receipt.messageId) ?? user;
   return placeReceivedMessage(messages, { ...row, inputDelivery: undefined, submissionRunId: undefined,
-    inputStatus: row.inputStatus ?? "received", previousEventId: receipt.previousEventId, runId: receipt.ownerRunId });
+    inputStatus: applied ? "applied" : row.inputStatus ?? "received", previousEventId: receipt.previousEventId, runId: receipt.ownerRunId });
 }
 
-function acceptInput(receipt: InputReceipt) {
-  const pending = pendingInputs.get(receipt.messageId);
-  if (!pending || pending.input.threadId !== receipt.sessionId) return;
-  pending.receipt = receipt;
-  pending.confirm(receipt);
-  pendingInputs.delete(receipt.messageId);
+function selectedCreation(sessionId: string): string | undefined {
+  const target = useStartupChatTargetStore.getState().target;
+  if (target.kind === "existing" && target.sessionId === sessionId) return target.createdAt;
+  const config = useComposerSessionStore.getState().configuration;
+  return config?.session_id === sessionId && config.supports_ordinary_input_target ? config.created_at : undefined;
+}
+
+function matchesSelection(entry: PendingInput): boolean {
+  const { threadId, inputTarget } = entry.input;
+  const original = inputTarget?.kind === "existing" ? inputTarget.createdAt : entry.creation?.createdAt;
+  const selected = selectedCreation(threadId);
+  const cached = useConversationStore.getState().sessionViews[threadId]?.createdAt;
+  return !original || ((!selected || selected === original) && (!cached || cached === original));
+}
+
+function acceptInput(pending: PendingInput, receipt: InputReceipt) {
   useDraftStore.getState().finishSubmission(receipt.messageId, false);
+  if (!matchesSelection(pending)) {
+    pending.onDelivery?.("received", undefined, receipt);
+    return;
+  }
   if (pending.credential && !runCredentials.has(receipt.ownerRunId)) runCredentials.set(receipt.ownerRunId, pending.credential);
   if (pending.input.runId !== receipt.ownerRunId) dropOptimisticRun(pending.input.runId);
-  updateSessionMessages(receipt.sessionId, (messages) => withReceivedInput(messages, pending.userMessage, receipt));
+  const adopted = pending.adoption?.epoch === runtimeGeneration && pending.adoption.runId === receipt.ownerRunId;
+  updateSessionMessages(receipt.sessionId, (messages) => withReceivedInput(messages, pending.userMessage, receipt, adopted),
+    receipt.sessionCreatedAt);
   detailReads.invalidate(receipt.sessionId);
   pending.onDelivery?.("received", undefined, receipt);
-  void rememberAcceptedChatTarget(receipt);
+  if (pending.origin === "ordinary" && receipt.sessionCreatedAt && useConversationStore.getState().currentSessionId === receipt.sessionId
+      && pending.input.inputTarget?.kind === "new") {
+    selectStartupChatTarget({ kind: "existing", sessionId: receipt.sessionId, createdAt: receipt.sessionCreatedAt });
+    rememberLastChatSession(receipt.sessionId);
+  }
   const run = useConversationStore.getState().runSnapshots[receipt.ownerRunId];
   if (run?.status === "terminal") {
     settleRunCredential(run);
@@ -611,8 +626,9 @@ function acceptInput(receipt: InputReceipt) {
   }
   if (!isTauri()) webRunObserver.start(receipt.sessionId, receipt.ownerRunId);
   else if (!useConversationStore.getState().runSnapshots[receipt.ownerRunId]?.version) {
+    const epoch = runtimeGeneration;
     void runsApi.get(receipt.ownerRunId).then((run) => {
-      if (run.session_id === receipt.sessionId && run.run_id === receipt.ownerRunId) {
+      if (epoch === runtimeGeneration && run.session_id === receipt.sessionId && run.run_id === receipt.ownerRunId) {
         useConversationStore.getState().applyRunSnapshot(run);
       }
     }).catch(() => { /* Push calibration recovers a missing initial snapshot. */ });
@@ -635,81 +651,51 @@ function refreshUnprocessedInputs(run: RunSnapshot) {
   }
 }
 
-function sendInput(pending: PendingInput, lookupFirst = false): Promise<SendOutcome> {
-  const { threadId: sessionId, messageId } = pending.input;
-  const deliver = async (): Promise<SendOutcome> => {
-    if (pendingInputs.get(messageId) !== pending) return "completed";
-    try {
-      // A lost ACK does not establish the order of POSTs that follow it.
-      for (const prior of pendingInputs.values()) {
-        if (prior === pending) break;
-        if (prior.input.threadId !== sessionId || prior.userMessage.inputDelivery !== "unknown") continue;
-        try { acceptInput(await submitWithReceipt(prior.input, true, () => prior.receipt)); }
-        catch (error) {
-          if (!inputRefused(error)) throw new Error("earlier_receipt_unknown", { cause: error });
-          prior.userMessage = { ...prior.userMessage, inputDelivery: "rejected" };
-          prior.onDelivery?.("rejected");
-          updateSessionMessages(sessionId, (rows) => rows.map((m) => m.id === prior.input.messageId ? prior.userMessage : m));
-        }
-      }
-      if (pending.applyConfig) {
-        try { await sessionsApi.updateRuntimeConfig(sessionId, pending.input.modelConfig); }
-        catch { throw { status: 400 }; }
-        pending.applyConfig = false;
-      }
-      const guardedLookup = lookupFirst && Boolean(pending.input.inputTarget);
-      if ((!guardedLookup && pending.epoch !== runtimeGeneration) || cancellations.has(pending.input.runId)
-        || useConversationStore.getState().runSnapshots[pending.input.runId]?.outcome === "cancelled") {
-        throw { status: 409 };
-      }
-      // Native push can confirm the message while its HTTP response is still in flight.
-      const receipt = await Promise.race([submitWithReceipt(pending.input, lookupFirst, () => pending.receipt), pending.confirmation]);
-      if (pendingInputs.get(messageId) === pending) acceptInput(receipt);
-      return "completed";
-    } catch (error) {
-      if (pendingInputs.get(messageId) !== pending) return "completed";
-      const refused = inputRefused(error);
-      pending.userMessage = { ...pending.userMessage, inputDelivery: refused ? "rejected" : "unknown" };
-      pending.onDelivery?.(refused ? "rejected" : "unknown", (error as FriendlyError)?.friendly);
-      updateSessionMessages(sessionId, (messages) => messages.map((m) => m.id === messageId ? pending.userMessage : m));
-      dropOptimisticRun(pending.input.runId);
-      return refused ? "rejected" : "failed";
+const delivery = createChatInputDelivery({
+  matchesSelection,
+  epoch: () => runtimeGeneration,
+  canSubmit: (entry) => {
+    const { threadId, runId } = entry.input;
+    const state = useConversationStore.getState();
+    return !inputConflict(state, threadId, entry.input.inputTarget)
+      && !cancellations.has(runId) && state.runSnapshots[runId]?.outcome !== "cancelled";
+  },
+  received: acceptInput,
+  changed: (entry) => {
+    const { threadId, messageId, runId } = entry.input;
+    if (matchesSelection(entry)) {
+      updateSessionMessages(threadId, (rows) => rows.map((m) => m.id === messageId ? entry.userMessage : m));
     }
-  };
-  const previous = sendTails.get(sessionId);
-  const next = previous ? previous.then(deliver, deliver) : deliver();
-  sendTails.set(sessionId, next);
-  void next.finally(() => { if (sendTails.get(sessionId) === next) sendTails.delete(sessionId); });
-  return next;
-}
+    if (entry.userMessage.inputDelivery !== "submitting") dropOptimisticRun(runId);
+  },
+});
+const pendingInputs = delivery.pending;
 
 function submitPreparedInput(
-  input: ChatInput, user: ChatMessage, applyConfig: boolean, onDelivery?: PendingInput["onDelivery"],
-) {
+  input: ChatInput, userMessage: ChatMessage, onDelivery?: PendingInput["onDelivery"],
+): Promise<SendOutcome> {
   const group = runtimeCredentialGroupForModel(input.modelConfig.model);
   const revision = group && useRuntimeCredentialStore.getState().groups.find((item) => item.group === group)?.credentialRevision;
-  let confirm!: (receipt: InputReceipt) => void;
-  const confirmation = new Promise<InputReceipt>((resolve) => { confirm = resolve; });
-  const pending: PendingInput = {
-    input, userMessage: user, epoch: runtimeGeneration, confirmation, confirm, applyConfig, onDelivery,
+  const state = useConversationStore.getState();
+  const active = sessionActiveRun(state, input.threadId);
+  if (!onDelivery) detailReads.invalidate(input.threadId);
+  return delivery.submit({
+    input, userMessage, onDelivery, origin: onDelivery ? "startup" : "ordinary",
+    // An explicit successor submitted after Stop has its own intent.
+    activeAtClick: active && !state.stopRequestsByRun[active.run_id] ? active.run_id : undefined,
     ...(group && revision ? { credential: { group, revision } } : {}),
-  };
-  pendingInputs.set(input.messageId, pending);
-  // The startup preview lives outside history. A receipt or push invalidates
-  // the in-flight page when there is actually a change to read back.
-  if (!input.inputTarget) detailReads.invalidate(input.threadId);
-  return sendInput(pending);
+  });
 }
 
 export function submitStartupText(input: TargetedChatInput,
   onDelivery: NonNullable<PendingInput["onDelivery"]>) {
   const user = userMessage(input.text, new Date().toISOString(), [], input.messageId);
-  return submitPreparedInput(input, { ...user, inputDelivery: "submitting", submissionRunId: input.runId }, false, onDelivery);
+  return submitPreparedInput(input, { ...user, inputDelivery: "submitting", submissionRunId: input.runId }, onDelivery);
 }
 
 export function releaseRejectedStartupInput(messageId: string) {
   const pending = pendingInputs.get(messageId);
-  if (pending?.input.inputTarget && pending.userMessage.inputDelivery === "rejected") pendingInputs.delete(messageId);
+  if (pending?.origin === "startup" && pending.userMessage.inputDelivery === "rejected") pendingInputs.delete(messageId);
 }
 
 const cancellations = createRunCancellation({
@@ -721,16 +707,24 @@ const cancellations = createRunCancellation({
     const transport = activeTransports.get(runId);
     if (transport?.sessionId === sessionId) transport.controller.abort();
   },
-  changed: (stopRequestsByRun) => useConversationStore.setState({ stopRequestsByRun }),
+  changed: (stopRequestsByRun) => {
+    for (const entry of pendingInputs.values()) {
+      if (stopRequestsByRun[entry.input.runId]
+          || (entry.activeAtClick && stopRequestsByRun[entry.activeAtClick])) entry.stopped = true;
+    }
+    useConversationStore.setState({ stopRequestsByRun });
+  },
   runtimeMismatch: () => { void useConversationStore.getState().calibrateRuns(); },
 });
 
 /** Reset module-owned async coordinators as well as Zustand state between isolated tests. */
 export function resetConversationCoordinatorsForTests(): void {
+  runCalibrationSeq += 1;
+  runEventQueue.clear();
   selectStartupChatTarget({ kind: "unresolved" });
   resetComposerSession();
-  detailReads.reset(); historyPages.clear(); olderReads.clear(); appliedDetails = new WeakSet(); cancellations.reset(); pendingInputs.clear();
-  sendTails.clear(); runCredentials.clear(); webRunObserver.clear(); activeTransports.clear(); runtimeGeneration += 1;
+  detailReads.reset(); historyPages.clear(); olderReads.clear(); appliedDetails = new WeakSet(); cancellations.reset(); delivery.clear();
+  runCredentials.clear(); webRunObserver.clear(); activeTransports.clear(); runtimeGeneration += 1;
 }
 
 function hasErrorMessage(messages: ChatMessage[], error: string): boolean {
@@ -758,26 +752,6 @@ function acceptComposerIdentity(config: SessionComposerState): boolean {
   return true;
 }
 
-/** A newly allocated id becomes a restorable identity only after durable receipt. */
-export async function rememberAcceptedChatTarget(receipt: InputReceipt): Promise<void> {
-  const sessionId = receipt.sessionId;
-  const target = useStartupChatTargetStore.getState().target;
-  if (target.kind !== "new" || useConversationStore.getState().currentSessionId !== sessionId) return;
-  try {
-    const config = await sessionsApi.composer(sessionId);
-    if (config.session_id !== sessionId || !config.created_at || !config.supports_input_target) return;
-    if (receipt.sessionCreatedAt !== undefined) {
-      if (receipt.sessionCreatedAt !== config.created_at) return;
-    } else {
-      // If this id was recreated between receipt and composer lookup, the original input is gone.
-      const same = await chatInputsApi.get(sessionId, receipt.messageId);
-      if (same.ownerRunId !== receipt.ownerRunId) return;
-    }
-    if (useStartupChatTargetStore.getState().target === target
-        && useConversationStore.getState().currentSessionId === sessionId) acceptComposerIdentity(config);
-  } catch { /* The saved id can be resolved on a later open. */ }
-}
-
 function applyStreamEvents(message: ChatMessage, events: Parameters<typeof applyAguiEvent>[1][]) {
   return events.reduce((next, event) => applyAguiEvent(next, event), message);
 }
@@ -788,6 +762,7 @@ function sessionViewKey(sessionId: string | null): string {
 
 function currentViewSnapshot(state: ConversationState): SessionConversationView {
   return {
+    createdAt: state.sessionViews[sessionViewKey(state.currentSessionId)]?.createdAt,
     messages: state.messages,
     currentModel: state.currentModel,
     currentReasoningPreset: state.currentReasoningPreset,
@@ -972,12 +947,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const previousSelection = useStartupChatTargetStore.getState();
     const token = openSessionToken + 1;
     openSessionToken = token;
+    const epoch = runtimeGeneration;
     let verified = options?.verifiedComposer;
     if (options?.expectedCreatedAt) {
       try {
         verified ??= await sessionsApi.composer(sessionId);
       } catch { return false; }
-      if (openSessionToken !== token || verified.session_id !== sessionId || verified.read_only || !verified.navigation_visible
+      if (openSessionToken !== token || epoch !== runtimeGeneration || verified.session_id !== sessionId || verified.read_only || !verified.navigation_visible
           || verified.created_at !== options.expectedCreatedAt || !verified.supports_input_target) return false;
     }
     const first = options?.firstInput;
@@ -990,14 +966,17 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     modelMutationSeq += 1;
     approvalModeMutationSeq += 1;
     if (remember) rememberLastChatSession(sessionId);
-    const previousView = get().sessionViews[sessionId];
+    const known = get().sessionViews[sessionId];
+    const createdAt = verified?.created_at ?? options?.expectedCreatedAt;
+    const replaced = Boolean(known?.createdAt && createdAt && known.createdAt !== createdAt);
+    if (replaced) historyPages.discard(sessionId);
+    const previousView = replaced ? undefined : known;
     const cached = first ? {
-      ...(previousView ?? emptyView()), historyLoading: false,
+      ...(previousView ?? emptyView()), createdAt, historyLoading: false,
       messages: withReceivedInput(previousView?.messages ?? [], first.message, first.receipt),
     } : previousView;
     const cachedAnchor = cached && !cached.historyLoading && options?.searchTarget
       && findMessageAnchorIndex(cached.messages, options.searchTarget.anchorEventUuid) >= 0;
-    const epoch = runtimeGeneration;
     const activeRun = sessionActiveRun(get(), sessionId);
     const hasLocalInput = [...pendingInputs.values()].some((p) => p.input.threadId === sessionId);
     set((state) => ({
@@ -1017,7 +996,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       sessionViews: {
         ...state.sessionViews,
         [sessionViewKey(state.currentSessionId)]: currentViewSnapshot(state),
-        ...(first && cached ? { [sessionId]: cached } : {}),
+        ...(first && cached ? { [sessionId]: cached }
+          : createdAt ? { [sessionId]: { ...(previousView ?? emptyView()), createdAt } } : {}),
       },
       viewAccessedAt: { ...state.viewAccessedAt, [sessionId]: Date.now() },
     }));
@@ -1038,6 +1018,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     try {
       const detail = await detailReads.read(sessionId);
       if (detail.session_id !== sessionId) throw new Error("Session detail identity mismatch");
+      if (token !== openSessionToken || get().currentSessionId !== sessionId || epoch !== runtimeGeneration) return false;
       set((state) => ({
         readOnlySessionIds: { ...state.readOnlySessionIds, [sessionId]: detail.read_only === true },
         ...(detail.read_only && state.currentSessionId === sessionId ? { detachedSessionId: sessionId } : {}),
@@ -1062,6 +1043,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       appliedDetails.add(detail);
       set((s) => {
         const view = {
+          createdAt: s.sessionViews[sessionId]?.createdAt,
           messages: projectSessionDetail(detail),
           currentModel: detail.model ?? s.currentModel,
           currentReasoningPreset: detail.model
@@ -1239,20 +1221,31 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const configMutation = modelMutationSeq;
     openComposerSession(sessionId, (config) => {
       if (get().currentSessionId !== sessionId || epoch !== runtimeGeneration) return;
+      const original = get().sessionViews[sessionId]?.createdAt;
       if (!acceptComposerIdentity(config)) {
+        detailRefreshSeq += 1;
         throw { status: 409, code: "target_changed", friendly: "原会话已变更，请重新选择会话。" };
+      }
+      const replaced = Boolean(original && config.created_at && original !== config.created_at);
+      if (replaced) {
+        historyPages.discard(sessionId);
+        detailReads.invalidate(sessionId);
       }
       set((state) => {
         const configFields = configMutation === modelMutationSeq
           ? { currentModel: config.model, currentReasoningPreset: config.reasoningPreset }
           : {};
-        const fields = { ...configFields, ...approvalModeFields(state, sessionId, config) };
+        const fields = replaced
+          ? { ...configFields, messages: [], approvalMode: config.approval_mode, approvalModeVersion: config.approval_mode_version }
+          : { ...configFields, ...approvalModeFields(state, sessionId, config) };
         return { ...fields,
           readOnlySessionIds: { ...state.readOnlySessionIds, [sessionId]: config.read_only },
           sessionViews: { ...state.sessionViews,
-            [sessionId]: { ...(state.sessionViews[sessionId] ?? emptyView()), ...fields } },
+            [sessionId]: { ...(replaced ? emptyView() : state.sessionViews[sessionId] ?? emptyView()),
+              ...fields, createdAt: config.created_at ?? original } },
         };
       });
+      if (replaced) void get().refreshCurrentSession(sessionId, true, config);
     }, verified);
   },
 
@@ -1283,6 +1276,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       appliedDetails.add(detail);
       set((state) => {
         const view: SessionConversationView = {
+          createdAt: state.sessionViews[sessionId]?.createdAt,
           messages: projectSessionDetail(detail),
           currentModel: detail.model ?? state.currentModel,
           currentReasoningPreset: detail.model
@@ -1306,6 +1300,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 
   invalidateBackgroundRefreshes() {
+    runCalibrationSeq += 1;
     detailRefreshSeq += 1;
     detailReads.invalidateLifecycle();
     approvalModeRefresher.invalidate();
@@ -1320,21 +1315,35 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (previous === runtimeId) return;
     if (previous !== null) {
       runtimeGeneration += 1;
-      detailReads.invalidateLifecycle();
+      // A service replacement (unlike a quick view switch) owns independent reads.
+      detailReads.reset();
+      approvalModeRefresher.invalidate();
+      modelMutationSeq += 1;
+      approvalModeMutationSeq += 1;
+      runEventQueue.clear();
+      webRunObserver.clear();
+      for (const { controller } of activeTransports.values()) controller.abort();
+      activeTransports.clear();
       historyPages.clear();
       olderReads.clear();
       appliedDetails = new WeakSet();
     }
-    if (previous !== null) get().refreshComposer();
     cancellations.setRuntime(runtimeId);
     set((state) => ({
       runtimeInstanceId: runtimeId,
-      ...(previous !== null ? { sessionViews: Object.fromEntries(
-        Object.entries(state.sessionViews).map(([id, view]) => [id, { ...view, revision: 0 }]),
-      ) } : {}),
+      ...(previous !== null ? {
+        modelSwitching: false, modelSwitchTarget: null, approvalModeChanging: false, pendingEditRuns: {},
+        ...(state.currentSessionId ? { approvalModeVersion: -1 } : {}),
+        sessionViews: Object.fromEntries(
+          Object.entries(state.sessionViews).map(([id, view]) => [id, {
+            ...view, revision: 0, approvalModeVersion: id === HOME_VIEW_KEY ? view.approvalModeVersion : -1,
+          }]),
+        ),
+      } : {}),
       runSnapshots: Object.fromEntries(Object.entries(state.runSnapshots).filter(([, run]) =>
-        !run.runtime_instance_id || run.runtime_instance_id === runtimeId)),
+        (!run.runtime_instance_id && previous === null) || run.runtime_instance_id === runtimeId)),
     }));
+    if (previous !== null) get().refreshComposer();
   },
 
   applyApprovalModeState(state) {
@@ -1372,13 +1381,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     events = events.filter((event) => !event.run_id || event.run_id === runId);
     if (!events.length) return;
     detailReads.invalidate(sessionId);
-    for (const event of events) {
-      if (event.type === "input_received" && typeof event.message_id === "string"
-        && (!event.run_id || event.run_id === runId)) {
-        acceptInput({ sessionId, ownerRunId: runId, messageId: event.message_id, accepted: true,
-          previousEventId: typeof event.previous_event_id === "string" ? event.previous_event_id : null });
-      }
-    }
+    events = events.filter((event) => delivery.observeEvent(sessionId, runId, event));
+    if (!events.length) return;
     set((state) => {
       const knownRun = state.runSnapshots[runId];
       if (knownRun && knownRun.session_id !== sessionId) return state;
@@ -1408,6 +1412,15 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   applyRunSnapshot(snapshot) {
     if (snapshot.runtime_instance_id && !get().runtimeInstanceId) {
       get().observeRuntimeIdentity(snapshot.runtime_instance_id);
+    }
+    if (snapshot.status === "terminal") {
+      const { runtimeInstanceId, runSnapshots } = get();
+      const previous = runSnapshots[snapshot.run_id];
+      if (runtimeInstanceId && snapshot.runtime_instance_id && snapshot.runtime_instance_id !== runtimeInstanceId) return;
+      if (previous && (previous.session_id !== snapshot.session_id || previous.version >= snapshot.version
+        || previous.status === "terminal")) return;
+      // A REST confirmation can arrive before the push batch's render timer.
+      runEventQueue.finish(snapshot.session_id, snapshot.run_id);
     }
     let accepted = false;
     set((state) => {
@@ -1477,7 +1490,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     get().pruneCaches();
   },
 
-  async calibrateRuns() {
+  async calibrateRuns(options) {
     cancellations.restore();
     for (const intent of cancellations.identities()) {
       const existing = get().runSnapshots[intent.runId];
@@ -1502,15 +1515,23 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     try {
       const response = await runsApi.list(true);
       if (calibrationSeq !== runCalibrationSeq || requestRuntimeGeneration !== runtimeGeneration) return;
-      const incomingRuntimeId = response.runs.find((run) => run.runtime_instance_id)?.runtime_instance_id;
+      const incomingRuntimeId = response.runtime?.bridgeInstanceId
+        ?? response.runs.find((run) => run.runtime_instance_id)?.runtime_instance_id;
+      if (!currentBridgeOwner(incomingRuntimeId, response.runtime?.supervisorGeneration)) {
+        throw new Error("stale runtime identity");
+      }
+      if (response.runs.some((run) => run.runtime_instance_id && run.runtime_instance_id !== incomingRuntimeId)) {
+        throw new Error("inconsistent runtime identity");
+      }
       if (incomingRuntimeId) get().observeRuntimeIdentity(incomingRuntimeId);
       for (const snapshot of response.runs) get().applyRunSnapshot(snapshot);
       for (const snapshot of response.runs) {
         if (snapshot.session_id === get().currentSessionId) observeWebChatRun(snapshot);
       }
       for (const pending of pendingInputs.values()) {
-        if (pending.userMessage.inputDelivery === "unknown") {
-          void lookupInputReceipt(pending.input).then(acceptInput).catch(() => {});
+        if (pending.userMessage.inputDelivery === "unknown"
+            || (pending.postEpoch !== undefined && pending.postEpoch !== runtimeGeneration)) {
+          delivery.reconcile(pending);
         }
       }
       const returnedRunIds = new Set(response.runs.map((snapshot) => snapshot.run_id));
@@ -1529,6 +1550,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             || !canReconcileSnapshotAbsence(state.runFence, runId, requestStartEpoch)
           ) continue;
           delete runSnapshots[runId];
+          runEventQueue.discard(runId);
           delete stopRequestsByRun[runId];
           if (stopsAtRequest[runId] === "finalizing") expiredFinalizations.push(runId);
           sessionsToRefresh.add(run.session_id);
@@ -1547,7 +1569,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         void get().refreshCurrentSession(currentSessionId);
       }
     } catch {
-      if (calibrationSeq === runCalibrationSeq) set({ runCalibrationPhase: "degraded" });
+      if (calibrationSeq === runCalibrationSeq && requestRuntimeGeneration === runtimeGeneration && !options?.retrying) {
+        set({ runCalibrationPhase: "degraded" });
+      }
     }
   },
 
@@ -1872,6 +1896,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     }
 
     const existingSessionId = runtimeState.currentSessionId;
+    const createdAt = existingSessionId ? selectedCreation(existingSessionId) : undefined;
     const sessionId = existingSessionId ?? newId();
     const runId = newId();
     const initialApprovalMode = runtimeState.approvalMode;
@@ -1903,6 +1928,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const view: SessionConversationView = {
         messages,
         currentModel: initialModel,
+        createdAt: createdAt ?? s.sessionViews[sessionId]?.createdAt,
         currentReasoningPreset: initialConfig.reasoningPreset,
         approvalMode: initialApprovalMode,
         approvalModeVersion: initialApprovalModeVersion,
@@ -1943,24 +1969,20 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const completion = submitPreparedInput(
       { threadId: sessionId, runId, messageId: userMessageId, text: trimmed,
         attachments, references, modelConfig: initialConfig,
+        inputTarget: !existingSessionId ? { kind: "new", purpose: "ordinary" }
+          : createdAt ? { kind: "existing", purpose: "ordinary", createdAt } : undefined,
+        applyModelConfig: Boolean(existingSessionId && draftConfig && !active),
         initialApprovalMode: shouldBootstrapApprovalMode ? initialApprovalMode : undefined },
-      user, Boolean(existingSessionId && draftConfig && !active),
+      user,
     );
     return { accepted: true, sessionId, runId, messageId: userMessageId, completion };
   },
 
-  async retryInput(messageId) {
-    const pending = pendingInputs.get(messageId);
-    if (!pending || pending.userMessage.inputDelivery === "submitting") return "failed";
-    const lookupFirst = pending.userMessage.inputDelivery === "unknown";
-    pending.userMessage = { ...pending.userMessage, inputDelivery: "submitting" };
-    updateSessionMessages(pending.input.threadId, (rows) => rows.map((m) => m.id === messageId ? pending.userMessage : m));
-    return sendInput(pending, lookupFirst);
-  },
+  retryInput: delivery.retry,
 
   restoreInputDraft(messageId) {
     const pending = pendingInputs.get(messageId);
-    if (!pending || pending.userMessage.inputDelivery !== "rejected") return false;
+    if (!pending || pending.userMessage.inputDelivery !== "rejected" || !matchesSelection(pending)) return false;
     const draft = useDraftStore.getState();
     const workspace = draft.workspaces[pending.input.threadId];
     if (!draft.submissions[messageId] || workspace?.text || workspace?.attachments.length || workspace?.references.length) return false;
@@ -2018,6 +2040,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     // Keep the submitted edit in its own workspace until admission. The
     // composer immediately returns to the session's normal, writable draft.
     const navigationAtSubmit = openSessionToken;
+    const editEpoch = runtimeGeneration;
     const draftAtSubmit = useDraftStore.getState().workspaces[draftKey(sessionId)];
     set((current) => ({
       editingMessage: null,
@@ -2038,6 +2061,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
     const patch = (fn: (m: ChatMessage) => ChatMessage) =>
       set((s) => {
+        if (editEpoch !== runtimeGeneration) return s;
         const view = s.sessionViews[sessionId];
         if (!view) return s;
         const nextMessages = view.messages.map((m) =>
@@ -2076,7 +2100,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         {
           signal: controller.signal,
           onAdmitted: () => {
-            if (admitted || controller.signal.aborted) return;
+            if (admitted || controller.signal.aborted || editEpoch !== runtimeGeneration) return;
             admitted = true;
             useDraftStore.getState().beginSubmission(
               editing.draftKey,
@@ -2136,7 +2160,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       streamUpdates?.flush();
       if (!admitted) {
         outcome = "rejected";
-        set((current) => current.currentSessionId === sessionId && !current.editingMessage
+        set((current) => editEpoch === runtimeGeneration && current.currentSessionId === sessionId && !current.editingMessage
           && openSessionToken === navigationAtSubmit
           && useDraftStore.getState().workspaces[draftKey(sessionId)] === draftAtSubmit
           ? { editingMessage: editing }
@@ -2153,12 +2177,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       streamUpdates?.dispose();
       activeTransports.delete(runId);
       releaseAdmission();
-      if (admitted) {
-        useDraftStore.getState().finishSubmission(runId, false);
+      if (admitted) useDraftStore.getState().finishSubmission(runId, false);
+      if (admitted && editEpoch === runtimeGeneration) {
         let runStillActive = controller.signal.aborted;
         try {
           const snapshot = await runsApi.get(runId);
-          get().applyRunSnapshot(snapshot);
+          if (editEpoch === runtimeGeneration) get().applyRunSnapshot(snapshot);
           runStillActive = (get().runSnapshots[runId] ?? snapshot).status !== "terminal";
         } catch {
           // run_changed / reconnect calibration remains the fallback.
@@ -2167,15 +2191,15 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             runStillActive = false;
           }
         }
-        if (!runStillActive) {
+        if (!runStillActive && editEpoch === runtimeGeneration) {
           try {
             const epoch = runtimeGeneration;
             const detail = await detailReads.read(sessionId);
-            const projected = projectSessionDetail(detail);
             set((s) => {
               const view = s.sessionViews[sessionId] ?? emptyView();
               if (epoch !== runtimeGeneration || isSessionBusy(s, sessionId)
                 || view.revision > (detail.revision ?? view.revision)) return s;
+              const projected = projectSessionDetail(detail);
               appliedDetails.add(detail);
               const nextMessages = failedError
                 ? hasErrorMessage(projected, failedError)
@@ -2206,13 +2230,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             // 保留乐观态 + 错误占位，避免二次失败把用户带回空白。
           }
         }
-        void useSessionsStore.getState().refresh();
+        if (editEpoch === runtimeGeneration) void useSessionsStore.getState().refresh();
       }
     }
-    return outcome;
+    return editEpoch === runtimeGeneration ? outcome : "interrupted";
   },
 
   async continueToolResult(messageId) {
+    const continuationEpoch = runtimeGeneration;
     const state = get();
     if (state.currentSessionId && state.readOnlySessionIds[state.currentSessionId]) return;
     const target = state.messages.at(-1);
@@ -2261,6 +2286,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const projectDirectStream = !isTauri();
     const patch = (fn: (m: ChatMessage) => ChatMessage) =>
       set((s) => {
+        if (continuationEpoch !== runtimeGeneration) return s;
         const view = s.sessionViews[sessionId];
         if (!view) return s;
         const nextMessages = view.messages.map((m) =>
@@ -2298,6 +2324,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }
     } catch (error) {
       streamUpdates?.flush();
+      if (continuationEpoch !== runtimeGeneration) return;
       if (error instanceof StreamAdmissionError) {
         dropOptimisticRun(runId);
         set((s) => {
@@ -2315,20 +2342,18 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     } finally {
       streamUpdates?.dispose();
       activeTransports.delete(runId);
-      try {
-        const snapshot = await runsApi.get(runId);
-        get().applyRunSnapshot(snapshot);
-        if (snapshot.status === "terminal" && get().currentSessionId === sessionId) {
-          void get().refreshCurrentSession(sessionId);
+      if (continuationEpoch === runtimeGeneration) {
+        try {
+          const snapshot = await runsApi.get(runId);
+          if (continuationEpoch === runtimeGeneration) get().applyRunSnapshot(snapshot);
+        } catch {
+          // run_changed / reconnect calibration remains the fallback.
+          if (sawTerminalEvent && continuationEpoch === runtimeGeneration) dropOptimisticRun(runId);
         }
-      } catch {
-        // run_changed / reconnect calibration remains the fallback.
-        if (sawTerminalEvent) dropOptimisticRun(runId);
+        // Admission failures produce no durable assistant entry.
+        if (continuationEpoch === runtimeGeneration) await get().refreshCurrentSession(sessionId);
+        if (continuationEpoch === runtimeGeneration) void useSessionsStore.getState().refresh();
       }
-      // Admission failures produce no durable assistant entry. Reload the
-      // authoritative history instead of keeping an optimistic empty error.
-      await get().refreshCurrentSession(sessionId);
-      void useSessionsStore.getState().refresh();
     }
   },
 
@@ -2363,3 +2388,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     return decision(outcome);
   },
 }));
+
+export const runEventQueue = createRunEventQueue((sessionId, runId, owner, events) => {
+  const store = useConversationStore.getState();
+  if (owner !== store.runtimeInstanceId || (store.currentSessionId !== sessionId && !store.sessionViews[sessionId])) return false;
+  const run = store.runSnapshots[runId];
+  if (run && (run.session_id !== sessionId || run.status === "terminal")) return false;
+  store.applyRunEvents(sessionId, runId, events);
+  return true;
+});

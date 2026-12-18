@@ -5,6 +5,8 @@ import { writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { observePet } from "./pet_surface.mjs";
+import { observeBlocked, observeHealthy, observeServiceRecovery } from "./first_chat_recovery.mjs";
+import { migrate, verifyRestart, observeIdleVoice } from "./first_chat_migration.mjs";
 import { checkPendingBubble, fillEditor, requestMismatch } from "./first_chat_checks.mjs";
 
 const require = createRequire(new URL("../../frontend/package.json", import.meta.url));
@@ -16,7 +18,7 @@ const config = JSON.parse((await lines.next()).value);
 const { cdp, bridgePort, voicePort, prompt, target, scenario, reference, modelBase, screenshot } = config;
 const bridge = "http://127.0.0.1:" + bridgePort;
 const voice = "http://127.0.0.1:" + voicePort;
-const deadline = Date.now() + 180_000;
+let deadline = Date.now() + 180_000;
 async function until(operation, description) {
   while (Date.now() < deadline) {
     const value = await operation();
@@ -30,11 +32,13 @@ function chatPage(page) {
   return [ "http://tauri.localhost", "https://tauri.localhost" ].includes(url.origin)
     && url.pathname === "/chat.html";
 }
-const browser = await chromium.connectOverCDP("http://127.0.0.1:" + cdp);
-const pet = observePet(browser, {bridge, voice, path: config.petScreenshot}, emit);
+const connect = () => chromium.connectOverCDP("http://127.0.0.1:" + cdp);
+let browser = await connect();
+const recovery = scenario === "legacy-recovery" || scenario === "recovery-healthy";
+const pet = recovery ? null : observePet(browser, {bridge, voice, path: config.petScreenshot}, emit);
 let inspectedPage;
 let editorMatches;
-try {
+async function observe(hostId = config.processSessionId, priorCommit = null) {
   const page = await until(() => browser.contexts().flatMap(c => c.pages()).find(chatPage), "chat WebView");
   inspectedPage = page;
   page.setDefaultTimeout(140_000);
@@ -102,6 +106,42 @@ try {
   assert.equal(identity.settings.memoryModel.model, reference);
   assert.equal(identity.settings.modelConnections.connections.length, 1);
   assert.equal(identity.settings.modelConnections.connections[0].baseUrl, modelBase);
+  if (recovery) {
+    const host = await page.evaluate(async () =>
+      (await window.__TAURI_INTERNALS__.invoke("get_runtime_service_snapshot", {service: "bridge"})).hostId);
+    assert.ok(host && host === hostId, "WebView does not belong to the verified shell");
+    if (scenario === "legacy-recovery") {
+      await observeBlocked(page, config, emit);
+    } else {
+      await observeHealthy(page, config, bridge, emit, !!priorCommit, hostId, until);
+      if (config.checkServices && !priorCommit) {
+        await observeServiceRecovery(page, config, bridge, lines, emit, until);
+      }
+      if (priorCommit) {
+        await verifyRestart(page, priorCommit, identity.settings.theme, hostId, emit);
+      }
+      if (config.transferTarget && priorCommit?.source !== "backup") {
+        if (violation) throw new Error(violation);
+        assert.equal(identity.settings.theme, "light");
+        const source = priorCommit ? "backup" : "package";
+        const verifyTheme = source === "package"
+          ? await observeIdleVoice(page, browser, config, until, emit)
+          : null;
+        const commit = await migrate(page, source, config, lines, emit, verifyTheme);
+        if (violation) throw new Error(violation);
+        emit("migrationCommit", commit);
+        await browser.close();
+        const next = JSON.parse((await lines.next()).value);
+        assert.ok(next.hostId && next.hostId !== hostId, "unconfirmed migration restart");
+        deadline = Date.now() + 180_000;
+        browser = await connect();
+        return observe(next.hostId, commit);
+      }
+    }
+    if (violation) throw new Error(violation);
+    emit("finished", {submits, checks});
+    return;
+  }
   await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("open_chat"));
   await page.waitForFunction(() => document.visibilityState === "visible");
   emit("chatVisible");
@@ -202,6 +242,9 @@ try {
   const avatar = await pet.finish();
   emit("petObservation", { avatar });
   emit("finished", { submits, checks });
+}
+try {
+  await observe();
 } catch (error) {
   if (inspectedPage && !inspectedPage.isClosed()) {
     const state = await inspectedPage.evaluate(() => ({
@@ -213,7 +256,7 @@ try {
   }
   throw error;
 } finally {
-  pet.stop();
+  pet?.stop();
   // The Python owner closes the shell using its verified executable and PID.
   await browser.close();
   process.stdin.destroy();

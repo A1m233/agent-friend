@@ -2,7 +2,18 @@ import type {
   VoiceCallActivity,
   VoiceCallFailureStage,
   VoiceCallPhase,
+  VoiceCallSnapshot,
 } from "@/services/voice/types";
+
+/** Unknown target identities still block a potentially conflicting text turn. */
+export function isSameVoiceSession(
+  voice: Pick<VoiceCallSnapshot, "sessionId" | "sessionCreatedAt">,
+  sessionId: string | null,
+  createdAt?: string | null,
+): boolean {
+  return !!sessionId && voice.sessionId === sessionId &&
+    (!createdAt || !voice.sessionCreatedAt || voice.sessionCreatedAt === createdAt);
+}
 
 export function canStartVoiceCall(phase: VoiceCallPhase): boolean {
   return phase === "idle" || phase === "ended" || phase === "error";

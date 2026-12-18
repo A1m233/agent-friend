@@ -43,7 +43,7 @@ beforeEach(() => {
     currentModel: model, currentReasoningPreset: "none" });
   useDraftStore.setState(useDraftStore.getInitialState());
   useStartupTextStore.setState(useStartupTextStore.getInitialState());
-  useVoiceStore.setState({ sessionId: null, phase: "idle" });
+  useVoiceStore.setState({ sessionId: null, sessionCreatedAt: null, phase: "idle" });
   useConnectionStore.setState({ status: "online" });
   setModelCatalogForTests({ schemaVersion: 1, catalogRevision: "startup-test",
     providers: [{ id: "kimi", label: "Kimi", credentialGroup: null, defaultChatModel: model, defaultMemoryModel: model,
@@ -357,7 +357,7 @@ describe("startup text consent and durable delivery", () => {
     const { sessionId, messageId, runId } = useStartupTextStore.getState().entry!;
     const post = vi.spyOn(http, "post")
       .mockRejectedValueOnce({ status: 503 })
-      .mockRejectedValueOnce({ status: 404 })
+      .mockRejectedValueOnce({ status: 404, code: "input_not_found" })
       .mockResolvedValueOnce({
         accepted: true, sessionId, messageId, ownerRunId: runId, sessionCreatedAt: original, previousEventId: null,
       });
@@ -371,6 +371,42 @@ describe("startup text consent and durable delivery", () => {
     expect(body).toMatchObject({
       threadId: "original", runId, messages: [{ id: messageId, content: "保留原文" }],
       forwardedProps: { inputTarget: { kind: "existing", createdAt: original } },
+    });
+    expect(post.mock.calls.map(([, data]) => data)).toEqual([body, body, body]);
+  });
+
+  it("keeps the complete ordinary request on the guarded route while a draft expires", async () => {
+    const post = vi.spyOn(http, "post")
+      .mockRejectedValueOnce({ status: 503 })
+      .mockRejectedValueOnce({ status: 404, code: "input_not_found" })
+      .mockImplementationOnce(async (_path, data) => {
+        const req = data as { runId: string; messages: { id: string }[] };
+        return { accepted: true, sessionId: "original", sessionCreatedAt: original,
+          ownerRunId: req.runId, messageId: req.messages[0].id, previousEventId: null };
+      });
+    const result = useConversationStore.getState().send("我补充一下", [{
+      draftId: "p", expiresAt: original, contentUrl: "draft://p",
+      attachment: { assetId: "file", kind: "document", mediaType: "text/plain", displayName: "file.txt",
+        sizeBytes: 1, sha256: "sha" },
+    }], [{
+      referenceId: "q", quotedText: "原文", availability: "available", sourceRole: "user",
+      source: { kind: "session_message", messageEventUuid: "src", textBlockId: "t", externalSourceKey: null },
+      locator: { kind: "whole_message", coordinateSpace: null, start: null, end: null },
+    }]);
+    if (!result.accepted) throw new Error("expected local acceptance");
+    await expect(result.completion).resolves.toBe("completed");
+    expect(post.mock.calls.map(([path]) => path)).toEqual([
+      "/ag-ui/input/targeted", "/ag-ui/input/targeted/receipt", "/ag-ui/input/targeted",
+    ]);
+    const body = post.mock.calls[0]![1];
+    expect(body).toMatchObject({
+      threadId: "original", runId: result.runId, messages: [{
+        id: result.messageId, content: [{ type: "document", source: { value: "draft://p" } }, { text: "我补充一下" }],
+      }],
+      forwardedProps: {
+        inputTarget: { kind: "existing", createdAt: original, purpose: "ordinary" },
+        quotedTextReferences: [{ reference_id: "q", quoted_text: "原文", source: { message_event_uuid: "src" } }],
+      },
     });
     expect(post.mock.calls.map(([, data]) => data)).toEqual([body, body, body]);
   });
@@ -390,6 +426,29 @@ describe("startup text consent and durable delivery", () => {
     const body = post.mock.calls[0]![1];
     expect(body).toMatchObject({ threadId: ids.sessionId, runId: ids.runId, forwardedProps: { inputTarget: { kind: "new" } } });
     expect(post.mock.calls.every(([, data]) => JSON.stringify(data) === JSON.stringify(body))).toBe(true);
+  });
+
+  it("checks voice ownership again before re-posting after a negative receipt", async () => {
+    const post = vi.spyOn(http, "post").mockRejectedValueOnce({ status: 503 }).mockRejectedValueOnce({ status: 503 });
+    const sent = useConversationStore.getState().send("重新核对");
+    if (!sent.accepted) throw new Error("expected local acceptance");
+    await expect(sent.completion).resolves.toBe("failed");
+    post.mockRejectedValueOnce({ status: 404, code: "input_not_found" });
+    useVoiceStore.setState({ sessionId: "original", sessionCreatedAt: original, phase: "dialing" });
+    await expect(useConversationStore.getState().retryInput(sent.messageId)).resolves.toBe("failed");
+    expect(post).toHaveBeenCalledTimes(3);
+
+    // A call from a different incarnation with the same session ID does not own this target.
+    useVoiceStore.setState({ sessionCreatedAt: "another" });
+    post.mockRejectedValueOnce({ status: 404, code: "input_not_found" }).mockResolvedValueOnce({
+      accepted: true, sessionId: sent.sessionId, messageId: sent.messageId,
+      ownerRunId: sent.runId, sessionCreatedAt: original, previousEventId: null,
+    });
+    await expect(useConversationStore.getState().retryInput(sent.messageId)).resolves.toBe("completed");
+    expect(post.mock.calls.map(([path]) => path)).toEqual([
+      "/ag-ui/input/targeted", "/ag-ui/input/targeted/receipt", "/ag-ui/input/targeted/receipt",
+      "/ag-ui/input/targeted/receipt", "/ag-ui/input/targeted",
+    ]);
   });
 
   it("keeps the original text when an old Bridge does not implement guarded submission", async () => {

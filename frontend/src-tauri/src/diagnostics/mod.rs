@@ -234,7 +234,18 @@ async fn run_bundle(
         "locale": request.locale,
         "timezone": request.timezone,
     });
-    let runtime_services = json!({"bridge": bridge_snapshot, "voice": voice_snapshot});
+    // Keep control identities and window revisions out of the v1 diagnostic payload.
+    let diagnostic_service = |snapshot: &runtime_services::RuntimeServiceSnapshot| {
+        json!({
+            "service": snapshot.service, "phase": snapshot.phase,
+            "generation": snapshot.generation, "operationId": snapshot.operation_id,
+            "error": snapshot.error, "lastError": snapshot.last_error,
+        })
+    };
+    let runtime_services = json!({
+        "bridge": diagnostic_service(&bridge_snapshot),
+        "voice": diagnostic_service(&voice_snapshot)
+    });
     let webview2_diagnostics = serde_json::to_value(webview_diagnostics_manager.snapshot())
         .map_err(|error| format!("serialize WebView2 diagnostics failed: {error}"))?;
     let mut render_evidence_export = webview_diagnostics_manager

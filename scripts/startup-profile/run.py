@@ -110,6 +110,21 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="two controlled optimistic send checks (restore, new), excluded from timings",
     )
+    first_chat.add_argument(
+        "--check-recovery",
+        action="store_true",
+        help="also check a blocked legacy migration and the healthy settings UI after removing the fixture",
+    )
+    first_chat.add_argument(
+        "--check-service-recovery",
+        action="store_true",
+        help="include recovery checks and interrupt each owned idle service once in installer-smoke",
+    )
+    first_chat.add_argument(
+        "--check-migration",
+        action="store_true",
+        help="include recovery checks, then import the isolated export and restore its local backup",
+    )
     for command in (build, verify, report, installed, first_chat):
         command.add_argument(
             "--output", required=True, type=Path, help="new JSON file; no overwrite"
@@ -161,6 +176,9 @@ def main(argv: list[str] | None = None) -> int:
                     report,
                     args.candidate_worktree,
                     args.state_dir,
+                    check_recovery=args.check_recovery,
+                    check_migration=args.check_migration,
+                    check_services=args.check_service_recovery,
                 )
             else:
                 build_helper(args.target_dir, report)

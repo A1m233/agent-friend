@@ -62,7 +62,9 @@ class AttachmentInputPlan:
             return
         assert self._store is not None
         with ExitStack() as lifetime:
-            with self._store.reference_guard:
+            # A different process may release the consumed draft immediately.
+            # Register the replacement hold before it can acquire the guard.
+            with self._store.reference_guard, self._store.publications.guard():
                 refs = self.resolve()
                 lifetime.enter_context(self._store.publishing(ref.asset_id for ref in refs))
             yield refs

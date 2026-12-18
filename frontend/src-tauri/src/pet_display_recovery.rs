@@ -442,6 +442,7 @@ fn apply_visibility_command(
     };
     let before = crate::pet_render_evidence::window_state(&pet);
     let result = match command {
+        VisibilityCommand::Show if crate::exit_windows::closing() => return Ok(()),
         VisibilityCommand::Show => {
             crate::reconcile_pet_overlay(app, reason, true);
             pet.show().map_err(|error| error.to_string())

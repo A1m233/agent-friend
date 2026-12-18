@@ -130,6 +130,7 @@ class ConversationInputs:
                     {"kind": message.source["kind"]}
                     if isinstance(message.source.get("kind"), str)
                     else {},
+                    session_created_at=event.meta.get("input_session_created_at"),
                 )
             )
 

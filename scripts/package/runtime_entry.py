@@ -2208,7 +2208,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "build-identity":
         return _print_build_identity()
     if args.command == "seed-credentials":
-        return _seed_credentials(args.payload, args.key_file)
+        from runtime_config.maintenance import DataAccessError, data_access
+
+        try:
+            with data_access():
+                return _seed_credentials(args.payload, args.key_file)
+        except DataAccessError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 2
     if args.command == "credential-status":
         return _credential_status(require_operational=args.require_operational)
     if BUILD_IDENTITY_JSON:

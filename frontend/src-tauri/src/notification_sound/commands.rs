@@ -31,6 +31,9 @@ pub async fn import_notification_sound(
     };
     let path = file.path().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
+        // The picker may outlive a maintenance transition. Acquire in the
+        // worker so cancelled invocations cannot release an active import.
+        let _permit = crate::maintenance::admit()?;
         let migration = app.state::<Arc<crate::data_migration::MigrationCoordinator>>();
         let _migration_guard = migration.sound_asset_update_guard()?;
         let sound = app.state::<NotificationSoundState>();
@@ -58,6 +61,7 @@ pub async fn reset_notification_sound(
 ) -> Result<NotificationSoundSource, String> {
     check_window(window.label())?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = crate::maintenance::admit()?;
         let migration = app.state::<Arc<crate::data_migration::MigrationCoordinator>>();
         let _migration_guard = migration.sound_asset_update_guard()?;
         let sound = app.state::<NotificationSoundState>();

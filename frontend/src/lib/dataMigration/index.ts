@@ -34,6 +34,7 @@ export interface ExportMigrationResult {
   transferCode: string;
   outputPath: string;
   manifest: MigrationManifest;
+  restoreWarning?: string | null;
 }
 
 export interface PreflightMigrationResult {
@@ -58,6 +59,33 @@ export interface MigrationAssetResult {
 export interface MigrationCommitResult {
   completedAt: string;
   assets: MigrationAssetResult[];
+  pausedTasks?: number;
+}
+
+/** Native only. Inventory and other Bridge calls are unavailable during recovery. */
+export interface MigrationRecoveryStatus {
+  blocked: boolean;
+  checking: boolean;
+  reason: string | null;
+  operationId: string | null;
+  backup: MigrationBackupMetadata | null;
+  restoreToken: string | null;
+}
+
+export const getMigrationRecoveryStatus = () =>
+  invoke<MigrationRecoveryStatus>("get_migration_recovery_status");
+
+export const retryMigrationRecovery = () =>
+  invoke<MigrationRecoveryStatus>("retry_migration_recovery");
+
+export const restoreConfirmedMigrationBackup = (restoreToken: string) =>
+  invoke<MigrationRecoveryStatus>("restore_confirmed_migration_backup", { restoreToken });
+
+export function formatMigrationSize(value: number): string {
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
 export const getMigrationInventory = () =>

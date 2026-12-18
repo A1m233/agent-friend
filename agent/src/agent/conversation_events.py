@@ -47,6 +47,7 @@ class InputReceived:
     attachments: tuple[AttachmentRef, ...] = ()
     references: tuple[dict[str, Any], ...] = ()
     source: dict[str, Any] = field(default_factory=dict)
+    session_created_at: str | None = field(default=None, kw_only=True)
     type: Literal["input_received"] = "input_received"
 
 

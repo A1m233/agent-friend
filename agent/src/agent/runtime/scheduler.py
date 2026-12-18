@@ -33,6 +33,7 @@ from .steering import InputTicket
 
 if TYPE_CHECKING:
     from ..session_requests.user_input import UserInput
+    from .steering import RunInputBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -224,21 +225,30 @@ class RunScheduler:
                 lambda: self._active.get(session_id) != owner, timeout=timeout
             )
 
+    def _input_buffers_locked(self, session_id: str) -> Iterator[RunInputBuffer]:
+        if not self._accepting:
+            return
+        active = self._active.get(session_id)
+        candidates = ([active] if active else []) + [
+            entry[2] for entry in sorted(self._mailboxes.get(session_id, ()))
+        ]
+        for run_id in candidates:
+            request = self._requests.get(run_id)
+            if request is not None and request.input_buffer is not None:
+                yield request.input_buffer
+
+    def can_offer_user_input(self, session_id: str) -> bool:
+        """Preflight only. A concurrent seal can still refuse the actual offer."""
+        with self._condition:
+            return any(buffer.accepting for buffer in self._input_buffers_locked(session_id))
+
     def offer_user_input(self, session_id: str, message: UserInput) -> InputTicket | None:
         """Offer to the session's human execution, including a registered successor."""
         with self._condition:
-            if not self._accepting:
-                return None
-            active = self._active.get(session_id)
-            candidates = ([active] if active else []) + [
-                entry[2] for entry in sorted(self._mailboxes.get(session_id, ()))
-            ]
-            for run_id in candidates:
-                request = self._requests.get(run_id)
-                if request is not None and request.input_buffer is not None:
-                    ticket = request.input_buffer.offer(message)
-                    if ticket is not None:
-                        return ticket
+            for buffer in self._input_buffers_locked(session_id):
+                ticket = buffer.offer(message)
+                if ticket is not None:
+                    return ticket
             return None
 
     def offer_session_receipt(self, session_id: str, key: str, write: Callable[[], None]) -> bool:

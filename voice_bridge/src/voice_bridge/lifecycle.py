@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 from collections.abc import Callable
 
@@ -26,7 +27,8 @@ class VoiceLifecycleController:
         self.runtime = runtime
         self._token = token
         self._shutdown_callback = shutdown_callback
-        self._quiescing = False
+        generation = os.environ.get("AGENT_FRIEND_BRIDGE_SUPERVISOR_GENERATION", "")
+        self._generation = int(generation) if generation.isdecimal() else None
 
     def set_shutdown_callback(self, callback: Callable[[], None]) -> None:
         self._shutdown_callback = callback
@@ -38,9 +40,12 @@ class VoiceLifecycleController:
     def readiness(self) -> dict[str, object]:
         activity = self.runtime.call_registry.activity_snapshot()
         return {
-            "status": "not_ready" if self._quiescing else "ready",
+            "status": "ready" if activity.accepting else "not_ready",
             **readiness_identity("voice"),
-            "accepting": not self._quiescing,
+            "voiceInstanceId": self.runtime.call_registry.instance_id,
+            "supportsTargetedCalls": True,
+            "supervisorGeneration": self._generation,
+            "accepting": activity.accepting,
             "checks": {"runtime": "ready", "routes": "ready"},
             "activity": {
                 "pendingCallIds": activity.pending_call_ids,
@@ -49,7 +54,7 @@ class VoiceLifecycleController:
         }
 
     def quiesce(self) -> dict[str, object]:
-        activity = self.runtime.call_registry.activity_snapshot()
+        activity = self.runtime.call_registry.activity_snapshot(quiesce=True)
         if activity.blocks_restart:
             raise HTTPException(
                 status_code=409,
@@ -59,7 +64,6 @@ class VoiceLifecycleController:
                     "activeCallIds": activity.active_call_ids,
                 },
             )
-        self._quiescing = True
         return {"accepting": False, "activityBlocked": False}
 
     def shutdown(self) -> dict[str, object]:

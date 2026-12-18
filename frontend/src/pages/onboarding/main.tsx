@@ -12,6 +12,7 @@ import { installProductContextMenuPolicy } from "@/lib/contextMenu";
 import { useSetting } from "@/lib/settings";
 import { registerSettingsListener } from "@/lib/settings/listen";
 import { startRuntimeCredentialSync, useConnectionStore } from "@/stores";
+import { startConnectionMonitor } from "@/stores/connection";
 import Onboarding from "./Onboarding";
 import type { Step } from "./setup";
 
@@ -35,14 +36,12 @@ function SetupAssistant() {
     const listener = listen("window://shown", () => { void readStep(); });
     void listener.then(readStep);
     const stop = startRuntimeCredentialSync();
-    const ping = useConnectionStore.getState().ping;
-    void ping();
-    const timer = window.setInterval(() => void ping(), 3000);
+    const stopMonitor = startConnectionMonitor();
     return () => {
       disposed = true;
       void listener.then((unlisten) => unlisten());
       stop();
-      window.clearInterval(timer);
+      stopMonitor();
     };
   }, []);
   return (

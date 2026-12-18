@@ -17,7 +17,9 @@ flowchart TD
     ready --> run[后继获调度后写收件]
 ```
 
-[桌面收件路由][ag-ui]和[已核实绑定的 QQ 入站][py:IMRouter.handle_inbound]进入 [SessionRequestService.receive_human][py:SessionRequestService.receive_human]。服务按会话串行核对消息与请求内容。普通发送时，[RunScheduler.offer_user_input][py:RunScheduler.offer_user_input] 先试活动执行，再按排队顺序找仍接收输入的执行。若都不接收，服务会先复查原消息。旧执行可能在附件校验期间写完收件并退出，复查可以避免重复执行。启动时明确新建的请求跳过插话匹配，按[原创建记录][persistence]核对。客户端建议的 `run_id` 可能被替换。服务离开入场锁才等待写入回执。
+[桌面收件路由][ag-ui]和[已核实绑定的 QQ 入站][py:IMRouter.handle_inbound]进入 [SessionRequestService.receive_human][py:SessionRequestService.receive_human]。服务按会话串行核对消息与请求内容。桌面明确新建时跳过插话匹配，按[原创建记录][persistence]核对。向已有会话发送时，[RunScheduler.offer_user_input][py:RunScheduler.offer_user_input] 先试活动执行，再按排队顺序找仍接收输入的执行。若都不接收，服务会先复查原消息。旧执行可能在附件校验期间写完收件并退出，复查可以避免重复执行。客户端建议的 `run_id` 可能被替换。服务离开入场锁才等待写入回执。
+
+带附件的输入同时请求切换模型时，[预查能否插话][py:RunScheduler.can_offer_user_input]用于决定按哪个模型校验附件。插话沿用原执行的模型。若旧执行在准备附件期间关闭接收，交给后继前要[按新模型复核附件能力][py:test_attachment_with_requested_model_is_checked_before_configuration_change]，校验失败时保留原会话配置。
 
 [RunInputBuffer.offer][py:RunInputBuffer.offer] 与 [try_seal][py:RunInputBuffer.try_seal] 用同一把锁判定新消息与关闭接收的先后。缓冲区中已有同一消息 ID 时，先核对指纹，匹配时两次请求等同一份回执，不新增插话。还有输入待写、正在写入或待采纳时，执行不能正常结束。若旧执行先关闭接收，新输入就不能再进入它，即使它的快照仍是 `running`。见[旧执行尚未返回时提交后继输入][py:test_only_steerable_run_accepts_and_sealed_owner_cannot_consume_successor_input]。
 
@@ -81,6 +83,8 @@ Bridge 提交新的执行，记录直接来源 `source_run_id` 与根执行 `roo
 [py:IMRouter.handle_inbound]: ../../../agent_bridge/src/agent_bridge/protocols/im/router.py
 [py:SessionRequestService.receive_human]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
 [py:RunScheduler.offer_user_input]: ../../../agent/src/agent/runtime/scheduler.py
+[py:RunScheduler.can_offer_user_input]: ../../../agent/src/agent/runtime/scheduler.py
+[py:test_attachment_with_requested_model_is_checked_before_configuration_change]: ../../../agent_bridge/tests/test_ordinary_input_target.py
 [py:RunInputBuffer.offer]: ../../../agent/src/agent/runtime/steering.py
 [py:RunInputBuffer.try_seal]: ../../../agent/src/agent/runtime/steering.py
 [py:test_only_steerable_run_accepts_and_sealed_owner_cannot_consume_successor_input]: ../../../agent/tests/test_runtime_steering.py

@@ -13,10 +13,12 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 from agent.latency import VoiceLatencyContext, log_voice_latency, monotonic_ms
 from agent.runtime import UserEvent
 from agent.runtime.models import RunRequest
+from agent.session_requests.errors import InputTargetChanged
 from agent.system_prompt import VOICE_CALL_SURFACE
 from agent.system_prompt.sections import PromptChannel
 from fastapi import APIRouter, FastAPI, Request
@@ -53,6 +55,13 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
 
     @router.post("/v1/chat/completions", response_model=None)
     async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
+        return await complete(request, guarded_call=False)
+
+    @router.post("/v1/voice/chat/completions", response_model=None, include_in_schema=False)
+    async def voice_completions(request: Request) -> JSONResponse | StreamingResponse:
+        return await complete(request, guarded_call=True)
+
+    async def complete(request: Request, *, guarded_call: bool) -> JSONResponse | StreamingResponse:
         voice_latency = _voice_latency_context_from_headers(request)
         request_ms = monotonic_ms()
         log_voice_latency(logger, voice_latency, "agent_bridge_openai_inbound")
@@ -89,6 +98,23 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
 
         model = decoded.model or runtime.default_model
         session_id_hint = request.headers.get("X-Agent-Friend-Session-Id")
+        expected_created_at: datetime | None = None
+        if guarded_call:
+            try:
+                expected_created_at = datetime.fromisoformat(
+                    request.headers.get("X-Agent-Friend-Session-Created-At", "")
+                )
+            except ValueError:
+                return _voice_target_changed()
+            if (
+                not session_id_hint
+                or voice_latency is None
+                or expected_created_at is None
+                or not runtime.voice_calls.matches(
+                    session_id_hint, expected_created_at, voice_latency.call_id
+                )
+            ):
+                return _voice_target_changed()
 
         # 装配阶段失败在 200 之前——可以正常 4xx/5xx + envelope。stream 之后的
         # 错误由 encoder 在 SSE 流里 emit error chunk 处理。
@@ -115,6 +141,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                         default_model=model,
                     ),
                     post_turn_external=runtime.agent_runtime is not None,
+                    expected_created_at=expected_created_at,
                 )
             else:
                 boot = TransientBootstrap(
@@ -139,6 +166,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 persistent=bool(session_id_hint),
                 elapsed_ms=monotonic_ms() - request_ms,
             )
+        except InputTargetChanged:
+            return _voice_target_changed()
         except Exception as exc:
             logger.exception("OpenAI 装配 Conversation 失败")
             return _error_response(map_exception(exc))
@@ -167,6 +196,20 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     recovery_action=err.recovery_action,
                 )
 
+            def confirmed_conversation() -> Conversation:
+                # The runtime may have waited behind another turn since admission.
+                if expected_created_at is not None and voice_latency is not None:
+                    sid = conv.session.session_id
+                    if (
+                        not runtime.voice_calls.matches(
+                            sid, expected_created_at, voice_latency.call_id
+                        )
+                        or runtime.persistent_session_manager.reader.identity(sid).created_at
+                        != expected_created_at
+                    ):
+                        raise InputTargetChanged()
+                return conv
+
             handle = runtime.agent_runtime.submit(
                 UserEvent(
                     session_id=conv.session.session_id,
@@ -174,7 +217,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 ),
                 channel=channel,
                 surface=surface,
-                conversation_factory=lambda: conv,
+                conversation_factory=confirmed_conversation,
                 metadata={"protocol": "openai", "persistent": bool(session_id_hint)},
                 conversation_runner=lambda active_conv, run_request, token: active_conv.stream(
                     decoded.latest_user_input,
@@ -223,6 +266,17 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         return JSONResponse(content=payload)
 
     app.include_router(router)
+
+
+def _voice_target_changed() -> JSONResponse:
+    return _error_response(
+        ProtocolError(
+            http_status=409,
+            code="voice_target_changed",
+            message="通话或会话已变化，请重新拨号。",
+            recoverable=False,
+        )
+    )
 
 
 def _error_response(err: ProtocolError) -> JSONResponse:

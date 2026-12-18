@@ -45,6 +45,7 @@ class BridgeLifecycleController:
         token: str,
         shutdown_callback: Callable[[], None] | None = None,
         migration_only: bool = False,
+        maintenance_owned: Callable[[], bool] | None = None,
     ) -> None:
         if not token:
             raise ValueError("lifecycle token cannot be empty")
@@ -52,21 +53,56 @@ class BridgeLifecycleController:
         self._token = token
         self._shutdown_callback = shutdown_callback
         self.migration_only = migration_only
+        self._maintenance_owned = maintenance_owned
         self._lock = Lock()
         self._drain_lock = Lock()
         self._generation = -1
         self._resume_generation: int | None = None
         self._current: ControlOperation | None = None
         self._exiting = False
+        self._subscription_closers: set[Callable[[], None]] = set()
         self._recovered = False
         self._dispatch_started = False
 
     def set_shutdown_callback(self, callback: Callable[[], None]) -> None:
         self._shutdown_callback = callback
 
+    def track_subscription(self, close: Callable[[], None]) -> Callable[[], None]:
+        """End idle desktop subscriptions at committed shutdown, never on a reversible drain."""
+        with self._lock:
+            if self._exiting:
+                raise HTTPException(status_code=503, detail={"code": "shutdown_committed"})
+            self._subscription_closers.add(close)
+
+        def release() -> None:
+            with self._lock:
+                self._subscription_closers.discard(close)
+
+        return release
+
+    def _end_subscriptions(self) -> None:
+        # Called only after _exiting is committed. Never wait for an event loop
+        # or run connection callbacks under the lifecycle lock.
+        with self._lock:
+            pending, self._subscription_closers = self._subscription_closers, set()
+        for close in pending:
+            close()
+
     def authorize(self, supplied: str | None) -> None:
         if supplied is None or not secrets.compare_digest(self._token, supplied):
             raise HTTPException(status_code=401, detail="invalid lifecycle authorization")
+
+    def require_exclusive_maintenance(self) -> None:
+        """Local service control alone does not authorize data replacement."""
+        with self._lock:
+            if (
+                not self.migration_only
+                or self._exiting
+                or self._current is not None
+                or self._maintenance_owned is None
+                or not self._maintenance_owned()
+            ):
+                raise HTTPException(status_code=409, detail={"code": "maintenance_owner_required"})
 
     def readiness(self) -> dict[str, object]:
         with self._lock:
@@ -227,6 +263,7 @@ class BridgeLifecycleController:
                         status_code=503, detail="controlled shutdown is unavailable"
                     )
                 self._exiting = True
+        self._end_subscriptions()
         callback()
         return {"status": "shutting_down", "drain": report}
 
@@ -270,7 +307,8 @@ class BridgeLifecycleController:
             if needs_drain and self.runtime.agent_runtime is not None:
                 self.runtime.agent_runtime.quiesce()
             self._pause_dispatch()
-            return needs_drain
+        self._end_subscriptions()
+        return needs_drain
 
 
 def register_lifecycle_routes(app: FastAPI, controller: BridgeLifecycleController) -> None:

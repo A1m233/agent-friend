@@ -20,17 +20,18 @@ import logging
 import os
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from threading import Event as ThreadEvent
 from threading import Thread
 from time import perf_counter
 
-from agent.paths import log_dir
+from agent.paths import log_dir, user_data_dir
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from runtime_config.maintenance import bridge_access
 
 from runtime_config import (
     config_mode_from_env,
@@ -104,6 +105,24 @@ def create_app(*, settings: BridgeSettings | None = None) -> FastAPI:
     工厂入口自行读取配置，CLI 透传已读取的监听和运行设置。
     配置 mode 通过 ``AGENT_FRIEND_CONFIG_MODE`` 设置。
     """
+    # Store constructors can recover outstanding work, well before ASGI startup.
+    # Acquire ownership here, then release only after the last worker and store.
+    migration_only = os.environ.get(MIGRATION_ONLY_ENV) == "1"
+    lease = ExitStack()
+    try:
+        owner = lease.enter_context(bridge_access(user_data_dir(), migration_only=migration_only))
+        return _assemble_app(settings, migration_only, lease, owner)
+    except BaseException:
+        lease.close()
+        raise
+
+
+def _assemble_app(
+    settings: BridgeSettings | None,
+    migration_only: bool,
+    lease: ExitStack,
+    owner: Callable[[], bool] | None,
+) -> FastAPI:
     mode = config_mode_from_env()
     if settings is None:
         settings = BridgeSettings(**settings_kwargs_for_mode(mode))
@@ -123,13 +142,15 @@ def create_app(*, settings: BridgeSettings | None = None) -> FastAPI:
         "bridge_startup phase=runtime_config elapsed_ms=%.1f", (perf_counter() - started) * 1000
     )
     lifecycle_token = os.environ.get(LIFECYCLE_TOKEN_ENV)
-    if os.environ.get(MIGRATION_ONLY_ENV) == "1":
+    if migration_only:
         if not lifecycle_token:
             raise ValueError("migration requires a lifecycle token")
         return create_app_with_runtime(
             build_migration_runtime(settings, runtime_config=runtime_config),
             lifecycle_token=lifecycle_token,
             migration_only=True,
+            maintenance_owned=owner,
+            data_lease=lease,
         )
     inspector_env = os.environ.get("AGENT_FRIEND_MEMORY_INSPECTOR_ENABLED")
     memory_inspector_enabled = (
@@ -152,6 +173,7 @@ def create_app(*, settings: BridgeSettings | None = None) -> FastAPI:
             lifecycle_token=lifecycle_token,
             memory_inspector_enabled=memory_inspector_enabled,
             model_warmup=model_warmup,
+            data_lease=lease,
         )
     except BaseException:
         model_warmup.join()
@@ -166,6 +188,8 @@ def create_app_with_runtime(
     memory_inspector_enabled: bool = True,
     model_warmup: Thread | None = None,
     migration_only: bool = False,
+    maintenance_owned: Callable[[], bool] | None = None,
+    data_lease: ExitStack | None = None,
 ) -> FastAPI:
     """测试 helper：直接传入已经装配好的 :class:`BridgeRuntime`，绕过环境变量加载。
 
@@ -180,6 +204,7 @@ def create_app_with_runtime(
             token=lifecycle_token,
             shutdown_callback=shutdown_callback,
             migration_only=migration_only,
+            maintenance_owned=maintenance_owned,
         )
         if lifecycle_token
         else None
@@ -191,7 +216,9 @@ def create_app_with_runtime(
             "agent-friend 的 HTTP SSE 出口；M6.2 启用 OpenAI + AG-UI 双协议 + meta REST；"
             "M14.5 起加 push channel + 可选 dev fire-source。"
         ),
-        lifespan=_make_lifespan(runtime, model_warmup=model_warmup, controller=controller),
+        lifespan=_make_lifespan(
+            runtime, model_warmup=model_warmup, controller=controller, data_lease=data_lease
+        ),
         openapi_url=None if migration_only else "/openapi.json",
     )
     if controller is not None:
@@ -275,6 +302,7 @@ def _make_lifespan(  # type: ignore[no-untyped-def]
     *,
     model_warmup: Thread | None = None,
     controller: BridgeLifecycleController | None = None,
+    data_lease: ExitStack | None = None,
 ):
     """构造 FastAPI lifespan：启动期拉起 AgentRuntime；退出期 stop + drain。"""
 
@@ -286,6 +314,8 @@ def _make_lifespan(  # type: ignore[no-untyped-def]
             finally:
                 controller.begin_exit()
                 runtime.close()
+                if data_lease is not None:
+                    data_lease.close()
             return
         await asyncio.to_thread(
             runtime.persistent_session_manager.deletions.recover, deletion_cleanup_steps(runtime)
@@ -412,6 +442,8 @@ def _make_lifespan(  # type: ignore[no-untyped-def]
                 stopped = False
             if stopped:
                 runtime.close()
+                if data_lease is not None:
+                    data_lease.close()
             else:
                 logging.getLogger(__name__).error(
                     "bridge shutdown unconfirmed, preserving shared resources"

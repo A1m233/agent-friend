@@ -96,6 +96,12 @@ impl ProcessJob {
     }
 }
 
+pub(super) enum TreeStatus {
+    Running,
+    DescendantsOnly,
+    Exited(ExitStatus),
+}
+
 pub(super) struct ServiceProcess {
     child: Child,
     output_threads: Vec<thread::JoinHandle<()>>,
@@ -189,16 +195,27 @@ impl ServiceProcess {
     }
 
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let root = self.child.try_wait()?;
+        match self.status()? {
+            TreeStatus::Exited(status) => Ok(Some(status)),
+            TreeStatus::Running | TreeStatus::DescendantsOnly => Ok(None),
+        }
+    }
+
+    /// A launcher may return while its Python service (or an unrelated worker
+    /// still holding this generation's files) remains inside the owned tree.
+    pub(super) fn status(&mut self) -> io::Result<TreeStatus> {
+        let Some(root) = self.child.try_wait()? else {
+            return Ok(TreeStatus::Running);
+        };
         #[cfg(windows)]
         if self.job.active_processes()? != 0 {
-            return Ok(None);
+            return Ok(TreeStatus::DescendantsOnly);
         }
         #[cfg(unix)]
-        if root.is_some() && self.signal_group(0)? {
-            return Ok(None);
+        if self.signal_group(0)? {
+            return Ok(TreeStatus::DescendantsOnly);
         }
-        Ok(root)
+        Ok(TreeStatus::Exited(root))
     }
 
     // ESRCH proves this generation is gone. Forget the ID before it can be reused.
@@ -552,6 +569,10 @@ mod tests {
             ServiceProcess::spawn(&mut fixture_command(&fixture.0, "root-exit"), Some(&parent))
                 .unwrap();
         wait_for(|| process.child.try_wait().unwrap().is_some());
+        assert!(matches!(
+            process.status().unwrap(),
+            TreeStatus::DescendantsOnly
+        ));
         assert!(fixture.locked());
         assert!(process.try_wait().unwrap().is_none());
         drop(process);

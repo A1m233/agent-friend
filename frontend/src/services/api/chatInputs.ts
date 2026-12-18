@@ -11,7 +11,10 @@ export interface InputReceipt {
   sessionCreatedAt?: string;
 }
 
-export type InputTarget = { kind: "existing"; createdAt: string } | { kind: "new" };
+/** The original startup shape stays text-only. Older servers reject an unknown purpose. */
+export type InputTarget = ({ kind: "existing"; createdAt: string } | { kind: "new" }) & {
+  purpose?: "ordinary";
+};
 export type ChatInput = RunStreamInput & {
   messageId: string;
   inputTarget?: InputTarget;

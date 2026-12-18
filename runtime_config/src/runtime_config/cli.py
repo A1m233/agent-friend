@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import sys
 from collections.abc import Sequence
 
 from .credentials import ALL_CREDENTIAL_NAMES, CREDENTIAL_BUNDLES
+from .maintenance import DataAccessError, data_access
 from .policy import ConfigMode, credential_source_for_mode, normalize_config_mode
 from .sources import KeyringSource
 
@@ -88,6 +90,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_status(mode)
         return 0
 
+    try:
+        with data_access():
+            return _write(args)
+    except DataAccessError as exc:
+        print(f"无法安全修改凭据，请先完成数据维护并重试。({exc})", file=sys.stderr)
+        return 1
+
+
+def _write(args: argparse.Namespace) -> int:
     store = KeyringSource()
     if args.command == "set":
         _set_one(store, args.name)

@@ -280,7 +280,7 @@ fn regular_header(size: u64) -> Header {
     header
 }
 
-fn source_hash(source: &ArchivePayload) -> Result<(u64, String), String> {
+pub(super) fn source_hash(source: &ArchivePayload) -> Result<(u64, String), String> {
     match source {
         ArchivePayload::File(path) => {
             let mut input =
@@ -301,7 +301,7 @@ fn source_size(source: &ArchivePayload) -> Result<u64, String> {
     }
 }
 
-fn copy_with_hash(
+pub(super) fn copy_with_hash(
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<(u64, String), String> {

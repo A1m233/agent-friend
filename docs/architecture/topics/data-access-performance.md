@@ -6,6 +6,8 @@
 2. [桌面壳][shell]可在服务准备期间展示窗口。安装态仍[逐文件验证][package]，[迁移恢复][migration]失败会阻止普通启动。提交要等连接、模型配置、运行校准和目标条件就绪。响应丢失按[原请求核对收件][persistence]，打开历史失败也要保留已确认的收件事实。
 3. 回执可以早于执行者绑定。核对一次发送时，分别追踪提交、持久化收件、[调度开始与日志中的执行开始][lifecycle]、[具体输入的采纳][meaning]和首个主模型请求。测量各自的时间和次数，避免把客户端收到回执的时间当成服务端开始执行的时间。
 
+**重连时会重复查几次？** 首页未选会话也要[校准全局运行][sync]。启动、上线和推送重连同时触发时，共用在途的运行列表查询。校准、历史刷新与手动回查也可共用[同一条消息的在途回执查询][delivery]。Bridge 换代后应重新查，不等待旧实例的响应。
+
 ### 同一会话正在预热或恢复
 
 [收件路由][input-route]从入场校验起取得[前台优先权][py:SessionManager.foreground_execution]，[执行端][requests]接续保护恢复、绑定和重试。期间轮询不能重启预热。未完成的预读可以取消，仍有效的就绪结果连同写入租约交给前台。
@@ -40,6 +42,8 @@
 沿 [183 读取审计][audit]追查历史消费者时，先看实施后的迁移对账，再核对当前调用链。[结构检查][structure]覆盖已知全读入口与回调。判断业务范围是否合适，还需固定结果量，增加无关历史，覆盖命中、未命中和空页。对照[冷热读取回归][read-tests]与[输入查询回归][input-tests]，同时检查 SQL 步数、[正文解码量][read-cost]、[文件读取量][file-cost]和内存遍历。有效上下文或实际输出本身增长时，单独记录这部分开销。
 
 [startup-text]: ../../../frontend/src/stores/startupText.ts
+[sync]: ../../../frontend/src/stores/sessionSync.ts
+[delivery]: ../../../frontend/src/stores/chatInputDelivery.ts
 [shell]: ../../../frontend/src-tauri/src/lib.rs
 [persistence]: session-persistence.md
 [meaning]: session-semantics.md

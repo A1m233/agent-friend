@@ -11,7 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from agent.command_runtime.workspace import session_workspace_path
-from agent.paths import attachments_dir, command_workspaces_dir, sessions_dir
+from agent.paths import attachments_dir, command_workspaces_dir, sessions_dir, user_data_dir
+from runtime_config.maintenance import data_access
 
 from agent import (
     BUILTIN_DEFAULT_PERSONA_ID,
@@ -170,4 +171,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "output", type=Path, help="New external directory for fixture and screenshots"
     )
-    seed(parser.parse_args().output.resolve())
+    output = parser.parse_args().output.resolve()
+    with data_access(user_data_dir()):
+        seed(output)

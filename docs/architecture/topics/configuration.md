@@ -6,8 +6,9 @@
 
 | 观察到的现象 | 核对入口与生效边界 |
 | --- | --- |
-| 点击后控件立即改变 | [前端设置接口][client]的 `setSetting` 和 `useSetting` 先更新本地缓存或控件。调用失败时回退本地值。普通 `set_setting` 校验键和值，用 plugin-store 保存整份设置，成功后更新 Rust 快照并广播 `settings://changed`。广播也可能报错，这时磁盘和 Rust 已经更新，可用 `get_setting` 复核。 |
-| 重载页面后短暂显示旧值 | 初始化脚本注入应用启动时的设置。[窗口监听][listener]先订阅变更，再读 Rust 当前快照。读取期间收到变更就重读，最多尝试三次。读取失败或持续变化时保留缓存。 |
+| 点击后控件立即改变 | [前端设置接口][client]把待保存的值叠加在本窗已确认快照上。授权等判断使用已确认值。仅当前写入可撤销自己的预览。请求失败时通过 `get_setting` 核对，保留其他窗口的更新，明确的拒绝仍返回调用方。 |
+| 设置已保存，但另一个窗口尚未同步 | 普通 `set_setting` 先校验并保存整份设置，再更新 Rust 快照、广播 `settings://changed` 并处理相应的本机操作。保存回执包含快照、广播结果及本机应用失败标记。广播失败不撤销保存，也不跳过电源策略刷新等步骤。 |
+| 重载或重新显示窗口后短暂出现旧值 | 初始化脚本注入首帧设置。[窗口监听][listener]先订阅再读，聚焦或重新可见时补读。同一壳内按 `settingsRevision` 接受新快照，忽略迟到的旧版本。兼容无修订号的旧事件时，读取期间收到变更才重读，最多尝试三次。读失败保留已知值。 |
 | 新建对话用新模型，原草稿仍用旧模型 | [新草稿][draft]创建时取 `chatModel`。模型设置页[先校验再保存][selection]，不重启 Bridge。已打开的草稿与既有会话各有自己的选择。省略模型直接请求 Bridge 时另用服务默认值。详见[模型切换与执行快照][providers]。 |
 | 同一会话的通知或记忆用了另一模型 | [生成通知文案][py:NotificationGenerator.generate]时从磁盘读取 `chatModel`，兼容旧选择。记忆模型由[运行配置工厂][py:resolve_bridge_runtime_config]解析，下一次[抽取][py:Extractor.extract]绑定执行时重读 `memoryModel` 和推理档位，已绑定的抽取继续使用原模型。 |
 
@@ -26,7 +27,7 @@
 | 归属 | 位置和来源 |
 | --- | --- |
 | 会话、记忆、人格、附件等用户数据 | [Python 路径入口][py:user_data_dir]按平台解析，桌面通过 [Rust 路径入口][paths]找到同一数据根。生产命名空间为 `agent-friend`。Windows 使用 Roaming，macOS 使用 Application Support，Linux 使用 XDG 数据目录。 |
-| 窗口设置和界面状态 | 系统配置目录下，生产命名空间为 `com.agentfriend.desktop`。Windows 的正式设置在 Roaming。启动无法加载正式文件时尝试兼容旧 Local 文件，再回退到默认值。迁入旧设置时补齐缺失的模型字段并尝试写回。最近会话等界面状态由 [UI 状态存储][ui]另存。 |
+| 窗口设置和界面状态 | 系统配置目录下，生产命名空间为 `com.agentfriend.desktop`。Windows 的正式设置在 Roaming，只有文件缺失才查旧 Local 位置。启动先只读预览，读错可用默认值显示首帧。[迁移核对][migration]后重读，确认有效再做兼容写回。仍无法读取或写回时阻止普通启动，保留原文件。最近会话等界面状态由 [UI 状态存储][ui]另存。 |
 | 日志和隔离 | [日志根][py:log_dir]独立于用户数据。Windows 使用 Local 下的日志目录。测试或回放可分别覆盖 `AGENT_FRIEND_DATA_DIR` 和 `AGENT_FRIEND_LOG_DIR`。更换数据根并不会同步切换设置命名空间、系统凭据服务或桌面实例域。 |
 | 服务进程参数 | [BridgeSettings][py:BridgeSettings] 与 [VoiceBridgeSettings][py:VoiceBridgeSettings]在启动时分别读取 `AGENT_BRIDGE_`、`VOICE_BRIDGE_` 前缀的设置。Bridge 某些存储路径可被单项覆盖，排查时还要核对实际注入的路径。 |
 
@@ -38,7 +39,7 @@
 
 ## 密钥已保存，为什么还提示等待应用？
 
-**内置服务及工具凭据**由 [Rust 按组处理][groups]。候选值暂存到系统凭据库，按操作 ID 关联。[Bridge 校验入口][py:register_runtime_credential_routes]核对调用方和暂存操作。[支持在线校验的组][groups]在明确无效时保留原值，校验无法完成时等待用户确认。其他组检查所需字段。校验状态文件记录版本、结论、检查时间与状态码，不保存密钥。
+**内置服务及工具凭据**由 [Rust 按组处理][groups]。候选值暂存到系统凭据库，按操作 ID 关联。[Bridge 校验入口][py:register_runtime_credential_routes]核对调用方和暂存操作。[支持在线校验的组][groups]在明确无效时保留原值，校验无法完成时等待用户确认。其他组检查所需字段。校验状态文件记录版本、结论、检查时间与状态码，不保存密钥。各组可并行校验，写共享文件时串行读改和替换。只有文件缺失可按空处理，读取失败、格式损坏或版本不支持时保留原文件。
 
 正式保存后，`persisted` 表示已写入，`applied` 表示服务应用步骤成功。环境变量覆盖可阻止新值生效。模型及工具组请求重启 Bridge，火山语音组请求重启 Voice。服务有活动任务或重启失败时，已保存的值仍在，解除阻塞后可重试应用。核对服务实际使用的值时仍须看来源优先级。
 
@@ -46,7 +47,7 @@
 
 ## 从哪里验证这些分界？
 
-- 窗口侧核对[订阅与快照竞态][listener-test]、[引导完成和关闭][wizard-test]及[更改模型默认值的作用域][selection-test]。
+- 窗口侧核对[订阅与快照竞态][listener-test]、[漏收广播与待保存值][setting-test]、[引导完成和关闭][wizard-test]及[更改模型默认值的作用域][selection-test]。原生侧对照[设置读取与保存后广播失败][settings]和[校验状态文件保护][groups]。
 - 服务侧对照[来源优先级与旧凭据][sources-test]、[桌面默认值和 Bridge 缺省值][py:test_desktop_chat_model_setting_does_not_change_bridge_fallback]及[提醒设置读取失败][py:test_reminder_notification_mode_reads_all_and_keeps_last_valid]。
 - 凭据更新覆盖[过期操作与缺字段][py:test_missing_required_field_and_stale_operation_are_rejected_safely]、[提交后目录无效时的阻塞][py:test_invalid_committed_configuration_keeps_admission_blocked]和[更换地址前后的执行][py:test_execution_keeps_old_endpoint_while_next_execution_reads_edit]。
 
@@ -87,6 +88,7 @@
 [connections]: ../../../frontend/src-tauri/src/model_connections.rs
 [py:register_routes]: ../../../agent_bridge/src/agent_bridge/model_connections/routes.py
 [listener-test]: ../../../frontend/src/lib/settings/listen.test.ts
+[setting-test]: ../../../frontend/src/lib/settings/useSetting.test.ts
 [wizard-test]: ../../../frontend/src/pages/onboarding/Onboarding.test.ts
 [selection-test]: ../../../frontend/src/pages/settings/components/modelSettingPersistence.test.ts
 [sources-test]: ../../../runtime_config/tests/test_sources.py

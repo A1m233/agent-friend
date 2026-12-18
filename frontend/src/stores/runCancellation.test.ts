@@ -216,4 +216,17 @@ describe("run cancellation intent", () => {
     second.coordinator.setRuntime("runtime-b");
     expect(values.size).toBe(0);
   });
+
+  it("does not retry a stored stop after the new window already knows another instance", async () => {
+    const { storage } = windowStorage();
+    const first = setup(() => storage);
+    first.cancel.mockRejectedValueOnce(new Error("offline"));
+    await first.coordinator.request(run());
+    const second = setup(() => storage);
+    second.coordinator.setRuntime("runtime-b");
+    second.coordinator.restore();
+    await second.coordinator.retry();
+    expect(second.cancel).not.toHaveBeenCalled();
+    expect(second.coordinator.has("run-a")).toBe(false);
+  });
 });

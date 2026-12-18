@@ -74,6 +74,7 @@ from ..session_deletion import register_delete_routes
 from ..session_turns import SessionTurnCoordinator
 from .runs import DESKTOP_TEXT_CONTROL_SCOPE
 from .session_reads import read_session, stream_session_records
+from .voice_sessions import register_voice_session_routes
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,7 @@ class SessionPatchBody(BaseModel):
 def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     """把 meta 路由挂到 :class:`FastAPI` 实例。"""
     router = APIRouter(prefix="/v1", tags=["meta"])
+    register_voice_session_routes(router, runtime)
     mgr = runtime.persistent_session_manager
     # Titles can change during a turn, but not during a hard delete. In particular,
     # a successful rename must not invalidate a validated archive search.
@@ -213,6 +215,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 "reasoningPreset": session.current_model_config.reasoning_preset,
                 "created_at": session.created_at.isoformat(),
                 "supports_input_target": True,
+                "supports_ordinary_input_target": True,
                 "navigation_visible": visible,
                 "read_only": session.origin_kind == "inner_world",
                 **approval.to_dict(),
@@ -1027,6 +1030,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     )
                 stack.enter_context(runtime.turn_coordinator.try_hold(session_id))
                 session = mgr.open_for_execution(session_id)
+                if runtime.voice_calls.has_owner(session_id):
+                    raise SessionBusyError("该会话正在通话，请先挂断")
                 conv = mgr.start_conversation(session)
                 conv.switch_channel(body.channel)
         except SessionNotFoundError as e:

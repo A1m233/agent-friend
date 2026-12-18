@@ -54,6 +54,7 @@ export function createRunCancellation(options: {
 
   function forget(runId: string) {
     if (!intents.delete(runId)) return;
+    flights.delete(runId);
     observedVersions.delete(runId);
     retryAfterFlight.delete(runId);
     publish();
@@ -152,7 +153,8 @@ export function createRunCancellation(options: {
           const row = value as Partial<CancellationIntent>;
           if (
             typeof row.runId !== "string" || !row.runId || typeof row.sessionId !== "string" || !row.sessionId
-            || (row.runtimeId !== null && typeof row.runtimeId !== "string")
+            // A reloaded window cannot bind an unowned old cancellation to a new service.
+            || typeof row.runtimeId !== "string" || !row.runtimeId || (runtimeId && row.runtimeId !== runtimeId)
             || (row.phase !== "requesting" && row.phase !== "accepted" && row.phase !== "finalizing")
           ) continue;
           // Reconstruct the whitelist, never retain unknown fields from storage.
@@ -166,8 +168,11 @@ export function createRunCancellation(options: {
       publish();
     },
     request(run: RunSnapshot) {
+      if (runtimeId && run.runtime_instance_id && run.runtime_instance_id !== runtimeId) {
+        return Promise.resolve<StopRequestOutcome>("pending");
+      }
       const existing = intents.get(run.run_id);
-      if (existing) return attempt(existing);
+      if (existing) return matches(existing, run) ? attempt(existing) : Promise.resolve<StopRequestOutcome>("pending");
       const intent: CancellationIntent = {
         runId: run.run_id, sessionId: run.session_id,
         runtimeId: run.runtime_instance_id ?? runtimeId, phase: "requesting",

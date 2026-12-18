@@ -5,23 +5,26 @@ requirement.md AC-7（结构层 + 边界）：bridge push 端点路由正确挂�
 过滤、agent_runtime=None 时 503、kinds=空 时 400、Content-Type 是
 ``text/event-stream``。
 
-**为什么不测 SSE chunk-level 内容**：httpx ``AsyncClient`` + ``ASGITransport``
-对长 SSE generator 的 chunk 流式投递不可靠（chunk 缓冲到 connection 关闭前不
-flush），同步 ``TestClient.stream`` 配 ``iter_lines`` 同样问题。fan_out_event +
-thread→asyncio bridge + envelope 编码的核心机制已由 ``test_runtime_dispatch``
-用 side event loop 真实验证；真起 uvicorn + dev CLI 的端到端验证留 M14.8 手工跑。
+退出回归使用本机临时端口和真实 Uvicorn，保留读端连接直到服务自行退出。
 """
 
 from __future__ import annotations
 
+import asyncio
+import socket
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
+import uvicorn
 from agent.runtime import AgentRuntime
 from agent_bridge.app import create_app_with_runtime
 from agent_bridge.assembly import BridgeRuntime
+from agent_bridge.lifecycle import BridgeLifecycleController, register_lifecycle_routes
+from agent_bridge.push import register_routes as register_push
+from agent_bridge.routes.runs import register_routes as register_runs
 from agent_bridge.settings import BridgeSettings
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agent import (
@@ -89,6 +92,77 @@ def _build_runtime(tmp_path: Path, *, with_agent_runtime: bool) -> BridgeRuntime
 @pytest.fixture
 def runtime(tmp_path: Path) -> BridgeRuntime:
     return _build_runtime(tmp_path, with_agent_runtime=True)
+
+
+@pytest.mark.parametrize("open_views", [0, 2])
+async def test_uvicorn_exits_with_a_push_client_that_never_disconnects(
+    runtime: BridgeRuntime, open_views: int
+) -> None:
+    app = FastAPI()
+    server = uvicorn.Server(
+        uvicorn.Config(app, log_config=None, access_log=False, lifespan="off", ws="none")
+    )
+    controller = BridgeLifecycleController(
+        runtime, token="fixture", shutdown_callback=lambda: setattr(server, "should_exit", True)
+    )
+    app.state.lifecycle_controller = controller
+    register_lifecycle_routes(app, controller)
+    register_push(app, runtime)
+    register_runs(app, runtime)
+    engine = runtime.agent_runtime
+    assert engine is not None
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        host, port = sock.getsockname()
+        clients: list[asyncio.StreamWriter] = []
+        engine.start()
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    if task.done():
+                        await task
+                        pytest.fail("server stopped before startup")
+                    await asyncio.sleep(0.01)
+                push, writer = await asyncio.open_connection(host, port)
+                clients.append(writer)
+                writer.write(b"GET /push/subscribe HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                await writer.drain()
+                await push.readuntil(b"heartbeat")
+                views = []
+                for _ in range(open_views):
+                    view, pin = await asyncio.open_connection(host, port)
+                    clients.append(pin)
+                    pin.write(b"GET /v1/sessions/room/usage HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    await pin.drain()
+                    await view.readuntil(b"data: ready\n\n")
+                    views.append(view)
+                assert len(runtime.session_residency._users.get("room", ())) == open_views
+                reply, control = await asyncio.open_connection(host, port)
+                clients.append(control)
+                control.write(
+                    b"POST /internal/lifecycle/shutdown HTTP/1.1\r\nHost: localhost\r\n"
+                    b"X-Agent-Friend-Lifecycle-Token: fixture\r\nContent-Type: application/json\r\n"
+                    b"Connection: close\r\nContent-Length: 2\r\n\r\n{}"
+                )
+                await control.drain()
+                response = await reply.read()
+                assert b"200 OK" in response and b"shutting_down" in response
+                # Leave the stream open and unread while the server finishes.
+                await asyncio.shield(task)
+                assert engine.listeners.subscriber_count() == 0
+                assert "room" not in runtime.session_residency._users
+                for view in views:
+                    assert (await view.read()).endswith(b"0\r\n\r\n")
+                assert (await push.read()).endswith(b"0\r\n\r\n")
+        finally:
+            for client in clients:
+                client.close()
+            server.should_exit = True
+            await asyncio.wait_for(task, 3)
+            engine.stop()
+            runtime.persistent_session_manager.close()
 
 
 # ===== 边界：no agent_runtime / 空 kinds =====
