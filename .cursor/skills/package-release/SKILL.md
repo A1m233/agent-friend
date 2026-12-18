@@ -10,7 +10,7 @@ description: 在 agent-friend 中执行桌面产品版本管理、Windows 构建
 先按请求选路径，到目标完成即止。
 
 - 版本查询或设置、影响评估、工作区或制品管理只执行所需入口。只发布已有安装包、更新 Release 或整理 changelog 时，直接进入“产品 GitHub Release 与变更说明”。这些动作本身不触发构建、Guide 刷新或安装验收。发布已有正式包须核对原构建的完整矩阵及制品证据，缺失时停止发布。
-- 需要构建或验收时，先按 [dev-workflow](../../rules/dev-workflow.mdc) 和 [windows-installer-integrity](../../rules/windows-installer-integrity.mdc) 判断时机、必要性与等级。每次新构建前按该 Rule 说明理由。仅需冻结验证走 `runtime-only`。还需安装候选时直接走安装包工作流，用同一候选覆盖冻结检查、安装态专项和所需矩阵。
+- 准备构建或验收时，先按 [打包验证时机](../../rules/dev-workflow.mdc#打包验证时机需求与修复) 判断当前是否需要新制品，再按 [windows-installer-integrity](../../rules/windows-installer-integrity.mdc) 核对所需证据和复用范围。仅需冻结验证走 `runtime-only`。还需安装候选时直接走安装包工作流，用同一候选覆盖冻结检查、安装态专项和所需矩阵。
 
 ## 入口
 
@@ -90,8 +90,9 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
    - 本机测试包使用 `all --local-test`，可包含未提交代码。不得把 dirty 的 release/trusted-beta 静默降级为 local-test。只有验证凭据封装本身时才组合 `--local-test --trusted-beta`，该产物仍不可分发。
 4. 先核对当前工作流已记录的候选、报告与 Guide 输入，按 [复用范围](../../rules/windows-installer-integrity.mdc#复用候选与矩阵报告) 从缺失的步骤继续。新构建先完成“首次实际构建的共同前置”。同一候选的所有 smoke 步骤使用同一组 `--guide-repo` 和 `--guide-commit`。
    - 已有匹配的完整报告时，用 `installer-smoke-verify` 核验，或交给第 5 步的生产构建门禁核验。无需重跑矩阵。只需安装态专项时，在已核实身份的候选上补测，不扩大为完整矩阵。
-   - 需要隔离候选且无可用构建时，执行一次 `installer-smoke-build`，保留构建报告。默认由同一候选提供受校验 fixture，只有显式给出已验证 baseline build ID 时才复用历史 baseline。先做必要的安装态专项，避免把未稳定的交互带入矩阵。
-   - 需要 `full-matrix` 且无匹配报告时，用该候选执行 `installer-smoke --smoke-build-report <PATH>`，再用报告、精确 build ID 与安装器运行 `installer-smoke-verify`。验证协议单独变化时，从保留的原构建报告开始重验。校验失败先定位原因，不自动重建。隔离验证完成后回报候选身份、报告路径、结果和未验项。
+   - 当前确需隔离候选且无可用构建时，执行一次 `installer-smoke-build`，保留构建报告。默认由同一候选提供受校验 fixture，只有显式给出已验证 baseline build ID 时才复用历史 baseline。提前取证时，做完所需专项就返回原任务，保留候选供后续复验。
+   - 到达[矩阵验证时机](../../rules/dev-workflow.mdc#打包验证时机需求与修复)、需要 `full-matrix` 且无匹配报告时，用该候选执行 `installer-smoke --smoke-build-report <PATH>`，再用报告、精确 build ID 与安装器运行 `installer-smoke-verify`。验证协议单独变化时，从仍可用的原构建报告开始重验。隔离验证完成后回报候选身份、报告路径、结果和未验项。
+   - 构建或验收中断时，先核实进程、回执和已完成步骤。失败后按[失败回查](../../rules/windows-installer-integrity.mdc#失败后先回查再决定是否重建)判断要继续排查、用原包复测还是重建，不默认从构建开始重跑。
    - 安装器语言发生变化时，`installer-contract` 必须报告交互式 selector 为 `always`。可见 UI 验收同时覆盖无历史语言与已保存 English 的身份；仅在全新隔离身份看到一次 selector，不能证明真实产品升级仍允许选语言。
 5. 调用脚本完成目标构建。准备安装到当前机器时，production `installer|all` 必须附带 `--for-current-install`，让脚本在创建 build workspace 和冻结 runtime 前重新执行同一安装计划并 fail closed。`--trusted-beta --local-test` 使用受治理的下一 beta 版本，`--local-test` 只改变可发布性，不得把候选版本降回项目稳定版本。脚本计算 `effective_verification_level=max(代码 floor, release floor, 用户升档)`，用户传入较低等级不会降档。`full-matrix` production `installer|all` 必须传入已验证的 `--smoke-report <PATH>`。
 6. 构建开始时核对脚本输出的 `package_version`、`release_channel` 和可选 `target_release_version`；回报绝对安装包路径、build ID、精确版本、模式、敏感标识和 SHA/manifest 核验结果。不得把同版本包描述为升级包，不得用 build ID 判断版本先后。失败时原样保留脚本的 fail-closed 原因，不绕过门禁。

@@ -32,7 +32,7 @@
 
 <!-- codex-rule-loading:start -->
 <!-- codex-adapter-format: 2 -->
-<!-- codex-adapter-source-sha256: f347308c7bd172a2762ec865859b7a18118fda8d8603ce04c5b8075831cb1527 -->
+<!-- codex-adapter-source-sha256: 45e9622ad0473b91bc376d1d9dfaa89e5d612bdf4eea1e75cb6e0738a6342060 -->
 ## Codex Rule Loading
 
 This section is generated from Cursor rule frontmatter. Cursor loads some rules automatically; Codex only sees AGENTS.md, so the adapter maps Cursor rule semantics into explicit Codex instructions.
@@ -325,11 +325,15 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 
 ## 打包验证时机（需求与修复）
 
-**开发和排查期间默认不打包。** 按当前问题选最小可用验证。业务逻辑先跑源码测试，窗口、焦点和超时先用原生专项，按钮、图标和输入框交互先用组件测试或已获授权的 Tauri dev。即使整个需求最终需要完整安装矩阵，局部修复也按此顺序迭代。真实桌面视觉验收仍遵守 `frontend-visual-verification`。
+**开发和排查期间默认不打包。** 先明确当前要回答的问题，再选成本最低、能区分结果的验证方式。业务逻辑先跑源码测试，窗口、焦点和超时先用原生专项，交互先用组件测试或已获授权的 Tauri dev。某个验收脚本需要安装包，不能单独证明当前问题需要打包。真实桌面视觉验收仍遵守 `frontend-visual-verification`。
 
-`windowsPackageRequired` / `packageRequired` 和验证等级描述合入前要取得的证据。先完成开发环境可做的验证，待相关代码和交互稳定后，在最终候选上集中补齐。只有用户明确要求现在出包，或必须先取得冻结或安装态独有证据才能继续且没有可用候选时，才提前构建。指纹变化只影响证据复用，不单独触发构建。
+`windowsPackageRequired` / `packageRequired` 和验证等级描述合入前要取得的证据。以整个任务的总耗时为准，确需安装验证时，争取用一个最终候选集中完成专项和所需矩阵。不要为减少次数省略必要验证。
 
-每次准备冻结 runtime 或构建安装包前，按 [windows-installer-integrity](windows-installer-integrity.mdc) 判断必要性、等级和复用范围。仅需验证时到相应证据齐备即止。提交、合入、推送和切换工作树本身不触发打包或重跑矩阵。用 Git diff 核对合入变化，保留原候选与已验内容的关联，不将旧报告当作新包的证据。相同输入只因工作树路径或换行符导致指纹漂移时，停止并报告门禁缺陷，不用重新打包掩盖误判。
+**打包前先看还能推进什么。** 优先完成不依赖新包、结果又可能让当前候选失效的工作。比如另一平台的排查可能改动共享退出逻辑，就先排查。独立且不影响候选的待验项可以并行，仍须记录缺口。用户明确要求现在出包，或下一步必须取得冻结或安装态独有的证据且没有可用候选时，可以提前构建。允许开窗、继续验收或同意合入本身不要求出包。
+
+**完整安装矩阵单独判断。** 提前构建时先做解决当前问题所需的专项。待实现和交互稳定、相关安装态专项通过后，再把所需矩阵安排在合入前的最后一批工程验证中。已经有包不自动触发矩阵。用户明确要求提前跑矩阵时，说明结果适用范围和后续改动可能带来的复验成本。
+
+构建、重建和启动矩阵分别按 [windows-installer-integrity](windows-installer-integrity.mdc) 判断必要性、失败回查和复用范围。证据齐备即止。指纹变化、提交、合入、推送和切换工作树本身不触发打包或重跑矩阵。用 Git diff 核对合入变化，保留原候选与已验内容的关联，不将旧报告当作新包的证据。相同输入只因工作树路径或换行符导致指纹漂移时，停止并报告门禁缺陷，不用重新打包掩盖误判。
 
 ## 验证平台（需求与修复）
 
