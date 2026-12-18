@@ -44,10 +44,10 @@
     },
     "agent-friend-guide": {
       "source_repository": "https://github.com/A1m233/agent-friend-guide",
-      "source_commit": "430f7e4e0002d56bfabd36cf991cc19f7265dd74",
+      "source_commit": "2e928d3dad4008c2a768e1c375c8af87250db90e",
       "source_path": "skills/agent-friend-guide",
       "license": "Apache-2.0",
-      "snapshot_sha256": "e0f717308f84c40b9dc776893d8de6ebd08dcefc50c7c04b6996c13df996ca02"
+      "snapshot_sha256": "c5191a08ea1d046071be3db2c355d591ea1e203a2158d9e98735e9913ae3d57b"
     },
     "pdf": {
       "source_repository": "https://github.com/openai/skills",
