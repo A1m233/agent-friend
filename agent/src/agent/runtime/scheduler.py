@@ -313,7 +313,7 @@ class RunScheduler:
         if release is not None:
             actions.append(release)
         if active:
-            if self._on_cancelled is not None:
+            if self._on_cancelled is not None and not handle.request_only:
                 actions.append(partial(self._on_cancelled, handle.request))
         else:
             self._remove_waiter_locked(handle.request)

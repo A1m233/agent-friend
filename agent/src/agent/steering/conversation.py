@@ -19,20 +19,20 @@ from ..runtime.steering import RunInputBuffer, SamplingPreempted
 from ..session_requests.errors import InputTargetChanged
 from ..session_requests.user_input import InputReceipt, UserInput
 from ..sessions.events import Event
-from ..sessions.mutations import append_to_session, serialized_session
+from ..sessions.mutations import serialized_session
 from ..sessions.steering import applied_input_event, received_user_input
 
 if TYPE_CHECKING:
-    from ..conversation import Conversation
+    from ..conversation_engine.inputs import TurnInputs
 
 _T = TypeVar("_T")
 
 
 class ConversationInputs:
     def __init__(
-        self, conv: Conversation, buffer: RunInputBuffer, stop: Callable[[], None] | None
+        self, turn: TurnInputs, buffer: RunInputBuffer, stop: Callable[[], None] | None
     ) -> None:
-        self.conv = conv
+        self.turn = turn
         self.buffer = buffer
         self.stop = stop
         self.generation = 0
@@ -45,13 +45,13 @@ class ConversationInputs:
         self._events: deque[ConversationEvent] = deque()
 
     def _append(self, event: Event) -> Event:
-        if self.buffer.session_id != self.conv.session.session_id:
+        if self.buffer.session_id != self.turn.session.session_id:
             raise ValueError("input buffer belongs to a different session")
-        append_to_session(self.conv._store, self.conv.session, event)
+        self.turn.append_receipt(event)
         return event
 
     def _publish(self, event: ConversationEvent) -> None:
-        callback = self.conv._control_event_callback
+        callback = self.turn.control_event_callback
         if callback is None:
             self._events.append(event)
         else:
@@ -62,7 +62,7 @@ class ConversationInputs:
             yield self._events.popleft()
 
     def persist(self, message: UserInput) -> InputReceipt:
-        session = self.conv.session
+        session = self.turn.session
         if (
             message.expected_session_created_at is not None
             and session.created_at != message.expected_session_created_at
@@ -70,9 +70,7 @@ class ConversationInputs:
             # Reject a stale steer before interpreting its references in a replacement session.
             raise InputTargetChanged()
         refs = (
-            self.conv._validate_references_for_session(
-                list(message.references), events=session.active_events
-            )
+            self.turn.validate_references(list(message.references), events=session.active_events)
             if message.references
             else []
         )
@@ -86,8 +84,8 @@ class ConversationInputs:
                 and not self.buffer.pending_inputs(),
             },
         )
-        if self.conv._append_received_input is not None:
-            stored = self.conv._append_received_input(session.session_id, event)
+        if self.turn.append_received_input is not None:
+            stored = self.turn.append_received_input(session.session_id, event)
             return InputReceipt(
                 session.session_id,
                 stored.meta["run_id"],
@@ -116,7 +114,7 @@ class ConversationInputs:
             if message.message_id in self._announced:
                 continue
             event = next(
-                e for e in reversed(self.conv.session.events) if e.uuid == message.message_id
+                e for e in reversed(self.turn.session.events) if e.uuid == message.message_id
             )
             self._announced.add(message.message_id)
             self._publish(
@@ -155,12 +153,12 @@ class ConversationInputs:
         message_ids = tuple(m.message_id for m in batch)
         self.generation += 1
         checkpoint = applied_input_event(self.buffer.run_id, self.generation, message_ids)
-        deliveries = self.conv.session.delivery_events_before(message_ids[-1])
+        deliveries = self.turn.session.delivery_events_before(message_ids[-1])
         if deliveries:
             checkpoint = replace(
                 checkpoint, payload={**checkpoint.payload, "delivery_event_ids": deliveries}
             )
-        self.conv._commit_input_checkpoint(checkpoint)
+        self.turn.commit_input_checkpoint(checkpoint)
         if from_buffer:
             self.buffer.mark_applied(message_ids)
         self._publish(InputApplied(self.buffer.run_id, message_ids))
@@ -169,8 +167,7 @@ class ConversationInputs:
             uuid5(NAMESPACE_URL, f"agent-friend/segment/{self.buffer.run_id}/{self.reply_to}")
         )
         latest = batch[-1]
-        self.conv._prompt_surface_override = latest.surface
-        self.conv._interaction_destination_id_override = latest.interaction_destination_id
+        self.turn.select_destination(latest)
         self._publish(
             AssistantSegmentStarted(
                 self.segment_id,

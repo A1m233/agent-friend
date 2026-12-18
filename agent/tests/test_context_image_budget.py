@@ -46,34 +46,35 @@ def test_local_image_candidate_reuses_usage_and_counts_only_new_images(
         Message(role="tool", content="page", meta={"tool_call_id": str(i)}, images=(ref,) * 5)
         for i in range(2)
     ]
-    rendered = conv._project_image_transport([adapter.render_message(m, llm) for m in messages])
+    usage = conv.execution().usage
+    rendered = usage.project_image_transport([adapter.render_message(m, llm) for m in messages])
     anchor = UsageAnchor.from_usage(
         RequestMeasurement.capture(
             rendered,
-            conv._usage_scope(None),
-            compatibility_scope=conv._usage_scope(None, compatibility_only=True),
+            usage.usage_scope(None),
+            compatibility_scope=usage.usage_scope(None, compatibility_only=True),
         ),
         LLMUsage(prompt_tokens=146393, input_token_accounting="inclusive_total"),
     )
     assert anchor is not None
-    conv._usage_anchor = UsageAnchor.restore(anchor.payload()) if restart else anchor
-    estimate = conv._estimate_context_input(messages, None)
+    conv.measurements.usage_anchor = UsageAnchor.restore(anchor.payload()) if restart else anchor
+    estimate = usage.estimate_context_input(messages, None)
     assert estimate.tokens == 146393
     assert estimate.retained_components == 0
     candidate = [
         *messages,
         Message(role="tool", content="new", meta={"tool_call_id": "new"}, images=(ref,)),
     ]
-    grown = conv._estimate_context_input(candidate, None)
+    grown = usage.estimate_context_input(candidate, None)
     assert 1536 <= grown.tokens - estimate.tokens < 17000
     if native:
         assert grown.tokens - estimate.tokens >= 16384
     assert (
         grown.tokens
-        == conv._estimate_rendered_input(
+        == usage.estimate_rendered_input(
             [adapter.render_message(m, llm) for m in candidate],
             None,
-            calibration_key=conv._input_calibration_key(candidate),
+            calibration_key=usage.input_calibration_key(candidate),
         ).tokens
     )
 

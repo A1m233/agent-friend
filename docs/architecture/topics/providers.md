@@ -9,7 +9,7 @@
 | 修改默认对话模型 | [桌面新对话][desktop-default]从 `chatModel` 取模型和推理档位。已有会话保留自己的配置。直接调用创建接口时省略模型，使用 [Bridge 的默认值][py:test_desktop_chat_model_setting_does_not_change_bridge_fallback]。 |
 | 在已有会话切换 | [桌面会话状态][desktop]在空闲且没有待应用配置时提交 `PATCH /v1/sessions/{id}/runtime-config`。执行中选择的模型先通过预检，再存入对应草稿，插话不消耗这份选择。没有活动执行时，发送前先应用草稿配置，失败则不提交该条输入。[启动时发送][startup]可随目标请求指定在原会话应用配置。 |
 | 从 IM 菜单切换 | [IM 控制器][im]与[会话接口][meta]共用[模型变更服务][py:SessionModelService.update]。服务端需取得执行与轮次保护，忙时可返回 `409 session_busy`。 |
-| 仅为一次执行指定模型 | [请求服务][requests]把执行选项中的模型传给 `model_override`。[执行快照][py:Conversation._capture_run_model_snapshot]固定客户端、配置和阶段能力，覆盖同一次执行内的工具续接。临时指定的模型不会写入会话配置。 |
+| 仅为一次执行指定模型 | [请求服务][requests]把执行选项中的模型传给 `model_override`。[执行快照][py:RunScope.capture_run_model_snapshot]固定客户端、配置和阶段能力，覆盖同一次执行内的工具续接。临时指定的模型不会写入会话配置。 |
 | 记忆抽取或生成通知 | 分别使用[记忆模型和桌面默认对话模型][config]，不从这次会话的覆盖项推断。[通知生成][py:NotificationGenerator.generate]只在 `chatModel` 缺失或为 `null` 时才查旧设置 `deepseekModel`，再回退到内置值。设置读取失败或选项格式错误时停止。 |
 
 [会话配置写入][py:SessionManager.update_model_config]校验目标，配置相同时直接返回。有变化时先用工厂构造客户端，再追加一条 `model_config_change`，无需恢复整段对话。只给模型时使用目标默认档位，只给档位时保留当前模型。[读取当前配置][py:Session.current_model_config]从初始值和活动变更推导，兼容旧 `model_change`。下架的内置模型和已删除的自定义引用可以保留在历史里，无法执行时需重新选择，不能按同名自动替换。
@@ -71,7 +71,7 @@ Responses 可在函数结果内传图。[Chat 转换][py:project_chat_tool_image
 [meta]: ../../../agent_bridge/src/agent_bridge/routes/meta.py
 [py:SessionModelService.update]: ../../../agent_bridge/src/agent_bridge/session_models.py
 [requests]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
-[py:Conversation._capture_run_model_snapshot]: ../../../agent/src/agent/conversation.py
+[py:RunScope.capture_run_model_snapshot]: ../../../agent/src/agent/conversation_engine/run.py
 [config]: configuration.md
 [py:NotificationGenerator.generate]: ../../../agent_bridge/src/agent_bridge/notifications/generation.py
 [py:SessionManager.update_model_config]: ../../../agent/src/agent/sessions/manager.py

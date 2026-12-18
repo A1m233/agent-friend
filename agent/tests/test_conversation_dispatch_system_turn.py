@@ -20,6 +20,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+from agent.conversation_engine.skills import TurnSkills
+
 from agent import (
     BUILTIN_DEFAULT_PERSONA_ID,
     Conversation,
@@ -40,6 +43,8 @@ from llm_providers import (
     ModelResponse,
 )
 from memory import ConversationFragment, MemoryContext
+
+from .execution_observer import assert_execution_released, observe_executions
 
 
 @dataclass
@@ -315,7 +320,7 @@ def test_dispatch_system_turn_writes_system_trigger_marker(tmp_path: Path) -> No
 def test_dispatch_system_turn_injects_trailing_user(tmp_path: Path) -> None:
     """021：dispatch_system_turn 把 addendum 注入为 role="user" trailing 消息，
     而不是 role="system"——LLM 看到的 messages 最后一条 role=user + content=addendum。
-    两条 visibility 路径共用这一行 _assemble 调用，两路径都验证。"""
+    两条 visibility 路径都要保持相同的消息顺序。"""
     addendum = "<system_trigger>该睡了</system_trigger>"
 
     # 路径 1: user visibility
@@ -419,11 +424,11 @@ def test_independent_system_runs_reuse_append_only_calendar_context(tmp_path: Pa
     assert all('run="system-run-' not in str(message.get("content") or "") for message in second)
 
 
-def test_model_binding_released_when_turn_preparation_fails(tmp_path: Path) -> None:
+def test_model_binding_released_when_turn_preparation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from contextlib import contextmanager
     from unittest.mock import patch
-
-    import pytest
 
     active = []
 
@@ -437,10 +442,11 @@ def test_model_binding_released_when_turn_preparation_fails(tmp_path: Path) -> N
                 active.pop()
 
     conv = _make_conversation(tmp_path, fake_llm=BoundClient())
+    executions = observe_executions(conv, monkeypatch)
     with (
-        patch.object(conv, "_make_tool_run_context", side_effect=ValueError("fixture")),
+        patch.object(TurnSkills, "make_tool_run_context", side_effect=ValueError("fixture")),
         pytest.raises(ValueError, match="fixture"),
     ):
         list(conv.dispatch_system_turn(source_kind="fixture", system_prompt_addendum="test"))
     assert active == []
-    assert conv._run_model_snapshot is None
+    assert_execution_released(conv, executions[-1])

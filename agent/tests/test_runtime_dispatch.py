@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 
 import pytest
+from agent.conversation_engine.calls import ToolProposals
 from agent.runtime import (
     AgentRuntime,
     PostTurnContext,
@@ -72,6 +73,8 @@ from llm_providers import (
     ModelRequest,
     ModelResponse,
 )
+
+from .execution_observer import assert_execution_released, observe_executions
 
 
 @dataclass
@@ -996,6 +999,7 @@ def test_cancel_while_publishing_tool_result_retains_usage_and_closes_generator(
         ]
     )
     conv = _make_conversation(tmp_path, fake_llm=model, tool_registry=ToolRegistry([tool]))
+    executions = observe_executions(conv, monkeypatch)
     runtime = AgentRuntime(conversation_factory=lambda _: conv)
     original = runtime._listeners.fan_out_event
 
@@ -1017,7 +1021,7 @@ def test_cancel_while_publishing_tool_result_retains_usage_and_closes_generator(
         assert handle.snapshot().outcome == RunOutcome.CANCELLED
         assert handle.snapshot().model_calls == 1
         assert handle.snapshot().total_tool_calls == 1
-        assert conv._active_tool_run_state is None
+        assert_execution_released(conv, executions[-1])
         assert conv._run_usage_callback is None
     finally:
         release.set()
@@ -1038,16 +1042,19 @@ def test_stop_during_final_model_preparation_never_calls_provider(
 
     fake = ImmediateModel()
     conv = _make_conversation(tmp_path, fake_llm=fake)
-    original = conv._validate_pending_compaction_source
+    execution = conv.execution()
+    original = execution.pending.validate_pending_compaction_source
 
     def stop_during_validation() -> None:
         original()
         token.cancel(CancelReason.EXPLICIT_REQUEST)
 
-    monkeypatch.setattr(conv, "_validate_pending_compaction_source", stop_during_validation)
+    monkeypatch.setattr(
+        execution.pending, "validate_pending_compaction_source", stop_during_validation
+    )
     with pytest.raises(RunCancelled):
         list(
-            conv._iter_model_stream(
+            execution.sampling.stream(
                 [{"role": "user", "content": "start"}],
                 tools=None,
                 cancel_check=token.raise_if_cancelled,
@@ -1078,7 +1085,7 @@ def test_stop_between_tool_actions_preserves_completed_results(
         ]
     )
     conv = _make_conversation(tmp_path, fake_llm=fake, tool_registry=ToolRegistry([tool]))
-    original = conv._tool_args_with_invocation_context
+    original = ToolProposals.tool_args_with_invocation_context
 
     def prepare(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = original(*args, **kwargs)
@@ -1090,7 +1097,7 @@ def test_stop_between_tool_actions_preserves_completed_results(
         if stage == "post_hook":
             token.cancel(CancelReason.EXPLICIT_REQUEST)
 
-    monkeypatch.setattr(conv, "_tool_args_with_invocation_context", prepare)
+    monkeypatch.setattr(ToolProposals, "tool_args_with_invocation_context", prepare)
     monkeypatch.setattr(conv, "_tool_post_hook", after_tool)
     events = conv.stream("start", run_id="r", cancel_check=token.raise_if_cancelled)
     if stage in {"request_close", "result_close"}:
@@ -1314,7 +1321,7 @@ def test_formal_command_result_cleans_transient_evidence_after_commit(tmp_path: 
         ]
     )
 
-    conv._append_tool_call_result_event(
+    conv.execution().results.append_tool_call_result_event(
         {
             "id": "call-1",
             "event_id": "event-call-1",

@@ -6,10 +6,10 @@
 
 | 核对的问题 | 事实来源与边界 |
 | --- | --- |
-| 这次能看到哪些工具 | [工厂][py:make_default_registry]按已接入的服务组装工具。[注册表][py:ToolRegistry]拒绝重名，检查参数定义。[对话层][py:Conversation._current_tool_specs]再按入口和模型能力筛选，例如禁用工具的语音请求、缺少图片能力的请求。[能力目录][py:ToolRegistry.render_capability_catalog]按本次公开集合分组，调用仍用扁平工具名。 |
-| 哪项请求能进入审批 | [对话层逐项校验][py:Conversation._finalize_tool_calls]身份、参数对象和公开字段。缺少身份或同批重复 ID 的项记为模型输出拒绝。身份齐全但参数非法的项保留请求与拒绝结果，跳过执行和审批。其他合法项可继续。 |
-| 谁提供执行身份 | [宿主注入][py:Conversation._tool_args_with_invocation_context]会话、运行、入口及工具所需的授权账本等上下文，忽略模型自填的保留字段。[注册表调用][py:ToolRegistry.invoke]在工具入口再按 Draft 7 校验公开参数，路径、归属和权限由对应能力核实。 |
-| 是否已派发 | [对话层][py:Conversation._execute_tool_calls]先记录可配对的请求，再按预算选出可执行项。[派发前复核][py:ConversationInputs.dispatch]可因新插话撤下尚未派发的调用。已派发的工作可能继续生效。[批执行器][py:ToolBatchExecutor.execute]只合并相邻、明确声明可并行的读取，按请求顺序收集结果。 |
+| 这次能看到哪些工具 | [工厂][py:make_default_registry]按已接入的服务组装工具。[注册表][py:ToolRegistry]拒绝重名，检查参数定义。[对话层][py:ContextBuilder.current_tool_specs]再按入口和模型能力筛选，例如禁用工具的语音请求、缺少图片能力的请求。[能力目录][py:ToolRegistry.render_capability_catalog]按本次公开集合分组，调用仍用扁平工具名。 |
+| 哪项请求能进入审批 | [对话层逐项校验][py:ToolProposals.finalize_tool_calls]身份、参数对象和公开字段。缺少身份或同批重复 ID 的项记为模型输出拒绝。身份齐全但参数非法的项保留请求与拒绝结果，跳过执行和审批。其他合法项可继续。 |
+| 谁提供执行身份 | [宿主注入][py:ToolProposals.tool_args_with_invocation_context]会话、运行、入口及工具所需的授权账本等上下文，忽略模型自填的保留字段。[注册表调用][py:ToolRegistry.invoke]在工具入口再按 Draft 7 校验公开参数，路径、归属和权限由对应能力核实。 |
+| 是否已派发 | [对话层][py:ToolBatch.execute]先记录可配对的请求，再按预算选出可执行项。[派发前复核][py:ConversationInputs.dispatch]可因新插话撤下尚未派发的调用。已派发的工作可能继续生效。[批执行器][py:ToolBatchExecutor.execute]只合并相邻、明确声明可并行的读取，按请求顺序收集结果。 |
 
 同一会话内，`tool_call_request` 和 `tool_call_result` 用 `run_id` 与宿主生成的 `event_tool_call_id` 配对。模型协议使用 `tool_call_id`，旧记录可能只有这项，跨运行可重名。命令审批明细里的 `tool_call_id` 接收宿主生成的调用标识。审批的 `request_id` 标识一次决定，[命令进程][commands]另有 `process_id`。同一轮里的多项操作分别核对。
 
@@ -36,21 +36,21 @@
 
 ## 中断后还能确认什么
 
-1. **先读正式结果。** [结果写入][py:Conversation._append_tool_call_result_event]保存正文、错误和工具提供的状态。参数拒绝、预算耗尽、派发前被新输入取代会明确标记未执行。通用写入在工具未声明时把 `executed` 默认为 `true`。判断外部动作还要核对正文、错误码、进程状态和业务回执。超时只说明未及时取得结果，后台动作可能已经发生。
-2. **有请求但缺结果时核对执行者。** [执行检查点][py:Conversation._append_tool_execution_checkpoint_event]记录谁负责操作以及证据引用，可能早于实际启动。[当次中断处理][py:Conversation._finalize_interrupted_tool_calls]对可能开始的调用保留不确定性。[启动和按需恢复][py:ToolTransactionReconciler.reconcile_session]逐项查缺，同实例归属不明、仍在运行或缺少必要查询能力时保持未决。确认原执行者丢失时可追加中断结果。运行还有未配对调用时，恢复器暂不补运行终态。
-3. **分开处理历史展示和重试。** [模型历史修复][py:Conversation._repair_incomplete_model_tool_transactions]优先复用原结果，必要时补中断记录。[会话投影][py:Session._normalize_tool_transactions]将迟到的结果移到原调用组旁，忽略游离、重复结果及未配对请求，原日志顺序不变。投影里看不到某项，仍须查询[未决事务][py:Session.has_unresolved_tool_transactions]。
+1. **先读正式结果。** [结果写入][py:ToolResults.append_tool_call_result_event]保存正文、错误和工具提供的状态。参数拒绝、预算耗尽、派发前被新输入取代会明确标记未执行。通用写入在工具未声明时把 `executed` 默认为 `true`。判断外部动作还要核对正文、错误码、进程状态和业务回执。超时只说明未及时取得结果，后台动作可能已经发生。
+2. **有请求但缺结果时核对执行者。** [执行检查点][py:ToolResults.append_tool_execution_checkpoint_event]记录谁负责操作以及证据引用，可能早于实际启动。[当次中断处理][py:ToolResults.finalize_interrupted_tool_calls]对可能开始的调用保留不确定性。[启动和按需恢复][py:ToolTransactionReconciler.reconcile_session]逐项查缺，同实例归属不明、仍在运行或缺少必要查询能力时保持未决。确认原执行者丢失时可追加中断结果。运行还有未配对调用时，恢复器暂不补运行终态。
+3. **分开处理历史展示和重试。** [模型历史修复][py:ToolResults.repair_incomplete_model_tool_transactions]优先复用原结果，必要时补中断记录。[会话投影][py:Session._normalize_tool_transactions]将迟到的结果移到原调用组旁，忽略游离、重复结果及未配对请求，原日志顺序不变。投影里看不到某项，仍须查询[未决事务][py:Session.has_unresolved_tool_transactions]。
 4. **只读核对原操作。** [调用查询][py:InspectToolCallsTool.invoke]按 `call_ref` 读原参数，[结果恢复][py:ToolResultRecoveryTool.invoke]按 `result_ref` 或 `evidence_ref` 读当前会话有效历史中的结果或证据。分页未完、匹配有歧义或历史损坏均限制结论。[历史正文被压缩][context]时可按原结果引用查证。历史引用无法恢复旧权限、Skill 激活或进程控制权。
 
 [事务恢复回归][recovery-tests]分别覆盖同实例未决、旧实例丢失、损坏证据和并发补写。[模型投影回归][projection-tests]与[历史查询回归][history-tests]分别检查协议配对与只读查询的歧义处理。
 
 [py:make_default_registry]: ../../../agent/src/agent/tools/factory.py
 [py:ToolRegistry]: ../../../agent/src/agent/tools/registry.py
-[py:Conversation._current_tool_specs]: ../../../agent/src/agent/conversation.py
+[py:ContextBuilder.current_tool_specs]: ../../../agent/src/agent/conversation_engine/context.py
 [py:ToolRegistry.render_capability_catalog]: ../../../agent/src/agent/tools/registry.py
-[py:Conversation._finalize_tool_calls]: ../../../agent/src/agent/conversation.py
-[py:Conversation._tool_args_with_invocation_context]: ../../../agent/src/agent/conversation.py
+[py:ToolProposals.finalize_tool_calls]: ../../../agent/src/agent/conversation_engine/calls.py
+[py:ToolProposals.tool_args_with_invocation_context]: ../../../agent/src/agent/conversation_engine/calls.py
 [py:ToolRegistry.invoke]: ../../../agent/src/agent/tools/registry.py
-[py:Conversation._execute_tool_calls]: ../../../agent/src/agent/conversation.py
+[py:ToolBatch.execute]: ../../../agent/src/agent/conversation_engine/tools.py
 [py:ConversationInputs.dispatch]: ../../../agent/src/agent/steering/conversation.py
 [py:ToolBatchExecutor.execute]: ../../../agent/src/agent/tool_runtime/executor.py
 [commands]: command-runtime.md
@@ -78,11 +78,11 @@
 [file-tests]: ../../../agent/tests/test_filesystem_approvals.py
 [mode-route]: ../../../agent_bridge/src/agent_bridge/routes/approvals.py
 [py:test_corrupt_history_remains_readable_only_as_approval_metadata]: ../../../agent_bridge/tests/test_command_approval_routes.py
-[py:Conversation._append_tool_call_result_event]: ../../../agent/src/agent/conversation.py
-[py:Conversation._append_tool_execution_checkpoint_event]: ../../../agent/src/agent/conversation.py
-[py:Conversation._finalize_interrupted_tool_calls]: ../../../agent/src/agent/conversation.py
+[py:ToolResults.append_tool_call_result_event]: ../../../agent/src/agent/conversation_engine/results.py
+[py:ToolResults.append_tool_execution_checkpoint_event]: ../../../agent/src/agent/conversation_engine/results.py
+[py:ToolResults.finalize_interrupted_tool_calls]: ../../../agent/src/agent/conversation_engine/results.py
 [py:ToolTransactionReconciler.reconcile_session]: ../../../agent/src/agent/sessions/recovery.py
-[py:Conversation._repair_incomplete_model_tool_transactions]: ../../../agent/src/agent/conversation.py
+[py:ToolResults.repair_incomplete_model_tool_transactions]: ../../../agent/src/agent/conversation_engine/results.py
 [py:Session._normalize_tool_transactions]: ../../../agent/src/agent/sessions/session.py
 [py:Session.has_unresolved_tool_transactions]: ../../../agent/src/agent/sessions/session.py
 [py:InspectToolCallsTool.invoke]: ../../../agent/src/agent/tools/builtin/tool_call_history/tool.py

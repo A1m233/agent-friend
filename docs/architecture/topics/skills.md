@@ -29,12 +29,12 @@
 - **首个模型请求前**。[开始本轮][py:SkillCatalogService.begin_turn]取已发布目录，逐个校验预选项并捕获包。读取失败或入口与目录不符时可刷新再试一次。ID 缺失、预期版本不符或快照校验失败时返回对应加载错误，不能改选同名项。成功项注入完整入口指引。AG-UI 可通过[激活事件][encoder]报告预选结果。
 - **模型按需读取**。[目录投影][py:render_catalog]仅列允许隐式调用的条目，预算不足会截短描述或省略条目。包内 `agents/openai.yaml` 的 `policy.allow_implicit_invocation` 默认允许，明确关闭或策略解析失败时只允许宿主显式选择。能使用 [skill_read][py:SkillReadTool.invoke] 时，模型提交精确 ID 和理由。[再次激活][py:SkillCatalogService.activate_from_snapshot]先核对本次候选身份，再刷新目录、复查当前策略和内容。宿主保留已绑定的调用来源，模型不能自行声明显式调用。
 
-目录刷新不会自动把新 ID 加入已取得的候选快照。已知 ID 可以重读当前包，同版本复用。重读时若包已失效，宿主会阻止沿用旧绑定。若包改为禁止隐式调用，原先隐式激活的绑定也会被阻止。本轮由宿主显式选择的包仍可按[原调用来源重新校验和加载][update-tests]。已采纳的[同轮插话][py:Conversation._adopt_steering_inputs]若带来显式选择，会按当时目录再取快照，将成功项并入当前工具执行上下文。仅收到插话时还不能推断已加载，见[收件与采纳][meaning]。
+目录刷新不会自动把新 ID 加入已取得的候选快照。已知 ID 可以重读当前包，同版本复用。重读时若包已失效，宿主会阻止沿用旧绑定。若包改为禁止隐式调用，原先隐式激活的绑定也会被阻止。本轮由宿主显式选择的包仍可按[原调用来源重新校验和加载][update-tests]。已采纳的[同轮插话][py:TurnInputs.adopt]若带来显式选择，会按当时目录再取快照，将成功项并入当前工具执行上下文。仅收到插话时还不能推断已加载，见[收件与采纳][meaning]。
 
 | 入口或时机 | 对选择和旧绑定的处理 |
 | --- | --- |
 | 预先绑定 Skill 的定时任务 | [调度器][py:ScheduledTaskRunOrchestrator.dispatch_batch]按任务快照的 ID 在本次提交前激活，记录实际来源和入口版本，携带冻结快照提交。缺服务或激活失败则在提交前结束本次任务。排队期间目录刷新不替换该副本 |
-| 自主陪伴和其他系统触发 | [会话入口][py:Conversation._stream_session_turn]为陪伴触发准备目录，不从系统简报推断用户点名。其他系统触发默认不走普通目录准备 |
+| 自主陪伴和其他系统触发 | [会话入口][py:Execution._execute]为陪伴触发准备目录，不从系统简报推断用户点名。其他系统触发默认不走普通目录准备 |
 | 压缩与新一轮 | [绑定投影][py:render_current_bindings]从当前执行重建有效项及被阻止项。新一轮旧激活与文件范围过期。会话事件 `skill_catalog_state` 和 `skill_context` 只存元数据，不作为普通用户发言或可恢复的授权 |
 | 继续、编辑与重复请求 | [继续原任务][py:Conversation.continue_after_tool_error]从原收件的结构化字段或旧消息关联的选择记录恢复意图，重新校验，不用旧原话匹配新安装的包。编辑重发按新输入处理。已完成请求的幂等重放跳过重新激活 |
 
@@ -111,8 +111,8 @@
 [py:render_activated_skill]: ../../../agent/src/agent/skills/rendering.py
 [py:SkillReadTool.invoke]: ../../../agent/src/agent/tools/builtin/skills/tool.py
 [py:Conversation.stream]: ../../../agent/src/agent/conversation.py
-[py:Conversation._stream_session_turn]: ../../../agent/src/agent/conversation.py
-[py:Conversation._adopt_steering_inputs]: ../../../agent/src/agent/conversation.py
+[py:Execution._execute]: ../../../agent/src/agent/conversation_engine/execution.py
+[py:TurnInputs.adopt]: ../../../agent/src/agent/conversation_engine/inputs.py
 [py:Conversation.continue_after_tool_error]: ../../../agent/src/agent/conversation.py
 [py:ScheduledTaskRunOrchestrator.dispatch_batch]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/runner.py
 [py:render_current_bindings]: ../../../agent/src/agent/skills/lifecycle.py

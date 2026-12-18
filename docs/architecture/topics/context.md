@@ -4,11 +4,11 @@
 
 ## 一次请求要给哪些材料留空间？
 
-[对话执行][conversation]中的首请求、工具续轮和禁用工具的收尾都经过[统一装配][py:Conversation._assemble_stream]。普通新输入先冻结模型历史前缀，业务侧采纳后单独拼入本条，避免把刚写入的内容再发一遍。续轮取已提交的模型历史以及新完成的助手段和工具结果。插话按采纳位置进入，等待工具时先收到的消息可能排在结果后面。
+[对话执行][conversation]中的首请求、工具续轮和禁用工具的收尾都经过[统一装配][py:ContextBuilder.assemble_stream]。普通新输入先冻结模型历史前缀，业务侧采纳后单独拼入本条，避免把刚写入的内容再发一遍。续轮取已提交的模型历史以及新完成的助手段和工具结果。插话按采纳位置进入，等待工具时先收到的消息可能排在结果后面。
 
-1. [运行时预算][py:Conversation._build_runtime_context]取本次模型的有效窗口。[计算常规阈值][py:make_budget_snapshot]时，先为输出与估算误差分别预留空间。计算输入要包括[系统提示和当前宿主事实][prompts]、历史、引用、附件、会回放的推理状态和本次实际发送的工具定义。
-2. [候选估算][py:Conversation._estimate_context_input]使用本地预算渲染，避免在搜索裁剪位置时反复上传。一次搜索可复用投影与估算，发送前按最终消息、工具和设置再检查。被裁掉后必须补回的宿主事实也占预算。见[候选复用和刷新][candidate-tests]。
-3. [请求完成时][py:Conversation._consume_usage]把真实输入用量与这次请求的内容和配置关联。用量缺失、口径不明或缓存分项矛盾时，[本次测量][py:UsageAnchor.from_usage]不能成为下一次的用量锚点。估算偏差另用于校准全量估算。重开时从活动助手或工具请求记录[恢复候选用量][py:Conversation._restore_context_usage]，仍须核对适用范围。缓存命中的输入也占窗口，不能再从总输入中扣掉。
+1. [运行时预算][py:ContextBuilder.build_runtime_context]取本次模型的有效窗口。[计算常规阈值][py:make_budget_snapshot]时，先为输出与估算误差分别预留空间。计算输入要包括[系统提示和当前宿主事实][prompts]、历史、引用、附件、会回放的推理状态和本次实际发送的工具定义。
+2. [候选估算][py:Usage.estimate_context_input]使用本地预算渲染，避免在搜索裁剪位置时反复上传。一次搜索可复用投影与估算，发送前按最终消息、工具和设置再检查。被裁掉后必须补回的宿主事实也占预算。见[候选复用和刷新][candidate-tests]。
+3. [请求完成时][py:Usage.consume_usage]把真实输入用量与这次请求的内容和配置关联。用量缺失、口径不明或缓存分项矛盾时，[本次测量][py:UsageAnchor.from_usage]不能成为下一次的用量锚点。估算偏差另用于校准全量估算。重开时从活动助手或工具请求记录[恢复候选用量][py:Usage.restore_context_usage]，仍须核对适用范围。缓存命中的输入也占窗口，不能再从总输入中扣掉。
 
 [复用用量][py:estimate_input]要求提供方能解释完整请求的输入量。路由、推理回放范围或附件投影等[输入条件][py:input_compatibility_scope]不兼容时回到全量估算。兼容时按组件摘要和出现次数匹配，在已测总量上加新增成本，删掉旧片段也不直接减去猜测值。缩短后的候选可重新全量估算。旧式前缀锚点另需严格匹配请求范围和前缀。
 
@@ -38,8 +38,8 @@
 
 ## 看到压缩进度后，怎么判断能否重用？
 
-- **尚未提交。** 进度开始、摘要生成成功和业务输入落盘都不能证明主请求已被接受。[主请求发送][py:Conversation._iter_model_stream]在最终预算超限或提供方报超窗时，若尚未接受且重试额度允许，丢弃候选，按更低的阈值最多重建一次。请求被接受后，不再因超窗重建。桌面对话在收到文本增量后断线，仍可能按[传输重试策略][providers]撤回未提交的草稿并重试。见[首个候选被拒后两次请求只提交一次压缩][py:test_provider_context_rejection_discards_candidate_and_commits_one_retry]。
-- **提交成功。** 收到文本增量、图片开始或内容、完成事件等接受信号，或流正常结束时，[检查点提交][py:Conversation._commit_pending_context_checkpoints]再次校验历史和配置来源。摘要与工具清理记录随[模型历史、宿主上下文和缓存状态][py:Conversation._commit_pending_model_request_state]一起提交，持久化成功后再发布驻留状态与完成进度。[取消或拒绝时的回归][py:test_candidate_checkpoints_follow_provider_acceptance]同时覆盖普通发送和编辑重发。
+- **尚未提交。** 进度开始、摘要生成成功和业务输入落盘都不能证明主请求已被接受。[主请求发送][py:ModelStream.stream]在最终预算超限或提供方报超窗时，若尚未接受且重试额度允许，丢弃候选，按更低的阈值最多重建一次。请求被接受后，不再因超窗重建。桌面对话在收到文本增量后断线，仍可能按[传输重试策略][providers]撤回未提交的草稿并重试。见[首个候选被拒后两次请求只提交一次压缩][py:test_provider_context_rejection_discards_candidate_and_commits_one_retry]。
+- **提交成功。** 收到文本增量、图片开始或内容、完成事件等接受信号，或流正常结束时，[检查点提交][py:RequestCommit.accept]再次校验历史和配置来源。摘要与工具清理记录随[模型历史、宿主上下文和缓存状态][py:RequestCommit._publish]一起提交，持久化成功后再发布驻留状态与完成进度。[取消或拒绝时的回归][py:test_candidate_checkpoints_follow_provider_acceptance]同时覆盖普通发送和编辑重发。
 - **重开或编辑。** 从[已验证的模型历史][py:restore_rollout]核对[最新摘要][py:resolve_prior_summary]。历史已含该摘要时验证身份、内容、保留尾部及适用的任务锚点，避免再折叠一次。尚未折叠时按记录版本核对连续边界和前缀，旧版只按可验证字段恢复。失效时放弃复用。工具清理记录只沿用仍有效的结果标识。
 - **记忆召回。** [业务覆盖范围][py:bind_business_boundary]只推进到能证明已覆盖的业务事件。日志里先收件、后写工具结果，模型却先见结果、后采纳插话时，边界可能停在收件前。不能把模型消息标识直接用作记忆召回截止点。这条边界决定[自然对话召回][memory]可否再次使用当前会话的记忆。见[两种边界与交错收件][checkpoint-tests]。
 
@@ -47,14 +47,14 @@
 
 [meaning]: session-semantics.md
 [conversation]: conversation.md
-[py:Conversation._assemble_stream]: ../../../agent/src/agent/conversation.py
-[py:Conversation._build_runtime_context]: ../../../agent/src/agent/conversation.py
+[py:ContextBuilder.assemble_stream]: ../../../agent/src/agent/conversation_engine/context.py
+[py:ContextBuilder.build_runtime_context]: ../../../agent/src/agent/conversation_engine/context.py
 [py:make_budget_snapshot]: ../../../agent/src/agent/context/budget.py
 [prompts]: prompts.md
-[py:Conversation._estimate_context_input]: ../../../agent/src/agent/conversation.py
+[py:Usage.estimate_context_input]: ../../../agent/src/agent/conversation_engine/usage.py
 [candidate-tests]: ../../../agent/tests/test_context_candidate_budget.py
-[py:Conversation._consume_usage]: ../../../agent/src/agent/conversation.py
-[py:Conversation._restore_context_usage]: ../../../agent/src/agent/conversation.py
+[py:Usage.consume_usage]: ../../../agent/src/agent/conversation_engine/usage.py
+[py:Usage.restore_context_usage]: ../../../agent/src/agent/conversation_engine/usage.py
 [py:UsageAnchor.from_usage]: ../../../agent/src/agent/context/usage_anchor.py
 [py:estimate_input]: ../../../agent/src/agent/context/usage_anchor.py
 [py:input_compatibility_scope]: ../../../agent/src/agent/context/input_identity.py
@@ -75,11 +75,11 @@
 [py:test_capacity_error_stops_after_one_call_without_fallback]: ../../../agent/tests/test_context_summary_budget.py
 [py:default_context_manager]: ../../../agent/src/agent/context/__init__.py
 [py:SummarizingContextManager._fallback_result]: ../../../agent/src/agent/context/summarizing.py
-[py:Conversation._iter_model_stream]: ../../../agent/src/agent/conversation.py
+[py:ModelStream.stream]: ../../../agent/src/agent/conversation_engine/sampling.py
 [providers]: providers.md
 [py:test_provider_context_rejection_discards_candidate_and_commits_one_retry]: ../../../agent/tests/test_context_summarizing.py
-[py:Conversation._commit_pending_context_checkpoints]: ../../../agent/src/agent/conversation.py
-[py:Conversation._commit_pending_model_request_state]: ../../../agent/src/agent/conversation.py
+[py:RequestCommit.accept]: ../../../agent/src/agent/conversation_engine/pending.py
+[py:RequestCommit._publish]: ../../../agent/src/agent/conversation_engine/pending.py
 [py:test_candidate_checkpoints_follow_provider_acceptance]: ../../../agent/tests/test_turn_context_lifecycle.py
 [py:restore_rollout]: ../../../agent/src/agent/sessions/rollout.py
 [py:resolve_prior_summary]: ../../../agent/src/agent/context/checkpoints.py

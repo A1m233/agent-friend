@@ -45,6 +45,8 @@ from llm_providers import (
     ModelResponse,
 )
 
+from .execution_observer import assert_execution_released, observe_executions
+
 
 @dataclass
 class _RecordingLLM:
@@ -346,7 +348,7 @@ class _SkillCallingLLM:
 
 @pytest.mark.parametrize("autonomous", [False, True])
 def test_model_can_implicitly_select_and_read_skill_in_tool_loop(
-    tmp_path: Path, autonomous: bool
+    tmp_path: Path, autonomous: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     personal = tmp_path / "skills"
     _write_skill(personal, "test-skill", "FIRST VERSION")
@@ -383,6 +385,7 @@ def test_model_can_implicitly_select_and_read_skill_in_tool_loop(
         tool_registry=ToolRegistry([SkillReadTool(skill_service)]),
     )
 
+    executions = observe_executions(conversation, monkeypatch)
     events = list(
         conversation.dispatch_system_turn(
             source_kind="companionship",
@@ -404,8 +407,7 @@ def test_model_can_implicitly_select_and_read_skill_in_tool_loop(
     assert "No governed filesystem search/read tools" in result_event.payload["content"]
     assert result_event.meta["extra"]["skill_activation"]["status"] == "activated"
     assert any(getattr(event, "type", "") == "tool_call_result" for event in events)
-    assert conversation._active_skill_turn_snapshot is None
-    assert conversation._active_tool_run_context is None
+    assert_execution_released(conversation, executions[-1])
     assert any(event.type == "user_message" for event in conversation.session.events) is (
         not autonomous
     )
@@ -416,7 +418,8 @@ def test_semantic_skill_activation_is_available_to_later_command_binding(
 ) -> None:
     conversation, _, service, selection = _conversation(tmp_path)
     snapshot = service.begin_turn()
-    conversation._active_skill_turn_snapshot = snapshot
+    driver = conversation.execution()
+    driver.skills.snapshot = snapshot
     result = SkillReadTool(service).invoke(
         {
             "skill_id": selection.id,
@@ -426,8 +429,8 @@ def test_semantic_skill_activation_is_available_to_later_command_binding(
         }
     )
 
-    conversation._adopt_runtime_skill_activation(result)
-    invocation_args = conversation._tool_args_with_invocation_context(
+    driver.skills.adopt_runtime_skill_activation(result)
+    invocation_args = driver.calls.tool_args_with_invocation_context(
         "exec_command",
         {},
         current_turn_start_idx=None,
@@ -435,7 +438,7 @@ def test_semantic_skill_activation_is_available_to_later_command_binding(
     adopted = invocation_args[COMMAND_SKILL_SNAPSHOT_ARG]
 
     assert [item.record.id for item in adopted.activations] == [selection.id]
-    conversation._append_tool_call_result_event(
+    driver.results.append_tool_call_result_event(
         {
             "id": "skill-call",
             "event_id": "skill-event",
@@ -451,16 +454,17 @@ def test_semantic_skill_activation_is_available_to_later_command_binding(
 def test_terminate_command_receives_hidden_current_run_ownership(tmp_path: Path) -> None:
     conversation, _, _, _ = _conversation(tmp_path)
     context = ToolRunContext.create("")
-    conversation._run_id_override = "run-a"
+    driver = conversation.execution()
+    driver.run.run_id = "run-a"
 
-    file_args = conversation._tool_args_with_invocation_context(
+    file_args = driver.calls.tool_args_with_invocation_context(
         "session_files",
         {"action": "list", COMMAND_SESSION_ID_ARG: "foreign"},
         current_turn_start_idx=None,
     )
     assert file_args[COMMAND_SESSION_ID_ARG] == conversation.session.session_id
 
-    invocation_args = conversation._tool_args_with_invocation_context(
+    invocation_args = driver.calls.tool_args_with_invocation_context(
         "terminate_command",
         {"process_id": "proc_fixture"},
         current_turn_start_idx=None,

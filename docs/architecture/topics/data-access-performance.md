@@ -33,7 +33,14 @@
 
 [空闲增长回归][py:test_idle_notification_cost_is_independent_of_completed_history]固定零待办、游标已追平，仅增加已处理通知。它合计检查一次后台处理与一次增量同步的 SELECT 次数、SQLite 虚拟机步数，并排除主动申请写事务。单条 SQL 也可能扫描整个账本。唤醒遗漏、外部提交和失败重试由同文件的并发与恢复用例另验。
 
+## 每次模型请求和工具审批都要重读会话吗？
+
+驻留会话按[采纳顺序增量更新][py:AppliedHistory.extend]压缩来源、目标与审批可见证据。审批取提案当时可见的范围。摘要可复用已核实的业务前缀，每次仍需核对当前模型历史。改写、失效和冷恢复按原始资料重新确认。见[对照全量重放及读取成本回归][projection-cost]，其中的事件访问次数只度量指定内存路径。
+
 ## 何时允许完整读取？
+
+[py:AppliedHistory.extend]: ../../../agent/src/agent/sessions/active_history.py
+[projection-cost]: ../../../agent/tests/test_session_request_history.py
 
 - 首次建索引、来源变动无法证明前缀连续、损坏核验或执行恢复可能需要扫描日志。把这些成本与健康定点查询分开，取消或失败不能发布不完整结果。
 - 完整导出、旧版未分页历史和[全文召回][py:SessionReader.recall_text]按各自契约覆盖所需范围。全文排名需要相关文本，内部模型记录无需随之装载。

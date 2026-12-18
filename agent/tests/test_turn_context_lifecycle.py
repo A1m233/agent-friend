@@ -237,7 +237,7 @@ def test_edit_reuses_verified_summary_and_records_new_compaction(tmp_path: Path)
     }
     list(conv.edit_resend_latest("edited", expected_user_content="second"))
     assert llm.complete_calls == first_summary_calls
-    assert conv._checkpoint_invalid_reason == ""
+    assert conv.last_context_notes["checkpoint_invalid_reason"] == ""
     list(conv.edit_resend_latest("edited again", expected_user_content="edited"))
     assert llm.complete_calls == first_summary_calls
     assert all(message.get("content") not in {"second", "edited"} for message in llm.received[-1])

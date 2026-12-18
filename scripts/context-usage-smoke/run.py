@@ -103,6 +103,10 @@ def source_identity() -> dict[str, Any]:
         "agent/src/agent/context/protocol.py",
         "agent/src/agent/context/usage_anchor.py",
         "agent/src/agent/conversation.py",
+        *sorted(
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / "agent/src/agent/conversation_engine").glob("*.py")
+        ),
         "llm_providers/src/llm_providers/protocol.py",
         "llm_providers/src/llm_providers/client.py",
         "scripts/context-usage-smoke/run.py",

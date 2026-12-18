@@ -149,7 +149,7 @@ def test_core_barrier_is_host_bound_and_ignores_model_spoofing(tmp_path: Path) -
     def spoof(_: object) -> dict[str, str]:
         return {"status": "ready"}
 
-    without_memory = conv._tool_args_with_invocation_context(
+    without_memory = conv.execution().calls.tool_args_with_invocation_context(
         "bilibili_reply",
         {CORE_MEMORY_BARRIER_ARG: spoof},
         current_turn_start_idx=None,
@@ -171,7 +171,7 @@ def test_core_barrier_is_host_bound_and_ignores_model_spoofing(tmp_path: Path) -
             payload={"content": "我的 UID 是 12345"},
         )
     )
-    args = conv._tool_args_with_invocation_context(
+    args = conv.execution().calls.tool_args_with_invocation_context(
         "bilibili_reply",
         {CORE_MEMORY_BARRIER_ARG: spoof},
         current_turn_start_idx=start,

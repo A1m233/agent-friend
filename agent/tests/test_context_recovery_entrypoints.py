@@ -26,6 +26,7 @@ from llm_providers import (
     ProviderToolCall,
 )
 
+from .execution_observer import observe_executions
 from .test_context_summarizing import _make_conversation
 from .test_long_session_recovery import RecoveringModel, setup_task
 
@@ -141,7 +142,7 @@ def test_one_user_tool_loop_compacts_and_finishes_without_reexecuting_results(
 
 @pytest.mark.parametrize("boundary", ["during_summary", "before_send"])
 def test_cancellation_preserves_accepted_input_without_committing_checkpoint(
-    tmp_path: Path, boundary: str
+    tmp_path: Path, boundary: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     token = CancellationToken()
 
@@ -160,10 +161,12 @@ def test_cancellation_preserves_accepted_input_without_committing_checkpoint(
         event.uuid for event in session.active_events if event.type == "tool_call_result"
     ]
 
+    executions = observe_executions(conv, monkeypatch)
+
     def cancel_check() -> None:
         # Inject cancellation once a completed summary has become a pending
         # checkpoint, before the subsequent provider request is accepted.
-        if boundary == "before_send" and conv._pending_compaction is not None:
+        if boundary == "before_send" and executions[-1].pending.compaction is not None:
             token.cancel(CancelReason.EXPLICIT_REQUEST)
         token.raise_if_cancelled()
 

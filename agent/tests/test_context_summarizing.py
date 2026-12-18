@@ -1367,11 +1367,11 @@ def test_usage_restore_projects_model_once_and_keeps_latest_active_usage(
         return cast(str, original(instance))
 
     monkeypatch.setattr(Session, "current_model", property(counted))
-    conv._restore_context_usage()
+    conv.execution().usage.restore_context_usage()
     assert reads == 1
-    assert conv._last_input_tokens == 1196
+    assert conv.measurements.last_input_tokens == 1196
     # Legacy factors cannot be attributed to the new document delivery policy.
-    assert conv._calibration_by_input == {}
+    assert conv.measurements.calibration_by_input == {}
 
 
 def test_usage_calibration_persists_and_restores_per_model(tmp_path: Path) -> None:

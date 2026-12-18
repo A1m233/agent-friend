@@ -9,6 +9,7 @@ from agent.skills import SkillSelection
 from agent import Conversation, JsonlSessionStore, SkillActivationStatus
 from llm_providers import LLMNetworkError, LLMStreamEvent, LLMTextDelta, LLMTurnDone, ModelRequest
 
+from .execution_observer import observe_executions
 from .test_skill_conversation import (
     _conversation,
     _RecordingLLM,
@@ -57,7 +58,7 @@ def _fail_task(conversation: Conversation, selections: tuple[SkillSelection, ...
 @pytest.mark.parametrize("cold", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
 def test_resume_restores_skill_read_and_live_binding(
-    tmp_path: Path, cold: bool, explicit: bool
+    tmp_path: Path, cold: bool, explicit: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conversation, _, service, selection = _conversation(tmp_path)
     if explicit:
@@ -79,11 +80,12 @@ def test_resume_restores_skill_read_and_live_binding(
         )
 
     bindings: list[str] = []
+    executions = observe_executions(conversation, monkeypatch)
 
     class ResumingLLM(_ReadThenFinishLLM):
         def stream(self, request: ModelRequest) -> Iterator[LLMStreamEvent]:
             if self.received:
-                context = conversation._active_tool_run_context
+                context = executions[-1].run.tool_context
                 assert context is not None
                 activation = context.skill_activations[selection.id]
                 assert activation.resource_root.is_dir()

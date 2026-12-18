@@ -4,7 +4,7 @@
 
 ## 这次对话能用哪些能力
 
-[Bridge 组装运行时][py:build_runtime]时把服务配置和共享的平台服务交给[默认工具工厂][py:make_default_registry]。[本次请求的工具集合][py:Conversation._current_tool_specs]决定模型能选择哪些入口。禁用工具的语音请求会省略整套工具。模型提出调用后，宿主补入会话、运行、来源等上下文，校验、派发和结果配对见[工具调用与审批][tools]。
+[Bridge 组装运行时][py:build_runtime]时把服务配置和共享的平台服务交给[默认工具工厂][py:make_default_registry]。[本次请求的工具集合][py:ContextBuilder.current_tool_specs]决定模型能选择哪些入口。禁用工具的语音请求会省略整套工具。模型提出调用后，宿主补入会话、运行、来源等上下文，校验、派发和结果配对见[工具调用与审批][tools]。
 
 | 用户需要的结果 | 默认注册与缺条件时的表现 |
 | --- | --- |
@@ -25,7 +25,7 @@
 
 | 引用 | 谁维护、何时仍有效 |
 | --- | --- |
-| `evidence_ref` | [工具运行上下文][py:ToolRunContext.register_tool_result]登记工具返回的来源。[对话恢复][py:Conversation._make_tool_run_context]从有效历史中的用户输入和工具结果恢复符合条件的公开证据。仅本次运行有效的引用不会随重开恢复。 |
+| `evidence_ref` | [工具运行上下文][py:ToolRunContext.register_tool_result]登记工具返回的来源。[对话恢复][py:TurnSkills.make_tool_run_context]从有效历史中的用户输入和工具结果恢复符合条件的公开证据。仅本次运行有效的引用不会随重开恢复。 |
 | `resource_ref` | [平台资源表][py:SocialResourceStore.get]按会话查找具体候选。过期、被淘汰或服务重启后可能失效，历史消息中的引用文本无法重建平台资源。 |
 | `continuation_ref` | [作品分页表][py:SocialContinuationStore.get]在内存中保留该会话的作者、排序与下一页。续页只使用对应游标，跨会话或失效时不能推算页码接续。 |
 
@@ -67,14 +67,14 @@
 [py:build_runtime]: ../../../agent_bridge/src/agent_bridge/assembly.py
 [py:make_default_registry]: ../../../agent/src/agent/tools/factory.py
 [py:make_default_social_platform_service]: ../../../agent/src/agent/tools/factory.py
-[py:Conversation._current_tool_specs]: ../../../agent/src/agent/conversation.py
+[py:ContextBuilder.current_tool_specs]: ../../../agent/src/agent/conversation_engine/context.py
 [py:ProductInfoService.query]: ../../../agent/src/agent/product_info/service.py
 [py:CalculateTool.invoke]: ../../../agent/src/agent/tools/builtin/calculate/tool.py
 [py:DateTimeCalculateTool.invoke]: ../../../agent/src/agent/tools/builtin/datetime_calculate/tool.py
 [py:WebSearchTool.invoke]: ../../../agent/src/agent/tools/builtin/web_search/tool.py
 [py:WebFetchTool.invoke]: ../../../agent/src/agent/tools/builtin/web_fetch/tool.py
 [py:ToolRunContext.register_tool_result]: ../../../agent/src/agent/tool_runtime/context.py
-[py:Conversation._make_tool_run_context]: ../../../agent/src/agent/conversation.py
+[py:TurnSkills.make_tool_run_context]: ../../../agent/src/agent/conversation_engine/skills.py
 [py:SocialResourceStore.get]: ../../../agent/src/agent/tools/builtin/social_platforms/resources.py
 [py:SocialContinuationStore.get]: ../../../agent/src/agent/tools/builtin/social_platforms/resources.py
 [py:NearbyPlaceSearchTool.invoke]: ../../../agent/src/agent/tools/builtin/nearby_place_search/tool.py

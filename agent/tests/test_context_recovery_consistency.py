@@ -72,9 +72,10 @@ def test_preflight_removes_orphan_legacy_marker_without_restarting_old_task(tmp_
         ]
     )
     events_before = list(session.events)
-    conv._repair_incomplete_model_tool_transactions()
+    results = conv.execution().results
+    results.repair_incomplete_model_tool_transactions()
     assert [m.content for m in conv._session_model_history.items] == ["current task"]
-    conv._repair_incomplete_model_tool_transactions()
+    results.repair_incomplete_model_tool_transactions()
     assert session.events == events_before
 
 
@@ -118,13 +119,14 @@ def test_preflight_commits_all_interruption_repairs_once(tmp_path: Path) -> None
         )
     recorder = Mock()
     conv._rollout_recorder = recorder
-    conv._repair_incomplete_model_tool_transactions()
+    results = conv.execution().results
+    results.repair_incomplete_model_tool_transactions()
     assert (
         sum(m.meta.get("synthetic") == "turn_aborted" for m in conv._session_model_history.items)
         == 3
     )
     recorder.commit.assert_called_once()
-    conv._repair_incomplete_model_tool_transactions()
+    results.repair_incomplete_model_tool_transactions()
     recorder.commit.assert_called_once()
 
 
@@ -159,7 +161,9 @@ def test_failed_edit_preserves_compacted_prefix_warm_and_cold(
                 store.append_event(session.session_id, event)
                 session.append(event)
 
-        monkeypatch.setattr(conv, "_commit_accepted_user_input", commit_business_only)
+        from agent.conversation_engine.pending import RequestCommit
+
+        monkeypatch.setattr(RequestCommit, "commit_user_input", staticmethod(commit_business_only))
     with pytest.raises(ContextCompactionUnavailableError):
         list(conv.edit_resend_latest("replacement task", run_id="edit"))
     conv._session_model_history.reconcile(session)
@@ -222,7 +226,7 @@ def test_tool_only_legacy_usage_anchor_cannot_cross_input_projection_version(
     )
     scope: dict[str, Any] = {
         "session": session.session_id,
-        "route": conv._active_provider_route_identity(),
+        "route": conv.execution().run.route_identity(),
         "reasoning": conv.current_model_config.reasoning_preset,
         "replay_scope": None,
         "attachment_profile": None,
@@ -246,25 +250,24 @@ def test_tool_only_legacy_usage_anchor_cannot_cross_input_projection_version(
         },
     )
     session.append(event)
-    conv._restore_context_usage()
-    assert conv._usage_anchor is not None
+    execution = conv.execution()
+    execution.usage.restore_context_usage()
+    assert conv.measurements.usage_anchor is not None
     if change == "effort":
         monkeypatch.setattr(
-            conv,
-            "_active_model_config",
+            execution.run,
+            "model_config",
             lambda: ModelRuntimeConfig(session.current_model, "medium"),
         )
-        monkeypatch.setattr(conv, "_llm_client_factory", lambda config: llm)
+        monkeypatch.setattr(execution.usage, "_llm_client_factory", lambda config: llm)
     elif change == "window":
         llm.context_window = 800000
     elif change == "route":
-        monkeypatch.setattr(
-            conv, "_active_provider_route_identity", lambda client=None: "another route"
-        )
-    compatible = conv._usage_scope(None, compatibility_only=True)
-    assert conv._usage_anchor.version == (3 if change == "route" else 4)
-    assert conv._usage_anchor.compatibility_scope != compatible
-    result = conv._estimate_context_input([Message(role="user", content="hi")], None)
+        monkeypatch.setattr(execution.run, "route_identity", lambda client=None: "another route")
+    compatible = execution.usage.usage_scope(None, compatibility_only=True)
+    assert conv.measurements.usage_anchor.version == (3 if change == "route" else 4)
+    assert conv.measurements.usage_anchor.compatibility_scope != compatible
+    result = execution.usage.estimate_context_input([Message(role="user", content="hi")], None)
     assert result.mode == "full_estimate"
     assert result.anchor_tokens == 0
     assert result.tokens < 100

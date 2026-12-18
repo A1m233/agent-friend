@@ -70,6 +70,8 @@ from .models import (
     ConversationPreparer,
     ConversationRunner,
     InteractiveBusyPolicy,
+    ReplayCheck,
+    RequestSnapshot,
     RunCancelResult,
     RunErrorCallback,
     RunExecutionResult,
@@ -369,6 +371,7 @@ class AgentRuntime:
         conversation_factory: ConversationFactory | None = None,
         conversation_preparer: ConversationPreparer | None = None,
         conversation_runner: ConversationRunner | None = None,
+        replay_check: ReplayCheck | None = None,
         error_callback: RunErrorCallback | None = None,
         unbound_terminal_callback: Callable[[RunTerminal], None] | None = None,
         metadata: dict[str, Any] | None = None,
@@ -401,6 +404,7 @@ class AgentRuntime:
             "conversation_factory": conversation_factory,
             "conversation_preparer": conversation_preparer,
             "conversation_runner": conversation_runner,
+            "replay_check": replay_check,
             "error_callback": error_callback or self._default_error_callback,
             "unbound_terminal_callback": unbound_terminal_callback,
             "metadata": metadata or {},
@@ -444,6 +448,8 @@ class AgentRuntime:
             snapshots = list(self._active_run_snapshots.values())
             if include_recent_terminal:
                 snapshots.extend(self._recent_terminal_snapshots.values())
+        # A known replay can still be polled by its own request ID.
+        snapshots = [s for s in snapshots if not isinstance(s, RequestSnapshot)]
         if wanted is not None:
             snapshots = [snapshot for snapshot in snapshots if snapshot.session_id in wanted]
         return sorted(snapshots, key=lambda snapshot: (snapshot.created_at, snapshot.run_id))
@@ -525,13 +531,13 @@ class AgentRuntime:
             if snapshot.run_id in self._recent_terminal_snapshots:
                 return
             self._listeners.ensure_run_journal(snapshot.run_id, snapshot.session_id)
+            previous = self._active_run_snapshots.get(snapshot.run_id)
             if snapshot.status is RunStatus.TERMINAL:
                 self._active_run_snapshots.pop(snapshot.run_id, None)
                 self._recent_terminal_snapshots[snapshot.run_id] = snapshot
                 self._recent_terminal_snapshots.move_to_end(snapshot.run_id)
                 self._prune_recent_terminal_locked(snapshot.finished_at or datetime.now(UTC))
             else:
-                previous = self._active_run_snapshots.get(snapshot.run_id)
                 if previous is not None and previous.version >= snapshot.version:
                     return
                 self._active_run_snapshots[snapshot.run_id] = snapshot
@@ -540,11 +546,16 @@ class AgentRuntime:
                 observer(snapshot)
             except Exception:
                 logger.exception("run receipt observer failed: %s", snapshot.run_id)
+        receipt_only = isinstance(snapshot, RequestSnapshot)
+        if receipt_only and (previous is None or isinstance(previous, RequestSnapshot)):
+            return
+        # When a writer committed the same input during the queue wait, retire
+        # the already displayed waiter, without firing business terminal hooks.
         try:
             self._listeners.publish_run_change(snapshot)
         except Exception:
             logger.exception("run snapshot broadcast failed: %s", snapshot.run_id)
-        if snapshot.status is RunStatus.TERMINAL:
+        if not receipt_only and snapshot.status is RunStatus.TERMINAL:
             for observer in tuple(getattr(self, "_terminal_observers", ())):
                 try:
                     observer(snapshot)
@@ -696,6 +707,21 @@ class AgentRuntime:
                     cancelled=handle.token.is_cancelled,
                 )
         handle.token.raise_if_cancelled()
+        if request.replay_check is not None:
+            if prepared_conv is None:
+                raise RuntimeError("independent replay requires a bound session")
+            try:
+                replay = request.replay_check.resolve(
+                    prepared_conv, handle.token.raise_if_cancelled
+                )
+            except BaseException:
+                handle.restrict_to_receipt(accepted=False)
+                raise
+            if replay is not None:
+                handle.restrict_to_receipt(accepted=True)
+                return self._replay_request(request, handle, replay)
+            if request.replay_check.known_input:
+                raise ValueError("prior message can no longer be verified")
         try:
             with observe_run_phase(logger, run_latency, "pre_turn_hooks"):
                 decision = self._hooks.run_pre_turn(
@@ -977,6 +1003,23 @@ class AgentRuntime:
                 if request.input_buffer is not None:
                     conv.set_control_event_callback(None)
                 reset_session_mutation_context(mutation_token)
+
+    def _replay_request(
+        self, request: RunRequest, handle: RunHandle, events: Iterator[ConversationEvent]
+    ) -> RunExecutionResult:
+        """The scheduler owns cancellation and the receipt, never a new turn."""
+        try:
+            for event in events:
+                handle.token.raise_if_cancelled()
+                handle.emit(event)
+                self._listeners.record_replay(request.session_id, request.run_id, event)
+                if isinstance(event, TurnDone):
+                    return RunExecutionResult(TurnStatus(event.status), event.stop_reason)
+        finally:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+        raise MissingTurnTerminalError(f"replay {request.run_id} ended without TurnDone")
 
     def _dispatch(self, ev: AgentEvent) -> None:
         """单条事件的 dispatch：PreTurn → 跑 conv → fan_out → PostTurn。"""

@@ -14,6 +14,7 @@ from agent.sessions import SessionRolloutRecorder, restore_rollout
 from agent import Conversation, Event
 from llm_providers import LLMUsage
 
+from .execution_observer import observe_executions
 from .test_context_summarizing import _make_conversation, _seed_turns
 from .test_long_session_recovery import RecoveringModel
 
@@ -52,7 +53,7 @@ def test_system_trigger_does_not_invalidate_its_own_compaction(
 
 @pytest.mark.parametrize("interruption", ["cancel", "source_change"])
 def test_system_checkpoint_is_not_committed_after_interruption(
-    tmp_path: Path, interruption: str
+    tmp_path: Path, interruption: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model = RecoveringModel(context_window=20000)
     conv, session, store = _make_conversation(
@@ -66,10 +67,11 @@ def test_system_checkpoint_is_not_committed_after_interruption(
     conv._rollout_recorder = SessionRolloutRecorder(store, session)
     token = CancellationToken()
     interrupted = False
+    executions = observe_executions(conv, monkeypatch)
 
     def interrupt_after_summary() -> None:
         nonlocal interrupted
-        if conv._pending_compaction is not None and not interrupted:
+        if executions[-1].pending.compaction is not None and not interrupted:
             interrupted = True
             if interruption == "cancel":
                 token.cancel(CancelReason.EXPLICIT_REQUEST)
@@ -125,12 +127,13 @@ def test_projection_upgrade_restores_measured_opaque_history_but_checks_new_inpu
         }
     ]
     with monkeypatch.context() as old:
-        old.setattr("agent.conversation.INPUT_PROJECTION_VERSION", "session-files-v2")
+        old.setattr("agent.conversation_engine.usage.INPUT_PROJECTION_VERSION", "session-files-v2")
+        scope = conv.execution().usage.usage_scope
         anchor = UsageAnchor.from_usage(
             RequestMeasurement.capture(
                 rendered,
-                conv._usage_scope(None),
-                compatibility_scope=conv._usage_scope(None, compatibility_only=True),
+                scope(None),
+                compatibility_scope=scope(None, compatibility_only=True),
             ),
             LLMUsage(prompt_tokens=110753, input_token_accounting="inclusive_total"),
         )
@@ -158,6 +161,7 @@ def test_projection_upgrade_restores_measured_opaque_history_but_checks_new_inpu
         prompt_builder=conv._prompt_builder,
         catalog=conv._catalog,
     )
+    current = restarted.execution()
     if change == "text":
         rendered[0]["content"] = "新增的助手文件说明" * 30
     elif change == "opaque":
@@ -170,10 +174,12 @@ def test_projection_upgrade_restores_measured_opaque_history_but_checks_new_inpu
             }
         )
     elif change == "route":
-        monkeypatch.setattr(restarted, "_active_provider_route_identity", lambda: "new-route")
+        monkeypatch.setattr(current.run, "route_identity", lambda: "new-route")
     elif change == "unknown_version":
-        monkeypatch.setattr("agent.conversation.INPUT_PROJECTION_VERSION", "session-files-v99")
-    estimate = restarted._estimate_rendered_input(rendered, None)
+        monkeypatch.setattr(
+            "agent.conversation_engine.usage.INPUT_PROJECTION_VERSION", "session-files-v99"
+        )
+    estimate = current.usage.estimate_rendered_input(rendered, None)
     if change in {"route", "unknown_version"}:
         assert estimate.mode == "full_estimate"
         assert estimate.reason == "request_scope_changed"

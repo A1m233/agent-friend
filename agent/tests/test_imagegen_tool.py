@@ -54,9 +54,10 @@ def test_tool_availability_follows_the_active_route(tmp_path: Path) -> None:
     conv = _make_conversation(tmp_path, fake_llm=model)
     files = SessionFileService(conv._store, AttachmentStore(tmp_path / "assets"), tmp_path)
     conv._tool_registry = ToolRegistry([ImagegenTool(files, FilesystemService())])
-    assert [s["function"]["name"] for s in conv._current_tool_specs() or []] == ["imagegen"]
+    context = conv.execution().context
+    assert [s["function"]["name"] for s in context.current_tool_specs() or []] == ["imagegen"]
     model.spec = ProviderSpec("other/chat", "other-key")
-    assert conv._current_tool_specs() == []
+    assert context.current_tool_specs() == []
 
 
 @pytest.mark.parametrize("native_first", [False, True])

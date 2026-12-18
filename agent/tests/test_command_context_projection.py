@@ -85,7 +85,7 @@ def test_conversation_projects_only_with_recovery_available(tmp_path: Path, reco
     )
     message = successful()
     original = message.content
-    rendered = conv._render_context_message(message)
+    rendered = conv.execution().usage.render_context_message(message)
     assert ("approval" in json.loads(rendered["content"])) != recovery
     assert message.content == original
 

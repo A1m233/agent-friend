@@ -97,6 +97,16 @@ class RunTerminal:
 
 ConversationFactory = Callable[[], "Conversation"]
 ConversationPreparer = Callable[[Callable[[], None]], "Conversation"]
+
+
+@dataclass(frozen=True)
+class ReplayCheck:
+    """Admission can suppress known duplicates. The session owner makes the final decision."""
+
+    known_input: bool
+    resolve: Callable[[Conversation, Callable[[], None]], Iterator[ConversationEvent] | None]
+
+
 RunErrorCallback = Callable[["Conversation", BaseException, "RunRequest"], None]
 ConversationRunner = Callable[
     ["Conversation", "RunRequest", CancellationToken], Iterator["ConversationEvent"]
@@ -141,6 +151,7 @@ class RunRequest:
     input_buffer: RunInputBuffer | None = None
     control_event_callback: Callable[[ConversationEvent], None] | None = None
     unbound_terminal_callback: Callable[[RunTerminal], None] | None = None
+    replay_check: ReplayCheck | None = None
 
     @property
     def session_id(self) -> str:
@@ -177,6 +188,10 @@ class RunSnapshot:
     root_run_id: str | None = None
 
 
+class RequestSnapshot(RunSnapshot):
+    """Scheduler receipt only. Keep the wire shape for polling and cancellation."""
+
+
 RunChangeCallback = Callable[[RunSnapshot], None]
 
 
@@ -198,6 +213,7 @@ class RunHandle:
         self._terminal: RunTerminal | None = None
         self._started_at: datetime | None = None
         self._input_accepted = request.input_accepted
+        self._request_only = request.replay_check is not None and request.replay_check.known_input
         self._version = 1
         self._lock = threading.Lock()
         self._terminal_event = threading.Event()
@@ -298,6 +314,18 @@ class RunHandle:
             self._version += 1
             self._changes.append(self._snapshot_locked())
         self.publish_changes()
+
+    @property
+    def request_only(self) -> bool:
+        with self._lock:
+            return self._request_only
+
+    def restrict_to_receipt(self, *, accepted: bool) -> None:
+        """No execution can start after the owner identifies an earlier message."""
+        with self._lock:
+            self._request_only = True
+            self._input_accepted = accepted
+            self._version += 1
 
     def emit(self, event: object, *, timeout: float = 0.1) -> None:
         self._output.emit(event, self.token, timeout)
@@ -423,7 +451,8 @@ class RunHandle:
         origin = self.request.metadata.get("protocol")
         if origin is None and self.request.event.__class__.__name__ == "SystemTriggerEvent":
             origin = "system_trigger"
-        return RunSnapshot(
+        snapshot_type = RequestSnapshot if self._request_only else RunSnapshot
+        return snapshot_type(
             run_id=self.request.run_id,
             session_id=self.request.session_id,
             status=self._status,

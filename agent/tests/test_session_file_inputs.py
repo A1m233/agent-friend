@@ -187,6 +187,6 @@ def test_image_rejection_rebuilds_without_images_and_preserves_tool_source(
         },
     ]
     recovered = [{"role": "tool", "tool_call_id": "a", "content": "工具图像未提供"}]
-    list(conv._iter_model_stream(messages, tools=None, recovery_builder=lambda: recovered))
+    list(conv.execution().sampling.stream(messages, tools=None, recovery_builder=lambda: recovered))
     assert len(received) == 2 and received[-1] == recovered
     assert client.tool_images_rejected

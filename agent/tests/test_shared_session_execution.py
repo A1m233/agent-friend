@@ -17,6 +17,7 @@ from agent import Conversation
 from llm_providers import LLMStreamEvent, LLMTextDelta, LLMToolCallDelta, LLMTurnDone
 from memory import MemoryContext
 
+from .execution_observer import assert_execution_released, observe_executions
 from .test_assistant_phase import _make_conversation
 from .test_companionship_images import client
 from .test_skill_conversation import _conversation
@@ -41,13 +42,18 @@ def run(conversation: Conversation, autonomous: bool, **kwargs: Any) -> list[Any
     "autonomous,clue,expected", [(False, None, 1), (True, None, 0), (True, "方舟新约定", 1)]
 )
 def test_recall_uses_content_clue_without_turning_it_into_user_authorization(
-    tmp_path: Path, autonomous: bool, clue: str | None, expected: int
+    tmp_path: Path,
+    autonomous: bool,
+    clue: str | None,
+    expected: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conv, model, service, _ = _conversation(tmp_path)
     memory = Mock()
     memory.retrieve.return_value = MemoryContext("约定的时间是五点。", [])
     conv._memory = memory
     conv._post_turn_external = True
+    executions = observe_executions(conv, monkeypatch)
     try:
         run(conv, autonomous, **({"recall_query": clue} if autonomous else {}))
         assert memory.retrieve.call_count == expected
@@ -58,8 +64,7 @@ def test_recall_uses_content_clue_without_turning_it_into_user_authorization(
         assert "<skills_catalog>" in text
         users = [e for e in conv.session.events if e.type == "user_message"]
         assert len(users) == int(not autonomous)
-        assert conv._active_skill_turn_snapshot is None
-        assert conv._active_tool_run_context is None
+        assert_execution_released(conv, executions[-1])
     finally:
         service.stop()
 
@@ -69,6 +74,7 @@ def test_failed_preparation_releases_turn_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, autonomous: bool
 ) -> None:
     conv, _, service, _ = _conversation(tmp_path)
+    executions = observe_executions(conv, monkeypatch)
 
     def fail(*args: Any, **kwargs: Any) -> None:
         raise ValueError("catalog unavailable")
@@ -78,11 +84,10 @@ def test_failed_preparation_releases_turn_overrides(
             patch.setattr(service, "begin_turn", fail)
             with pytest.raises(ValueError, match="catalog unavailable"):
                 run(conv, autonomous, run_id="failed")
-        assert conv._run_id_override is None
-        assert conv._run_model_snapshot is None
-        assert conv._active_skill_turn_snapshot is None
-        assert conv._active_tool_run_context is None
+        failed = executions[-1]
+        assert_execution_released(conv, failed)
         run(conv, autonomous, run_id="next")
+        assert executions[-1].run is not failed.run
     finally:
         service.stop()
 
@@ -97,6 +102,7 @@ def test_provider_retries_preserve_tool_execution_and_cancellation(
     echo = EchoTool()
     conv = _make_conversation(tmp_path, fake_llm=model)  # type: ignore[arg-type]
     conv._tool_registry = ToolRegistry([echo])
+    executions = observe_executions(conv, monkeypatch)
     stopped = False
     calls: list[int] = []
 
@@ -138,4 +144,4 @@ def test_provider_retries_preserve_tool_execution_and_cancellation(
             run(conv, autonomous, cancel_check=check)
     assert len(calls) == (2 if failure == "cancel" else 3)
     assert echo.call_count == 1
-    assert conv._active_tool_run_context is None
+    assert_execution_released(conv, executions[-1])

@@ -205,6 +205,7 @@ def source_identity() -> dict[str, Any]:
     paths = [
         *sorted((ROOT / "agent/src/agent/context").glob("*.py")),
         ROOT / "agent/src/agent/conversation.py",
+        *sorted((ROOT / "agent/src/agent/conversation_engine").glob("*.py")),
         ROOT / "llm_providers/src/llm_providers/protocol.py",
         ROOT / "llm_providers/src/llm_providers/client.py",
         Path(__file__),
