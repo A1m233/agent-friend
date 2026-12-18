@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("@/services/runtime", () => ({ restartLocalService: vi.fn() }));
+vi.mock("@/services/runtime", () => ({ restartLocalService: vi.fn(), getLocalServiceSnapshot: vi.fn() }));
+vi.mock("@/utils/tauri", () => ({ isTauri: vi.fn(() => false) }));
 
 import { invoke } from "@tauri-apps/api/core";
-import { restartLocalService } from "@/services/runtime";
+import { getLocalServiceSnapshot, restartLocalService } from "@/services/runtime";
+import { isTauri } from "@/utils/tauri";
 import {
   deleteRuntimeSecret,
   persistBridgeRuntimeSetting,
@@ -123,6 +125,33 @@ describe("runtime config changes", () => {
     expect(persist).toHaveBeenCalledOnce();
     expect(mockRestartLocalService).toHaveBeenCalledWith("bridge", "request_settings_changed");
     expect(result.applied).toBe(true);
+  });
+
+  it("uses the pre-save instance for restart and preserves a write after a stale restart", async () => {
+    vi.mocked(isTauri).mockReturnValueOnce(true);
+    const original = {
+      service: "bridge", phase: "ready", hostId: "h", revision: 8, generation: 3,
+      instanceId: "A", operationId: "old", desired: true, recovering: false, error: null, lastError: null,
+    } as const;
+    vi.mocked(getLocalServiceSnapshot).mockResolvedValueOnce(original);
+    const persist = vi.fn(async () => {
+      vi.mocked(getLocalServiceSnapshot).mockResolvedValue({ ...original, instanceId: "B", revision: 9 });
+    });
+    mockRestartLocalService.mockRejectedValueOnce(new Error("stale_service_control"));
+    const result = await persistBridgeRuntimeSetting(persist);
+    expect(persist).toHaveBeenCalledOnce();
+    expect(mockRestartLocalService).toHaveBeenCalledWith("bridge", "request_settings_changed", original);
+    expect(result.applied).toBe(false);
+  });
+
+  it("does not restart a newly discovered service on behalf of an unconfirmed original", async () => {
+    vi.mocked(isTauri).mockReturnValueOnce(true);
+    vi.mocked(getLocalServiceSnapshot).mockRejectedValueOnce(new Error("unavailable"));
+    const persist = vi.fn(async () => {});
+    const result = await persistBridgeRuntimeSetting(persist);
+    expect(persist).toHaveBeenCalledOnce();
+    expect(mockRestartLocalService).not.toHaveBeenCalled();
+    expect(result.applied).toBe(false);
   });
 
   it("serializes configuration persistence and restarts", async () => {

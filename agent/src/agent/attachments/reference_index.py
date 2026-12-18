@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
 _BATCH = 64
 
@@ -160,6 +162,36 @@ class ReferenceSource:
 _ASSET = """CASE WHEN j.type='object' THEN
     CASE WHEN json_type(j.value,'$.asset_id')='text' THEN json_extract(j.value,'$.asset_id') END
 END"""
+
+
+def retained_assets(path: Path, sources: tuple[ReferenceSource, ...]) -> set[str]:
+    """Inspect local ledgers while maintenance owns the data root.
+
+    Do not open a normal business store or install/backfill an index during
+    maintenance. Read the authoritative rows, with exactly the GC eligibility
+    and JSON rules. Missing files are normal on a fresh installation.
+    """
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return set()
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("invalid attachment ledger")
+    ids: set[str] = set()
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("BEGIN")
+        for source in sources:
+            rows = conn.execute(
+                f"SELECT {_ASSET} FROM {source.table} s, "
+                f"json_each({source.attachments('s.' + source.body)}) j "
+                f"WHERE {source.live('s.')}"
+            )
+            for (asset,) in rows:
+                if not isinstance(asset, str):
+                    raise ValueError("invalid attachment ownership in " + source.table)
+                ids.add(asset)
+    return ids
 
 
 def lookup(

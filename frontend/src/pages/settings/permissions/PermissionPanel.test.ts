@@ -9,7 +9,8 @@ import { PermissionPanel } from "./PermissionPanel";
 import { workspaceMaintenanceApi } from "@/services/api/workspaceRecovery";
 
 vi.mock("@/stores", () => import("@/stores/commandRuntime"));
-vi.mock("@/lib/permissions", () => ({
+vi.mock("@/lib/permissions", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/permissions")>(),
   usePermissionSnapshot: () => ({ items: [], activeFlow: null, refreshing: false }),
   refreshPermissions: vi.fn().mockResolvedValue({ items: [], activeFlow: null, refreshing: false }),
 }));

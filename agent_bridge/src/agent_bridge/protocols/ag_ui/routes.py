@@ -110,17 +110,29 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     decoded.apply_model_config,
                 )
             elif require_target:
-                raise DecodeError("启动待发送必须指定会话目标")
+                raise DecodeError("受保护的输入必须指定会话目标")
             key = (decoded.thread_id, decoded.user_message_id)
+            drafts = tuple(
+                DraftAttachmentInput(item.draft_id, item.kind) for item in decoded.draft_attachments
+            )
             if lookup_only:
                 assert target is not None
                 # Never share an ACK by ID alone. Verify creation identity,
                 # body fingerprint and durability even after a successful POST.
                 known = request_service.lookup_target_input(
-                    decoded.thread_id, decoded.user_message_id, decoded.new_user_input, target
+                    decoded.thread_id,
+                    decoded.user_message_id,
+                    decoded.new_user_input,
+                    target,
+                    references=decoded.references,
+                    skills=decoded.skills,
+                    draft_attachments=drafts,
                 )
                 if known is None:
-                    raise HTTPException(404, detail={"error": "input_not_found"})
+                    raise HTTPException(
+                        404,
+                        detail={"error": "input_not_found", "message": "尚未确认接收这条消息。"},
+                    )
                 return _receipt(known)
             # Guard lookup from before cold validation through handoff to
             # the writer. Its ticket can outlive this HTTP submission.
@@ -137,10 +149,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                     allow_create=target is None or target.created_at is None,
                     target=target,
                     latency_started_ms=monotonic_ms(),
-                    draft_attachments=tuple(
-                        DraftAttachmentInput(item.draft_id, item.kind)
-                        for item in decoded.draft_attachments
-                    ),
+                    draft_attachments=drafts,
                 )
         except DecodeError as exc:
             raise HTTPException(400, detail=str(exc)) from exc
@@ -245,20 +254,21 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                         capability_resolver=runtime.attachment_capabilities,
                         session_files_available=runtime.session_files_available,
                     )
-                    handle = request_service.submit(
-                        boot=boot,
-                        run_id=decoded.run_id,
-                        user_event_id=decoded.user_message_id,
-                        options=RequestOptions(
-                            attachments=tuple(attachment_plan.resolve()),
-                            model=decoded.requested_model_config if enqueue else None,
-                        ),
-                        references=decoded.references,
-                        skills=decoded.skills,
-                        allow_create=True,
-                        latency_started_ms=received_ms,
-                        detached=enqueue,
-                    )
+                    with attachment_plan.publishing() as refs:
+                        handle = request_service.submit(
+                            boot=boot,
+                            run_id=decoded.run_id,
+                            user_event_id=decoded.user_message_id,
+                            options=RequestOptions(
+                                attachments=tuple(refs),
+                                model=decoded.requested_model_config if enqueue else None,
+                            ),
+                            references=decoded.references,
+                            skills=decoded.skills,
+                            allow_create=True,
+                            latency_started_ms=received_ms,
+                            detached=enqueue,
+                        )
             except SessionRequestError as exc:
                 raise HTTPException(
                     409, detail={"error": exc.kind, "message": exc.message}

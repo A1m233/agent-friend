@@ -1,6 +1,6 @@
 import axios, { type AxiosInstance } from "axios";
 import { BRIDGE_BASE_URL, type LocalService } from "@/constants";
-import { ensureLocalServiceReady } from "@/services/runtime";
+import { ensureLocalServiceReady, probeLocalService, type LocalServiceSnapshot } from "@/services/runtime";
 
 /**
  * 基础请求层（REST 通道）。
@@ -63,6 +63,8 @@ function backendDetailOf(data: unknown): FriendlyError | null {
       : null;
   const code =
     "error" in detail && typeof detail.error === "string" ? detail.error : undefined;
+  // A guarded lookup can establish absence even if the server omitted its human-readable text.
+  if (!message && code === "input_not_found") return { friendly: "未查到原消息的收件记录。", code };
   if (!message) return null;
   return { friendly: message, code };
 }
@@ -87,8 +89,12 @@ export function createHttp(
   service: LocalService = "bridge",
 ): AxiosInstance {
   const http = axios.create({ baseURL, timeout: 30_000 });
+  // Keep the host identity local. A delayed error concerns only the instance
+  // this request started against and must never authorize another HTTP attempt.
+  const targets = new WeakMap<object, LocalServiceSnapshot>();
   http.interceptors.request.use(async (config) => {
-    await ensureLocalServiceReady(service);
+    const target = await ensureLocalServiceReady(service);
+    if (target) targets.set(config, target);
     return config;
   });
   http.interceptors.response.use(
@@ -96,7 +102,13 @@ export function createHttp(
       requireJsonRestResponse(res.data, res.headers["content-type"]);
       return res.data;
     },
-    (err) => Promise.reject(toFriendlyError(err)),
+    (err) => {
+      if (axios.isAxiosError(err) && err.config && !err.response && !axios.isCancel(err)) {
+        const target = targets.get(err.config);
+        if (target) void probeLocalService(target);
+      }
+      return Promise.reject(toFriendlyError(err));
+    },
   );
   return http;
 }

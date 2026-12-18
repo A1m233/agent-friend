@@ -56,6 +56,12 @@ def maybe_relay(args) -> int | None:
     ]
     if args.check_optimistic:
         task_args.append("--check-optimistic")
+    if args.check_recovery:
+        task_args.append("--check-recovery")
+    if args.check_migration:
+        task_args.append("--check-migration")
+    if args.check_service_recovery:
+        task_args.append("--check-service-recovery")
     _write_json(request, {"token": token, "args": task_args})
     print(f"first-chat normal desktop host: {directory}", flush=True)
     subprocess.run(

@@ -505,7 +505,9 @@ fn reconcile_visibility(
     state: &BubbleState,
     inner: &LayoutState,
 ) -> Result<(), String> {
-    let should_show = inner.show_requested && inner.carrier_valid_for(topology_generation(app));
+    let should_show = !crate::exit_windows::closing()
+        && inner.show_requested
+        && inner.carrier_valid_for(topology_generation(app));
     let visible = window.is_visible().unwrap_or(false);
     if should_show && !visible {
         show_without_focus(window)?;
@@ -525,7 +527,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<BubbleState>().inner().clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        loop {
+        while !crate::exit_windows::closing() {
             let requested = state
                 .inner
                 .lock()

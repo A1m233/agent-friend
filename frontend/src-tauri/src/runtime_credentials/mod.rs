@@ -97,6 +97,19 @@ impl RuntimeCredentialCoordinator {
             .clone()
     }
 
+    async fn require_no_confirmation(&self, group: RuntimeConfigGroup) -> Result<(), String> {
+        if self
+            .pending
+            .lock()
+            .await
+            .values()
+            .any(|pending| pending.group == group)
+        {
+            return Err("credential_confirmation_pending".to_string());
+        }
+        Ok(())
+    }
+
     async fn set_operation(
         &self,
         group: RuntimeConfigGroup,
@@ -278,20 +291,40 @@ fn delete_reserved_value(name: &str) -> Result<(), String> {
     }
 }
 
-fn load_state_file() -> RuntimeCredentialStateFile {
-    let Some(path) = paths::runtime_credential_state_path() else {
-        return RuntimeCredentialStateFile::default();
-    };
-    let Ok(raw) = fs::read(&path) else {
-        return RuntimeCredentialStateFile::default();
-    };
-    match serde_json::from_slice::<RuntimeCredentialStateFile>(&raw) {
-        Ok(state) if state.version == STATE_SCHEMA_VERSION => state,
-        Ok(_) | Err(_) => {
-            log::warn!("runtime credential state ignored because it is invalid or unsupported");
-            RuntimeCredentialStateFile::default()
+// Group locks permit concurrent network checks. Their final commits update
+// one shared file and must serialize the entire read/modify/replace sequence.
+static STATE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn state_writer() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    STATE_WRITER
+        .lock()
+        .map_err(|_| "credential_state_lock_failed".into())
+}
+
+fn read_state_file(path: &Path) -> Result<RuntimeCredentialStateFile, String> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RuntimeCredentialStateFile::default());
         }
+        Err(_) => return Err("credential_state_read_failed".into()),
+    };
+    let state: RuntimeCredentialStateFile =
+        serde_json::from_slice(&raw).map_err(|_| "credential_state_invalid")?;
+    if state.version != STATE_SCHEMA_VERSION {
+        return Err("credential_state_unsupported".into());
     }
+    Ok(state)
+}
+
+fn load_state_file() -> Result<RuntimeCredentialStateFile, String> {
+    let path = paths::runtime_credential_state_path()
+        .ok_or_else(|| "runtime credential state directory unavailable".to_string())?;
+    read_state_file(&path)
+}
+
+pub(crate) fn require_validation_state() -> Result<(), String> {
+    load_state_file().map(|_| ())
 }
 
 fn write_state_file(state: &RuntimeCredentialStateFile) -> Result<(), String> {
@@ -307,15 +340,16 @@ fn write_state_file(state: &RuntimeCredentialStateFile) -> Result<(), String> {
         .map_err(|error| format!("runtime credential state serialize failed: {error}"))?;
     fs::write(&temporary, bytes)
         .map_err(|error| format!("runtime credential state write failed: {error}"))?;
-    replace_file(&temporary, &path)
+    let result = replace_file(&temporary, &path);
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 fn replace_file(temporary: &Path, target: &Path) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    if target.exists() {
-        fs::remove_file(target)
-            .map_err(|error| format!("runtime credential state replace failed: {error}"))?;
-    }
+    // Source and target are siblings. A sharing violation must leave the
+    // original state intact, including on Windows.
     fs::rename(temporary, target)
         .map_err(|error| format!("runtime credential state replace failed: {error}"))
 }
@@ -343,7 +377,7 @@ fn matching_validation(
     let Some(revision) = reserved_value(&revision_name(group))? else {
         return Ok((RuntimeCredentialValidationStatus::None, None, None));
     };
-    let state = load_state_file();
+    let state = load_state_file()?;
     let Some(record) = state.groups.get(group.id()) else {
         return Ok((RuntimeCredentialValidationStatus::None, None, None));
     };
@@ -407,14 +441,24 @@ pub(crate) fn cleanup_all_staging() -> Result<(), String> {
     }
 }
 
-pub(crate) fn invalidate_group_binding(group: RuntimeConfigGroup) -> Result<(), String> {
+pub(crate) fn mutate_unstaged_secret(
+    group: RuntimeConfigGroup,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let _writer = state_writer()?;
+    if reserved_value(&stage_operation_name(group))?.is_some() {
+        return Err("credential_operation_pending".into());
+    }
+    let mut state = load_state_file()?;
     delete_reserved_value(&revision_name(group))?;
-    let mut state = load_state_file();
     state.groups.remove(group.id());
-    write_state_file(&state)
+    write_state_file(&state)?;
+    write()
 }
 
 pub(crate) fn clear_all_validation_bindings() -> Result<(), String> {
+    let _writer = state_writer()?;
+    require_validation_state()?;
     for group in RuntimeConfigGroup::ALL {
         delete_reserved_value(&revision_name(group))?;
     }
@@ -476,6 +520,7 @@ fn stage_candidate(
     payload: &ApplyRuntimeCredentialGroupPayload,
     operation_id: &str,
 ) -> Result<Vec<PendingFieldMutation>, String> {
+    let _writer = state_writer()?;
     cleanup_staging(payload.group)?;
     let changes = normalize_changes(payload)?;
     let payload_by_name: HashMap<_, _> = payload
@@ -530,6 +575,7 @@ fn stage_candidate(
 }
 
 fn stage_current_group(group: RuntimeConfigGroup, operation_id: &str) -> Result<(), String> {
+    let _writer = state_writer()?;
     cleanup_staging(group)?;
     let result = (|| -> Result<(), String> {
         let mut configured = HashSet::new();
@@ -562,10 +608,11 @@ fn write_validation_for_revision(
     status: PersistedValidationStatus,
     safe_code: &str,
 ) -> Result<(), String> {
+    let _writer = state_writer()?;
     if reserved_value(&revision_name(group))?.as_deref() != Some(revision) {
-        return Ok(());
+        return Err("credential_revision_changed".into());
     }
-    let mut state = load_state_file();
+    let mut state = load_state_file()?;
     state.groups.insert(
         group.id().to_string(),
         PersistedValidationRecord {
@@ -618,6 +665,14 @@ fn restore_managed_values(
 }
 
 fn persist_staged_operation(pending: &PendingOperation) -> Result<String, String> {
+    let _writer = state_writer()?;
+    // A delete-only operation has no read_staged_set_value call. Check
+    // ownership here too before even the first keyring mutation.
+    if reserved_value(&stage_operation_name(pending.group))?.as_deref()
+        != Some(pending.operation_id.as_str())
+    {
+        return Err("staging_operation_mismatch".into());
+    }
     let mut previous = BTreeMap::new();
     for change in &pending.changes {
         previous.insert(
@@ -626,7 +681,7 @@ fn persist_staged_operation(pending: &PendingOperation) -> Result<String, String
         );
     }
     let previous_revision = reserved_value(&revision_name(pending.group))?;
-    let previous_state = load_state_file();
+    let previous_state = load_state_file()?;
     let apply = (|| -> Result<String, String> {
         for change in &pending.changes {
             match change.action {
@@ -846,6 +901,7 @@ pub async fn apply_runtime_credential_group(
     coordinator: State<'_, Arc<RuntimeCredentialCoordinator>>,
     supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<RuntimeCredentialGroupSnapshot, String> {
+    let _permit = crate::maintenance::admit()?;
     if matches!(
         payload.group,
         RuntimeConfigGroup::Deepseek | RuntimeConfigGroup::Kimi
@@ -854,15 +910,7 @@ pub async fn apply_runtime_credential_group(
     }
     let group_lock = coordinator.group_lock(payload.group);
     let _group_guard = group_lock.lock().await;
-    if coordinator
-        .pending
-        .lock()
-        .await
-        .values()
-        .any(|pending| pending.group == payload.group)
-    {
-        return Err("credential_confirmation_pending".to_string());
-    }
+    coordinator.require_no_confirmation(payload.group).await?;
     let operation_id = random_id();
     update_and_emit(
         &coordinator,
@@ -1039,6 +1087,7 @@ pub async fn confirm_runtime_credential_save(
     coordinator: State<'_, Arc<RuntimeCredentialCoordinator>>,
     supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<RuntimeCredentialGroupSnapshot, String> {
+    let _permit = crate::maintenance::admit()?;
     let candidate = coordinator
         .pending
         .lock()
@@ -1063,6 +1112,7 @@ pub async fn cancel_runtime_credential_operation(
     payload: RuntimeCredentialOperationPayload,
     coordinator: State<'_, Arc<RuntimeCredentialCoordinator>>,
 ) -> Result<RuntimeCredentialGroupSnapshot, String> {
+    let _permit = crate::maintenance::admit()?;
     let candidate = coordinator
         .pending
         .lock()
@@ -1096,6 +1146,7 @@ pub async fn retry_runtime_credential_apply(
     coordinator: State<'_, Arc<RuntimeCredentialCoordinator>>,
     supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<RuntimeCredentialGroupSnapshot, String> {
+    let _permit = crate::maintenance::admit()?;
     if matches!(
         payload.group,
         RuntimeConfigGroup::Deepseek | RuntimeConfigGroup::Kimi
@@ -1104,6 +1155,7 @@ pub async fn retry_runtime_credential_apply(
     }
     let group_lock = coordinator.group_lock(payload.group);
     let _group_guard = group_lock.lock().await;
+    coordinator.require_no_confirmation(payload.group).await?;
     let operation_id = random_id();
     update_and_emit(
         &coordinator,
@@ -1138,6 +1190,7 @@ pub async fn retry_runtime_credential_validation(
     coordinator: State<'_, Arc<RuntimeCredentialCoordinator>>,
     supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
 ) -> Result<RuntimeCredentialGroupSnapshot, String> {
+    let _permit = crate::maintenance::admit()?;
     if !validation_supported(payload.group) {
         return coordinator.group_snapshot(payload.group).await;
     }
@@ -1149,6 +1202,7 @@ pub async fn retry_runtime_credential_validation(
     }
     let group_lock = coordinator.group_lock(payload.group);
     let _group_guard = group_lock.lock().await;
+    coordinator.require_no_confirmation(payload.group).await?;
     let current = coordinator.group_snapshot(payload.group).await?;
     // Validation probes the saved credential. It cannot apply it to the
     // previous service generation after a blocked or unconfirmed restart.
@@ -1265,6 +1319,7 @@ pub async fn report_runtime_credential_auth_failure(
     payload: RuntimeCredentialAuthFailurePayload,
     coordinator: State<'_, Arc<RuntimeCredentialCoordinator>>,
 ) -> Result<RuntimeCredentialGroupSnapshot, String> {
+    let _permit = crate::maintenance::admit()?;
     let group_lock = coordinator.group_lock(payload.group);
     let _group_guard = group_lock.lock().await;
     let current = coordinator.group_snapshot(payload.group).await?;
@@ -1299,6 +1354,69 @@ pub async fn report_runtime_credential_auth_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_credential_state_is_empty_and_failed_replace_keeps_original() {
+        let root = std::env::temp_dir().join(format!("af-credential-test-{}", random_id()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("state.json");
+        assert!(read_state_file(&target).unwrap().groups.is_empty());
+        assert_eq!(
+            read_state_file(&root).unwrap_err(),
+            "credential_state_read_failed"
+        );
+        for (bytes, error) in [
+            ("invalid", "credential_state_invalid"),
+            (
+                r#"{"version":2,"groups":{}}"#,
+                "credential_state_unsupported",
+            ),
+        ] {
+            fs::write(&target, bytes).unwrap();
+            assert_eq!(read_state_file(&target).unwrap_err(), error);
+            assert!(replace_file(&root.join("missing"), &target).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), bytes);
+        }
+        let temporary = root.join("temporary");
+        fs::write(&temporary, r#"{"version":1,"groups":{}}"#).unwrap();
+        replace_file(&temporary, &target).unwrap();
+        assert_eq!(
+            read_state_file(&target).unwrap().version,
+            STATE_SCHEMA_VERSION
+        );
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_take_over_an_unconfirmed_replacement() {
+        let coordinator = RuntimeCredentialCoordinator::default();
+        let group = RuntimeConfigGroup::Deepseek;
+        let id = random_id();
+        coordinator.pending.lock().await.insert(
+            id.clone(),
+            PendingOperation {
+                operation_id: id.clone(),
+                group,
+                changes: vec![],
+                validation: None,
+                validation_code: None,
+            },
+        );
+        assert_eq!(
+            coordinator
+                .require_no_confirmation(group)
+                .await
+                .unwrap_err(),
+            "credential_confirmation_pending"
+        );
+        coordinator
+            .require_no_confirmation(RuntimeConfigGroup::Kimi)
+            .await
+            .unwrap();
+        coordinator.pending.lock().await.remove(&id);
+        coordinator.require_no_confirmation(group).await.unwrap();
+    }
 
     #[test]
     fn saved_credentials_are_applied_only_after_a_confirmed_restart() {

@@ -61,6 +61,7 @@ export interface SessionComposerState extends SessionApprovalModeState {
   read_only: boolean;
   created_at?: string;
   supports_input_target?: boolean;
+  supports_ordinary_input_target?: boolean;
   navigation_visible?: boolean;
 }
 

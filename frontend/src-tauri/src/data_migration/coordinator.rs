@@ -1,16 +1,15 @@
 use super::{
     archive::{self, ArchivePayload, ArchiveSource},
-    asset_swap::{swap_import_assets, swap_managed_assets_from, SwappedAssets},
-    backup, crypto, disk, inventory, journal,
+    asset_swap, backup, crypto, disk, inventory, journal,
     model::{AssetGroup, Manifest},
+    recovery,
+    transaction::Host,
 };
 use crate::{
-    paths, runtime_config,
-    runtime_services::{
-        MigrationServices, RuntimeServiceKind, RuntimeServicePhase, RuntimeServiceSupervisor,
-    },
+    maintenance, paths, runtime_config,
+    runtime_services::{MigrationServices, RuntimeServiceKind, RuntimeServiceSupervisor},
     settings::{self, Settings},
-    ui_state::{self, ChatUiPersistence},
+    ui_state,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,19 +19,22 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
 pub struct MigrationCoordinator {
     operation: Mutex<()>,
     staged: Mutex<HashMap<String, StagedImport>>,
+    pub(super) recovery: std::sync::Mutex<recovery::State>,
 }
 
-struct StagedImport {
-    root: PathBuf,
-    manifest: Manifest,
-    runtime_secrets: BTreeMap<String, String>,
-    im_credentials: serde_json::Value,
+pub(super) struct StagedImport {
+    pub root: PathBuf,
+    pub manifest: Manifest,
+    pub runtime_secrets: BTreeMap<String, String>,
+    pub im_credentials: serde_json::Value,
+    pub digest: String,
+    pub source_backup: Option<String>,
 }
 
 impl MigrationCoordinator {
@@ -55,6 +57,7 @@ impl Default for MigrationCoordinator {
         Self {
             operation: Mutex::new(()),
             staged: Mutex::new(HashMap::new()),
+            recovery: std::sync::Mutex::new(recovery::State::default()),
         }
     }
 }
@@ -96,6 +99,7 @@ pub struct ExportMigrationPayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportMigrationResult {
+    pub restore_warning: Option<String>,
     pub transfer_code: String,
     pub output_path: String,
     pub manifest: Manifest,
@@ -134,6 +138,7 @@ pub struct MigrationAssetResult {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationCommitResult {
+    pub paused_tasks: usize,
     pub completed_at: String,
     pub assets: Vec<MigrationAssetResult>,
 }
@@ -145,6 +150,7 @@ pub async fn get_migration_inventory(
     settings_state: State<'_, Arc<std::sync::Mutex<Settings>>>,
 ) -> Result<MigrationInventory, String> {
     ensure_supported_platform()?;
+    let _permit = maintenance::admit()?;
     let bridge_inventory = read_bridge_inventory(&app, &supervisor).await?;
     let settings_modified = settings::migration_snapshot(&settings_state)? != Settings::default();
     inventory_snapshot(Some(bridge_inventory), settings_modified)
@@ -153,128 +159,119 @@ pub async fn get_migration_inventory(
 #[tauri::command]
 pub async fn export_migration_package(
     app: AppHandle,
-    coordinator: State<'_, Arc<MigrationCoordinator>>,
-    supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
-    settings_state: State<'_, Arc<std::sync::Mutex<Settings>>>,
     payload: ExportMigrationPayload,
 ) -> Result<ExportMigrationResult, String> {
+    // The background worker owns the admission permit even if a webview closes.
+    tauri::async_runtime::spawn(export_owned(app, payload))
+        .await
+        .map_err(|e| format!("migration_export_task_failed: {e}"))?
+}
+
+async fn export_owned(
+    app: AppHandle,
+    payload: ExportMigrationPayload,
+) -> Result<ExportMigrationResult, String> {
+    let coordinator = app.state::<Arc<MigrationCoordinator>>();
+    let supervisor = app.state::<Arc<RuntimeServiceSupervisor>>();
+    let settings_state = app.state::<Arc<std::sync::Mutex<Settings>>>();
     ensure_supported_platform()?;
+    maintenance::check_open()?;
     let _operation = coordinator
         .operation
         .try_lock()
         .map_err(|_| "migration_operation_in_progress".to_string())?;
-    let supervisor = supervisor.reserve_data_migration().await;
-    journal::require_settled(&paths::migration_work_dir())?;
     let output = PathBuf::from(&payload.output_path);
     if output.extension().and_then(|value| value.to_str()) != Some("agentfriend-transfer") {
         return Err("migration_output_extension_invalid".to_string());
     }
-    let settings = settings::migration_snapshot(&settings_state)?;
-    let ui_continuity = ui_state::migration_snapshot(&app)?;
-    let runtime_secrets = runtime_config::migration_snapshot_managed_secrets()?;
-    let bridge_before = supervisor.snapshot(RuntimeServiceKind::Bridge).await;
-    let voice_before = supervisor.snapshot(RuntimeServiceKind::Voice).await;
-    if bridge_before.phase != RuntimeServicePhase::Ready {
-        supervisor.start_maintenance(Some(&app)).await?;
-    }
-    let im_credentials = match supervisor.migration_snapshot_im_credentials().await {
-        Ok(value) => value,
-        Err(error) => {
-            let _ =
-                restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase)
-                    .await;
-            return Err(error);
+    let session = Session::begin(&app, &supervisor, false).await?;
+    let result: Result<ExportMigrationResult, String> = async {
+        let host = session.host(&settings_state);
+        let im_credentials = host.read_im().await?;
+        let settings = settings::migration_read_settings()?;
+        if settings != settings::migration_snapshot(&settings_state)? {
+            return Err("migration_state_changed".to_string());
         }
-    };
-    if let Err(error) = supervisor.stop(Some(&app), RuntimeServiceKind::Voice).await {
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-        return Err(error);
-    }
-    if let Err(error) = supervisor
-        .stop(Some(&app), RuntimeServiceKind::Bridge)
+        let ui_continuity = ui_state::migration_snapshot(&app)?;
+        let runtime_secrets = runtime_config::migration_snapshot_managed_secrets()?;
+        let transfer_code = crypto::generate_transfer_code()?;
+        let code_for_export = transfer_code.clone();
+        let output_for_export = output.clone();
+        let export_result = tokio::task::spawn_blocking(move || {
+            let file_name = output_for_export
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| "migration_output_path_invalid".to_string())?;
+            let candidate = output_for_export.with_file_name(format!(
+                ".{file_name}.{:016x}.candidate",
+                rand::random::<u64>()
+            ));
+            let mut sources = inventory::collect_file_assets()?;
+            sources.push(json_source(
+                "state/settings.json",
+                AssetGroup::Settings,
+                &settings,
+            )?);
+            sources.push(json_source(
+                "state/ui-continuity.json",
+                AssetGroup::UiContinuity,
+                &ui_continuity,
+            )?);
+            sources.push(json_source(
+                "secrets/runtime.json",
+                AssetGroup::RuntimeCredentials,
+                &runtime_secrets,
+            )?);
+            sources.push(json_source(
+                "secrets/im.json",
+                AssetGroup::ImCredentials,
+                &im_credentials,
+            )?);
+            let mut manifest = None;
+            let encrypted = crypto::encrypt_with(&candidate, &code_for_export, |writer| {
+                manifest = Some(archive::create_archive(writer, &sources)?);
+                Ok(())
+            });
+            if let Err(error) = encrypted {
+                let _ = fs::remove_file(&candidate);
+                return Err(error);
+            }
+            let manifest = manifest.ok_or_else(|| "migration_manifest_missing".to_string())?;
+            let mut verified = None;
+            let verification = crypto::decrypt_with(&candidate, &code_for_export, |reader| {
+                verified = Some(archive::verify_archive(reader)?);
+                Ok(())
+            });
+            if let Err(error) = verification {
+                let _ = fs::remove_file(&candidate);
+                return Err(error);
+            }
+            if verified.as_ref() != Some(&manifest) {
+                let _ = fs::remove_file(&candidate);
+                return Err("migration_export_verification_failed".to_string());
+            }
+            if let Err(error) = replace_verified_file(&candidate, &output_for_export) {
+                let _ = fs::remove_file(&candidate);
+                return Err(error);
+            }
+            Ok(manifest)
+        })
         .await
-    {
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-        return Err(error);
+        .map_err(|error| format!("migration_export_task_failed: {error}"))
+        .and_then(|result| result);
+
+        Ok(ExportMigrationResult {
+            transfer_code,
+            output_path: output.to_string_lossy().into_owned(),
+            manifest: export_result?,
+            restore_warning: None,
+        })
     }
-
-    let transfer_code = crypto::generate_transfer_code()?;
-    let code_for_export = transfer_code.clone();
-    let output_for_export = output.clone();
-    let export_result = tokio::task::spawn_blocking(move || {
-        let file_name = output_for_export
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| "migration_output_path_invalid".to_string())?;
-        let candidate = output_for_export.with_file_name(format!(
-            ".{file_name}.{:016x}.candidate",
-            rand::random::<u64>()
-        ));
-        let mut sources = inventory::collect_file_assets()?;
-        sources.push(json_source(
-            "state/settings.json",
-            AssetGroup::Settings,
-            &settings,
-        )?);
-        sources.push(json_source(
-            "state/ui-continuity.json",
-            AssetGroup::UiContinuity,
-            &ui_continuity,
-        )?);
-        sources.push(json_source(
-            "secrets/runtime.json",
-            AssetGroup::RuntimeCredentials,
-            &runtime_secrets,
-        )?);
-        sources.push(json_source(
-            "secrets/im.json",
-            AssetGroup::ImCredentials,
-            &im_credentials,
-        )?);
-        let mut manifest = None;
-        let encrypted = crypto::encrypt_with(&candidate, &code_for_export, |writer| {
-            manifest = Some(archive::create_archive(writer, &sources)?);
-            Ok(())
-        });
-        if let Err(error) = encrypted {
-            let _ = fs::remove_file(&candidate);
-            return Err(error);
-        }
-        let manifest = manifest.ok_or_else(|| "migration_manifest_missing".to_string())?;
-        let mut verified = None;
-        let verification = crypto::decrypt_with(&candidate, &code_for_export, |reader| {
-            verified = Some(archive::verify_archive(reader)?);
-            Ok(())
-        });
-        if let Err(error) = verification {
-            let _ = fs::remove_file(&candidate);
-            return Err(error);
-        }
-        if verified.as_ref() != Some(&manifest) {
-            let _ = fs::remove_file(&candidate);
-            return Err("migration_export_verification_failed".to_string());
-        }
-        if let Err(error) = replace_verified_file(&candidate, &output_for_export) {
-            let _ = fs::remove_file(&candidate);
-            return Err(error);
-        }
-        Ok(manifest)
-    })
-    .await
-    .map_err(|error| format!("migration_export_task_failed: {error}"))
-    .and_then(|result| result);
-
-    let restore_result =
-        restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-    let manifest = export_result?;
-    restore_result?;
-    Ok(ExportMigrationResult {
-        transfer_code,
-        output_path: output.to_string_lossy().into_owned(),
-        manifest,
-    })
+    .await;
+    let restore = session.finish(true).await;
+    let mut exported = result?;
+    exported.restore_warning = restore.err();
+    Ok(exported)
 }
 
 #[tauri::command]
@@ -285,87 +282,7 @@ pub async fn preflight_migration_package(
     settings_state: State<'_, Arc<std::sync::Mutex<Settings>>>,
     payload: PreflightMigrationPayload,
 ) -> Result<PreflightMigrationResult, String> {
-    ensure_supported_platform()?;
-    let _operation = coordinator
-        .operation
-        .try_lock()
-        .map_err(|_| "migration_operation_in_progress".to_string())?;
-    let operation_id = format!(
-        "{}-{:016x}",
-        chrono::Utc::now().timestamp_millis(),
-        rand::random::<u64>()
-    );
-    let root = paths::migration_work_dir().join(&operation_id);
-    fs::create_dir_all(&root)
-        .map_err(|error| format!("migration_staging_create_failed: {error}"))?;
-    let input = PathBuf::from(payload.input_path);
-    let code = payload.transfer_code;
-    let staging = root.join("staging");
-    let extraction = tokio::task::spawn_blocking(move || {
-        let mut extracted = None;
-        crypto::decrypt_with(&input, &code, |reader| {
-            extracted = Some(archive::extract_migration_archive(reader, &staging)?);
-            Ok(())
-        })?;
-        extracted.ok_or_else(|| "migration_manifest_missing".to_string())
-    })
-    .await
-    .map_err(|error| format!("migration_preflight_task_failed: {error}"))?;
-    let mut extracted = match extraction {
-        Ok(extracted) => extracted,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-    };
-    let imported_secrets = take_secret_json(&mut extracted.secrets, "secrets/runtime.json")?;
-    let imported_im = take_secret_json(&mut extracted.secrets, "secrets/im.json")?;
-    let manifest = extracted.manifest;
-    if let Err(error) = validate_manifest_semantics(&manifest) {
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
-    }
-    let bridge_inventory = match read_bridge_inventory(&app, &supervisor).await {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-    };
-    let settings_modified = match settings::migration_snapshot(&settings_state) {
-        Ok(value) => value != Settings::default(),
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-    };
-    let destination = match inventory_snapshot(Some(bridge_inventory), settings_modified) {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-    };
-    if let Err(error) =
-        disk::ensure_available_space(&paths::user_data_dir(), destination.total_bytes)
-    {
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
-    }
-    replace_staged_import(
-        &coordinator,
-        &operation_id,
-        &root,
-        &manifest,
-        imported_secrets,
-        imported_im,
-    )
-    .await;
-    Ok(PreflightMigrationResult {
-        operation_id,
-        manifest,
-        destination,
-    })
+    preflight(app, coordinator, supervisor, settings_state, Some(payload)).await
 }
 
 #[tauri::command]
@@ -375,11 +292,23 @@ pub async fn preflight_latest_migration_backup(
     supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
     settings_state: State<'_, Arc<std::sync::Mutex<Settings>>>,
 ) -> Result<PreflightMigrationResult, String> {
+    preflight(app, coordinator, supervisor, settings_state, None).await
+}
+
+async fn preflight(
+    app: AppHandle,
+    coordinator: State<'_, Arc<MigrationCoordinator>>,
+    supervisor: State<'_, Arc<RuntimeServiceSupervisor>>,
+    settings_state: State<'_, Arc<std::sync::Mutex<Settings>>>,
+    package: Option<PreflightMigrationPayload>,
+) -> Result<PreflightMigrationResult, String> {
     ensure_supported_platform()?;
+    let _permit = maintenance::admit()?;
     let _operation = coordinator
         .operation
         .try_lock()
         .map_err(|_| "migration_operation_in_progress".to_string())?;
+    journal::require_settled(&paths::migration_work_dir())?;
     let operation_id = format!(
         "{}-{:016x}",
         chrono::Utc::now().timestamp_millis(),
@@ -387,66 +316,67 @@ pub async fn preflight_latest_migration_backup(
     );
     let root = paths::migration_work_dir().join(&operation_id);
     let staging = root.join("staging");
-    fs::create_dir_all(&staging)
-        .map_err(|error| format!("migration_staging_create_failed: {error}"))?;
-    let extraction = tokio::task::spawn_blocking(move || backup::extract_latest(&staging))
+    fs::create_dir_all(paths::migration_work_dir())
+        .map_err(|e| format!("migration_work_create_failed: {e}"))?;
+    fs::create_dir(&root).map_err(|e| format!("migration_staging_create_failed: {e}"))?;
+    fs::create_dir(&staging).map_err(|e| format!("migration_staging_create_failed: {e}"))?;
+    let result: Result<PreflightMigrationResult, String> = async {
+        let (mut extracted, source_backup) = tokio::task::spawn_blocking(move || {
+            if let Some(payload) = package {
+                let mut extracted = None;
+                crypto::decrypt_with(
+                    Path::new(&payload.input_path),
+                    &payload.transfer_code,
+                    |reader| {
+                        extracted = Some(archive::extract_migration_archive(reader, &staging)?);
+                        Ok(())
+                    },
+                )?;
+                Ok::<_, String>((extracted.ok_or("migration_manifest_missing")?, None))
+            } else {
+                let original = backup::identity(&paths::migration_backups_dir())?;
+                Ok((backup::extract_latest(&staging)?, Some(original)))
+            }
+        })
         .await
-        .map_err(|error| format!("migration_backup_preflight_task_failed: {error}"))?;
-    let mut extracted = match extraction {
-        Ok(extracted) => extracted,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
+        .map_err(|e| format!("migration_preflight_task_failed: {e}"))??;
+        let imported_secrets = take_secret_json(&mut extracted.secrets, "secrets/runtime.json")?;
+        let imported_im = take_secret_json(&mut extracted.secrets, "secrets/im.json")?;
+        let manifest = extracted.manifest;
+        validate_manifest_semantics(&manifest)?;
+        let digest =
+            asset_swap::digest(&root.join("staging"))?.ok_or("migration_staging_missing")?;
+        let bridge_inventory = read_bridge_inventory(&app, &supervisor).await?;
+        let settings_modified =
+            settings::migration_snapshot(&settings_state)? != Settings::default();
+        let destination = inventory_snapshot(Some(bridge_inventory), settings_modified)?;
+        disk::ensure_available_space(&paths::user_data_dir(), destination.total_bytes)?;
+        let mut staged = coordinator.staged.lock().await;
+        for (_, previous) in staged.drain() {
+            let _ = fs::remove_dir_all(previous.root);
         }
-    };
-    let imported_secrets = take_secret_json(&mut extracted.secrets, "secrets/runtime.json")?;
-    let imported_im = take_secret_json(&mut extracted.secrets, "secrets/im.json")?;
-    let manifest = extracted.manifest;
-    if let Err(error) = validate_manifest_semantics(&manifest) {
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
+        staged.insert(
+            operation_id.clone(),
+            StagedImport {
+                root: root.clone(),
+                manifest: manifest.clone(),
+                runtime_secrets: imported_secrets,
+                im_credentials: imported_im,
+                digest,
+                source_backup,
+            },
+        );
+        Ok(PreflightMigrationResult {
+            operation_id,
+            manifest,
+            destination,
+        })
     }
-    let bridge_inventory = match read_bridge_inventory(&app, &supervisor).await {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-    };
-    let settings_modified = match settings::migration_snapshot(&settings_state) {
-        Ok(value) => value != Settings::default(),
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-    };
-    let destination = match inventory_snapshot(Some(bridge_inventory), settings_modified) {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-    };
-    if let Err(error) =
-        disk::ensure_available_space(&paths::user_data_dir(), destination.total_bytes)
-    {
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
-    }
-    replace_staged_import(
-        &coordinator,
-        &operation_id,
-        &root,
-        &manifest,
-        imported_secrets,
-        imported_im,
-    )
     .await;
-    Ok(PreflightMigrationResult {
-        operation_id,
-        manifest,
-        destination,
-    })
+    if result.is_err() {
+        let _ = fs::remove_dir_all(root);
+    }
+    result
 }
 
 #[tauri::command]
@@ -458,203 +388,53 @@ pub async fn commit_migration_package(
     payload: CommitMigrationPayload,
 ) -> Result<MigrationCommitResult, String> {
     ensure_supported_platform()?;
+    maintenance::check_open()?;
     let _operation = coordinator
         .operation
         .try_lock()
         .map_err(|_| "migration_operation_in_progress".to_string())?;
-    let supervisor = supervisor.reserve_data_migration().await;
-    journal::require_settled(&paths::migration_work_dir())?;
     let staged = coordinator
         .staged
         .lock()
         .await
         .remove(&payload.operation_id)
         .ok_or_else(|| "migration_operation_not_found".to_string())?;
-    let StagedImport {
-        root,
-        manifest,
-        runtime_secrets: imported_secrets,
-        im_credentials: imported_im,
-    } = staged;
-    validate_manifest_semantics(&manifest)?;
-    let staging = root.join("staging");
-    let imported_settings: Settings = read_json(&staging.join("state/settings.json"))?;
-    let imported_ui: ChatUiPersistence = read_json(&staging.join("state/ui-continuity.json"))?;
-    let previous_settings = settings::migration_snapshot(&settings_state)?;
-    let previous_ui = ui_state::migration_snapshot(&app)?;
-    let previous_secrets = runtime_config::migration_snapshot_managed_secrets()?;
-    let bridge_before = supervisor.snapshot(RuntimeServiceKind::Bridge).await;
-    let voice_before = supervisor.snapshot(RuntimeServiceKind::Voice).await;
-    if bridge_before.phase != RuntimeServicePhase::Ready {
-        supervisor.start_maintenance(Some(&app)).await?;
-    }
-    let previous_im = match supervisor.migration_snapshot_im_credentials().await {
-        Ok(value) => value,
-        Err(error) => {
-            let _ =
-                restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase)
-                    .await;
-            return Err(error);
-        }
-    };
-    if let Err(error) = supervisor.stop(Some(&app), RuntimeServiceKind::Voice).await {
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-        return Err(error);
-    }
-    if let Err(error) = supervisor
-        .stop(Some(&app), RuntimeServiceKind::Bridge)
-        .await
-    {
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-        return Err(error);
-    }
-
-    if let Err(error) = backup::create_latest(
-        &previous_settings,
-        &previous_ui,
-        &previous_secrets,
-        &previous_im,
-        "beforeMigrationImport",
-    ) {
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-        return Err(error);
-    }
-    let old = root.join("old");
-    if let Err(error) = fs::create_dir_all(&old) {
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-        return Err(format!("migration_transaction_prepare_failed: {error}"));
-    }
-    let journal = root.join("journal.json");
-    if let Err(error) = journal::write(&journal, "filesSwapping") {
-        let _ =
-            restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await;
-        return Err(error);
-    }
-    let swapped = match swap_import_assets(
-        &paths::user_data_dir(),
-        &staging.join("assets"),
-        &old,
-        &journal,
-    ) {
-        Ok(swapped) => swapped,
-        Err(failure) => {
-            if failure.restored {
-                restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase)
-                    .await?;
-                let _ = fs::remove_dir_all(&root);
-            }
-            return Err(failure.reason);
-        }
-    };
-
-    let mut settings_touched = false;
-    let mut ui_touched = false;
-    let mut secrets_touched = false;
-    let result = (|| -> Result<(), String> {
-        journal::write(&journal, "settingsApplied")?;
-        settings_touched = true;
-        settings::migration_replace(&app, &settings_state, imported_settings)?;
-        ui_touched = true;
-        ui_state::migration_replace(&app, imported_ui)?;
-        secrets_touched = true;
-        runtime_config::migration_replace_managed_secrets(&imported_secrets)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        rollback_local(
-            &app,
-            &settings_state,
-            swapped,
-            settings_touched.then_some(&previous_settings),
-            ui_touched.then_some(&previous_ui),
-            secrets_touched.then_some(&previous_secrets),
-        )
-        .map_err(|rollback| format!("{error}; migration_rollback_failed: {rollback}"))?;
-        journal::write(&journal, "rolledBack")?;
-        restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await?;
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
-    }
-
-    let finalize_result = async {
-        journal::write(&journal, "servicesStarting")?;
-        supervisor.start_maintenance(Some(&app)).await?;
-        supervisor.migration_rebuild_memory_index().await?;
-        supervisor
-            .migration_replace_im_credentials(&imported_im)
-            .await?;
-        journal::write(&journal, "credentialsApplied")?;
-        supervisor
-            .stop(Some(&app), RuntimeServiceKind::Bridge)
-            .await?;
-        journal::write(&journal, "completed")?;
-        Ok::<(), String>(())
-    }
-    .await;
-    if let Err(error) = finalize_result {
-        let rollback = async {
-            supervisor
-                .stop(Some(&app), RuntimeServiceKind::Bridge)
-                .await?;
-            rollback_local(
-                &app,
-                &settings_state,
-                swapped,
-                Some(&previous_settings),
-                Some(&previous_ui),
-                Some(&previous_secrets),
-            )?;
-            supervisor.start_maintenance(Some(&app)).await?;
-            supervisor.migration_rebuild_memory_index().await?;
-            supervisor
-                .migration_replace_im_credentials(&previous_im)
-                .await?;
-            supervisor
-                .stop(Some(&app), RuntimeServiceKind::Bridge)
-                .await?;
-            journal::write(&journal, "rolledBack")?;
-            Ok::<(), String>(())
-        }
+    let session = Session::begin(&app, &supervisor, false).await?;
+    let result = session
+        .host(&settings_state)
+        .commit(&staged.root, None, &staged)
         .await;
-        if let Err(rollback_error) = rollback {
-            // A failed stop must never be followed by another filesystem swap.
-            let mut message = format!("{error}; migration_rollback_failed: {rollback_error}");
-            if let Err(stop) = supervisor
-                .stop(Some(&app), RuntimeServiceKind::Bridge)
-                .await
-            {
-                message.push_str(&format!("; migration_stop_failed: {stop}"));
-            }
-            return Err(message);
-        }
-        restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await?;
-        let _ = fs::remove_dir_all(&root);
-        return Err(error);
+    if result.is_ok() {
+        maintenance::block();
     }
-    if let Err(error) =
-        restore_runtime_state(&app, &supervisor, bridge_before.phase, voice_before.phase).await
+    let stop = session.finish(result.is_err()).await;
+    let paused = result?;
+    stop?;
+    let mut commit_result = build_commit_result(
+        &staged.manifest,
+        &staged.runtime_secrets,
+        &staged.im_credentials,
+    );
+    commit_result.paused_tasks = paused;
+    persist_result(&app, &commit_result);
+    restart_after_response(app);
+    Ok(commit_result)
+}
+
+fn persist_result(app: &AppHandle, result: &MigrationCommitResult) {
+    if let Err(error) = serde_json::to_value(result)
+        .map_err(|e| format!("migration_result_serialize_failed: {e}"))
+        .and_then(|value| ui_state::set_migration_result(app, value))
     {
-        log::warn!("migration: runtime restore failed after commit: {error}");
+        log::warn!("migration: result persistence failed: {error}");
     }
-    let commit_result = build_commit_result(&manifest, &imported_secrets, &imported_im);
-    match serde_json::to_value(&commit_result)
-        .map_err(|error| format!("migration_result_serialize_failed: {error}"))
-        .and_then(|value| ui_state::set_migration_result(&app, value))
-    {
-        Ok(()) => {}
-        Err(error) => log::warn!("migration: result persistence failed: {error}"),
-    }
-    let restart = app.clone();
+}
+
+fn restart_after_response(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = fs::remove_dir_all(root);
-        restart.restart();
+        app.restart();
     });
-    Ok(commit_result)
 }
 
 #[tauri::command]
@@ -668,6 +448,7 @@ pub async fn delete_latest_migration_backup(
     coordinator: State<'_, Arc<MigrationCoordinator>>,
 ) -> Result<(), String> {
     ensure_supported_platform()?;
+    maintenance::check_open()?;
     let _operation = coordinator
         .operation
         .try_lock()
@@ -683,6 +464,7 @@ pub fn get_last_migration_result(app: AppHandle) -> Result<Option<serde_json::Va
 
 #[tauri::command]
 pub fn clear_last_migration_result(app: AppHandle) -> Result<(), String> {
+    let _permit = maintenance::admit()?;
     ui_state::clear_migration_result(&app)
 }
 
@@ -696,112 +478,254 @@ fn ensure_supported_platform() -> Result<(), String> {
     Err("migration_platform_unsupported: Windows is required".to_string())
 }
 
+/// Order: coordinator -> desktop writers -> service operations -> process lock.
+/// The ordinary workers are fully stopped before we ask for process exclusivity.
+struct Session<'a> {
+    app: &'a AppHandle,
+    services: MigrationServices<'a>,
+    exclusive: maintenance::Exclusive,
+    permit: maintenance::Maintenance,
+    wanted: [bool; 2],
+    recovering: bool,
+}
+
+async fn resume(
+    app: &AppHandle,
+    services: &MigrationServices<'_>,
+    wanted: [bool; 2],
+) -> Result<(), String> {
+    journal::require_settled(&paths::migration_work_dir())?;
+    for (kind, wanted) in [RuntimeServiceKind::Bridge, RuntimeServiceKind::Voice]
+        .into_iter()
+        .zip(wanted)
+    {
+        if wanted && services.snapshot(kind).await.desired {
+            services.start(Some(app), kind).await?;
+        }
+    }
+    Ok(())
+}
+
+impl<'a> Session<'a> {
+    async fn begin(
+        app: &'a AppHandle,
+        supervisor: &'a RuntimeServiceSupervisor,
+        recovery: bool,
+    ) -> Result<Self, String> {
+        let permit = if recovery {
+            maintenance::begin_recovery()?
+        } else {
+            maintenance::begin()?
+        };
+        let services = supervisor.reserve_data_migration().await;
+        if !recovery {
+            if let Err(error) = journal::require_settled(&paths::migration_work_dir()) {
+                mark_startup_blocked(app, &error);
+                return Err(error);
+            }
+        }
+        let mut wanted = [false; 2];
+        for (i, kind) in [RuntimeServiceKind::Voice, RuntimeServiceKind::Bridge]
+            .into_iter()
+            .enumerate()
+        {
+            let desired = services.snapshot(kind).await.desired;
+            if let Err(error) = services.stop(Some(app), kind).await {
+                drop(permit);
+                // Only services whose shutdown was actually confirmed may restart.
+                if !recovery {
+                    let _ = resume(app, &services, wanted).await;
+                }
+                return Err(error);
+            }
+            wanted[1 - i] = desired;
+        }
+        let exclusive = match maintenance::exclusive() {
+            Ok(value) => value,
+            Err(error) => {
+                drop(permit);
+                if !recovery {
+                    let _ = resume(app, &services, wanted).await;
+                }
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            app,
+            services,
+            exclusive,
+            permit,
+            wanted,
+            recovering: recovery,
+        })
+    }
+
+    fn host<'b>(&'b self, settings: &'b Arc<std::sync::Mutex<Settings>>) -> Host<'b, 'a> {
+        Host {
+            app: self.app,
+            services: &self.services,
+            settings,
+        }
+    }
+
+    async fn finish(self, restore: bool) -> Result<(), String> {
+        let result = self
+            .services
+            .stop(Some(self.app), RuntimeServiceKind::Bridge)
+            .await
+            .map(|_| ())
+            .and_then(|_| journal::require_settled(&paths::migration_work_dir()));
+        if let Err(error) = &result {
+            maintenance::block();
+            // The recovery caller publishes the more precise original cause.
+            if !self.recovering {
+                mark_startup_blocked(self.app, error);
+            }
+        }
+        drop(self.exclusive);
+        drop(self.permit);
+        result?;
+        if restore {
+            resume(self.app, &self.services, self.wanted).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn mark_startup_blocked(app: &AppHandle, error: &str) {
+    let coordinator = app.state::<Arc<MigrationCoordinator>>();
+    if let Ok(mut state) = coordinator.recovery.lock() {
+        state.block(error);
+    }
+    let _ = app.emit("migration://recovery-required", ());
+    let _ = app.emit("migration://recovery-changed", ());
+}
+
+pub(crate) fn mark_startup_complete(app: &AppHandle) {
+    let coordinator = app.state::<Arc<MigrationCoordinator>>();
+    if let Ok(mut state) = coordinator.recovery.lock() {
+        state.complete();
+    }
+    let _ = app.emit("migration://recovery-changed", ());
+}
+
 pub async fn recover_incomplete_transaction(
     app: &AppHandle,
     supervisor: &RuntimeServiceSupervisor,
     settings_state: &Arc<std::sync::Mutex<Settings>>,
 ) -> Result<bool, String> {
+    if !cfg!(windows) {
+        return Ok(false);
+    }
     let coordinator = app.state::<Arc<MigrationCoordinator>>();
     let _operation = coordinator.operation.lock().await;
-    let supervisor = supervisor.reserve_data_migration().await;
-    let work_root = paths::migration_work_dir();
-    let keep = coordinator
-        .staged
-        .lock()
-        .await
-        .values()
-        .next()
-        .map(|item| item.root.clone());
-    let transactions = journal::scan(&work_root)?;
-    for settled in transactions.settled {
-        let _ = fs::remove_dir_all(settled);
-    }
-    let Some(operation_root) = transactions.pending else {
-        cleanup_orphaned_staging(&work_root, keep.as_deref());
+    let result = recover(app, supervisor, settings_state, None).await?;
+    recovery::cleanup_cancelled_preflights(&paths::migration_work_dir());
+    Ok(result)
+}
+
+async fn recover(
+    app: &AppHandle,
+    supervisor: &RuntimeServiceSupervisor,
+    settings: &Arc<std::sync::Mutex<Settings>>,
+    selected: Option<recovery::Selection>,
+) -> Result<bool, String> {
+    let work = paths::migration_work_dir();
+    let seen = journal::scan(&work)?;
+    if seen.pending.is_none() && selected.is_none() {
+        recovery::cleanup(seen.settled);
         return Ok(false);
-    };
-
-    let recovery_staging = operation_root.join("recovery-staging");
-    let discarded = operation_root.join("recovery-discarded");
-    for path in [&recovery_staging, &discarded] {
-        match fs::remove_dir_all(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("migration_recovery_prepare_failed: {error}")),
-        }
     }
-    fs::create_dir_all(&recovery_staging)
-        .map_err(|error| format!("migration_recovery_prepare_failed: {error}"))?;
-    let mut extracted = backup::extract_latest(&recovery_staging)?;
-    validate_manifest_semantics(&extracted.manifest)?;
-    let restored_settings: Settings = read_json(&recovery_staging.join("state/settings.json"))?;
-    let restored_ui: ChatUiPersistence =
-        read_json(&recovery_staging.join("state/ui-continuity.json"))?;
-    let restored_secrets = take_secret_json(&mut extracted.secrets, "secrets/runtime.json")?;
-    let restored_im = take_secret_json(&mut extracted.secrets, "secrets/im.json")?;
-
-    supervisor
-        .stop(Some(app), RuntimeServiceKind::Voice)
-        .await?;
-    supervisor
-        .stop(Some(app), RuntimeServiceKind::Bridge)
-        .await?;
-    swap_managed_assets_from(
-        &paths::user_data_dir(),
-        &recovery_staging.join("assets"),
-        &discarded,
-    )
-    .map_err(|failure| failure.reason)?;
-    settings::migration_replace(app, settings_state, restored_settings)?;
-    ui_state::migration_replace(app, restored_ui)?;
-    runtime_config::migration_replace_managed_secrets(&restored_secrets)?;
-    let finalize = async {
-        supervisor.start_maintenance(Some(app)).await?;
-        supervisor.migration_rebuild_memory_index().await?;
-        supervisor
-            .migration_replace_im_credentials(&restored_im)
-            .await?;
-        supervisor
-            .stop(Some(app), RuntimeServiceKind::Bridge)
-            .await?;
-        journal::write(&operation_root.join("journal.json"), "rolledBack")
+    let session = Session::begin(app, supervisor, true).await?;
+    let result: Result<bool, String> = async {
+        let root = journal::scan(&work)?
+            .pending
+            .ok_or("migration_state_changed")?;
+        if Some(&root) != seen.pending.as_ref() {
+            return Err("migration_state_changed".to_owned());
+        }
+        let host = session.host(settings);
+        if let Some(selection) = selected {
+            let (review, staged) = selection.stage(app, &root)?;
+            let paused = host.commit(&root, Some(review), &staged).await?;
+            let mut summary = build_commit_result(
+                &staged.manifest,
+                &staged.runtime_secrets,
+                &staged.im_credentials,
+            );
+            summary.paused_tasks = paused;
+            persist_result(app, &summary);
+        } else {
+            host.recover(&root).await?;
+        }
+        journal::require_settled(&work)?;
+        recovery::cleanup(journal::scan(&work)?.settled);
+        Ok(true)
     }
     .await;
-    if let Err(error) = finalize {
-        supervisor
-            .stop(Some(app), RuntimeServiceKind::Bridge)
-            .await?;
-        return Err(error);
-    }
-    let _ = fs::remove_dir_all(&operation_root);
-    cleanup_orphaned_staging(&work_root, keep.as_deref());
-    Ok(true)
+    let stop = session.finish(false).await;
+    let recovered = result?;
+    stop?;
+    Ok(recovered)
 }
 
-async fn replace_staged_import(
-    coordinator: &MigrationCoordinator,
-    operation_id: &str,
-    root: &Path,
-    manifest: &Manifest,
-    runtime_secrets: BTreeMap<String, String>,
-    im_credentials: serde_json::Value,
-) {
-    let mut staged = coordinator.staged.lock().await;
-    for (_, previous) in staged.drain() {
-        let _ = fs::remove_dir_all(previous.root);
-    }
-    staged.insert(
-        operation_id.to_string(),
-        StagedImport {
-            root: root.to_path_buf(),
-            manifest: manifest.clone(),
-            runtime_secrets,
-            im_credentials,
-        },
-    );
+#[tauri::command]
+pub async fn get_migration_recovery_status(app: AppHandle) -> Result<recovery::Status, String> {
+    recovery::status(&app)
 }
 
-fn take_secret_json<T: for<'de> Deserialize<'de>>(
+async fn review(app: AppHandle, restore_token: Option<String>) -> Result<recovery::Status, String> {
+    ensure_supported_platform()?;
+    let coordinator = app.state::<Arc<MigrationCoordinator>>();
+    let _operation = coordinator
+        .operation
+        .try_lock()
+        .map_err(|_| "migration_operation_in_progress")?;
+    let selection = coordinator
+        .recovery
+        .lock()
+        .map_err(|_| "migration_state_unavailable")?
+        .take(restore_token)?;
+    let supervisor = app.state::<Arc<RuntimeServiceSupervisor>>();
+    let settings = app.state::<Arc<std::sync::Mutex<Settings>>>();
+    let result = async {
+        settings::migration_read_settings()?;
+        let recovered = recover(&app, &supervisor, &settings, selection).await?;
+        if !recovered {
+            // A prior stop or stale external writer can block startup even
+            // without a journal. Confirm it is gone before offering restart.
+            Session::begin(&app, &supervisor, true)
+                .await?
+                .finish(false)
+                .await?;
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(error) = result {
+        mark_startup_blocked(&app, &error);
+    } else {
+        maintenance::block();
+        mark_startup_complete(&app);
+        restart_after_response(app.clone());
+    }
+    recovery::status(&app)
+}
+
+#[tauri::command]
+pub async fn retry_migration_recovery(app: AppHandle) -> Result<recovery::Status, String> {
+    review(app, None).await
+}
+
+#[tauri::command]
+pub async fn restore_confirmed_migration_backup(
+    app: AppHandle,
+    restore_token: String,
+) -> Result<recovery::Status, String> {
+    review(app, Some(restore_token)).await
+}
+
+pub(super) fn take_secret_json<T: for<'de> Deserialize<'de>>(
     secrets: &mut HashMap<String, Vec<u8>>,
     path: &str,
 ) -> Result<T, String> {
@@ -809,19 +733,6 @@ fn take_secret_json<T: for<'de> Deserialize<'de>>(
         .remove(path)
         .ok_or_else(|| format!("migration_secret_missing: {path}"))?;
     serde_json::from_slice(&bytes).map_err(|error| format!("migration_secret_invalid: {error}"))
-}
-
-fn cleanup_orphaned_staging(work_root: &Path, keep: Option<&Path>) {
-    let Ok(entries) = fs::read_dir(work_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if keep.is_some_and(|value| value == path) || path.join("journal.json").is_file() {
-            continue;
-        }
-        let _ = fs::remove_dir_all(path);
-    }
 }
 
 fn inventory_snapshot(
@@ -835,13 +746,17 @@ fn inventory_snapshot(
             .filter(|source| source.group == group)
             .count()
     };
-    let total_bytes = sources
-        .iter()
-        .map(|source| match &source.source {
-            ArchivePayload::File(path) => path.metadata().map(|value| value.len()).unwrap_or(0),
+    let total_bytes = sources.iter().try_fold(0_u64, |sum, source| {
+        let size = match &source.source {
+            ArchivePayload::File(path) => path
+                .metadata()
+                .map_err(|e| format!("migration_asset_read_failed: {e}"))?
+                .len(),
             ArchivePayload::Bytes(bytes) => bytes.len() as u64,
-        })
-        .sum();
+        };
+        sum.checked_add(size)
+            .ok_or("migration_asset_size_overflow".to_string())
+    })?;
     let managed_credential_count = runtime_config::migration_snapshot_managed_secrets()?.len();
     let session_file_count = count(AssetGroup::Sessions);
     let attachment_file_count = count(AssetGroup::Attachments);
@@ -996,37 +911,13 @@ fn build_commit_result(
     })
     .collect();
     MigrationCommitResult {
+        paused_tasks: 0,
         completed_at: chrono::Utc::now().to_rfc3339(),
         assets,
     }
 }
 
-async fn restore_runtime_state(
-    app: &AppHandle,
-    supervisor: &MigrationServices<'_>,
-    bridge: RuntimeServicePhase,
-    voice: RuntimeServicePhase,
-) -> Result<(), String> {
-    if bridge == RuntimeServicePhase::Ready {
-        supervisor
-            .start(Some(app), RuntimeServiceKind::Bridge)
-            .await?;
-    } else if supervisor.snapshot(RuntimeServiceKind::Bridge).await.phase
-        != RuntimeServicePhase::Stopped
-    {
-        supervisor
-            .stop(Some(app), RuntimeServiceKind::Bridge)
-            .await?;
-    }
-    if voice == RuntimeServicePhase::Ready {
-        supervisor
-            .start(Some(app), RuntimeServiceKind::Voice)
-            .await?;
-    }
-    Ok(())
-}
-
-fn validate_manifest_semantics(manifest: &Manifest) -> Result<(), String> {
+pub(super) fn validate_manifest_semantics(manifest: &Manifest) -> Result<(), String> {
     let source_version = parse_app_version(&manifest.source_app_version)?;
     let current_version = parse_app_version(env!("AGENT_FRIEND_PRODUCT_VERSION"))?;
     if source_version > current_version {
@@ -1093,28 +984,7 @@ fn parse_app_version(value: &str) -> Result<(u64, u64, u64), String> {
     Ok((major, minor, patch))
 }
 
-fn rollback_local(
-    app: &AppHandle,
-    settings_state: &Arc<std::sync::Mutex<Settings>>,
-    swapped: SwappedAssets,
-    settings: Option<&Settings>,
-    ui: Option<&ChatUiPersistence>,
-    secrets: Option<&BTreeMap<String, String>>,
-) -> Result<(), String> {
-    swapped.restore()?;
-    if let Some(value) = settings {
-        settings::migration_replace(app, settings_state, value.clone())?;
-    }
-    if let Some(value) = ui {
-        ui_state::migration_replace(app, value.clone())?;
-    }
-    if let Some(value) = secrets {
-        runtime_config::migration_restore_managed_secrets(value)?;
-    }
-    Ok(())
-}
-
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
+pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes =
         fs::read(path).map_err(|error| format!("migration_payload_read_failed: {error}"))?;
     serde_json::from_slice(&bytes).map_err(|error| format!("migration_payload_invalid: {error}"))

@@ -37,6 +37,8 @@ export interface RunSnapshot {
 
 export interface RunListResponse {
   runs: RunSnapshot[];
+  /** Older bridges include identity only on non-empty per-run snapshots. */
+  runtime?: RuntimeIdentitySnapshot;
 }
 
 export interface CancelRunResponse {

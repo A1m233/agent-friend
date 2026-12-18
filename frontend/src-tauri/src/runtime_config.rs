@@ -757,14 +757,16 @@ pub fn get_runtime_config_status() -> Result<RuntimeConfigSnapshot, String> {
 pub fn set_runtime_secret(
     payload: SetRuntimeSecretPayload,
 ) -> Result<RuntimeConfigMutation, String> {
+    let _permit = crate::maintenance::admit()?;
     let spec = require_secret(&payload.name)?;
     let value = payload.value.trim();
     if value.is_empty() {
         return Err(format!("runtime secret {} cannot be empty", spec.name));
     }
 
-    crate::runtime_credentials::invalidate_group_binding(spec.group)?;
-    write_managed_secret(spec.name, value)?;
+    crate::runtime_credentials::mutate_unstaged_secret(spec.group, || {
+        write_managed_secret(spec.name, value)
+    })?;
 
     log::info!(
         "runtime_config: secret saved name={} effect={:?}",
@@ -782,9 +784,11 @@ pub fn set_runtime_secret(
 pub fn delete_runtime_secret(
     payload: DeleteRuntimeSecretPayload,
 ) -> Result<RuntimeConfigMutation, String> {
+    let _permit = crate::maintenance::admit()?;
     let spec = require_secret(&payload.name)?;
-    crate::runtime_credentials::invalidate_group_binding(spec.group)?;
-    delete_managed_secret(spec.name)?;
+    crate::runtime_credentials::mutate_unstaged_secret(spec.group, || {
+        delete_managed_secret(spec.name)
+    })?;
 
     log::info!(
         "runtime_config: secret deleted name={} effect={:?}",

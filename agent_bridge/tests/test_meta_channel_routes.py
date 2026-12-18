@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event as ThreadEvent
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -50,6 +50,9 @@ from llm_providers import (
     ModelResponse,
     ModelRuntimeConfig,
 )
+
+if TYPE_CHECKING:
+    from voice_bridge.assembly import VoiceBridgeRuntime
 
 
 class _RouteLLM:
@@ -122,14 +125,10 @@ def client(runtime: BridgeRuntime) -> TestClient:
     return TestClient(app)
 
 
-@pytest.mark.parametrize(
-    "history", ["empty", "receipt", "old-message", "assistant", "inactive-receipt", "late-receipt"]
-)
-async def test_voice_hangup_checks_saved_dialog(
-    runtime: BridgeRuntime, history: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from agent.session_requests.user_input import UserInput
-    from agent.sessions.steering import received_user_input
+@pytest.fixture
+async def voice_pair(
+    runtime: BridgeRuntime,
+) -> AsyncIterator[tuple[AsyncClient, AsyncClient, VoiceBridgeRuntime]]:
     from voice_bridge.app import create_app_with_runtime as create_voice_app
     from voice_bridge.assembly import build_runtime
     from voice_bridge.clients import AgentBridgeClient
@@ -155,58 +154,155 @@ async def test_voice_hangup_checks_saved_dialog(
         async with AsyncClient(
             transport=ASGITransport(app=create_voice_app(voice)), base_url="http://voice.test"
         ) as voice_http:
-            start = await voice_http.post("/voice/calls", json={"defer_start": True})
-            assert start.status_code == 200, start.text
-            call = start.json()
-            sid = call["session_id"]
-            if history in {"receipt", "inactive-receipt"}:
-                runtime.persistent_session_manager.append_received_input(
-                    sid, received_user_input(UserInput("message", "Hello"), "run")
-                )
-            elif history in {"old-message", "assistant"}:
-                runtime.persistent_store.append_event(
-                    sid,
-                    Event(
-                        type="user_message" if history == "old-message" else "assistant_message",
-                        uuid="message",
-                        ts=datetime.now(UTC),
-                        payload={"content": "Hello"},
-                    ),
-                )
-            if history == "inactive-receipt":
-                runtime.persistent_store.append_event(
-                    sid,
-                    Event(
-                        type="turn_rewrite",
-                        uuid="rewrite",
-                        ts=datetime.now(UTC),
-                        payload={"inactive_event_uuids": ["message"]},
-                    ),
-                )
-                with runtime.persistent_session_manager.reader.snapshot(sid) as read:
-                    assert read.event("message") is None
+            yield agent_http, voice_http, voice
 
-            status_url = f"/v1/sessions/{sid}/dialog-status"
-            status = await agent_http.get(status_url)
-            assert status.status_code == 200
-            assert status.json() == {"has_dialog": history not in {"empty", "late-receipt"}}
-            if history == "late-receipt":
-                has_dialog = voice.agent_bridge.has_dialog
 
-                async def receive_before_cleanup(session_id: str) -> bool:
-                    assert not await has_dialog(session_id)
-                    runtime.persistent_session_manager.append_received_input(
-                        sid, received_user_input(UserInput("late", "Keep this input"), "later")
-                    )
-                    return False
+async def test_voice_old_call_cannot_switch_delete_or_answer_after_handoff(
+    runtime: BridgeRuntime,
+    voice_pair: tuple[AsyncClient, AsyncClient, VoiceBridgeRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_http, voice_http, voice = voice_pair
+    endpoint = "/voice/calls/targeted"
+    first = (await voice_http.post(endpoint, json={"defer_start": True})).json()
+    sid = first["session_id"]
+    created_at = first["session_created_at"]
+    composer = (await agent_http.get(f"/v1/sessions/{sid}/composer")).json()
+    assert composer["created_at"] == created_at
+    old_id = first["call_id"]
+    check_started, release = asyncio.Event(), asyncio.Event()
 
-                monkeypatch.setattr(voice.agent_bridge, "has_dialog", receive_before_cleanup)
-            stop = await voice_http.post(f"/voice/calls/{call['call_id']}/stop")
-            assert stop.status_code == 200 and stop.json()["state"] == "stopped"
-            after = await agent_http.get(status_url)
-            assert after.status_code == (404 if history == "empty" else 200)
-            if history == "late-receipt":
-                assert after.json() == {"has_dialog": True}
+    async def wait_for_successor(session_id: str) -> bool:
+        assert session_id == sid
+        check_started.set()
+        await release.wait()
+        return False
+
+    monkeypatch.setattr(voice.agent_bridge, "has_dialog", wait_for_successor)
+    old_stop = asyncio.create_task(voice_http.post(f"/voice/calls/{old_id}/stop"))
+    try:
+        await asyncio.wait_for(check_started.wait(), timeout=5)
+        target = {"session_id": sid, "expected_session_created_at": created_at, "defer_start": True}
+        second = await voice_http.post(endpoint, json=target)
+        assert second.is_success, second.text
+        second_id = second.json()["call_id"]
+    finally:
+        release.set()
+        stopped = await old_stop
+    assert stopped.is_success
+    manager = runtime.persistent_session_manager
+    assert manager.open(sid).current_channel == "voice"
+    assert not manager.deletions.journal.pending("empty_voice", sid)
+    assert (
+        await agent_http.post(f"/v1/sessions/{sid}/channel", json={"channel": "text"})
+    ).status_code == 409
+    headers = {
+        "X-Agent-Friend-Session-Id": sid,
+        "X-Agent-Friend-Session-Created-At": created_at,
+        "X-Agent-Friend-Voice-Call-Id": old_id,
+        "X-Agent-Friend-Voice-Trace-Id": old_id,
+        "X-Agent-Friend-Voice-Round-Seq": "1",
+    }
+    body = {"messages": [{"role": "user", "content": "voice"}], "stream": True}
+    url = "/v1/voice/chat/completions"
+    stale = await agent_http.post(url, json=body, headers=headers)
+    assert stale.status_code == 409
+    assert not _RouteLLM.seen_messages
+    headers["X-Agent-Friend-Voice-Call-Id"] = second_id
+    current = await agent_http.post(url, json=body, headers=headers)
+    assert current.status_code == 200 and "new answer" in current.text
+    assert len(_RouteLLM.seen_messages) == 1
+    assert (await voice_http.post(f"/voice/calls/{second_id}/stop")).is_success
+    assert manager.open(sid).current_channel == "text"
+
+
+async def test_voice_recreated_session_is_not_the_original_target(
+    runtime: BridgeRuntime, voice_pair: tuple[AsyncClient, AsyncClient, VoiceBridgeRuntime]
+) -> None:
+    agent_http, voice_http, _ = voice_pair
+    endpoint = "/voice/calls/targeted"
+    old = (await voice_http.post(endpoint, json={"defer_start": True})).json()
+    sid = old["session_id"]
+    assert (await agent_http.delete(f"/v1/sessions/{sid}")).is_success
+    assert (
+        await agent_http.post("/v1/sessions", json={"creation_id": sid, "channel": "voice"})
+    ).is_success
+    assert (await voice_http.post(f"/voice/calls/{old['call_id']}/stop")).is_success
+    assert runtime.persistent_session_manager.open(sid).current_channel == "voice"
+    target = dict(
+        session_id=sid, expected_session_created_at=old["session_created_at"], defer_start=True
+    )
+    assert (await voice_http.post(endpoint, json=target)).status_code == 502
+    assert runtime.persistent_session_manager.open(sid).current_channel == "voice"
+
+
+@pytest.mark.parametrize("endpoint", ["/voice/calls", "/voice/calls/targeted"])
+@pytest.mark.parametrize(
+    "history", ["empty", "receipt", "old-message", "assistant", "inactive-receipt", "late-receipt"]
+)
+async def test_voice_hangup_checks_saved_dialog(
+    runtime: BridgeRuntime,
+    history: str,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    voice_pair: tuple[AsyncClient, AsyncClient, VoiceBridgeRuntime],
+) -> None:
+    from agent.session_requests.user_input import UserInput
+    from agent.sessions.steering import received_user_input
+
+    agent_http, voice_http, voice = voice_pair
+    start = await voice_http.post(endpoint, json={"defer_start": True})
+    assert start.status_code == 200, start.text
+    call = start.json()
+    sid = call["session_id"]
+    if history in {"receipt", "inactive-receipt"}:
+        runtime.persistent_session_manager.append_received_input(
+            sid, received_user_input(UserInput("message", "Hello"), "run")
+        )
+    elif history in {"old-message", "assistant"}:
+        runtime.persistent_store.append_event(
+            sid,
+            Event(
+                type="user_message" if history == "old-message" else "assistant_message",
+                uuid="message",
+                ts=datetime.now(UTC),
+                payload={"content": "Hello"},
+            ),
+        )
+    if history == "inactive-receipt":
+        runtime.persistent_store.append_event(
+            sid,
+            Event(
+                type="turn_rewrite",
+                uuid="rewrite",
+                ts=datetime.now(UTC),
+                payload={"inactive_event_uuids": ["message"]},
+            ),
+        )
+        with runtime.persistent_session_manager.reader.snapshot(sid) as read:
+            assert read.event("message") is None
+
+    status_url = f"/v1/sessions/{sid}/dialog-status"
+    status = await agent_http.get(status_url)
+    assert status.status_code == 200
+    assert status.json() == {"has_dialog": history not in {"empty", "late-receipt"}}
+    if history == "late-receipt":
+        has_dialog = voice.agent_bridge.has_dialog
+
+        async def receive_before_cleanup(session_id: str) -> bool:
+            assert not await has_dialog(session_id)
+            runtime.persistent_session_manager.append_received_input(
+                sid, received_user_input(UserInput("late", "Keep this input"), "later")
+            )
+            return False
+
+        monkeypatch.setattr(voice.agent_bridge, "has_dialog", receive_before_cleanup)
+    stop = await voice_http.post(f"/voice/calls/{call['call_id']}/stop")
+    assert stop.status_code == 200 and stop.json()["state"] == "stopped"
+    after = await agent_http.get(status_url)
+    assert after.status_code == (404 if history == "empty" else 200)
+    if history == "late-receipt":
+        assert after.json() == {"has_dialog": True}
 
 
 # ===== POST /v1/sessions =====

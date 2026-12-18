@@ -42,6 +42,9 @@ export interface VoiceCallDiagnostic {
 
 export interface StartVoiceCallRequest {
   sessionId?: string;
+  expectedSessionCreatedAt?: string;
+  expectedVoiceInstanceId?: string;
+  newSession?: boolean;
   persona?: string;
   model?: string;
   deferStart?: boolean;
@@ -51,6 +54,7 @@ export interface StartVoiceCallRequest {
 export interface StartVoiceCallResponse {
   callId: string;
   sessionId: string;
+  sessionCreatedAt: string;
   state: string;
   rtcAppId: string;
   roomId: string;
@@ -64,6 +68,7 @@ export interface VoiceCallSnapshot {
   activity: VoiceCallActivity;
   callId: string | null;
   sessionId: string | null;
+  sessionCreatedAt: string | null;
   startedAt: number | null;
   durationMs: number;
   volumeLevel: number;

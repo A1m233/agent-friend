@@ -1,9 +1,9 @@
-import { emit, listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
 
 import { voiceApi, voiceErrorMessage } from "@/services/api/voice";
-import type { RtcClient } from "@/services/voice/rtcClient";
+import { VoiceCallResources } from "./voiceCallResources";
+import { onVoiceEvent, publishVoiceSnapshot, sendVoiceEvent, serveVoiceSnapshots, watchVoiceSnapshots } from "./voiceSync";
 import type {
   StartVoiceCallRequest,
   VoiceCallActivity,
@@ -13,31 +13,27 @@ import type {
   VoiceCallSnapshot,
   VoiceCallPhase,
 } from "@/services/voice/types";
-import { getSettingsSnapshot, setSetting } from "@/lib/settings";
+import { getCommittedSettingsSnapshot, setSetting } from "@/lib/settings";
 import {
   hasPermissions,
   refreshPermissions,
   subscribePermissionSnapshot,
 } from "@/lib/permissions";
 import { waitForFeaturePermissions } from "@/lib/permissions/featureGuard";
-import { subscribeActiveChatSession } from "@/lib/active-chat-session";
+import { readActiveChatSession } from "@/lib/active-chat-session";
 import { isTauri } from "@/utils/tauri";
 import { emitSessionsChanged } from "./sessions";
 import { canStartVoiceCall, isVoiceCallLive } from "./voiceStateMachine";
 
-const EVENT_STATE = "voice://state";
-const EVENT_START_REQUEST = "voice://start-request";
 const EVENT_HANGUP_REQUEST = "voice://hangup-request";
 const EVENT_TOGGLE_MUTE_REQUEST = "voice://toggle-mute-request";
 const EVENT_CONFIRM_TUNNEL_CONSENT = "voice://confirm-tunnel-consent";
 const EVENT_CANCEL_TUNNEL_CONSENT = "voice://cancel-tunnel-consent";
-const EVENT_SNAPSHOT_REQUEST = "voice://snapshot-request";
 const EVENT_WINDOW_SHOWN = "window://shown";
 
 interface VoiceState extends VoiceCallSnapshot {
   isOwner: boolean;
   pendingStart: StartVoiceCallRequest | null;
-  activeChatSessionId: string | null;
   requestStart: (req?: StartVoiceCallRequest) => Promise<void>;
   requestStartFromAnyWindow: (req?: StartVoiceCallRequest) => Promise<void>;
   confirmTunnelConsent: () => Promise<void>;
@@ -50,17 +46,11 @@ interface VoiceState extends VoiceCallSnapshot {
   toggleMute: () => Promise<void>;
   resetError: () => void;
   applyRemoteSnapshot: (snapshot: VoiceCallSnapshot) => void;
-  noteActiveChatSession: (sessionId: string | null) => void;
 }
 
-let rtcClient: RtcClient | null = null;
-let durationTimer: ReturnType<typeof setInterval> | null = null;
-let stateSubscriberStarted = false;
-let ownerCommandSubscriberStarted = false;
-let activeStartToken = 0;
-let cancelledStartToken: number | null = null;
-let callEventsUnsubscribe: (() => void) | null = null;
-let speakingFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+let active: VoiceCallResources | null = null;
+let startRequest = 0;
+let muteRevision = 0;
 let permissionIntentAbortController: AbortController | null = null;
 
 class VoiceStartCancelled extends Error {
@@ -75,6 +65,7 @@ function initialSnapshot(): VoiceCallSnapshot {
     activity: "idle",
     callId: null,
     sessionId: null,
+    sessionCreatedAt: null,
     traceId: null,
     startedAt: null,
     durationMs: 0,
@@ -91,6 +82,7 @@ function toSnapshot(state: VoiceState): VoiceCallSnapshot {
     activity: state.activity,
     callId: state.callId,
     sessionId: state.sessionId,
+    sessionCreatedAt: state.sessionCreatedAt,
     traceId: state.traceId,
     startedAt: state.startedAt,
     durationMs: state.durationMs,
@@ -99,22 +91,6 @@ function toSnapshot(state: VoiceState): VoiceCallSnapshot {
     error: state.error,
     diagnostic: state.diagnostic,
   };
-}
-
-function emitWindowFallback<T>(name: string, payload: T): void {
-  window.dispatchEvent(new CustomEvent<T>(name, { detail: payload }));
-}
-
-async function emitEverywhere<T>(name: string, payload: T): Promise<void> {
-  if (isTauri()) {
-    await emit(name, payload).catch(() => {});
-  }
-  emitWindowFallback(name, payload);
-}
-
-function clearDurationTimer(): void {
-  if (durationTimer) clearInterval(durationTimer);
-  durationTimer = null;
 }
 
 function phaseIsFinished(phase: VoiceCallPhase): boolean {
@@ -154,22 +130,26 @@ function logVoiceLatency(
   console.info(`[voice][latency] event=${event}${parts.length ? ` ${parts.join(" ")}` : ""}`);
 }
 
-function isStartCancelled(token: number): boolean {
-  return token !== activeStartToken || cancelledStartToken === token;
+function throwIfStartCancelled(resource: VoiceCallResources): void {
+  if (resource !== active) throw new VoiceStartCancelled();
 }
 
-function throwIfStartCancelled(token: number): void {
-  if (isStartCancelled(token)) throw new VoiceStartCancelled();
+async function captureTarget(req: StartVoiceCallRequest): Promise<StartVoiceCallRequest> {
+  const current = await readActiveChatSession();
+  if (current?.sessionId && current.createdAt) {
+    return { ...req, sessionId: current.sessionId, expectedSessionCreatedAt: current.createdAt };
+  }
+  return { ...req, newSession: current?.newSession === true };
 }
 
-function closeCallEventStream(): void {
-  callEventsUnsubscribe?.();
-  callEventsUnsubscribe = null;
+function validTarget(req: StartVoiceCallRequest): boolean {
+  return req.newSession === true
+    ? !req.sessionId && !req.expectedSessionCreatedAt
+    : Boolean(req.sessionId && req.expectedSessionCreatedAt);
 }
 
-function clearSpeakingFallbackTimer(): void {
-  if (speakingFallbackTimer) clearTimeout(speakingFallbackTimer);
-  speakingFallbackTimer = null;
+function controlTarget(state: VoiceCallSnapshot) {
+  return { callId: state.callId, traceId: state.traceId };
 }
 
 export function activityFromBackendEvent(event: VoiceCallBackendEvent): VoiceCallActivity | null {
@@ -199,7 +179,7 @@ export function activityFromBackendEvent(event: VoiceCallBackendEvent): VoiceCal
 
 export const useVoiceStore = create<VoiceState>((set, get) => {
   const publish = () => {
-    void emitEverywhere(EVENT_STATE, toSnapshot(get()));
+    publishVoiceSnapshot(toSnapshot(get()));
   };
 
   const setAndPublish = (partial: Partial<VoiceState>) => {
@@ -207,28 +187,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     publish();
   };
 
-  const startDurationTimer = () => {
-    clearDurationTimer();
-    durationTimer = setInterval(() => {
-      const state = get();
-      if (!state.startedAt || !isVoiceCallLive(state.phase)) return;
-      set({ durationMs: Date.now() - state.startedAt });
-      publish();
-    }, 1000);
-  };
-
-  const cleanupRtc = async (target: RtcClient | null = rtcClient) => {
-    if (!target) return;
-    if (rtcClient === target) rtcClient = null;
-    await target.cleanup().catch(() => {});
-  };
-
   const startInternal = async (req: StartVoiceCallRequest) => {
-    const startToken = activeStartToken + 1;
     const traceId = req.traceId ?? makeTraceId();
+    const resource = new VoiceCallResources(traceId);
+    active = resource;
     const startMs = nowMs();
-    activeStartToken = startToken;
-    cancelledStartToken = null;
     console.info("[voice] startInternal", {
       sessionId: req.sessionId ?? "(new)",
       deferStart: req.deferStart ?? true,
@@ -244,7 +207,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       phase: "preparing_runtime",
       activity: "idle",
       callId: null,
-      sessionId: null,
+      sessionId: req.sessionId ?? null,
+      sessionCreatedAt: req.expectedSessionCreatedAt ?? null,
       traceId,
       startedAt: null,
       durationMs: 0,
@@ -255,7 +219,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     });
 
     let callId: string | null = null;
-    let localRtcClient: RtcClient | null = null;
     let stage: VoiceCallFailureStage = "runtime_prepare";
     let activeAnswerRoundId: number | null = null;
     let activeAnswerRoundStartedMs: number | null = null;
@@ -263,18 +226,20 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
     try {
       await focusVoiceCallWindow();
-      throwIfStartCancelled(startToken);
+      throwIfStartCancelled(resource);
       if (isTauri()) {
-        await invoke("prepare_voice_runtime");
-        throwIfStartCancelled(startToken);
+        await resource.prepare(() => {
+          if (resource === active) void get().hangUp();
+        });
+        throwIfStartCancelled(resource);
       }
       stage = "preflight";
       setAndPublish({ phase: "preflighting" });
       const { createVolcRtcClient } = await import("@/services/voice/rtcClient");
-      throwIfStartCancelled(startToken);
-      localRtcClient = createVolcRtcClient({
+      throwIfStartCancelled(resource);
+      const localRtcClient = createVolcRtcClient({
         onVolume: (volumeLevel) => {
-          if (isStartCancelled(startToken) || get().muted) return;
+          if (active !== resource || get().muted) return;
           if (volumeLevel > 0 && get().volumeLevel <= 0) {
             logVoiceLatency("frontend_first_local_volume", {
               traceId,
@@ -286,7 +251,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           setAndPublish({ volumeLevel });
         },
         onRemoteAudioFirstFrame: (event) => {
-          if (isStartCancelled(startToken)) return;
+          if (active !== resource) return;
           logVoiceLatency("frontend_remote_audio_first_frame", {
             traceId,
             callId,
@@ -296,7 +261,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           });
         },
         onRemoteAudioVolume: (event) => {
-          if (isStartCancelled(startToken)) return;
+          if (active !== resource) return;
           if (activeAnswerRoundId === null) return;
           if (loggedRemoteVolumeRounds.has(activeAnswerRoundId)) return;
           loggedRemoteVolumeRounds.add(activeAnswerRoundId);
@@ -314,15 +279,16 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           });
         },
         onError: (message) => {
-          if (isStartCancelled(startToken)) return;
+          if (active !== resource) return;
           setAndPublish({
             error: message,
             diagnostic: { stage, message },
           });
         },
       });
-      rtcClient = localRtcClient;
+      resource.client = localRtcClient;
       await localRtcClient.preflight();
+      throwIfStartCancelled(resource);
       logVoiceLatency("frontend_preflight_ok", {
         traceId,
         elapsedMs: Math.round(nowMs() - startMs),
@@ -330,9 +296,16 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
       setAndPublish({ phase: "dialing" });
       stage = "start_call";
-      const call = await voiceApi.startCall({ ...req, deferStart: true, traceId });
-      throwIfStartCancelled(startToken);
+      resource.creation = voiceApi.startCall({
+        ...req, deferStart: true, traceId, expectedVoiceInstanceId: resource.instanceId,
+      });
+      const call = await resource.creation;
+      throwIfStartCancelled(resource);
       callId = call.callId;
+      if (!call.sessionCreatedAt || (req.sessionId &&
+          (req.sessionId !== call.sessionId || req.expectedSessionCreatedAt !== call.sessionCreatedAt))) {
+        throw new Error("原会话已经变化，请先确认会话再拨号。");
+      }
       console.info("[voice] startCall ok", {
         callId: call.callId,
         sessionId: call.sessionId,
@@ -350,15 +323,15 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         activity: "idle",
         callId: call.callId,
         sessionId: call.sessionId,
+        sessionCreatedAt: call.sessionCreatedAt,
         traceId: call.traceId,
       });
-      closeCallEventStream();
-      callEventsUnsubscribe = voiceApi.subscribeCallEvents(
+      resource.events = voiceApi.subscribeCallEvents(
         call.callId,
         (event) => {
           const activity = activityFromBackendEvent(event);
           const current = get();
-          if (current.callId !== call.callId || phaseIsFinished(current.phase)) return;
+          if (resource !== active || event.callId !== call.callId || current.callId !== call.callId || phaseIsFinished(current.phase)) return;
 
           const stage = event.stage?.toLowerCase();
           const roundId = typeof event.roundId === "number" ? event.roundId : null;
@@ -381,12 +354,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           }
 
           if (!activity) return;
-          clearSpeakingFallbackTimer();
+          if (resource.speaking) clearTimeout(resource.speaking);
           setAndPublish({ activity });
           if (activity === "speaking") {
-            speakingFallbackTimer = setTimeout(() => {
+            resource.speaking = setTimeout(() => {
               const latest = get();
-              if (latest.callId === call.callId && latest.phase === "active" && latest.activity === "speaking") {
+              if (resource === active && latest.callId === call.callId && latest.phase === "active" && latest.activity === "speaking") {
                 setAndPublish({ activity: "listening" });
               }
             }, 2500);
@@ -398,15 +371,16 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       );
 
       stage = "rtc_join";
-      throwIfStartCancelled(startToken);
+      throwIfStartCancelled(resource);
       await localRtcClient.prepare({
         rtcAppId: call.rtcAppId,
         roomId: call.roomId,
         userId: call.userId,
         token: call.token,
       });
+      throwIfStartCancelled(resource);
       await localRtcClient.joinRoom();
-      throwIfStartCancelled(startToken);
+      throwIfStartCancelled(resource);
       logVoiceLatency("frontend_rtc_join_ok", {
         traceId: call.traceId,
         callId: call.callId,
@@ -439,7 +413,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       setAndPublish({ phase: "preparing_microphone", activity: "idle" });
       stage = "rtc_capture";
       await localRtcClient.startAudioCapture();
-      throwIfStartCancelled(startToken);
+      throwIfStartCancelled(resource);
       logVoiceLatency("frontend_audio_capture_ok", {
         traceId: call.traceId,
         callId: call.callId,
@@ -448,7 +422,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
       stage = "rtc_publish";
       await localRtcClient.publishAudio();
-      throwIfStartCancelled(startToken);
+      throwIfStartCancelled(resource);
       console.info("[voice] rtc join/capture/publish ok", {
         callId: call.callId,
         roomId: call.roomId,
@@ -464,7 +438,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       stage = "start_agent";
       await startAgentPromise;
       if (startAgentError) throw startAgentError;
-      throwIfStartCancelled(startToken);
+      throwIfStartCancelled(resource);
       console.info("[voice] startAgent ok", { callId: call.callId });
 
       logVoiceLatency("frontend_ready_to_talk", {
@@ -480,40 +454,30 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         durationMs: 0,
         diagnostic: null,
       });
-      startDurationTimer();
+      resource.duration = setInterval(() => {
+        const state = get();
+        if (active !== resource || !state.startedAt || !isVoiceCallLive(state.phase)) return;
+        setAndPublish({ durationMs: Date.now() - state.startedAt });
+      }, 1000);
     } catch (error) {
-      if (error instanceof VoiceStartCancelled) {
-        console.info("[voice] start cancelled", { stage, callId });
-        clearDurationTimer();
-        closeCallEventStream();
-        clearSpeakingFallbackTimer();
-        if (callId) await voiceApi.stopCall(callId).catch(() => {});
-        await cleanupRtc(localRtcClient);
-        if (isTauri()) await invoke("stop_voice_tunnel").catch(() => {});
-        if (callId) await emitSessionsChanged({ action: "voice-call-ended" });
+      if (error instanceof VoiceStartCancelled || active !== resource) {
+        await resource.release();
         return;
       }
-      console.warn("[voice] failed", {
-        stage,
-        message: diagnosticMessage(error),
-      });
-      if (stage === "rtc_capture" || stage === "rtc_publish") {
-        void refreshPermissions("manual");
-      }
-      clearDurationTimer();
-      closeCallEventStream();
-      clearSpeakingFallbackTimer();
-      if (callId) await voiceApi.stopCall(callId).catch(() => {});
-      await cleanupRtc(localRtcClient);
-      if (isTauri()) await invoke("stop_voice_tunnel").catch(() => {});
-      if (callId) await emitSessionsChanged({ action: "voice-call-failed" });
-      if (isStartCancelled(startToken)) return;
+      console.warn("[voice] failed", { stage, message: diagnosticMessage(error) });
+      if (stage === "rtc_capture" || stage === "rtc_publish") void refreshPermissions("manual");
+      await resource.release();
+      if (active !== resource) return;
+      active = null;
       setAndPublish({
         phase: "error",
+        isOwner: false,
+        callId: null,
         activity: "idle",
         error: error instanceof Error ? error.message : voiceErrorMessage(error),
         diagnostic: toDiagnostic(stage, error),
       });
+      if (callId) await emitSessionsChanged({ action: "voice-call-failed" });
     }
   };
 
@@ -521,7 +485,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     ...initialSnapshot(),
     isOwner: false,
     pendingStart: null,
-    activeChatSessionId: null,
 
     async requestStart(req = {}) {
       const state = get();
@@ -530,9 +493,22 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         return;
       }
 
-      const withSession = {
-        ...req,
-        sessionId: req.sessionId ?? state.activeChatSessionId ?? undefined,
+      const intent = ++startRequest;
+      const captured = req.sessionId || req.newSession != null ? req : await captureTarget(req);
+      if (intent !== startRequest || !canStartVoiceCall(get().phase)) return;
+      if (!validTarget(captured)) {
+        setAndPublish({
+          ...initialSnapshot(), phase: "error", isOwner: false, pendingStart: null,
+          error: "尚未确认通话目标，请先打开要通话的会话或新对话，再拨号。",
+        });
+        return;
+      }
+      const withSession = { ...captured, traceId: captured.traceId ?? makeTraceId() };
+      const target = {
+        traceId: withSession.traceId,
+        sessionId: withSession.sessionId ?? null,
+        sessionCreatedAt: withSession.expectedSessionCreatedAt ?? null,
+        callId: null,
       };
 
       if (!hasPermissions(["microphone"])) {
@@ -542,6 +518,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         const requestId = `voice-call-${makeTraceId()}`;
         setAndPublish({
           isOwner: true,
+          ...target,
           phase: "waiting_permission_flow",
           activity: "idle",
           pendingStart: withSession,
@@ -549,6 +526,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           diagnostic: null,
         });
         await focusVoiceCallWindow();
+        if (controller.signal.aborted || get().pendingStart !== withSession) return;
         void waitForFeaturePermissions(
           {
             requestId,
@@ -597,18 +575,18 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         return;
       }
 
-      const consentAccepted = getSettingsSnapshot().voiceTunnelConsentAccepted;
+      const consentAccepted = getCommittedSettingsSnapshot().voiceTunnelConsentAccepted;
       console.info("[voice] requestStart", {
         phase: state.phase,
         consentAccepted,
         reqSessionId: req.sessionId ?? null,
-        activeChatSessionId: state.activeChatSessionId,
         resolvedSessionId: withSession.sessionId ?? null,
       });
 
       if (!consentAccepted) {
         setAndPublish({
           isOwner: true,
+          ...target,
           phase: "confirming_tunnel",
           activity: "idle",
           pendingStart: withSession,
@@ -627,13 +605,16 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         await get().requestStart(req);
         return;
       }
-      await openVoiceCallWithStart(req);
+      const intent = ++startRequest;
+      const captured = req.sessionId || req.newSession != null ? req : await captureTarget(req);
+      if (intent === startRequest) await openVoiceCallWithStart(captured);
     },
 
     async confirmTunnelConsent() {
-      if (get().phase !== "confirming_tunnel") return;
+      const { phase, pendingStart } = get();
+      if (phase !== "confirming_tunnel" || !pendingStart) return;
       await setSetting("voiceTunnelConsentAccepted", true);
-      const pendingStart = get().pendingStart ?? {};
+      if (get().phase !== phase || get().pendingStart !== pendingStart) return;
       setAndPublish({
         pendingStart: null,
         phase: "idle",
@@ -648,7 +629,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         await get().confirmTunnelConsent();
         return;
       }
-      await emitEverywhere(EVENT_CONFIRM_TUNNEL_CONSENT, {});
+      await sendVoiceEvent(EVENT_CONFIRM_TUNNEL_CONSENT, controlTarget(get()));
     },
 
     cancelTunnelConsent() {
@@ -667,7 +648,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         get().cancelTunnelConsent();
         return;
       }
-      await emitEverywhere(EVENT_CANCEL_TUNNEL_CONSENT, {});
+      await sendVoiceEvent(EVENT_CANCEL_TUNNEL_CONSENT, controlTarget(get()));
     },
 
     async requestHangUp() {
@@ -685,74 +666,31 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         phase: state.phase,
         callId: state.callId,
       });
-      await emitEverywhere(EVENT_HANGUP_REQUEST, {});
+      await sendVoiceEvent(EVENT_HANGUP_REQUEST, controlTarget(get()));
     },
 
     async hangUp() {
       const state = get();
-      console.info("[voice][owner] hangUp invoked", {
-        phase: state.phase,
-        callId: state.callId,
-        muted: state.muted,
-        hasRtc: Boolean(rtcClient),
-      });
-      if (phaseIsFinished(state.phase) || state.phase === "stopping") {
-        console.info("[voice][owner] hangUp ignored", {
-          phase: state.phase,
-          callId: state.callId,
-        });
-        return;
-      }
-
-      const startToken = activeStartToken;
+      if (!state.isOwner || phaseIsFinished(state.phase) || state.phase === "stopping") return;
+      const intent = ++startRequest;
       permissionIntentAbortController?.abort();
       permissionIntentAbortController = null;
-      cancelledStartToken = startToken;
-      const callId = state.callId;
-      const sessionId = state.sessionId;
-      clearDurationTimer();
-      closeCallEventStream();
-      clearSpeakingFallbackTimer();
+      const resource = active;
+      active = null;
       setAndPublish({
-        phase: "ended",
-        activity: "idle",
-        isOwner: false,
-        pendingStart: null,
-        callId: null,
-        traceId: null,
-        startedAt: null,
-        durationMs: 0,
-        volumeLevel: 0,
-        muted: false,
-        diagnostic: null,
+        ...initialSnapshot(), isOwner: false, phase: "ended", pendingStart: null,
       });
-      console.info("[voice][owner] hangUp optimistic-ended", {
-        callId,
-        previousPhase: state.phase,
-      });
-
       let diagnostic: VoiceCallDiagnostic | null = null;
-      if (callId) {
-        await voiceApi.stopCall(callId).catch((error) => {
+      if (resource) diagnostic = await resource.release();
+      else if (state.callId) {
+        await voiceApi.stopCall(state.callId).catch((error) => {
           diagnostic = toDiagnostic("stop_call", error);
         });
       }
-      await cleanupRtc().catch((error) => {
-        diagnostic = diagnostic ?? toDiagnostic("rtc_cleanup", error);
-      });
-      if (isTauri()) {
-        await invoke("stop_voice_tunnel").catch((error) => {
-          diagnostic = diagnostic ?? toDiagnostic("stop_call", error);
-        });
+      if (state.callId || resource?.creation) {
+        await emitSessionsChanged({ sessionId: state.sessionId, action: "voice-call-stopped" });
       }
-      if (callId) await emitSessionsChanged({ sessionId, action: "voice-call-stopped" });
-      if (diagnostic && activeStartToken === startToken && get().phase === "ended") {
-        setAndPublish({ diagnostic });
-      }
-      console.info("[voice][owner] hangUp cleanup done", {
-        callId,
-        diagnostic,
-      });
+      if (diagnostic && intent === startRequest && get().phase === "ended") setAndPublish({ diagnostic });
     },
 
     async requestToggleMute() {
@@ -762,7 +700,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         phase: state.phase,
         callId: state.callId,
         muted: state.muted,
-        hasRtc: Boolean(rtcClient),
+        hasRtc: Boolean(active?.client),
       });
       if (state.isOwner || !isTauri()) {
         await get().toggleMute();
@@ -773,7 +711,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         callId: state.callId,
         muted: state.muted,
       });
-      await emitEverywhere(EVENT_TOGGLE_MUTE_REQUEST, {});
+      await sendVoiceEvent(EVENT_TOGGLE_MUTE_REQUEST, controlTarget(get()));
     },
 
     async toggleMute() {
@@ -782,13 +720,14 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         phase: state.phase,
         callId: state.callId,
         muted: state.muted,
-        hasRtc: Boolean(rtcClient),
+        hasRtc: Boolean(active?.client),
       });
-      if (!isVoiceCallLive(state.phase) || !rtcClient) {
+      const resource = active;
+      if (!isVoiceCallLive(state.phase) || !resource?.client) {
         console.info("[voice][owner] toggleMute ignored", {
           phase: state.phase,
           callId: state.callId,
-          hasRtc: Boolean(rtcClient),
+          hasRtc: Boolean(active?.client),
         });
         return;
       }
@@ -805,7 +744,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       });
 
       let failed = false;
-      await rtcClient.setMuted(nextMuted).catch((error) => {
+      const operation = ++muteRevision;
+      await resource.client.setMuted(nextMuted).catch((error) => {
+        if (resource !== active || operation !== muteRevision) return;
         failed = true;
         const diagnostic = toDiagnostic("rtc_mute", error);
         console.warn("[voice][owner] toggleMute rtc-set failed", {
@@ -842,10 +783,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       if (get().isOwner) return;
       set({ ...snapshot });
     },
-
-    noteActiveChatSession(sessionId) {
-      set({ activeChatSessionId: sessionId });
-    },
   };
 });
 
@@ -858,6 +795,7 @@ subscribePermissionSnapshot(() => {
   if (hasPermissions(["microphone"])) return;
   const state = useVoiceStore.getState();
   if (
+    state.isOwner &&
     state.phase !== "waiting_permission_flow" &&
     state.phase !== "confirming_tunnel" &&
     isVoiceCallLive(state.phase)
@@ -871,104 +809,42 @@ async function openVoiceCallWithStart(req: StartVoiceCallRequest): Promise<void>
   await invoke("open_voice_call_with_start", { req }).catch(() => {});
 }
 
-async function consumePendingVoiceStart(): Promise<void> {
-  if (!isTauri()) return;
-  const pendingStart = await invoke<StartVoiceCallRequest | null>(
-    "consume_pending_voice_start",
-  ).catch(() => null);
-  if (!pendingStart) return;
-  await useVoiceStore.getState().requestStart(pendingStart);
+export function startVoiceStateSubscriber(): () => void {
+  return watchVoiceSnapshots((snapshot) => useVoiceStore.getState().applyRemoteSnapshot(snapshot));
 }
 
-export function startVoiceStateSubscriber(): void {
-  if (stateSubscriberStarted) return;
-  stateSubscriberStarted = true;
-
-  if (isTauri()) {
-    void listen<VoiceCallSnapshot>(EVENT_STATE, (event) => {
-      useVoiceStore.getState().applyRemoteSnapshot(event.payload);
-    });
-  }
-  window.addEventListener(EVENT_STATE, (event) => {
-    const payload = (event as CustomEvent<VoiceCallSnapshot>).detail;
-    if (payload) useVoiceStore.getState().applyRemoteSnapshot(payload);
-  });
-  void emitEverywhere(EVENT_SNAPSHOT_REQUEST, {});
-}
-
-export function startVoiceOwnerCommandListener(): void {
-  if (ownerCommandSubscriberStarted) return;
-  ownerCommandSubscriberStarted = true;
-
-  const onStart = (payload: StartVoiceCallRequest) => {
-    void useVoiceStore.getState().requestStart(payload);
+export function startVoiceOwnerCommandListener(): () => void {
+  const store = useVoiceStore.getState;
+  let disposed = false;
+  const subscriptions: Array<Promise<() => void>> = [];
+  const consumePendingVoiceStart = async () => {
+    if (disposed || !isTauri()) return;
+    const intent = startRequest;
+    const pending = await invoke<StartVoiceCallRequest | null>("consume_pending_voice_start").catch(() => null);
+    if (disposed || !pending || intent !== startRequest) return;
+    // A queued command from an old component must never select whatever
+    // happens to be open by the time the call window receives it.
+    await store().requestStart({ ...pending, newSession: pending.newSession === true });
   };
-  const onHangUp = () => {
-    const state = useVoiceStore.getState();
-    console.info("[voice][owner-listener] hangup event", {
-      isOwner: state.isOwner,
-      phase: state.phase,
-      callId: state.callId,
-    });
-    if (state.isOwner) {
-      void useVoiceStore.getState().hangUp();
-    } else {
-      console.info("[voice][owner-listener] hangup ignored", {
-        phase: state.phase,
-        callId: state.callId,
-      });
-    }
+  const control = (name: string, run: (state: VoiceState) => void) => {
+    subscriptions.push(onVoiceEvent<ReturnType<typeof controlTarget>>(name, (target) => {
+      const state = store();
+      if (!disposed && state.isOwner && target?.traceId && state.traceId === target.traceId
+        && state.callId === target.callId) run(state);
+    }));
   };
-  const onToggleMute = () => {
-    const state = useVoiceStore.getState();
-    console.info("[voice][owner-listener] toggle-mute event", {
-      isOwner: state.isOwner,
-      phase: state.phase,
-      callId: state.callId,
-      muted: state.muted,
-    });
-    if (state.isOwner) {
-      void useVoiceStore.getState().toggleMute();
-    } else {
-      console.info("[voice][owner-listener] toggle-mute ignored", {
-        phase: state.phase,
-        callId: state.callId,
-      });
-    }
+  control(EVENT_HANGUP_REQUEST, (s) => void s.hangUp());
+  control(EVENT_TOGGLE_MUTE_REQUEST, (s) => void s.toggleMute());
+  control(EVENT_CONFIRM_TUNNEL_CONSENT, (s) => void s.confirmTunnelConsent());
+  control(EVENT_CANCEL_TUNNEL_CONSENT, (s) => s.cancelTunnelConsent());
+  subscriptions.push(serveVoiceSnapshots(() => toSnapshot(store())));
+  subscriptions.push(onVoiceEvent(EVENT_WINDOW_SHOWN, () => void consumePendingVoiceStart()).then((unlisten) => {
+    void consumePendingVoiceStart();
+    return unlisten;
+  }));
+  for (const stop of subscriptions) void stop.catch((error) => console.warn("[voice] subscription failed", error));
+  return () => {
+    disposed = true;
+    for (const stop of subscriptions) void stop.then((fn) => fn?.()).catch(() => {});
   };
-  const onConfirmTunnelConsent = () => {
-    void useVoiceStore.getState().confirmTunnelConsent();
-  };
-  const onCancelTunnelConsent = () => {
-    useVoiceStore.getState().cancelTunnelConsent();
-  };
-  const onSnapshotRequest = () => {
-    void emitEverywhere(EVENT_STATE, toSnapshot(useVoiceStore.getState()));
-  };
-  const onActiveSession = (sessionId: string | null) => {
-    useVoiceStore.getState().noteActiveChatSession(sessionId);
-  };
-
-  if (isTauri()) {
-    void listen<StartVoiceCallRequest>(EVENT_START_REQUEST, (event) => onStart(event.payload));
-    void listen(EVENT_WINDOW_SHOWN, () => {
-      void consumePendingVoiceStart();
-    });
-    void listen(EVENT_HANGUP_REQUEST, onHangUp);
-    void listen(EVENT_TOGGLE_MUTE_REQUEST, onToggleMute);
-    void listen(EVENT_CONFIRM_TUNNEL_CONSENT, onConfirmTunnelConsent);
-    void listen(EVENT_CANCEL_TUNNEL_CONSENT, onCancelTunnelConsent);
-    void listen(EVENT_SNAPSHOT_REQUEST, onSnapshotRequest);
-  }
-
-  window.addEventListener(EVENT_START_REQUEST, (event) => {
-    onStart((event as CustomEvent<StartVoiceCallRequest>).detail ?? {});
-  });
-  window.addEventListener(EVENT_HANGUP_REQUEST, onHangUp);
-  window.addEventListener(EVENT_TOGGLE_MUTE_REQUEST, onToggleMute);
-  window.addEventListener(EVENT_CONFIRM_TUNNEL_CONSENT, onConfirmTunnelConsent);
-  window.addEventListener(EVENT_CANCEL_TUNNEL_CONSENT, onCancelTunnelConsent);
-  window.addEventListener(EVENT_SNAPSHOT_REQUEST, onSnapshotRequest);
-  subscribeActiveChatSession(onActiveSession);
-  void consumePendingVoiceStart();
 }

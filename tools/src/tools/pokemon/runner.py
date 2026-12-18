@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from agent.paths import attachments_dir, sessions_dir
+from agent.paths import attachments_dir, sessions_dir, user_data_dir
 from agent.runtime import AgentRuntime
 from agent.runtime.inbox import SystemTriggerEvent
 from agent.runtime.models import ConsumerAbandonPolicy, RunOutcome
@@ -23,6 +23,7 @@ from agent.tool_runtime.policy import ToolRunPolicy
 from agent.tools.registry import ToolRegistry
 from llm_providers.binding import bind_language_model
 from llm_providers.multimodal.tool_images import supports_tool_images
+from runtime_config.maintenance import data_access
 
 from agent import (
     AttachmentStore,
@@ -80,7 +81,8 @@ def play(
     # to pause/status commands, and is never held while waiting for the model.
     supervisor_root = root / "supervisor"
     supervisor_root.mkdir(exist_ok=True)
-    with controller_lock(supervisor_root):
+    data_root = session_root.parent if session_root and asset_root else user_data_dir()
+    with data_access(data_root), controller_lock(supervisor_root):
         client.supervisor_owned = True
         if model_factory is None:
             from agent_bridge.runtime_config import resolve_bridge_runtime_config

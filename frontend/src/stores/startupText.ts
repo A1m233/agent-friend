@@ -9,8 +9,7 @@ import { useStartupTextStore, type StartupText } from "./startupTextState";
 import { draftKey, useDraftStore } from "./drafts";
 import { sessionActiveRun } from "./runPresentation";
 import { useStartupChatTargetStore, type StartupChatTarget } from "./startupChatTarget";
-import { useVoiceStore } from "./voice";
-import { isVoiceCallBlockingText } from "./voiceStateMachine";
+import { inputConflict } from "./chatInputDelivery";
 
 export { useStartupTextStore, type StartupText };
 
@@ -24,15 +23,6 @@ function originalWorkspace(entry: StartupText): string | null {
   return startupWorkspace(entry, useStartupChatTargetStore.getState().target, useConversationStore.getState().currentSessionId);
 }
 
-function inputConflict(sessionId: string): string | undefined {
-  const chat = useConversationStore.getState();
-  const voice = useVoiceStore.getState();
-  if (chat.readOnlySessionIds[sessionId]) return "原会话只读";
-  if (voice.sessionId === sessionId && isVoiceCallBlockingText(voice.phase)) return "原会话正在语音通话";
-  if (chat.pendingEditRuns[sessionId] || chat.editingMessage?.sessionId === sessionId) return "原会话正在编辑消息";
-  if (chat.currentSessionId === sessionId && (chat.modelSwitching || chat.approvalModeChanging)) return "原会话的配置正在更改";
-}
-
 export function queueStartupText(text: string, workspaceKey: string): boolean {
   const { available, entry } = useStartupTextStore.getState();
   const target = useStartupChatTargetStore.getState().target;
@@ -44,7 +34,7 @@ export function queueStartupText(text: string, workspaceKey: string): boolean {
   const expectedView = target.kind === "new" ? null : target.sessionId;
   if (chat.currentSessionId !== expectedView || workspaceKey !== draftKey(expectedView)) return false;
   const sessionId = expectedView ?? crypto.randomUUID();
-  if (inputConflict(sessionId)) return false;
+  if (inputConflict(chat, sessionId, target)) return false;
   const messageId = crypto.randomUUID();
   useStartupTextStore.setState({ entry: {
     phase: "waiting", target, sessionId, text, runId: crypto.randomUUID(), messageId,
@@ -146,7 +136,7 @@ export async function advanceStartupText() {
       queueMicrotask(() => void advanceStartupText());
       return;
     }
-    const conflict = inputConflict(entry.sessionId);
+    const conflict = inputConflict(latest, entry.sessionId, entry.target);
     if (conflict) return failWaitingText(entry, conflict);
     if (entry.target.kind === "new" && originalWorkspace(entry) && latest.approvalMode !== entry.approvalMode) {
       return failWaitingText(entry, "新对话的授权模式已更改，请重新确认发送");

@@ -248,6 +248,7 @@ def test_session_runtime_snapshot_is_content_free(tmp_path: Path) -> None:
     )
     assert payload["sessionRuntime"] is None
     assert payload["runs"] == []
+    assert client.get("/v1/runs").json() == {"runs": [], "runtime": payload["runtime"]}
     assert payload["approvals"] == []
     assert payload["commandProcesses"] == []
 

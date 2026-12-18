@@ -28,6 +28,8 @@ _PENDING_SCHEDULED = (
 
 
 class SessionRequestStore:
+    attachment_sources = (_REQUEST_REFS,)
+
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or session_requests_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -251,7 +251,8 @@ def _task_inputs(
             capability_resolver=runtime.attachment_capabilities,
             session_files_available=runtime.session_files_available,
         )
-        yield replace(options, attachments=tuple(plan.resolve()))
+        with plan.publishing() as refs:
+            yield replace(options, attachments=tuple(refs))
 
 
 def _target_model(runtime: BridgeRuntime, session_id: str | None) -> str:

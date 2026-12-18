@@ -13,29 +13,8 @@ export function inputRefused(error: unknown): boolean {
 }
 
 export function lookupInputReceipt(input: ChatInput): Promise<InputReceipt> {
-  return input.inputTarget ? chatInputsApi.targetedReceipt(input) : chatInputsApi.get(input.threadId, input.messageId);
-}
-
-/** A lost response cannot decide whether the writer already fsynced the input. */
-export async function submitWithReceipt(input: ChatInput, lookupFirst = false, confirmed?: () => InputReceipt | undefined): Promise<InputReceipt> {
-  if (!lookupFirst) {
-    try { return await chatInputsApi.submit(input); }
-    catch (error) {
-      const pushed = confirmed?.();
-      if (pushed) return pushed;
-      if (inputRefused(error)) throw error;
-    }
-  }
-  try { return await lookupInputReceipt(input); }
-  catch (error) {
-    const pushed = confirmed?.();
-    if (pushed) return pushed;
-    if (input.inputTarget && httpStatus(error) === 409) throw error;
-    // A missing new journal may already have been received and then deleted.
-    if (input.inputTarget?.kind === "new") throw new Error("receipt_unknown", { cause: error });
-    if (httpStatus(error) !== 404) throw new Error("receipt_unknown", { cause: error });
-  }
-  return chatInputsApi.submit(input);
+  if (!input.inputTarget) return Promise.reject(new Error("input_target_missing"));
+  return chatInputsApi.targetedReceipt(input);
 }
 
 /** Browser clients lack the native push subscriber. Keep one journal reader per server run. */

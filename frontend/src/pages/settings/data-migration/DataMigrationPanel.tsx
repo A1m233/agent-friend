@@ -1,5 +1,5 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { Button, ConfirmDialog, Input } from "@/components/ui";
@@ -8,6 +8,7 @@ import {
   clearLastMigrationResult,
   deleteLatestMigrationBackup,
   exportMigrationPackage,
+  formatMigrationSize,
   getLatestMigrationBackup,
   getLastMigrationResult,
   getMigrationInventory,
@@ -31,30 +32,41 @@ type BusyState = "export" | "preflight" | "commit" | "backup" | null;
 
 export function DataMigrationPanel() {
   const [inventory, setInventory] = useState<MigrationInventory | null>(null);
-  const [backup, setBackup] = useState<MigrationBackupMetadata | null>(null);
+  const [backup, setBackup] = useState<MigrationBackupMetadata | null | "unavailable">();
   const [inputPath, setInputPath] = useState("");
   const [transferCode, setTransferCode] = useState("");
   const [generatedCode, setGeneratedCode] = useState("");
+  const [exportWarning, setExportWarning] = useState(false);
   const [busy, setBusy] = useState<BusyState>(null);
   const [pendingCommit, setPendingCommit] = useState<PendingCommit | null>(null);
   const [deleteBackupOpen, setDeleteBackupOpen] = useState(false);
   const [lastResult, setLastResult] = useState<MigrationCommitResult | null>(null);
+  const readId = useRef(0);
 
-  const refresh = useCallback(async () => {
-    const [nextInventory, nextBackup, nextResult] = await Promise.all([
-      getMigrationInventory(),
-      getLatestMigrationBackup(),
-      getLastMigrationResult(),
-    ]);
-    setInventory(nextInventory);
-    setBackup(nextBackup);
-    setLastResult(nextResult);
+  const refresh = useCallback(() => {
+    const id = ++readId.current;
+    // Both local records remain readable even when inventory is waiting for the Bridge.
+    void getLatestMigrationBackup().then(
+      (next) => { if (readId.current === id) setBackup(next); },
+      () => { if (readId.current === id) setBackup("unavailable"); },
+    );
+    void getLastMigrationResult().then(
+      (next) => { if (readId.current === id) setLastResult(next); },
+      () => { if (readId.current === id) toast.warning("暂时无法读取上次恢复结果"); },
+    );
+    void getMigrationInventory().then(
+      (next) => { if (readId.current === id) setInventory(next); },
+      () => {
+        if (readId.current !== id) return;
+        setInventory(null);
+        toast.warning("暂时无法统计本机资产");
+      },
+    );
   }, []);
 
   useEffect(() => {
-    void refresh().catch((error) => {
-      toast.error("无法读取迁移状态", { description: errorMessage(error) });
-    });
+    refresh();
+    return () => { ++readId.current; };
   }, [refresh]);
 
   const handleExport = async () => {
@@ -66,13 +78,14 @@ export function DataMigrationPanel() {
     if (!selected) return;
     setBusy("export");
     setGeneratedCode("");
+    setExportWarning(false);
     try {
       const result = await exportMigrationPackage(selected);
       setGeneratedCode(result.transferCode);
+      setExportWarning(Boolean(result.restoreWarning));
       toast.success("迁移包已生成", {
         description: "请将迁移码与迁移包分开保管。",
       });
-      await refresh();
     } catch (error) {
       toast.error("无法生成迁移包", { description: errorMessage(error) });
     } finally {
@@ -108,6 +121,7 @@ export function DataMigrationPanel() {
 
   const commitPending = async () => {
     if (!pendingCommit) return;
+    ++readId.current;
     setBusy("commit");
     try {
       const result = await commitMigrationPackage(pendingCommit.preflight.operationId);
@@ -115,12 +129,12 @@ export function DataMigrationPanel() {
       toast.success("数据已恢复，应用即将重启");
       setPendingCommit(null);
     } catch (error) {
-      toast.error("恢复失败，原数据已尝试回滚", {
+      toast.error("恢复未完成", {
         description: errorMessage(error),
       });
       setPendingCommit(null);
       setBusy(null);
-      await refresh();
+      refresh();
     }
   };
 
@@ -177,6 +191,11 @@ export function DataMigrationPanel() {
               </Button>
             </div>
             <p className="text-xs text-muted">请与迁移包分开保存；遗失后无法恢复该迁移包。</p>
+            {exportWarning && (
+              <p className="text-sm text-danger" role="alert">
+                迁移包已生成，但本机服务未能恢复。请先保存迁移码，再重启应用。
+              </p>
+            )}
           </div>
         ) : null}
       </SettingsGroup>
@@ -210,10 +229,14 @@ export function DataMigrationPanel() {
       </SettingsGroup>
 
       <SettingsGroup title="最近回滚备份">
-        {backup ? (
+        {backup === undefined ? (
+          <p className="text-xs text-muted" role="status">正在读取备份信息…</p>
+        ) : backup === "unavailable" ? (
+          <p className="text-sm text-danger" role="alert">暂时无法读取回滚备份信息。</p>
+        ) : backup ? (
           <div className="flex flex-col gap-3">
             <p className="text-sm text-fg">
-              {new Date(backup.createdAt).toLocaleString()} · {formatBytes(backup.size)}
+              {new Date(backup.createdAt).toLocaleString()} · {formatMigrationSize(backup.size)}
             </p>
             <p className="text-xs text-muted">只保留最近一份，不会按时间自动删除。</p>
             <div className="flex gap-2">
@@ -239,6 +262,11 @@ export function DataMigrationPanel() {
           <p className="text-xs text-muted">
             完成于 {new Date(lastResult.completedAt).toLocaleString()}
           </p>
+          {lastResult.pausedTasks ? (
+            <p className="text-sm text-fg">
+              已暂停 {lastResult.pausedTasks} 项定时任务或待办提醒。请在定时任务和待办中核对目标后再启用。
+            </p>
+          ) : null}
           <div className="flex flex-col gap-2">
             {lastResult.assets.map((asset) => (
               <p className="text-sm text-fg" key={asset.group}>
@@ -264,7 +292,7 @@ export function DataMigrationPanel() {
       <ConfirmDialog
         open={pendingCommit !== null}
         title={pendingCommit?.title ?? "确认恢复"}
-        description="当前设备的会话、记忆、人格、设置、提示音、凭据和用户模型将被整体替换。系统会先创建并验证新的回滚备份。"
+        description="当前设备的会话、记忆、人格、附件、设置、提示音、凭据、QQ 绑定和用户模型将被整体替换。系统会先创建并验证新的回滚备份。"
         confirmLabel="确认整体替换"
         variant="destructive"
         confirmDelaySeconds={5}
@@ -276,6 +304,9 @@ export function DataMigrationPanel() {
           <div className="flex flex-col gap-2">
             <PackageSummary manifest={pendingCommit.preflight.manifest} />
             <InventorySummary inventory={pendingCommit.preflight.destination} label="当前设备" />
+            <p className="text-sm text-muted">
+              备份不包含定时任务和待发消息。无法确认目标的本机任务将暂停，旧消息不会因此重新发送。
+            </p>
           </div>
         ) : null}
       </ConfirmDialog>
@@ -312,7 +343,7 @@ function InventorySummary({
       {label}：会话文件 {inventory.sessionFileCount} · 记忆文件 {inventory.memoryFileCount} ·
       人格文件 {inventory.personaFileCount} · 用户模型文件 {inventory.userModelFileCount} ·
       系统凭据 {inventory.managedCredentialCount} · QQ 绑定 {inventory.imCredentialCount} · 共{" "}
-      {formatBytes(inventory.totalBytes)}
+      {formatMigrationSize(inventory.totalBytes)}
     </p>
   );
 }
@@ -321,7 +352,7 @@ function PackageSummary({ manifest }: { manifest: MigrationManifest }) {
   const total = manifest.entries.reduce((sum, entry) => sum + entry.size, 0);
   return (
     <p className="text-xs text-muted">
-      将迁入：{manifest.entries.length} 个资产文件 · {formatBytes(total)} · 来源版本{" "}
+      将迁入：{manifest.entries.length} 个资产文件 · {formatMigrationSize(total)} · 来源版本{" "}
       {manifest.sourceAppVersion}
     </p>
   );
@@ -360,13 +391,6 @@ function assetStatusLabel(status: string) {
       failed: "失败",
     }[status] ?? status
   );
-}
-
-function formatBytes(value: number): string {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
 function errorMessage(error: unknown): string {

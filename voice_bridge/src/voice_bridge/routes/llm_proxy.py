@@ -52,8 +52,9 @@ def register_llm_proxy_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None
     async def proxy_chat_completions(call_id: str, request: Request) -> StreamingResponse:
         """OpenAI ChatCompletion 协议入口（火山 RTC ``LLMConfig.Url`` 指向这里）。"""
         inbound_ms = monotonic_ms()
+        body = await request.body()
         binding = runtime.call_registry.lookup(call_id)
-        if binding is None:
+        if binding is None or binding.stopping or binding.state not in {"pending", "active"}:
             err = UnknownCallError()
             raise HTTPException(
                 status_code=err.info.http_status,
@@ -62,12 +63,18 @@ def register_llm_proxy_routes(app: FastAPI, runtime: VoiceBridgeRuntime) -> None
         binding = runtime.call_registry.next_round(call_id)
         trace_id = binding.trace_id or binding.call_id
 
-        upstream_url = runtime.settings.agent_bridge_url.rstrip("/") + "/v1/chat/completions"
-        body = await request.body()
+        target = (
+            "/v1/voice/chat/completions" if binding.session_created_at else "/v1/chat/completions"
+        )
+        upstream_url = runtime.settings.agent_bridge_url.rstrip("/") + target
         upstream_headers = {
-            k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() not in _HOP_BY_HOP_HEADERS and not k.lower().startswith("x-agent-friend-")
         }
         upstream_headers["X-Agent-Friend-Session-Id"] = binding.session_id
+        if binding.session_created_at:
+            upstream_headers["X-Agent-Friend-Session-Created-At"] = binding.session_created_at
         upstream_headers["X-Agent-Friend-Voice-Trace-Id"] = trace_id
         upstream_headers["X-Agent-Friend-Voice-Call-Id"] = binding.call_id
         upstream_headers["X-Agent-Friend-Voice-Round-Seq"] = str(binding.round_seq)

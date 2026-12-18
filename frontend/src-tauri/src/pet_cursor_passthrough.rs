@@ -90,7 +90,7 @@ async fn set_ignore_cursor_events<R: Runtime>(
             let hwnd = windows::Win32::Foundation::HWND(hwnd_value as *mut std::ffi::c_void);
             let _ = result_tx.send(apply_windows_cursor_passthrough(
                 hwnd,
-                ignore,
+                ignore || crate::exit_windows::closing(),
                 apply_manager.as_ref(),
                 apply_diagnostic.as_ref(),
             ));

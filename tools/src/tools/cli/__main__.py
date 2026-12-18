@@ -56,6 +56,7 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.shortcuts import clear as pt_clear
 from rich.console import Console
 from rich.table import Table
+from runtime_config.maintenance import DataAccessError, data_access
 
 from agent import (
     Conversation,
@@ -886,6 +887,16 @@ def _interactive_loop(ctx: _CliContext) -> int:
 def main() -> int:
     load_dotenv()
     args = parse_args()
+    try:
+        # Bridge mode also writes to the current desktop profile's CLI history.
+        with data_access(DATA_DIR):
+            return _run(args)
+    except DataAccessError as exc:
+        stderr.print(f"[red]暂时无法写入用户数据，请先完成数据维护并重试。({exc})[/red]")
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     bridge_url = args.bridge or os.environ.get("AGENT_BRIDGE_URL")

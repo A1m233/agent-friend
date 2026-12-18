@@ -8,10 +8,10 @@
 | --- | --- |
 | 桌面上传完成 | [上传服务][upload]把文件流交给 [Bridge 草稿接口][routes]。[导入][py:AttachmentStore.import_stream]按字节计算 SHA-256 作为 `asset_id`。相同内容可共用原件，每次上传各有 `draftId`、展示名和到期时间。按文件头识别 PNG、JPEG、WebP 图片，GIF 作为文档保存。此时未解析正文。 |
 | 能否附带文件 | [模型目录][catalog]给出 `attachmentInputs`。[文件处理能力][py:BridgeRuntime.session_files_available]要求附件库、可用命令环境及 `session_files`、`exec_command`，模型还须支持工具调用。[服务端校验][py:prepare_attachment_input]复核草稿类型或已有原件的元数据，按[应用限制][py:AttachmentInputPolicy.validate]分别检查本次输入的附件数、单件大小与合计大小。单个草稿上传成功不保证整批能发送。 |
-| 哪些入口接受附件 | 普通桌面输入的 [AG-UI 解码][py:decode_run_agent_input]只从本机托管的草稿地址取附件标识，同一草稿不能重复出现。允许仅发附件或引用。启动时指定目标的发送只收普通文字。Bridge 的 [OpenAI 兼容入口][py:decode_chat_completion_request]从内容数组中只取文本，图片字段不会导入附件库。 |
+| 哪些入口接受附件 | 普通桌面输入的 [AG-UI 解码][py:decode_run_agent_input]只从本机托管的草稿地址取附件标识，同一草稿不能重复出现。带原目标校验的普通输入允许仅发附件或引用。启动等待中的首发只收普通文字。Bridge 的 [OpenAI 兼容入口][py:decode_chat_completion_request]从内容数组中只取文本，图片字段不会导入附件库。 |
 | 会话如何找到原件 | [会话索引][index]按消息事件 ID 与附件序号派生 `file_ref`。[会话文件查询][py:SessionRead.attachments]只列当前会话活动消息的附件。同名的不同文件和多次发送的同一文件都能按来源区分。 |
 
-[普通收件][py:SessionRequestService.receive_human]先查原消息。新请求把有序的草稿 ID 和类型纳入请求指纹，解析后把附件引用写入 `user_input_received`。[消费草稿][py:AttachmentStore.consume_drafts]保留原到期时间。响应丢失时，按[原请求核对回执][persistence]。即使草稿已释放，也可从已确认的收件记录还原附件引用。确认未收件且草稿已过期时，需重新添加文件。见[释放草稿与丢回执交错][py:test_input_receipts_survive_lost_ack_and_expired_draft]。
+[普通收件][py:SessionRequestService.receive_human]先查原消息。新请求把有序的草稿 ID 和类型纳入请求指纹，解析后把附件引用写入 `user_input_received`。[消费草稿][py:AttachmentStore.consume_drafts]保留原到期时间。响应丢失时，按[原请求核对回执][persistence]。即使草稿已释放，也可从已确认的收件记录还原附件引用。确认未收件且草稿已过期时，需重新添加文件。见[释放草稿与丢回执交错][py:test_input_receipts_survive_lost_ack_and_expired_draft]和[换代后核对带附件的原请求][py:test_rich_input_replay_after_bridge_restart_and_draft_expiry]。
 
 [定时任务保存][py:_task_inputs]可组合已有附件与新草稿。保存时先核对文件处理能力，再把解析后的引用写入任务选项，引用保护持续到任务写入完成。任务触发后，各次执行快照可以独立保留原件。
 
@@ -49,10 +49,15 @@
 
 **会话文件工具只查活动消息，回收原件还要查原始日志和其他持有者。** 编辑撤回的记录仍可能保护原件。永久删除单个会话后，其他会话、任务或投递也可能继续使用同一份内容。
 
-1. [发布保护][py:AttachmentInputPlan.publishing]在同一附件库实例内协调写入与回收。[输入票据][py:InputTicket.release_after_publication]把保护交给实际写入者。HTTP 等待结束后，已开始写入的输入仍受保护，直到写入返回。尚在排队的输入取消后可释放保护。此保护限于进程内。
+1. [发布保护][py:AttachmentInputPlan.publishing]核实原件，在同一附件根目录按资产登记[进程间占用][py:PublicationRegistry]。[输入票据][py:InputTicket.release_after_publication]把保护交给实际写入者。HTTP 等待结束后，已开始写入的输入仍受保护，直到写入返回。尚在排队的输入取消后可释放保护。发布进程意外退出时，清理方确认占用已解除后仍须核对已提交的引用。
 2. [Bridge 启动][startup]及[永久删除的关联清理][py:cleanup_steps]触发[引用核对][py:reconcile_attachments]。按核对开始时的元数据修改时间冻结候选，尚在宽限期内的原件不进入本次清扫。无候选时跳过业务库和会话日志。存在候选时依次查[未删除的定时任务及仍保存的各次执行快照][tasks]、[未终结请求][requests]、[会话排队或 IM 待发、发送中的投递][deliveries]，最后查会话日志，覆盖请求向会话移交的时间窗。
 3. [原始日志核对][py:SessionReader.raw_asset_marks]包括失活记录、隐藏会话和内部事件中的 `attachments` 与 `images`。索引无法证明覆盖当前日志时回读原记录。标记阶段若发现历史变化、引用损坏或收到取消信号，放弃本次清扫。永久删除流程在引用无法核实时保留待完成状态。
-4. [清扫][py:AttachmentStore.reconcile]还会保留正在发布及未过期草稿指向的资产。草稿过期和原件达到宽限期是两个条件。仅删除达到宽限期且所有来源均未引用的候选。见[交接、失活记录与取消回归][gc-tests]和[删除任务后执行快照仍保护原件][py:test_task_and_occurrence_assets_survive_draft_expiry_and_task_deletion]。
+4. 标记前记录当前发布占用，读取业务账本时不持有附件跨进程锁。清扫前[复核本次标记][py:PublicationRegistry.sweep]。期间有新的发布交接，即使写入者已经提交并释放占用，也要放弃本轮清扫，避免漏掉账本读完后才写入的引用。
+5. [清扫][py:AttachmentStore.reconcile]复查当前占用，完整读取草稿后才处理过期项。目录读取失败或草稿损坏时停止，不把读错当成无引用。仅删除已到宽限期且没有任何持有者的原件。见[跨进程交接与草稿读错][publication-tests]、[失活记录与取消][gc-tests]和[任务删除后保留执行快照所需原件][py:test_task_and_occurrence_assets_survive_draft_expiry_and_task_deletion]。
+
+## 换机和恢复备份会删掉本机任务引用的文件吗？
+
+[数据替换][migration]轮换附件目录，目标设备的业务账本仍在本地。替换前[只读盘点][py:migration_attachment_ids]任务、执行快照、未结请求和投递的引用。[本机附件保留][retention]还检查未过期的目标机草稿，把必要的原件和元数据补入暂存区。同摘要的文件校验字节和大小后才复用。无法确认引用或文件完整性时阻止替换。保留原件不会恢复业务发送或执行资格。见[旧账本盘点与未知版本回归][inventory-tests]。
 
 [upload]: ../../../frontend/src/services/attachments.ts
 [routes]: ../../../agent_bridge/src/agent_bridge/routes/attachments.py
@@ -69,6 +74,7 @@
 [py:AttachmentStore.consume_drafts]: ../../../agent/src/agent/attachments/store.py
 [persistence]: session-persistence.md
 [py:test_input_receipts_survive_lost_ack_and_expired_draft]: ../../../agent_bridge/tests/test_human_input.py
+[py:test_rich_input_replay_after_bridge_restart_and_draft_expiry]: ../../../agent_bridge/tests/test_ordinary_input_target.py
 [py:_task_inputs]: ../../../agent_bridge/src/agent_bridge/routes/scheduled_tasks.py
 [selection]: ../../../frontend/src/pages/chat/components/messageQuoteSelection.ts
 [py:validate_reference_sources]: ../../../agent/src/agent/message_references/validation.py
@@ -115,6 +121,13 @@
 [edit]: ../../../agent_bridge/src/agent_bridge/routes/meta.py
 [edit-tests]: ../../../agent_bridge/tests/test_meta_channel_routes.py
 [py:AttachmentInputPlan.publishing]: ../../../agent_bridge/src/agent_bridge/attachment_inputs.py
+[py:PublicationRegistry]: ../../../agent/src/agent/attachments/publication.py
+[py:PublicationRegistry.sweep]: ../../../agent/src/agent/attachments/publication.py
+[publication-tests]: ../../../agent/tests/test_attachment_publication_process.py
+[migration]: migration.md
+[py:migration_attachment_ids]: ../../../agent_bridge/src/agent_bridge/attachment_reconciliation.py
+[retention]: ../../../frontend/src-tauri/src/data_migration/attachment_retention.rs
+[inventory-tests]: ../../../agent_bridge/tests/test_migration_attachment_inventory.py
 [py:InputTicket.release_after_publication]: ../../../agent/src/agent/runtime/steering.py
 [startup]: ../../../agent_bridge/src/agent_bridge/app.py
 [py:cleanup_steps]: ../../../agent_bridge/src/agent_bridge/session_deletion.py

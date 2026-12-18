@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { post, remove } = vi.hoisted(() => ({ post: vi.fn(), remove: vi.fn() }));
-vi.mock("../http", () => ({ http: { post, delete: remove } }));
+const { get, post, remove } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), remove: vi.fn() }));
+vi.mock("../http", () => ({ http: { get, post, delete: remove } }));
 import { notificationsApi } from "./notifications";
 
 describe("notification delivery API", () => {
@@ -10,6 +10,21 @@ describe("notification delivery API", () => {
   it("closes only the requested notification", async () => {
     await notificationsApi.dismiss("debug:A/B", 4);
     expect(post).toHaveBeenCalledExactlyOnceWith("/v1/notifications/debug%3AA%2FB/dismiss", { version: 4 });
+  });
+
+  it("pins every delivery operation to the original Bridge, including a delayed receipt", async () => {
+    const owner = notificationsApi.forRuntime("bridge-1");
+    await owner.snapshot("db.2");
+    await owner.prepare("A", 1, "window");
+    await owner.presented("A", 2, "展示", false);
+    await owner.dismiss("A", 3);
+    expect(get).toHaveBeenCalledWith("/v1/notifications?since=db.2&expectedRuntimeInstanceId=bridge-1");
+    const expectedRuntimeInstanceId = "bridge-1";
+    expect(post.mock.calls).toEqual([
+      ["/v1/notifications/A/prepare", { version: 1, windowId: "window", expectedRuntimeInstanceId }],
+      ["/v1/notifications/A/presented", { attempt: 2, text: "展示", truncated: false, expectedRuntimeInstanceId }],
+      ["/v1/notifications/A/dismiss", { version: 3, expectedRuntimeInstanceId }],
+    ]);
   });
 
   it("still sends the full presentation receipt for a replacement notification", async () => {

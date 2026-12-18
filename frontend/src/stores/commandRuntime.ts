@@ -13,6 +13,8 @@ import {
 import { friendlyErrorMessage } from "@/services/http";
 import type { PushEnvelope } from "@/types/push";
 import { isTauri } from "@/utils/tauri";
+import { useConversationStore } from "./conversation";
+import { currentBridgeOwner } from "./sessionSync/bridgeOwner";
 import {
   canReconcileSnapshotAbsence,
   emptySnapshotFence,
@@ -140,6 +142,14 @@ function withRecovery(status: CommandRuntimeStatus | null, recovery: SandboxReco
   return { ...status, recovery };
 }
 
+let authority = 0;
+
+function actionable(request: ExecutionApprovalRequest) {
+  const run = useConversationStore.getState().runSnapshots[request.run_id];
+  return currentBridgeOwner(run?.runtime_instance_id)
+    && (!run || (run.session_id === request.session_id && run.status !== "terminal"));
+}
+
 export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => ({
   approvals: {},
   processes: {},
@@ -174,6 +184,7 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
     }
   },
   async refresh() {
+    const started = authority;
     const approvalRequestEpoch = get().approvalFence.mutationEpoch;
     const processRequestEpoch = get().processFence.mutationEpoch;
     const [approvals, processes] = await Promise.all([
@@ -181,11 +192,14 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
       commandRuntimeApi.processes(),
       get().refreshStatus(),
     ]);
+    if (started !== authority) return;
     set((state) => {
       const nextApprovals = { ...state.approvals };
       let approvalFence = state.approvalFence;
-      const approvalIds = new Set(approvals.map((item) => item.request_id));
+      const approvalIds = new Set<string>();
       for (const item of approvals) {
+        if (!actionable(item)) continue;
+        approvalIds.add(item.request_id);
         const current = nextApprovals[item.request_id];
         const touchedDuringRequest = !canReconcileSnapshotAbsence(
           state.approvalFence,
@@ -244,8 +258,13 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
     });
   },
   handlePush(envelope) {
+    if (!currentBridgeOwner(envelope.runtime_instance_id)) return;
+    const runtime = useConversationStore.getState().runtimeInstanceId;
+    if (runtime && envelope.runtime_instance_id && runtime !== envelope.runtime_instance_id) return;
     if (envelope.kind === "approval_changed" && validApproval(envelope.approval)) {
       const request = envelope.approval;
+      if (envelope.session_id !== request.session_id || (envelope.run_id && envelope.run_id !== request.run_id)) return;
+      if ((request.status === "pending" || request.status === "reviewing") && !actionable(request)) return;
       set((state) => {
         const current = state.approvals[request.request_id];
         if (current && request.version <= current.version) return {};
@@ -330,9 +349,10 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
   },
   async decide(requestId, allow) {
     const request = get().approvals[requestId];
-    if (!request || request.status !== "pending" || get().submitting.has(requestId)) {
+    if (!request || request.status !== "pending" || get().submitting.has(requestId) || !actionable(request)) {
       return { status: "ignored" };
     }
+    const started = authority;
     set((state) => ({
       submitting: new Set(state.submitting).add(requestId),
       approvalFence: touchSnapshotKey(state.approvalFence, requestId),
@@ -340,6 +360,7 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
     const decidedStatus = allow ? "approved" : "denied";
     try {
       const decided = await commandRuntimeApi.decide(request, allow);
+      if (started !== authority) return { status: "ignored" };
       if (
         !validApproval(decided)
         || decided.request_id !== requestId
@@ -361,6 +382,7 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
       });
       return { status: "applied" };
     } catch (error) {
+      if (started !== authority) return { status: "ignored" };
       const stale = typeof error === "object" && error !== null
         && "code" in error && error.code === "approval_request_stale";
       if (stale) {
@@ -378,6 +400,7 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
       // A failed response can still have reached the server. Reconcile before
       // enabling a retry, without automatically submitting the decision again.
       await get().refresh().catch(() => undefined);
+      if (started !== authority) return { status: "ignored" };
       const current = get().approvals[requestId];
       if (current && current.version > request.version && current.status === decidedStatus) {
         return { status: "applied" };
@@ -387,7 +410,7 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
       }
       return { status: "failed", message: friendlyErrorMessage(error) };
     } finally {
-      set((state) => {
+      if (started === authority) set((state) => {
         const next = new Set(state.submitting);
         next.delete(requestId);
         return { submitting: next };
@@ -437,7 +460,10 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
     }
   },
   markDisconnected() {
+    authority += 1;
+    statusReadSequence += 1;
     set((state) => ({
+      submitting: new Set(),
       approvals: Object.fromEntries(
         Object.entries(state.approvals).map(([key, request]) => [
           key,
@@ -453,6 +479,7 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
     }));
   },
   clear() {
+    authority += 1;
     statusReadSequence++;
     recoveryActionEpoch++;
     recoveryRequestKey = null;

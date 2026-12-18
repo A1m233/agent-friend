@@ -11,8 +11,9 @@ import {
   useConversationStore,
 } from "@/stores";
 import { focusVoiceCallWindow, useVoiceStore } from "@/stores/voice";
-import { isVoiceCallBlockingText } from "@/stores/voiceStateMachine";
+import { isSameVoiceSession, isVoiceCallBlockingText } from "@/stores/voiceStateMachine";
 import { retryComposerPreparation, useComposerSessionStore } from "@/stores/composerSession";
+import { handlePushReconnectedForSync } from "@/stores/sessionSync";
 import { CHAT_COMPOSER_FALLBACK_HEIGHT_PX, CHAT_CONTENT_CONTAINER_CLASS } from "../layout";
 import { ApprovalDock } from "./ApprovalDock";
 import { usePrimaryActivity } from "./activity/usePrimaryActivity";
@@ -20,6 +21,7 @@ import { Composer, type ComposerHandle } from "./Composer";
 import { MessageList } from "./MessageList";
 import { ConversationFind } from "./ConversationFind";
 import { SessionApprovalModeController } from "./SessionApprovalModeController";
+import { ServiceRecoveryNotice } from "./ServiceRecoveryNotice";
 import { StartupTextFeedback, useStartupPresentation, useStartupTextMode } from "./StartupTextStatus";
 
 /**
@@ -34,9 +36,12 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
   const readOnly = useConversationStore((state) => Boolean(state.currentSessionId && state.readOnlySessionIds[state.currentSessionId]));
   const messageCount = useConversationStore((state) => state.messages.length);
   const historyLoading = useConversationStore((state) => state.historyLoading);
+  const calibrationFailed = useConversationStore((state) => state.runCalibrationPhase === "degraded");
   const preparation = useComposerSessionStore();
-  const voiceSessionId = useVoiceStore((state) => state.sessionId);
-  const voicePhase = useVoiceStore((state) => state.phase);
+  const voiceBlocksText = useVoiceStore((voice) =>
+    isSameVoiceSession(voice, currentSessionId,
+      preparation.sessionId === currentSessionId ? preparation.configuration?.created_at : null)
+    && isVoiceCallBlockingText(voice.phase));
   const [composerHeight, setComposerHeight] = useState(CHAT_COMPOSER_FALLBACK_HEIGHT_PX);
   const composerRef = useRef<ComposerHandle>(null);
   const [referenceNavigation, setReferenceNavigation] = useState<{
@@ -55,9 +60,6 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
   const showStartupWait = Boolean(startup && !startup.reason && startup.phase !== "failed" && startup.phase !== "unknown"
     && (primaryActivity.surface === "none" || (primaryActivity.surface === "dock" && primaryActivity.kind === "run"
       && (primaryActivity.phase === "recovering" || (activityRun && primaryActivity.phase !== "stopping")))));
-  const voiceBlocksText =
-    Boolean(currentSessionId && voiceSessionId === currentSessionId) &&
-    isVoiceCallBlockingText(voicePhase);
   const runtimeUnavailable = status !== "online";
   const composerDisabled = voiceBlocksText;
   const preparing = Boolean(currentSessionId && preparation.sessionId === currentSessionId
@@ -89,6 +91,12 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
           <FeedbackIcon className="size-4" />
         </Button>
         {detached && <StartupTextFeedback entry={detached} detached />}
+        {!runtimeUnavailable && calibrationFailed && (
+          <span role="status" className="flex items-center gap-1.5 text-xs text-muted">
+            暂时无法确认运行状态
+            <Button size="xs" variant="link" onClick={() => handlePushReconnectedForSync()}>重新核对</Button>
+          </span>
+        )}
         {runtimeUnavailable && !showStartupWait && (
           <span role="status" className="flex items-center gap-1.5 text-xs text-muted">
             <StatusDot tone={status === "offline" ? "danger" : "warning"} size="sm" />
@@ -96,6 +104,7 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
           </span>
         )}
       </div>
+      <ServiceRecoveryNotice />
       {voiceBlocksText ? (
         <div className="flex min-h-12 items-center justify-between gap-2 border-b border-border bg-surface py-2 pl-4 pr-(--chat-corner-clearance) text-sm">
           <span className="text-muted">这段对话正在语音通话中</span>

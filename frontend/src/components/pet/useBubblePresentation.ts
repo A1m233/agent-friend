@@ -69,7 +69,10 @@ export function useBubblePresentation({ onExitComplete }: { onExitComplete?: (id
       if (dirty || pending || running) return;
       for (const element of document.querySelectorAll<HTMLElement>("[data-notification-id]")) {
         if (isNotificationVisible(element, native, revision)) {
-          void recordNotificationPresented(element.dataset.notificationId!, element.textContent ?? "", element.dataset.truncated === "true");
+          void recordNotificationPresented(
+            element.dataset.notificationId!, element.textContent ?? "", element.dataset.truncated === "true",
+            { generation: Number(element.dataset.notificationGeneration), attempt: Number(element.dataset.notificationAttempt) },
+          );
         }
       }
     };

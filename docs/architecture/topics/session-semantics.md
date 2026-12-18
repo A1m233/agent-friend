@@ -17,7 +17,7 @@
 
 ## 插话和回复段属于哪一轮？
 
-桌面和 QQ 的普通真人输入按[服务端接收截止与后继交接][lifecycle]确定执行归属。界面以回执 `ownerRunId` 校准，即使界面尚未收到旧执行的结束事件，也不能将新消息直接算作该轮插话。编辑重发、定时任务和系统触发保留各自的执行边界。
+桌面和 QQ 的普通真人输入按[服务端接收截止与后继交接][lifecycle]确定执行归属。界面以回执 `ownerRunId` 校准，即使界面尚未收到旧执行的结束事件，也不能将新消息直接算作该轮插话。若[采纳推送早于收件回执][adoption-tests]，只有同一实例、同一消息且执行 ID 与回执吻合，才能用该推送确认采纳。编辑重发、定时任务和系统触发保留各自的执行边界。
 
 一轮普通对话可有多条输入、多次模型请求、工具调用和多个[助手回复段][conversation]。各条原话、附件、引用、处理状态和回复对象分别保留，工具结果按调用身份关联。[桌面分组][layout]保持各段原位，[轮级展示][disclosure]共用一份状态、计时和至多一个[过程开关][display]。排队不计时，缺可信起止时间时显示未知。重开、分页补齐和搜索定位沿用同一归属。
 
@@ -55,6 +55,7 @@
 [lifecycle]: execution-lifecycle.md
 [conversation]: conversation.md
 [layout]: ../../../frontend/src/pages/chat/components/turnLayout.ts
+[adoption-tests]: ../../../frontend/src/stores/conversation.acceptance.test.ts
 [disclosure]: ../../../frontend/src/pages/chat/components/turnDisclosure.ts
 [py:continuation_source]: ../../../agent/src/agent/sessions/steering.py
 [py:ReminderDeliveryOrchestrator.deliver_batch]: ../../../agent_bridge/src/agent_bridge/reminders.py

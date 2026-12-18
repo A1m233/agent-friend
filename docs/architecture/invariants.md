@@ -7,7 +7,7 @@
 | 发生条件 | 必须守住的结果 | 回归用例能识别的错误 | 对应专题 |
 | --- | --- | --- | --- |
 | 连发三条，服务端把它们交给同一次执行 | 按消息 ID 逐条显示、确认，再关联实际执行 | [首条回执延迟，后两条气泡被合并][acceptance] | [前台状态][frontend] |
-| 启动时发送后结果未知，核对回执得到 404 | 已核实原身份的已有会话可补交原请求。新建会话保留未知状态 | [用户点重试又创建一次会话][startup] | [启动][startup-flow]、[收件核对][persistence] |
+| 桌面发送后结果未知，核对回执得到 404 | 已有会话核实原身份且明确查无收件后可按原策略补交。新建会话保留未知状态 | [用户点重试又创建一次会话][startup] | [启动][startup-flow]、[收件核对][persistence] |
 | 指定的原会话在准入后、写入前被同 ID 重建 | 写入时复核创建身份，拒绝过期请求 | [原消息落进新会话][py:test_input_target_is_checked_at_append_after_admission] | [会话写入][persistence] |
 | 收件已落盘，绑定执行失败后重试同一请求 | 可找回原回执，失败的执行保持原结果 | [重启后补交同一输入又触发执行][py:test_recover_original_receipt_without_replaying_failed_execution] | [收件与恢复][persistence] |
 | 普通真人输入恰好赶上本轮停止接收 | 以服务端接收截止为界，截止后的输入交给后继执行 | [旧执行还没退出就取走后继的消息][py:test_only_steerable_run_accepts_and_sealed_owner_cannot_consume_successor_input] | [执行交接][execution] |

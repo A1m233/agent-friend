@@ -6,7 +6,6 @@ use tauri::{
     plugin::TauriPlugin, AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Runtime,
     Size, Window,
 };
-use tauri_plugin_store::StoreExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use tokio::sync::watch;
 
@@ -162,10 +161,7 @@ fn parse_window_placements(value: Option<serde_json::Value>) -> Result<WindowPla
 }
 
 fn load_window_placements<R: Runtime>(app: &AppHandle<R>) -> Result<WindowPlacementMap, String> {
-    let store = app
-        .store(paths::UI_STATE_STORE_PATH)
-        .map_err(|e| e.to_string())?;
-    parse_window_placements(store.get(WINDOW_PLACEMENTS_KEY))
+    parse_window_placements(crate::ui_state::read_ui_value(app, WINDOW_PLACEMENTS_KEY)?)
 }
 
 fn initial_placements(

@@ -308,6 +308,44 @@ def test_routes_receipt_is_idempotent_and_memory_is_not_generation(tmp_path: Pat
     assert generator.calls == 1
 
 
+def test_notification_requests_cannot_cross_bridge_instances(tmp_path: Path) -> None:
+    svc, _ = service(tmp_path)
+    item = svc.accept(fact())
+    assert svc.run_once()
+    app = FastAPI()
+    register_routes(
+        app,
+        cast(
+            BridgeRuntime,
+            SimpleNamespace(
+                notification_service=svc,
+                settings=SimpleNamespace(dev_mode=False),
+                runtime_identity=SimpleNamespace(bridge_instance_id="current"),
+            ),
+        ),
+    )
+    client = TestClient(app)
+    root = "/v1/notifications"
+    url = f"{root}/{item.notification_id}"
+    old = {"expectedRuntimeInstanceId": "old"}
+    current = {"expectedRuntimeInstanceId": "current"}
+    assert client.get(root, params=old).status_code == 409
+    ready = client.get(root, params=current).json()["notifications"][0]
+    prepare = {"version": ready["version"], "windowId": "bubble"}
+    assert client.post(url + "/prepare", json={**prepare, **old}).status_code == 409
+    claimed = client.post(url + "/prepare", json={**prepare, **current}).json()
+    assert claimed["attempt"] == 1
+    receipt = {"attempt": claimed["attempt"], "text": claimed["text"]}
+    dismiss = {"version": claimed["notification"]["version"]}
+    assert client.post(url + "/presented", json={**receipt, **old}).status_code == 409
+    assert client.post(url + "/dismiss", json={**dismiss, **old}).status_code == 409
+    confirmed = client.post(url + "/presented", json={**receipt, **current}).json()
+    assert confirmed["notification"]["delivery"]["status"] == "presented"
+    assert not confirmed["playSound"]
+    dismiss = {"version": confirmed["notification"]["version"]}
+    assert client.post(url + "/dismiss", json={**dismiss, **current}).status_code == 200
+
+
 def _turn_receipt(uid: str, text: str, *, first: bool = False) -> Event:
     receipt = received_input_event(uid, "r", {"content": text}, request_fingerprint=uid, source={})
     return replace(receipt, meta={**receipt.meta, "input_starts_run": first})

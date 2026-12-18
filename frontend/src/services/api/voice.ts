@@ -9,6 +9,7 @@ import type {
 interface RawStartVoiceCallResponse {
   call_id: string;
   session_id: string;
+  session_created_at: string;
   state: string;
   rtc_app_id: string;
   room_id: string;
@@ -34,6 +35,7 @@ function toStartResponse(raw: RawStartVoiceCallResponse): StartVoiceCallResponse
   return {
     callId: raw.call_id,
     sessionId: raw.session_id,
+    sessionCreatedAt: raw.session_created_at,
     state: raw.state,
     rtcAppId: raw.rtc_app_id,
     roomId: raw.room_id,
@@ -45,7 +47,9 @@ function toStartResponse(raw: RawStartVoiceCallResponse): StartVoiceCallResponse
 
 function bodyOf(req: StartVoiceCallRequest): Record<string, unknown> {
   return {
-    session_id: req.sessionId,
+    session_id: req.sessionId ?? undefined,
+    expected_session_created_at: req.expectedSessionCreatedAt ?? undefined,
+    expected_voice_instance_id: req.expectedVoiceInstanceId,
     persona: req.persona,
     model: req.model,
     defer_start: req.deferStart ?? true,
@@ -77,7 +81,7 @@ export function voiceErrorMessage(error: unknown): string {
 export const voiceApi = {
   async startCall(req: StartVoiceCallRequest): Promise<StartVoiceCallResponse> {
     const raw = await voiceHttp.post<unknown, RawStartVoiceCallResponse>(
-      "/voice/calls",
+      "/voice/calls/targeted",
       bodyOf(req),
     );
     return toStartResponse(raw);

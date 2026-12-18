@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -73,3 +75,103 @@ def test_runtime_identity_requires_exact_process_and_build(tmp_path):
     assert STRESS.wait_runtime_identity(Process(), journal, "candidate-123") == event
     with pytest.raises(RuntimeError, match="identity does not match"):
         STRESS.wait_runtime_identity(Process(), journal, "another-candidate")
+
+
+@pytest.fixture
+def desktop(monkeypatch, tmp_path):
+    import psutil
+
+    shell = tmp_path / "isolated.exe"
+    process = SimpleNamespace(create_time=lambda: 10, exe=lambda: str(shell))
+    monkeypatch.setattr(psutil, "Process", lambda _pid: process)
+    user = Mock()
+    monkeypatch.setattr(STRESS.ctypes, "WinDLL", lambda *_a, **_k: user, raising=False)
+    monkeypatch.setattr(STRESS.ctypes, "WINFUNCTYPE", lambda *_: lambda fn: fn, raising=False)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        STRESS,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.now, sleep=lambda n: setattr(clock, "now", clock.now + n)
+        ),
+    )
+    titles = {1: "agent-friend-bubble", 2: "", 3: "agent-friend", 4: "agent-friend"}
+    owners = {1: 321, 2: 321, 3: 321, 4: 987}
+    visible = {1, 2, 4}
+    calls = []
+
+    def identify(hwnd, pointer):
+        pointer._obj.value = owners[hwnd]
+        return hwnd + 100
+
+    def hide(hwnd, state):
+        calls.append(("hide", hwnd, state))
+        visible.remove(hwnd)
+        return True
+
+    def close(hwnd, msg, *_):
+        calls.append(("close", hwnd, msg))
+        owners.pop(hwnd)
+        visible.add(3)
+        return True
+
+    user.EnumWindows.side_effect = lambda collect, arg: all(collect(h, arg) for h in owners)
+    user.GetWindowThreadProcessId.side_effect = identify
+    user.GetWindowTextW.side_effect = lambda hwnd, text, limit: setattr(text, "value", titles[hwnd])
+    user.IsWindowVisible.side_effect = visible.__contains__
+    user.ShowWindowAsync.side_effect = hide
+    user.PostMessageW.side_effect = close
+    user.IsWindow.side_effect = owners.__contains__
+    user.PostThreadMessageW.side_effect = lambda thread, msg, *_: (
+        calls.append(("quit", thread, msg)) or True
+    )
+    return SimpleNamespace(
+        run=lambda: STRESS.native_teardown(321, shell, 10),
+        user=user,
+        calls=calls,
+        visible=visible,
+        process=process,
+        clock=clock,
+        owners=owners,
+    )
+
+
+def test_teardown_hides_untitled_windows_and_rechecks_after_close(desktop):
+    evidence = desktop.run()
+    assert desktop.calls == [
+        ("hide", 1, 0),
+        ("hide", 2, 0),
+        ("close", 1, 0x10),
+        ("hide", 3, 0),
+        ("quit", 103, 0x12),
+    ]
+    assert desktop.visible == {4}
+    assert evidence["hiddenWindows"] == 3 and evidence["noVisibleWindows"]
+
+
+def test_teardown_never_quits_with_unconfirmed_visibility(desktop):
+    desktop.user.ShowWindowAsync.side_effect = lambda *_: True
+    with pytest.raises(RuntimeError, match="still visible"):
+        desktop.run()
+    assert 2 <= desktop.clock.now < 2.1
+    assert desktop.user.ShowWindowAsync.call_count == 2
+    desktop.user.PostThreadMessageW.assert_not_called()
+
+
+@pytest.mark.parametrize("changed", ["pid", "image", "window"])
+def test_teardown_refuses_changed_identity_before_hiding(desktop, changed):
+    if changed == "pid":
+        desktop.process.create_time = lambda: 11
+    elif changed == "image":
+        desktop.process.exe = lambda: "foreign.exe"
+    else:
+
+        def enumerate_and_replace(collect, arg):
+            collect(1, arg)
+            desktop.owners[1] = 987
+            return True
+
+        desktop.user.EnumWindows.side_effect = enumerate_and_replace
+    with pytest.raises(RuntimeError, match="changed"):
+        desktop.run()
+    assert not desktop.calls

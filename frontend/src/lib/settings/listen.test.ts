@@ -16,15 +16,16 @@ import {
   syncDocumentThemeFromSettingsSnapshot,
   unregisterSettingsListener,
 } from "./listen";
-import { DEFAULT_SETTINGS, getSettingsSnapshot, type Settings } from "./index";
+import { DEFAULT_SETTINGS, getSettingsSnapshot, setSetting, type Settings } from "./index";
 
-type SettingsListener = (event: { payload: { key: string; value: unknown } }) => void;
+type SettingsListener = (event: { payload: { key: string; value: unknown; snapshot?: Settings & { settingsRevision: number } } }) => void;
 let changed: SettingsListener;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 function createRoot() {
@@ -108,6 +109,53 @@ describe("syncDocumentTheme", () => {
 });
 
 describe("settings page bootstrap", () => {
+  it("applies a complete commit after a missed event and ignores reordered old commits", async () => {
+    mocks.invoke.mockResolvedValue({ ...DEFAULT_SETTINGS, settingsRevision: 1 });
+    await registerSettingsListener();
+    const snapshot = { ...DEFAULT_SETTINGS, theme: "dark" as const, notificationSoundEnabled: false, settingsRevision: 3 };
+    changed({ payload: { key: "theme", value: "dark", snapshot } });
+    changed({ payload: { key: "theme", value: "light", snapshot: { ...DEFAULT_SETTINGS, settingsRevision: 2 } } });
+    expect(getSettingsSnapshot()).toMatchObject({ theme: "dark", notificationSoundEnabled: false });
+  });
+
+  it("keeps a later remote change after an earlier local save fails and its read is stale", async () => {
+    await registerSettingsListener();
+    const save = deferred<void>();
+    mocks.invoke.mockReturnValueOnce(save.promise).mockResolvedValueOnce({ ...DEFAULT_SETTINGS, settingsRevision: 1 });
+    const writing = setSetting("backgroundOnlinePolicy", "always");
+    changed({payload: {key: "backgroundOnlinePolicy", value: "pluggedIn",
+      snapshot: {...DEFAULT_SETTINGS, backgroundOnlinePolicy: "pluggedIn", settingsRevision: 2}}});
+    const rejected = expect(writing).rejects.toBeDefined();
+    save.reject(new Error("write failed"));
+    await rejected;
+    expect(getSettingsSnapshot().backgroundOnlinePolicy).toBe("pluggedIn");
+  });
+
+  it("does not let an older successful command replace a newer window's change", async () => {
+    await registerSettingsListener();
+    const save = deferred<unknown>();
+    mocks.invoke.mockReturnValueOnce(save.promise);
+    const writing = setSetting("theme", "dark");
+    changed({payload: {key: "theme", value: "light", snapshot: {...DEFAULT_SETTINGS, settingsRevision: 2}}});
+    expect(getSettingsSnapshot().theme).toBe("light");
+    save.resolve({notified: true, snapshot: {...DEFAULT_SETTINGS, theme:"dark", settingsRevision: 1}});
+    await writing;
+    expect(getSettingsSnapshot().theme).toBe("light");
+  });
+
+  it("keeps a saved value when native notification fails and reloads it after a lost IPC response", async () => {
+    await registerSettingsListener();
+    const snapshot = { ...DEFAULT_SETTINGS, settingsRevision: 1, theme: "dark" as const };
+    mocks.invoke.mockResolvedValueOnce({snapshot, notified:false});
+    await setSetting("theme", "dark");
+    expect(getSettingsSnapshot().theme).toBe("dark");
+    mocks.invoke.mockRejectedValueOnce(new Error("lost IPC")).mockResolvedValueOnce({
+      ...snapshot, settingsRevision: 2, notificationSoundEnabled: false,
+    });
+    await setSetting("notificationSoundEnabled", false);
+    expect(getSettingsSnapshot().notificationSoundEnabled).toBe(false);
+  });
+
   it("refreshes app-start values before the page is ready, including all notification settings", async () => {
     const current = {
       ...DEFAULT_SETTINGS,

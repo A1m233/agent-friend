@@ -1,88 +1,68 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { runsApi } from "@/services";
-import type { PushEnvelope, PushEvent } from "@/types/push";
+import type { PushEnvelope } from "@/types/push";
+import { currentBridgeOwner } from "./sessionSync/bridgeOwner";
 import { isTauri } from "@/utils/tauri";
-import { observeWebChatRun, stopWebChatObservation, useConversationStore } from "./conversation";
+import { observeWebChatRun, runEventQueue, stopWebChatObservation, useConversationStore } from "./conversation";
 import { isSessionBusy } from "./runPresentation";
+import { useConnectionStore } from "./connection";
 import { useCommandRuntimeStore } from "./commandRuntime";
 import { useFilesystemApprovalsStore } from "./filesystemApprovals";
 import { useArchivedSessionsStore, useSessionsStore } from "./sessions";
-import { createStreamUpdateScheduler, type StreamUpdateScheduler } from "./streamUpdateScheduler";
 
 const LIST_DEBOUNCE_MS = 120;
 const DETAIL_DEBOUNCE_MS = 80;
 
 let generation = 0;
-let highestRevision = new Map<string, number>();
-let highestApprovalModeRevision = new Map<string, number>();
-let pendingDetail = new Map<string, number>();
+const highestRevision = new Map<string, number>();
+const highestApprovalModeRevision = new Map<string, number>();
+const pendingDetail = new Map<string, number>();
 let listTimer: ReturnType<typeof setTimeout> | null = null;
 let detailTimer: ReturnType<typeof setTimeout> | null = null;
-const runEventSchedulers = new Map<string, StreamUpdateScheduler<PushEvent>>();
-interface RunEventCursor {
-  runtimeInstanceId: string;
-  eventSeq: number;
-}
-
 interface RuntimeReattachState {
-  token: number;
+  owner: string | null;
   buffered: PushEnvelope[];
+  result?: Promise<void>;
 }
 
-let runtimeInstanceId: string | null = null;
-let runtimeReattachToken = 0;
-let runEventCursors = new Map<string, RunEventCursor>();
 const runtimeReattachments = new Map<string, RuntimeReattachState>();
+const RETRY_DELAYS = [300, 1200, 4000];
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let calibration: Promise<void> | undefined;
 
-function runEventKey(sessionId: string, runId: string): string {
-  return `${sessionId}:${runId}`;
-}
-
-function flushRunEvents(sessionId: string, runId: string): void {
-  const key = runEventKey(sessionId, runId);
-  const scheduler = runEventSchedulers.get(key);
-  if (!scheduler) return;
-  scheduler.flush();
-  scheduler.dispose();
-  runEventSchedulers.delete(key);
-}
-
-function disposeRunEventSchedulers(): void {
-  for (const scheduler of runEventSchedulers.values()) scheduler.dispose();
-  runEventSchedulers.clear();
-}
-
-function resetRuntimeFence(nextRuntimeInstanceId: string): void {
-  if (runtimeInstanceId === nextRuntimeInstanceId) return;
-  const replacedRuntime = runtimeInstanceId !== null;
-  disposeRunEventSchedulers();
-  runEventCursors.clear();
-  runtimeInstanceId = nextRuntimeInstanceId;
-  useConversationStore.getState().observeRuntimeIdentity(nextRuntimeInstanceId);
-  if (replacedRuntime) {
-    useCommandRuntimeStore.getState().markDisconnected();
-    useFilesystemApprovalsStore.getState().markDisconnected();
+function resetRuntimeReads(owner?: string) {
+  for (const [id, pending] of runtimeReattachments) {
+    if (!owner || owner !== pending.owner) runtimeReattachments.delete(id);
   }
+  highestRevision.clear();
+  highestApprovalModeRevision.clear();
+  pendingDetail.clear();
+  if (listTimer !== null) clearTimeout(listTimer);
+  if (detailTimer !== null) clearTimeout(detailTimer);
+  listTimer = null;
+  detailTimer = null;
 }
 
-function enqueueRunEvents(sessionId: string, runId: string, events: PushEvent[]): void {
-  if (events.length === 0) return;
-  const key = runEventKey(sessionId, runId);
-  let scheduler = runEventSchedulers.get(key);
-  if (!scheduler) {
-    scheduler = createStreamUpdateScheduler<PushEvent>((items) => {
-      useConversationStore.getState().applyRunEvents(sessionId, runId, items);
-    });
-    runEventSchedulers.set(key, scheduler);
-  }
-  for (const event of events) scheduler.enqueue(event);
+function resetSync() {
+  calibration = undefined;
+  clearTimeout(retryTimer);
+  resetRuntimeReads();
+  runEventQueue.clear();
+}
+
+function acceptsEnvelope(env: PushEnvelope): boolean {
+  const incoming = env.runtime_instance_id ?? env.run?.runtime_instance_id;
+  if (env.run?.runtime_instance_id && env.run.runtime_instance_id !== incoming) return false;
+  return currentBridgeOwner(incoming);
 }
 
 function applyRunChangedEnvelope(env: PushEnvelope): void {
   if (env.kind !== "run_changed" || !env.run) return;
-  if (env.run.status === "terminal") flushRunEvents(env.run.session_id, env.run.run_id);
   const store = useConversationStore.getState();
+  if (env.session_id !== env.run.session_id || (env.run_id && env.run_id !== env.run.run_id)) return;
+  if (store.runSnapshots[env.run.run_id] === env.run) return;
   store.applyRunSnapshot(env.run);
+  if (useConversationStore.getState().runSnapshots[env.run.run_id] !== env.run) return;
   if (env.run.status === "terminal") {
     useCommandRuntimeStore.getState().finishRun(env.run.run_id);
     useFilesystemApprovalsStore.getState().finishRun(env.run.run_id);
@@ -110,32 +90,22 @@ function applyRunEventEnvelope(env: PushEnvelope, allowReattach: boolean): void 
     // it from the owner's journal instead of skipping a cursor we never applied.
     return;
   }
-  const eventRuntimeId = env.runtime_instance_id ?? null;
-  const eventSeq = env.run_event_seq;
-  if (eventRuntimeId && runtimeInstanceId && eventRuntimeId !== runtimeInstanceId) {
+  const owner = state.runtimeInstanceId;
+  const eventRuntimeId = env.runtime_instance_id ?? owner;
+  if (owner && eventRuntimeId !== owner) {
     if (allowReattach) void reattachSessionRuntimeForSync(env.session_id, generation, env);
     return;
   }
-  if (eventRuntimeId && runtimeInstanceId === null) resetRuntimeFence(eventRuntimeId);
-  if (eventRuntimeId && Number.isSafeInteger(eventSeq) && (eventSeq ?? 0) > 0) {
-    const key = runEventKey(env.session_id, env.run_id);
-    const cursor = runEventCursors.get(key);
-    if (
-      allowReattach
-      && (eventSeq as number) > (cursor?.runtimeInstanceId === eventRuntimeId ? cursor.eventSeq : 0) + 1
-    ) {
-      void reattachSessionRuntimeForSync(env.session_id, generation, env);
-      return;
-    }
-    if (cursor?.runtimeInstanceId === eventRuntimeId && (eventSeq as number) <= cursor.eventSeq) {
-      return;
-    }
-    runEventCursors.set(key, {
-      runtimeInstanceId: eventRuntimeId,
-      eventSeq: eventSeq as number,
-    });
+  if (state.runSnapshots[env.run_id]?.status === "terminal") return;
+  if (eventRuntimeId && !owner) state.observeRuntimeIdentity(eventRuntimeId);
+  const seq = env.run_event_seq;
+  const eventSeq = Number.isSafeInteger(seq) && (seq ?? 0) > 0 ? seq! : 0;
+  if (eventRuntimeId && allowReattach
+    && eventSeq > runEventQueue.queued(env.session_id, env.run_id, eventRuntimeId) + 1) {
+    void reattachSessionRuntimeForSync(env.session_id, generation, env);
+    return;
   }
-  enqueueRunEvents(env.session_id, env.run_id, env.events);
+  runEventQueue.enqueue(env.session_id, env.run_id, eventRuntimeId, env.events, eventSeq);
 }
 
 function runtimeMatchesEnvelope(env: PushEnvelope, expectedRuntimeId: string): boolean {
@@ -143,121 +113,79 @@ function runtimeMatchesEnvelope(env: PushEnvelope, expectedRuntimeId: string): b
   return envelopeRuntimeId === null || envelopeRuntimeId === expectedRuntimeId;
 }
 
-export async function reattachSessionRuntimeForSync(
+export function reattachSessionRuntimeForSync(
   sessionId: string,
   activeGeneration = generation,
   initialEnvelope?: PushEnvelope,
 ): Promise<void> {
   const existing = runtimeReattachments.get(sessionId);
-  if (existing) {
+  if (existing && existing.owner === useConversationStore.getState().runtimeInstanceId) {
     if (initialEnvelope) existing.buffered.push(initialEnvelope);
-    return;
+    return existing.result ?? Promise.resolve();
   }
-  const token = runtimeReattachToken + 1;
-  runtimeReattachToken = token;
   const state: RuntimeReattachState = {
-    token,
+    owner: useConversationStore.getState().runtimeInstanceId,
     buffered: initialEnvelope ? [initialEnvelope] : [],
   };
   runtimeReattachments.set(sessionId, state);
-  const requestedRuntimeId = runtimeInstanceId;
+  state.result = reattach(sessionId, activeGeneration, state);
+  return state.result;
+}
+
+async function reattach(sessionId: string, activeGeneration: number, state: RuntimeReattachState) {
+  const current = () => activeGeneration === generation && runtimeReattachments.get(sessionId) === state
+    && useConversationStore.getState().runtimeInstanceId === state.owner;
   try {
     const snapshot = await runsApi.runtimeSnapshot(sessionId);
-    if (
-      activeGeneration !== generation
-      || runtimeReattachments.get(sessionId)?.token !== token
-    ) {
-      if (runtimeReattachments.get(sessionId)?.token === token) {
-        runtimeReattachments.delete(sessionId);
-      }
-      return;
-    }
+    if (!current() || !currentBridgeOwner(snapshot.runtime.bridgeInstanceId, snapshot.runtime.supervisorGeneration)) return;
     const incomingRuntimeId = snapshot.runtime.bridgeInstanceId;
-    if (runtimeInstanceId !== requestedRuntimeId && runtimeInstanceId !== incomingRuntimeId) {
-      runtimeReattachments.delete(sessionId);
-      return;
-    }
-    resetRuntimeFence(incomingRuntimeId);
+    if (!incomingRuntimeId || snapshot.runs.some((run) => run.session_id !== sessionId
+      || (run.runtime_instance_id && run.runtime_instance_id !== incomingRuntimeId))) return;
+    state.owner = incomingRuntimeId;
+    useConversationStore.getState().observeRuntimeIdentity(incomingRuntimeId);
     for (const run of snapshot.runs) useConversationStore.getState().applyRunSnapshot(run);
 
-    let journalGap = false;
+    const gaps = new Map<string, number>();
     for (const run of snapshot.runs) {
-      if (run.status === "terminal") continue;
-      if (run.runtime_instance_id && run.runtime_instance_id !== incomingRuntimeId) continue;
-      if (observeWebChatRun(run)) continue;
-      const key = runEventKey(sessionId, run.run_id);
-      const cursor = runEventCursors.get(key);
-      const afterSeq = cursor?.runtimeInstanceId === incomingRuntimeId ? cursor.eventSeq : 0;
+      if (run.status === "terminal" || observeWebChatRun(run)) continue;
+      const afterSeq = runEventQueue.applied(sessionId, run.run_id, incomingRuntimeId);
       const journal = await runsApi.events(run.run_id, afterSeq);
-      if (
-        activeGeneration !== generation
-        || runtimeReattachments.get(sessionId)?.token !== token
-      ) {
-        if (runtimeReattachments.get(sessionId)?.token === token) {
-          runtimeReattachments.delete(sessionId);
-        }
-        return;
-      }
-      if (
-        journal.runtime_instance_id !== incomingRuntimeId
-        || journal.session_id !== sessionId
-        || journal.run_id !== run.run_id
-      ) continue;
+      if (!current()) return;
+      if (journal.runtime_instance_id !== incomingRuntimeId || journal.session_id !== sessionId
+        || journal.run_id !== run.run_id) return;
       if (journal.gap_before_requested_seq) {
-        journalGap = true;
-        runEventCursors.delete(key);
+        gaps.set(run.run_id, journal.next_seq - 1);
+        runEventQueue.finish(sessionId, run.run_id);
         continue;
       }
       for (const record of [...journal.events].sort((left, right) => left.event_seq - right.event_seq)) {
-        const current = runEventCursors.get(key);
-        if (current?.runtimeInstanceId === incomingRuntimeId && record.event_seq <= current.eventSeq) {
-          continue;
-        }
-        enqueueRunEvents(sessionId, run.run_id, [record.event]);
-        runEventCursors.set(key, {
-          runtimeInstanceId: incomingRuntimeId,
-          eventSeq: record.event_seq,
-        });
+        runEventQueue.enqueue(sessionId, run.run_id, incomingRuntimeId, [record.event], record.event_seq);
       }
     }
-
-    const buffered = state.buffered.slice().sort((left, right) => left.seq - right.seq);
-    runtimeReattachments.delete(sessionId);
-    for (const envelope of buffered) {
+    if (!current()) return;
+    if (gaps.size && useConversationStore.getState().currentSessionId === sessionId) {
+      // The truncated suffix does not describe a complete projection. Keep
+      // new events buffered until the durable page has actually been applied.
+      const restored = await useConversationStore.getState().refreshCurrentSession(sessionId, true);
+      if (!current()) return;
+      if (restored === "applied") {
+        for (const [id, through] of gaps) runEventQueue.recovered(sessionId, id, incomingRuntimeId, through);
+        gaps.clear();
+      }
+    }
+    for (const envelope of state.buffered.sort((left, right) => left.seq - right.seq)) {
       if (!runtimeMatchesEnvelope(envelope, incomingRuntimeId)) continue;
       if (envelope.kind === "run_changed") applyRunChangedEnvelope(envelope);
-      else if (envelope.kind === "run_event") applyRunEventEnvelope(envelope, false);
-    }
-    await Promise.allSettled([
-      useConversationStore.getState().calibrateRuns(),
-      useCommandRuntimeStore.getState().refresh(),
-      useFilesystemApprovalsStore.getState().refresh(),
-    ]);
-    if (journalGap && useConversationStore.getState().currentSessionId === sessionId) {
-      await useConversationStore.getState().refreshCurrentSession(sessionId, true);
-    }
-    if (import.meta.env.DEV) {
-      console.debug("[session-sync] runtime reattached", {
-        sessionId,
-        runtimeInstanceId: incomingRuntimeId,
-        startReason: snapshot.runtime.startReason,
-        resident: snapshot.sessionRuntime?.resident === true,
-        journalGap,
-      });
+      else if (envelope.kind === "run_event" && !gaps.has(envelope.run_id ?? "")) applyRunEventEnvelope(envelope, false);
     }
   } catch (error) {
-    if (runtimeReattachments.get(sessionId)?.token === token) {
-      runtimeReattachments.delete(sessionId);
-    }
-    useCommandRuntimeStore.getState().markDisconnected();
-    useFilesystemApprovalsStore.getState().markDisconnected();
-    void useConversationStore.getState().calibrateRuns();
+    if (!current()) return;
     if (useConversationStore.getState().currentSessionId === sessionId) {
       scheduleDetailRefresh(sessionId, undefined, activeGeneration);
     }
-    if (import.meta.env.DEV) {
-      console.warn("[session-sync] runtime reattach degraded", { sessionId, error });
-    }
+    if (import.meta.env.DEV) console.warn("[session-sync] runtime reattach degraded", { sessionId, error });
+  } finally {
+    if (runtimeReattachments.get(sessionId) === state) runtimeReattachments.delete(sessionId);
   }
 }
 
@@ -306,7 +234,9 @@ function scheduleDetailRefresh(
 }
 
 export function handleSessionChangedForSync(env: PushEnvelope, activeGeneration = generation): void {
-  if (activeGeneration !== generation) return;
+  if (activeGeneration !== generation || !acceptsEnvelope(env)) return;
+  const owner = useConversationStore.getState().runtimeInstanceId;
+  if (env.runtime_instance_id && owner && env.runtime_instance_id !== owner) return;
   if (env.kind !== "session_changed" || !env.session_id) return;
   const revision = env.revision;
   if (!Number.isSafeInteger(revision) || (revision ?? 0) <= 0) return;
@@ -349,23 +279,24 @@ export function handleSessionChangedForSync(env: PushEnvelope, activeGeneration 
 }
 
 export function handleRunChangedForSync(env: PushEnvelope): void {
-  if (env.kind !== "run_changed" || !env.run) return;
+  if (env.kind !== "run_changed" || !env.run || !acceptsEnvelope(env)) return;
   const reattaching = runtimeReattachments.get(env.run.session_id);
   if (reattaching) {
     reattaching.buffered.push(env);
     return;
   }
   const envelopeRuntimeId = env.runtime_instance_id ?? env.run.runtime_instance_id ?? null;
+  const { runtimeInstanceId } = useConversationStore.getState();
   if (envelopeRuntimeId && runtimeInstanceId && envelopeRuntimeId !== runtimeInstanceId) {
     void reattachSessionRuntimeForSync(env.run.session_id, generation, env);
     return;
   }
-  if (envelopeRuntimeId && runtimeInstanceId === null) resetRuntimeFence(envelopeRuntimeId);
+  if (envelopeRuntimeId && runtimeInstanceId === null) useConversationStore.getState().observeRuntimeIdentity(envelopeRuntimeId);
   applyRunChangedEnvelope(env);
 }
 
 export function handleRunEventForSync(env: PushEnvelope): void {
-  if (!env.session_id) return;
+  if (!env.session_id || !acceptsEnvelope(env)) return;
   const reattaching = runtimeReattachments.get(env.session_id);
   if (reattaching) {
     reattaching.buffered.push(env);
@@ -374,27 +305,38 @@ export function handleRunEventForSync(env: PushEnvelope): void {
   applyRunEventEnvelope(env, true);
 }
 
+/** Startup, explicit retry, online transitions and native reconnect share the
+ * global read. It must run even before the user has selected a session. */
+function calibrate(activeGeneration: number, reattachSelected: boolean, attempt = 0) {
+  if (activeGeneration !== generation || calibration) return;
+  clearTimeout(retryTimer);
+  const retrying = attempt < RETRY_DELAYS.length;
+  const flight = useConversationStore.getState().calibrateRuns({ retrying });
+  calibration = flight;
+  void flight.then(() => {
+    if (activeGeneration !== generation || calibration !== flight) return;
+    calibration = undefined;
+    const chat = useConversationStore.getState();
+    if (chat.runCalibrationPhase !== "ready") {
+      if (retrying) retryTimer = setTimeout(() => calibrate(activeGeneration, reattachSelected, attempt + 1),
+        RETRY_DELAYS[attempt]);
+      else useConversationStore.setState({ runCalibrationPhase: "degraded" });
+      return;
+    }
+    const id = chat.currentSessionId;
+    if (!reattachSelected || !id) return;
+    void reattachSessionRuntimeForSync(id, activeGeneration).then(() => {
+      if (activeGeneration === generation) scheduleDetailRefresh(id, undefined, activeGeneration);
+    });
+  });
+}
+
 export function handlePushReconnectedForSync(activeGeneration = generation): void {
   if (activeGeneration !== generation) return;
-  disposeRunEventSchedulers();
-  if (import.meta.env.DEV) {
-    console.debug("[session-sync] push reconnected; scheduling calibration", {
-      activeGeneration,
-      generation,
-      currentSessionId: useConversationStore.getState().currentSessionId,
-      runPhase: useConversationStore.getState().runCalibrationPhase,
-    });
-  }
   scheduleListRefresh(activeGeneration);
-  const sessionId = useConversationStore.getState().currentSessionId;
-  if (sessionId) {
-    void useConversationStore.getState().refreshApprovalMode(sessionId, { invalidate: true });
-    void reattachSessionRuntimeForSync(sessionId, activeGeneration).then(() => {
-      if (activeGeneration === generation) {
-        scheduleDetailRefresh(sessionId, undefined, activeGeneration);
-      }
-    });
-  }
+  const chat = useConversationStore.getState();
+  if (chat.currentSessionId) void chat.refreshApprovalMode(chat.currentSessionId, { invalidate: true });
+  calibrate(activeGeneration, true);
 }
 
 export function startSessionSyncSubscriber(): () => void {
@@ -403,6 +345,25 @@ export function startSessionSyncSubscriber(): () => void {
   let stopped = false;
   const unlisteners: UnlistenFn[] = [];
 
+  const stopConnection = useConnectionStore.subscribe((next, previous) => {
+    if (activeGeneration !== generation) return;
+    const chat = useConversationStore.getState();
+    const bridge = next.bridge;
+    const boot = bridge?.phase === "ready" ? bridge.instanceId : null;
+    const replacing = boot && chat.runtimeInstanceId && chat.runtimeInstanceId !== boot;
+    if (replacing || (previous.bridge?.phase === "ready" && !boot)) {
+      // Do not let an old, potentially stalled request block its successor.
+      calibration = undefined;
+      clearTimeout(retryTimer);
+      chat.invalidateBackgroundRefreshes();
+      resetRuntimeReads();
+      useConversationStore.setState({ runCalibrationPhase: "calibrating" });
+    }
+    if (boot && chat.runtimeInstanceId !== boot) chat.observeRuntimeIdentity(boot);
+    if (next.status === "online" && (previous.status !== "online" || replacing)) {
+      handlePushReconnectedForSync(activeGeneration);
+    }
+  });
   if (isTauri()) {
     void listen<PushEnvelope>("session://changed", (event) => {
       if (!stopped) handleSessionChangedForSync(event.payload, activeGeneration);
@@ -431,6 +392,11 @@ export function startSessionSyncSubscriber(): () => void {
   }
 
   const unsubscribeConversation = useConversationStore.subscribe((state, previous) => {
+    if (previous.runtimeInstanceId && state.runtimeInstanceId !== previous.runtimeInstanceId) {
+      resetRuntimeReads(state.runtimeInstanceId ?? undefined);
+      useCommandRuntimeStore.getState().markDisconnected();
+      useFilesystemApprovalsStore.getState().markDisconnected();
+    }
     const previousBusy = isSessionBusy(previous, previous.currentSessionId);
     const currentBusy = isSessionBusy(state, state.currentSessionId);
     if (previousBusy && !currentBusy && state.currentSessionId) {
@@ -453,15 +419,13 @@ export function startSessionSyncSubscriber(): () => void {
   // from the bridge immediately; otherwise the durable tool card says
   // "waiting for approval" while ApprovalDock has no run id to match and hides
   // its buttons until another reconnect happens.
+  const { bridge } = useConnectionStore.getState();
+  if (bridge?.phase === "ready" && bridge.instanceId) useConversationStore.getState().observeRuntimeIdentity(bridge.instanceId);
   const initialSessionId = useConversationStore.getState().currentSessionId;
   if (initialSessionId) {
     void useConversationStore.getState().refreshApprovalMode(initialSessionId);
   }
-  if (isTauri() && initialSessionId) {
-    void reattachSessionRuntimeForSync(initialSessionId, activeGeneration);
-  } else {
-    void useConversationStore.getState().calibrateRuns();
-  }
+  calibrate(activeGeneration, isTauri());
 
   return () => {
     if (stopped) return;
@@ -470,28 +434,13 @@ export function startSessionSyncSubscriber(): () => void {
     generation += 1;
     unlisteners.forEach((unlisten) => unlisten());
     unsubscribeConversation();
-    if (listTimer !== null) clearTimeout(listTimer);
-    if (detailTimer !== null) clearTimeout(detailTimer);
-    listTimer = null;
-    detailTimer = null;
-    pendingDetail.clear();
-    disposeRunEventSchedulers();
+    stopConnection();
+    resetSync();
     useConversationStore.getState().invalidateBackgroundRefreshes();
   };
 }
 
 export function resetSessionSyncForTests(): void {
   generation += 1;
-  highestRevision = new Map();
-  highestApprovalModeRevision = new Map();
-  pendingDetail = new Map();
-  if (listTimer !== null) clearTimeout(listTimer);
-  if (detailTimer !== null) clearTimeout(detailTimer);
-  listTimer = null;
-  detailTimer = null;
-  disposeRunEventSchedulers();
-  runtimeReattachments.clear();
-  runEventCursors = new Map();
-  runtimeInstanceId = null;
-  runtimeReattachToken = 0;
+  resetSync();
 }

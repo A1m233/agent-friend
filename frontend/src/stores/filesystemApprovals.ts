@@ -6,6 +6,8 @@ import {
 } from "@/services/api/filesystem";
 import type { PushEnvelope } from "@/types/push";
 import { isTauri } from "@/utils/tauri";
+import { useConversationStore } from "./conversation";
+import { currentBridgeOwner } from "./sessionSync/bridgeOwner";
 import {
   canReconcileSnapshotAbsence,
   emptySnapshotFence,
@@ -91,17 +93,29 @@ function mergeRequest(
   };
 }
 
+let authority = 0;
+
+function actionable(request: FilesystemApprovalRequest): boolean {
+  const run = useConversationStore.getState().runSnapshots[request.run_id];
+  return currentBridgeOwner(run?.runtime_instance_id)
+    && (!run || (run.session_id === request.session_id && run.status !== "terminal"));
+}
+
 export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set, get) => ({
   entries: {},
   fence: emptySnapshotFence(),
   async refresh() {
+    const started = authority;
     const requestStartEpoch = get().fence.mutationEpoch;
     const pending = await filesystemApprovalsApi.pending();
+    if (authority !== started) return;
     set((state) => {
       let next = state.entries;
       let fence = state.fence;
-      const activeIds = new Set(pending.map((request) => request.request_id));
+      const activeIds = new Set<string>();
       for (const request of pending) {
+        if (!actionable(request)) continue;
+        activeIds.add(request.request_id);
         const current = next[request.request_id];
         const touchedDuringRequest = !canReconcileSnapshotAbsence(
           state.fence,
@@ -135,6 +149,7 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
     });
   },
   merge(request) {
+    if ((request.status === "pending" || request.status === "reviewing") && !actionable(request)) return;
     set((state) => ({
       entries: mergeRequest(state.entries, request),
       fence: touchSnapshotKey(state.fence, request.request_id),
@@ -159,7 +174,13 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
   },
   async decide(requestId, approved) {
     const entry = get().entries[requestId];
-    if (!entry || entry.status !== "pending") return;
+    if (!entry || entry.status !== "pending" || !actionable(entry.request)) return;
+    const started = authority;
+    const currentSubmission = () => {
+      const current = get().entries[requestId];
+      return started === authority && current?.version === entry.version && current.status === "submitting"
+        && current.request.run_id === entry.request.run_id && current.request.session_id === entry.request.session_id;
+    };
     set((state) => ({
       entries: {
         ...state.entries,
@@ -169,6 +190,7 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
     }));
     try {
       await filesystemApprovalsApi.decide(entry.request, approved);
+      if (!currentSubmission()) return;
       set((state) => {
         const current = state.entries[requestId];
         if (!current || current.version > entry.version) return state;
@@ -188,6 +210,7 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
         };
       });
     } catch (error) {
+      if (!currentSubmission()) return;
       set((state) => ({
         entries: {
           ...state.entries,
@@ -203,6 +226,7 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
     }
   },
   markDisconnected() {
+    authority += 1;
     set((state) => {
       let fence = state.fence;
       const entries = Object.fromEntries(
@@ -221,6 +245,7 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
     });
   },
   clear() {
+    authority += 1;
     set({ entries: {}, fence: emptySnapshotFence() });
   },
 }));
@@ -246,8 +271,13 @@ function approvalFromEnvelope(env: PushEnvelope): FilesystemApprovalRequest | nu
 }
 
 export function handleFilesystemApprovalPush(env: PushEnvelope): void {
+  if (!currentBridgeOwner(env.runtime_instance_id)) return;
+  const runtime = useConversationStore.getState().runtimeInstanceId;
+  if (runtime && env.runtime_instance_id && runtime !== env.runtime_instance_id) return;
   const approval = approvalFromEnvelope(env);
-  if (approval) useFilesystemApprovalsStore.getState().merge(approval);
+  if (approval && env.session_id === approval.session_id && (!env.run_id || env.run_id === approval.run_id)) {
+    useFilesystemApprovalsStore.getState().merge(approval);
+  }
 }
 
 export function startFilesystemApprovalSync(): () => void {

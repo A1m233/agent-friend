@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.paths import skills_dir, user_data_dir
+from runtime_config.maintenance import DataAccessError
 
 from .runtime.client import GameClient
 from .runtime.protocol import GameError
@@ -259,7 +260,7 @@ def main() -> int:
                 )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (GameError, OSError, ValueError, KeyError) as exc:
+    except (GameError, DataAccessError, OSError, ValueError, KeyError) as exc:
         print(
             json.dumps(
                 {

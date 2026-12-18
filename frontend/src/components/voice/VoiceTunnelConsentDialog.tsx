@@ -15,7 +15,7 @@ export function VoiceTunnelConsentDialog({
     <ConfirmDialog
       open={open}
       title="确认语音通话前提"
-      description="语音通话会临时启动 Cloudflare Quick Tunnel，让火山云能够回调这台电脑。隧道只在通话期间运行；确认后才会继续请求麦克风权限并拨号。"
+      description="确认后，应用会启动 Cloudflare Quick Tunnel，让火山云能通过临时公网地址连接这台电脑的语音服务。"
       confirmLabel="我已确认，继续拨号"
       cancelLabel="取消"
       confirmDelaySeconds={3}
@@ -28,8 +28,8 @@ export function VoiceTunnelConsentDialog({
       onCancel={onCancel}
     >
       <div className="space-y-2 text-sm text-muted">
-        <p>本期不会自动启动 cloudflared，也不会保存火山凭证或公网 URL。</p>
-        <p>如果公网穿透没有准备好，通话可能无法接通。</p>
+        <p>应用会记住本次确认。以后拨号时会自动准备隧道，挂断后会尝试关闭它。</p>
+        <p>如果无法建立隧道，本次通话将无法接通。</p>
       </div>
     </ConfirmDialog>
   );

@@ -11,14 +11,23 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from agent import BUILTIN_DEFAULT_PERSONA_ID, Event, JsonlSessionStore, Session, sessions_dir
+from runtime_config.maintenance import data_access
+
+from agent import (
+    BUILTIN_DEFAULT_PERSONA_ID,
+    Event,
+    JsonlSessionStore,
+    Session,
+    sessions_dir,
+    user_data_dir,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def seed(output: Path) -> None:
     # Refuse overwrite before creating a session in the ordinary desktop profile.
-    with output.open("x", encoding="utf-8") as target:
+    with data_access(user_data_dir()), output.open("x", encoding="utf-8") as target:
         store = JsonlSessionStore(sessions_dir())
         session = Session.new(
             title="115 验收 · 合成夹具（无模型调用）",

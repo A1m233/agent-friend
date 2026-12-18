@@ -6,8 +6,8 @@
 
 | 现场 | 先查什么 | 哪一步可以继续 |
 | --- | --- | --- |
-| 已有气泡，提交超时或返回 503 | 按[发送路径][persistence]保留原会话、消息 ID 和请求内容。[启动发送][transport]还要核对目标创建身份和请求指纹 | 查到收件就沿 `ownerRunId` 查执行。[找回回执不会重跑失败的执行][py:test_recover_original_receipt_without_replaying_failed_execution]。仍查不清时保留未确认，不能换 ID 重投 |
-| 启动发送遇到 404 | 区分[原会话、新建目标、旧 Bridge][startup-tests]。先查是提交接口还是回执接口返回 404 | [提交请求返回后仍可能在写][py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]。回查确认写入结束、原会话创建身份匹配且查无收件，才补交原请求。新建目标可能已收件后被删，停止补交。旧服务缺少目标校验接口时可恢复草稿，不能降级发送 |
+| 已有气泡，提交超时或返回 503 | 按[发送路径][persistence]保留原会话、消息 ID 和请求内容。[桌面收件协调][transport]核对目标创建身份和请求指纹，重连仅查询 | 查到收件就沿 `ownerRunId` 查执行。[找回回执不会重跑失败的执行][py:test_recover_original_receipt_without_replaying_failed_execution]。仍查不清时保留未确认，不能换 ID 重投 |
+| 桌面消息提交或回查遇到 404 | 区分[原会话、新建目标、旧 Bridge][startup-tests]。先查是提交接口还是回执接口返回 404 | [提交请求返回后仍可能在写][py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]。只有回查确认写入结束、原会话创建身份匹配且明确报告 `input_not_found`，才可按原策略补交。新建目标可能已收件后被删，停止补交。旧服务缺少目标校验时不能降级发送 |
 | 带文件的消息没回，草稿又过期了 | 先查[原输入的收件记录][py:test_input_receipts_survive_lost_ack_and_expired_draft]，再按 `asset_id` 核对[附件原件][attachments] | 已确认的请求可从原记录找回附件身份。草稿过期不能证明消息丢失。回收时若[引用核对][py:reconcile_attachments]被取消或历史损坏，放弃本次清扫 |
 | 停止后还在等，重连后出现另一条回复 | 对照 [Bridge 实例、执行 ID 和事件序号][bridge]，分开查原执行终态和新消息的[实际归属与采纳][semantics] | 停止受理后仍要等结算。`409 run_finalizing` 表示已进入结算，只查原结果。[实例不符][py:test_cancel_rejects_a_different_runtime_instance]时停止控制旧目标。事件有缺口或实例更换时，回到持久历史核对 |
 | 重启后原任务没有继续 | 先辨认入口。普通收件查会话日志。[执行请求账本][py:SessionRequestStore.recover]按会话和执行查终态，定时请求还须核对原触发。读取失败保留待核对 | 账本恢复不重放排队请求。[显式继续][execution]只接受当前任务最近一次符合条件的中断或可恢复失败。来源已变化、已完成或工具尚未闭合时停止 |
@@ -43,12 +43,12 @@
 | QQ 绑定像是消失了 | 区分网关重连记录和[绑定文件][im-state]。后者只有文件不存在才按空处理 | [旧版绑定][im-state-tests]可缺能力缓存与上次交互时间。读失败、结构损坏或版本未知时保留原文件，停止依赖此次读取的改写 |
 | 第二个桌面实例打不开，或重启服务后仍不可用 | 先查[桌面实例归属][instance]，再查[服务主管][desktop]的操作、错误和实际就绪结果 | 开发版与安装版共享实例域，端口有响应不能证明进程归属。Bridge 仅在配置重启明确排空超时后可核验并恢复原实例接收。原实例可用时，新配置仍待应用。身份或恢复结果未确认时保留阻塞状态 |
 | Windows 更新中断 | 按安装根查[安装事务][installer]的提交标记，再核对[活动回执和构建身份][integrity] | 再次安装时，未提交的按快照回滚，已提交的补历史和清理。有多个已建立事务时停止自动恢复。身份不符时不能启动该[安装运行时][packaging] |
-| Windows 数据导入中断 | 查[迁移日志][journal]和最近备份。仅一项未完成时走[启动恢复][migration]，已完成或已回滚的只清理残留 | 日志损坏、版本未知或多项未完成时阻止普通服务启动。恢复用的管理实例不接收 Agent 工作，独立桌面写入仍需另查。旧 v1 若漏记回滚，后续写入可能被备份覆盖 |
+| Windows 数据导入中断 | 查[迁移日志][journal]、原操作与备份身份。[启动恢复][migration]按可核实的进度处理，已完成或已回滚的只清理残留 | 旧 v1 未记终态时可能已经回滚并有新写入。证据不足时保护现场，在聊天窗口重新核对。普通写入与服务自动恢复受阻期间，仅管理实例可按授权执行维护 |
 
 若仍缺少关键记录，按[诊断证据][diagnostics]核对运行版本、采集范围和缺口。报告中分别写明已确认的动作、结果未知的动作和仍需核对的外部状态。
 
 [persistence]: topics/session-persistence.md
-[transport]: ../../frontend/src/stores/chatInputTransport.ts
+[transport]: ../../frontend/src/stores/chatInputDelivery.ts
 [py:test_recover_original_receipt_without_replaying_failed_execution]: ../../agent_bridge/tests/test_human_input.py
 [startup-tests]: ../../frontend/src/stores/startupText.test.ts
 [py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]: ../../agent_bridge/tests/test_input_stop.py

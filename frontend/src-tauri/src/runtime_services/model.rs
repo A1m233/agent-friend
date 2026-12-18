@@ -62,11 +62,38 @@ pub struct RuntimeServiceError {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeServiceSnapshot {
     pub service: RuntimeServiceKind,
+    pub host_id: String,
+    pub instance_id: Option<String>,
+    pub boot_generation: u64,
+    pub revision: u64,
+    pub desired: bool,
+    pub recovering: bool,
     pub phase: RuntimeServicePhase,
     pub generation: u64,
     pub operation_id: Option<String>,
     pub error: Option<RuntimeServiceError>,
     pub last_error: Option<RuntimeServiceError>,
+}
+
+/// Compare the caller's original snapshot after admission, before changing anything.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedService {
+    pub service: RuntimeServiceKind,
+    pub host_id: String,
+    pub instance_id: Option<String>,
+    pub revision: u64,
+    pub generation: u64,
+}
+
+impl ExpectedService {
+    pub(super) fn matches(&self, snapshot: &RuntimeServiceSnapshot) -> bool {
+        self.service == snapshot.service
+            && self.host_id == snapshot.host_id
+            && self.instance_id == snapshot.instance_id
+            && self.generation == snapshot.generation
+            && self.revision == snapshot.revision
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -95,6 +122,12 @@ impl RuntimeServiceSnapshot {
     pub fn stopped(service: RuntimeServiceKind) -> Self {
         Self {
             service,
+            host_id: String::new(),
+            instance_id: None,
+            boot_generation: 0,
+            revision: 0,
+            desired: false,
+            recovering: false,
             phase: RuntimeServicePhase::Stopped,
             generation: 0,
             operation_id: None,

@@ -9,6 +9,7 @@ export function createSessionHistoryPages() {
   const projections = new WeakMap<SessionDetail, HistoryRowProjection>();
   return {
     clear() { entries.clear(); },
+    discard(id: string) { entries.delete(id); },
     prune(ids: Set<string>) {
       for (const id of entries.keys()) if (!ids.has(id)) entries.delete(id);
     },

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
+import portalocker
 import pytest
 from agent_bridge.app import create_app
 from agent_bridge.assembly import BridgeRuntime
@@ -17,32 +19,20 @@ from agent_bridge.lifecycle import (
 from agent_bridge.migration import register_migration_routes
 from agent_bridge.protocols.im.credentials import CredentialStore, ImCredential
 from agent_bridge.protocols.im.runtime import IMRuntime
+from agent_bridge.protocols.im.state import IMStateStore
 from agent_bridge.settings import BridgeSettings
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from runtime_config.maintenance import OWNER_ENV
 
 from runtime_config import CONFIG_MODE_ENV
 
-
-class FakeImRuntime:
-    def __init__(self, store: CredentialStore) -> None:
-        self.store = store
-
-    def migration_snapshot_credentials(self) -> list[ImCredential]:
-        return self.store.list_all()
-
-    def migration_snapshot_state(self) -> dict[str, object]:
-        return {"schema_version": 1, "bindings": [], "capabilities": []}
-
-    async def migration_replace_credentials(
-        self,
-        credentials: list[ImCredential],
-        state: dict[str, object] | None = None,
-    ) -> None:
-        self.store.replace_all(credentials)
+OPERATION = {"operationId": "1797520000000-1122334455667788"}
 
 
 class FakeSessionManager:
+    reader = Mock()
+
     def list(self, *, archived: bool = False, navigation: bool = False) -> list[object]:
         assert navigation
         return [object()] if archived else [object(), object()]
@@ -76,12 +66,26 @@ def credential(secret: str = "secret") -> ImCredential:
     )
 
 
-def migration_client(tmp_path: Path) -> tuple[TestClient, CredentialStore]:
+def migration_client(
+    tmp_path: Path, *, exclusive: bool = False
+) -> tuple[TestClient, CredentialStore]:
     store = CredentialStore(tmp_path / "credentials")
+    settings = BridgeSettings(
+        sessions_dir=tmp_path / "sessions",
+        im_resume_dir=tmp_path / "im_resume",
+        im_state_path=tmp_path / "im_state.json",
+        im_reference_alias_path=tmp_path / "aliases.json",
+    )
     runtime = cast(
         BridgeRuntime,
         SimpleNamespace(
-            im_runtime=FakeImRuntime(store),
+            settings=settings,
+            im_runtime=IMRuntime(
+                router=Mock(),
+                credentials=store,
+                resume_base_dir=settings.im_resume_dir,
+                state_store=IMStateStore(settings.im_state_path),
+            ),
             agent_runtime=None,
             persistent_session_manager=FakeSessionManager(),
             memory=SimpleNamespace(store=FakeMemoryStore()),
@@ -89,7 +93,9 @@ def migration_client(tmp_path: Path) -> tuple[TestClient, CredentialStore]:
             catalog=FakeCatalog(),
         ),
     )
-    lifecycle = BridgeLifecycleController(runtime, token="owner-token")
+    lifecycle = BridgeLifecycleController(
+        runtime, token="owner-token", migration_only=exclusive, maintenance_owned=lambda: exclusive
+    )
     app = FastAPI()
     register_migration_routes(app, runtime, lifecycle)
     return TestClient(app), store
@@ -108,8 +114,25 @@ def test_migration_routes_require_owner_token(tmp_path: Path) -> None:
     )
 
 
+def test_service_token_alone_does_not_authorize_replacement(tmp_path: Path) -> None:
+    client, store = migration_client(tmp_path)
+    headers = {"X-Agent-Friend-Lifecycle-Token": "owner-token"}
+    for path, payload in [
+        ("prepare-local-work", OPERATION),
+        ("im-credentials/replace", {**OPERATION, "mode": "import", "credentials": []}),
+        ("retire-local-work", OPERATION),
+        ("memory-index/rebuild", {}),
+    ]:
+        assert (
+            client.post(f"/internal/migration/{path}", json=payload, headers=headers).status_code
+            == 409
+        )
+    assert not store.list_all()
+    assert not (tmp_path / "migration-local").exists()
+
+
 def test_migration_only_never_assembles_or_starts_production_workers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     monkeypatch.setenv("AGENT_FRIEND_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_FRIEND_LOG_DIR", str(tmp_path / "logs"))
@@ -126,6 +149,12 @@ def test_migration_only_never_assembles_or_starts_production_workers(
     with pytest.raises(ValueError, match="lifecycle token"):
         create_app(settings=settings)
     monkeypatch.setenv(LIFECYCLE_TOKEN_ENV, "owner")
+    directory = tmp_path / ".maintenance"
+    lease = portalocker.Lock(directory / "data.lock", "a+b", timeout=0)
+    lease.acquire()
+    request.addfinalizer(lease.release)
+    (directory / "owner.sha256").write_text(hashlib.sha256(b"ticket").hexdigest(), encoding="ascii")
+    monkeypatch.setenv(OWNER_ENV, "ticket")
     app = create_app(settings=settings)
     controller = app.state.lifecycle_controller
     shutdown = Mock()
@@ -163,7 +192,10 @@ def test_migration_only_never_assembles_or_starts_production_workers(
             "supervisorGeneration": 17,
         }
         assert client.post("/internal/lifecycle/resume", json=operation).status_code == 409
-        payload = {"credentials": [as_payload(credential())]}
+        assert (
+            client.post("/internal/migration/prepare-local-work", json=OPERATION).status_code == 200
+        )
+        payload = {**OPERATION, "mode": "import", "credentials": [as_payload(credential())]}
         assert (
             client.post("/internal/migration/im-credentials/replace", json=payload).status_code
             == 200
@@ -173,6 +205,9 @@ def test_migration_only_never_assembles_or_starts_production_workers(
             == payload["credentials"]
         )
         assert client.get("/internal/migration/inventory").json()["imCredentials"] == 1
+        assert (
+            client.post("/internal/migration/retire-local-work", json=OPERATION).status_code == 200
+        )
         assert (
             client.post(
                 "/internal/lifecycle/shutdown", json={**operation, "purpose": "migration"}
@@ -185,19 +220,29 @@ def test_migration_only_never_assembles_or_starts_production_workers(
 
 
 def test_im_credentials_round_trip_without_logging_secret(tmp_path: Path) -> None:
-    client, store = migration_client(tmp_path)
+    client, store = migration_client(tmp_path, exclusive=True)
     headers = {"X-Agent-Friend-Lifecycle-Token": "owner-token"}
     state = {"schema_version": 1, "bindings": [], "capabilities": []}
-    payload = {"credentials": [as_payload(credential())], "state": state}
+    planned = client.post(
+        "/internal/migration/prepare-local-work",
+        json={**OPERATION, "state": state},
+        headers=headers,
+    ).json()["state"]
+    payload = {
+        **OPERATION,
+        "mode": "import",
+        "credentials": [as_payload(credential())],
+        "state": state,
+    }
 
     response = client.post(
         "/internal/migration/im-credentials/replace", json=payload, headers=headers
     )
 
-    assert response.json() == {"status": "ok", "count": 1}
+    assert response.json() == {"status": "ok", "count": 1, "state": planned}
     assert store.list_all() == [credential()]
     snapshot = client.get("/internal/migration/im-credentials", headers=headers)
-    assert snapshot.json() == payload
+    assert snapshot.json() == {"credentials": payload["credentials"], "state": planned}
 
 
 def test_inventory_uses_domain_records_instead_of_default_files(tmp_path: Path) -> None:

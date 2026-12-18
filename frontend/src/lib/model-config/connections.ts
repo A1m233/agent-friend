@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
-  getSettingsSnapshot,
+  getCommittedSettingsSnapshot,
+  refreshSettings,
   type CustomConnection,
   type ModelSelection,
 } from "@/lib/settings";
@@ -23,7 +24,7 @@ export async function saveConnections(
   applied: boolean;
   cleanupComplete?: boolean;
 }> {
-  const snapshot = getSettingsSnapshot();
+  const snapshot = getCommittedSettingsSnapshot();
   const result = await invoke<{
     persisted: boolean;
     applied: boolean;
@@ -39,7 +40,7 @@ export async function saveConnections(
       chatModel: defaults?.chatModel ?? snapshot.chatModel,
       memoryModel: defaults?.memoryModel ?? snapshot.memoryModel,
     },
-  });
+  }).finally(() => refreshSettings());
   await useModelCatalogStore.getState().load(true);
   return result;
 }
@@ -108,6 +109,6 @@ export async function readModelMetadata(
 }
 
 export async function retryConnections(): Promise<void> {
-  await invoke("retry_model_connections");
+  await invoke("retry_model_connections").finally(() => refreshSettings());
   await useModelCatalogStore.getState().load(true);
 }

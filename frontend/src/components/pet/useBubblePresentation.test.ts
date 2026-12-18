@@ -75,6 +75,7 @@ function item(id = "n1", { state = "active", text = "照片整理…", truncated
   outer.getBoundingClientRect = () => new DOMRect(16, Number.parseFloat(outer.style.top) || 16, 328, currentHeight);
   const content = document.createElement("span");
   content.dataset.notificationId = id; content.dataset.truncated = String(truncated); content.textContent = text;
+  content.dataset.notificationGeneration = "5"; content.dataset.notificationAttempt = "3";
   content.getBoundingClientRect = () => bounds;
   const contentGroup = document.createElement("div");
   contentGroup.dataset.notificationContent = "";
@@ -208,7 +209,7 @@ describe("single-window bubble presentation", () => {
     expect(sizes().map((size) => size.retainBounds)).toEqual([true, false]);
     expect(mocks.record).not.toHaveBeenCalled();
     await emitLayout(applied({ retaining: false }));
-    expect(mocks.record).toHaveBeenCalledExactlyOnceWith("n1", "照片整理…", true);
+    expect(mocks.record).toHaveBeenCalledExactlyOnceWith("n1", "照片整理…", true, { generation: 5, attempt: 3 });
   });
 
   it("measures the full named row but acknowledges only its body after the title becomes visible", async () => {
@@ -223,7 +224,7 @@ describe("single-window bubble presentation", () => {
     expect(mocks.record).not.toHaveBeenCalled();
     contentGroup.getBoundingClientRect = () => new DOMRect(16, 16, 240, 72);
     await act(async () => { document.dispatchEvent(new Event("scroll")); });
-    expect(mocks.record).toHaveBeenCalledExactlyOnceWith("named", "那边有新回复了。", false);
+    expect(mocks.record).toHaveBeenCalledExactlyOnceWith("named", "那边有新回复了。", false, { generation: 5, attempt: 3 });
     expect(sizes().at(-1)).toEqual({ width: 360, height: 136, retainBounds: false });
   });
 

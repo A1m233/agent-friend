@@ -14,11 +14,13 @@ import pytest
 from agent.runtime import AgentRuntime, RunHandle, RunOutcome, Subscriber, UserEvent
 from agent.runtime.cancellation import CancelReason
 from agent.runtime.models import RunRequest
+from agent_bridge.lifecycle import BridgeLifecycleController, DrainPayload
 from agent_bridge.protocols.ag_ui.routes import register_routes as register_ag_ui
 from agent_bridge.protocols.openai.routes import register_routes as register_openai
 from agent_bridge.push import register_routes as register_push
 from agent_bridge.routes.meta import register_routes as register_meta
-from fastapi import FastAPI
+from agent_bridge.routes.runs import register_routes as register_runs
+from fastapi import FastAPI, HTTPException
 from starlette.types import Message, Send
 from test_human_input import make_runtime
 from test_startup_input_contention import RecordingModel
@@ -97,6 +99,8 @@ async def _exchange(app: FastAPI, entry: str, disconnect: asyncio.Event, send: S
         payload = {"model": "test", "stream": entry != "nonstreaming", "messages": messages}
     elif entry == "push":
         path = "/push/subscribe"
+    elif entry == "usage":
+        path = "/v1/sessions/room/usage"
 
     sent = False
 
@@ -112,7 +116,7 @@ async def _exchange(app: FastAPI, entry: str, disconnect: asyncio.Event, send: S
         await app(
             {
                 "type": "http",
-                "method": "GET" if entry == "push" else "POST",
+                "method": "GET" if entry in {"push", "usage"} else "POST",
                 "path": path,
                 "headers": headers,
                 "query_string": b"",
@@ -243,6 +247,105 @@ async def test_cancelled_http_task_withdraws_queued_openai_only(
         release.set()
 
 
+@pytest.mark.parametrize("entry", ["push", "usage"])
+async def test_committed_shutdown_ends_idle_subscription_without_waiting_for_the_desktop(
+    tmp_path: Path, entry: str
+) -> None:
+    runtime, manager, engine = make_runtime(
+        tmp_path, lambda _: cast(LanguageModel, RecordingModel())
+    )
+    shutdown = threading.Event()
+    controller = BridgeLifecycleController(runtime, token="fixture")
+    app = FastAPI()
+    app.state.lifecycle_controller = controller
+    register_push(app, runtime)
+    register_runs(app, runtime)
+    heartbeat = asyncio.Event()
+    disconnect = asyncio.Event()
+    responses: list[int] = []
+    ends = 0
+
+    async def send(message: Message) -> None:
+        nonlocal ends
+        if message["type"] == "http.response.start":
+            responses.append(message["status"])
+        elif message.get("more_body"):
+            heartbeat.set()
+        else:
+            ends += 1
+
+    engine.start()
+    stream = asyncio.create_task(_exchange(app, entry, disconnect, send))
+    try:
+        await asyncio.wait_for(heartbeat.wait(), 2)
+        # Stopping admission alone still permits a return to this same instance.
+        await asyncio.to_thread(controller.drain, DrainPayload())
+        with pytest.raises(HTTPException, match="controlled shutdown is unavailable"):
+            await asyncio.to_thread(controller.shutdown, DrainPayload())
+        assert not stream.done()
+        assert engine.listeners.subscriber_count() == int(entry == "push")
+        assert ("room" in runtime.session_residency._users) == (entry == "usage")
+        assert not shutdown.is_set()
+        controller.set_shutdown_callback(shutdown.set)
+        await asyncio.to_thread(controller.shutdown, DrainPayload())
+        assert shutdown.is_set()
+        done, _ = await asyncio.wait([stream], timeout=1)
+        assert stream in done, "shutdown must not wait for the UI to close its subscription"
+        await stream
+        assert ends == 1 and not disconnect.is_set()
+        assert engine.listeners.subscriber_count() == 0
+        assert "room" not in runtime.session_residency._users
+        await _exchange(app, entry, disconnect, send)
+        assert responses == [200, 503]
+        assert engine.listeners.subscriber_count() == 0
+        assert "room" not in runtime.session_residency._users
+    finally:
+        disconnect.set()
+        await asyncio.gather(stream, return_exceptions=True)
+        engine.stop()
+        manager.close()
+
+
+@pytest.mark.parametrize("failure", ["headers", "ready", "disconnect"])
+async def test_usage_releases_only_its_own_pin_and_shutdown_hook(
+    tmp_path: Path, failure: str
+) -> None:
+    runtime, manager, engine = make_runtime(
+        tmp_path, lambda _: cast(LanguageModel, RecordingModel())
+    )
+    controller = BridgeLifecycleController(runtime, token="fixture")
+    app = FastAPI()
+    app.state.lifecycle_controller = controller
+    register_runs(app, runtime)
+    disconnect = asyncio.Event()
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            if failure == "headers":
+                raise BrokenPipeError
+        elif message.get("body"):
+            assert message["body"] == b"data: ready\n\n"
+            assert len(runtime.session_residency._users["room"]) == 2
+            if failure == "ready":
+                raise BrokenPipeError
+            disconnect.set()
+
+    engine.start()
+    try:
+        with runtime.session_residency.using("room"):
+            original = runtime.session_residency._users["room"].copy()
+            if failure == "disconnect":
+                await _exchange(app, "usage", disconnect, send)
+            else:
+                with pytest.raises(BrokenPipeError):
+                    await _exchange(app, "usage", disconnect, send)
+            assert runtime.session_residency._users["room"] == original
+            assert not controller._subscription_closers
+    finally:
+        engine.stop()
+        manager.close()
+
+
 @pytest.mark.parametrize("failure", ["headers", "heartbeat", "idle"])
 async def test_push_unsubscribes_only_its_own_connection(
     bridge: tuple[FastAPI, AgentRuntime], failure: str
@@ -255,6 +358,11 @@ async def test_push_unsubscribes_only_its_own_connection(
 
     async def send(message: Message) -> None:
         assert listeners.subscriber_count() == 2
+        if message["type"] == "http.response.start":
+            assert (
+                dict(message["headers"])[b"x-bridge-instance-id"].decode()
+                == engine.runtime_identity.bridge_instance_id
+            )
         if failure == "headers":
             raise BrokenPipeError
         if message["type"] == "http.response.body":

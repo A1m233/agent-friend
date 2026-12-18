@@ -74,7 +74,7 @@ def clean_environment(source: dict[str, str]) -> dict[str, str]:
 
 
 def native_teardown(pid: int, shell: Path, created: float) -> dict[str, Any]:
-    """Close only this owned shell's native windows, then request its loop to quit."""
+    """Hide all owned surfaces before the UI thread enters blocking exit cleanup."""
     from ctypes import wintypes
 
     import psutil
@@ -90,8 +90,10 @@ def native_teardown(pid: int, shell: Path, created: float) -> dict[str, Any]:
     user.GetWindowThreadProcessId.restype = wintypes.DWORD
     user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user.GetWindowTextW.restype = ctypes.c_int
-    user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user.GetWindowRect.restype = wintypes.BOOL
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.IsWindowVisible.restype = wintypes.BOOL
+    user.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.ShowWindowAsync.restype = wintypes.BOOL
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user.PostMessageW.restype = wintypes.BOOL
     user.PostThreadMessageW.argtypes = [
@@ -112,31 +114,64 @@ def native_teardown(pid: int, shell: Path, created: float) -> dict[str, Any]:
     def collect(hwnd: int, _parameter: int) -> bool:
         owner = wintypes.DWORD()
         thread_id = user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid:
+        if thread_id and owner.value == pid:
             text = ctypes.create_unicode_buffer(512)
             user.GetWindowTextW(hwnd, text, len(text))
-            rect = wintypes.RECT()
-            user.GetWindowRect(hwnd, ctypes.byref(rect))
             windows.append(
                 {
                     "hwnd": hwnd,
                     "threadId": thread_id,
                     "title": text.value,
-                    "width": rect.right - rect.left,
-                    "height": rect.bottom - rect.top,
+                    "visible": bool(user.IsWindowVisible(hwnd)),
                 }
             )
         return True
 
-    user.EnumWindows(collect, 0)
-    titled = [window for window in windows if window["title"].startswith("agent-friend")]
-    if not titled:
-        raise RuntimeError("no owned AF native window found for controlled teardown")
+    def verify_window(window: dict[str, Any]) -> None:
+        verify_process()
+        owner = wintypes.DWORD()
+        thread_id = user.GetWindowThreadProcessId(window["hwnd"], ctypes.byref(owner))
+        if owner.value != pid or not thread_id or thread_id != window["threadId"]:
+            raise RuntimeError("refusing native action after window ownership changed")
+
+    hidden: set[int] = set()
+
+    def hide_surfaces() -> list[dict[str, Any]]:
+        deadline = time.monotonic() + 2
+        pending: set[int] = set()
+        while True:
+            verify_process()
+            windows.clear()
+            if not user.EnumWindows(collect, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            titled = [w for w in windows if w["title"].startswith("agent-friend")]
+            if not titled:
+                raise RuntimeError("no owned AF native window found for controlled teardown")
+            # Include untitled, layered and transparent top-level windows. A
+            # successful asynchronous request is not proof the surface is gone.
+            visible = [w for w in windows if w["visible"]]
+            if not visible:
+                return titled
+            if time.monotonic() >= deadline:
+                raise RuntimeError("isolated desktop windows are still visible; refusing WM_QUIT")
+            pending.intersection_update(w["hwnd"] for w in visible)
+            for window in visible:
+                hwnd = window["hwnd"]
+                if hwnd in pending:
+                    continue
+                verify_window(window)
+                if not user.ShowWindowAsync(hwnd, 0):  # SW_HIDE
+                    raise ctypes.WinError(ctypes.get_last_error())
+                pending.add(hwnd)
+                hidden.add(hwnd)
+            time.sleep(0.05)
+
+    titled = hide_surfaces()
     # Bubble has a unique product title and is not the user's production window.
     bubbles = [window for window in titled if window["title"] == "agent-friend-bubble"]
     closed = []
     for window in bubbles:
-        verify_process()
+        verify_window(window)
         if not user.PostMessageW(window["hwnd"], 0x0010, 0, 0):  # WM_CLOSE
             raise ctypes.WinError(ctypes.get_last_error())
         until = time.monotonic() + 3
@@ -145,11 +180,16 @@ def native_teardown(pid: int, shell: Path, created: float) -> dict[str, Any]:
         closed.append(
             {"title": window["title"], "destroyed": not bool(user.IsWindow(window["hwnd"]))}
         )
-    verify_process()
+    # WM_CLOSE can surface another window. Re-enumerate and pick a still-owned
+    # window for the quit thread rather than reusing a destroyed bubble handle.
+    titled = hide_surfaces()
+    verify_window(titled[0])
     if not user.PostThreadMessageW(titled[0]["threadId"], 0x0012, 0, 0):  # WM_QUIT
         raise ctypes.WinError(ctypes.get_last_error())
     return {
-        "method": "owned-window WM_CLOSE then owner-thread WM_QUIT",
+        "method": "owned-window SW_HIDE, bubble WM_CLOSE, verify hidden, owner-thread WM_QUIT",
+        "hiddenWindows": len(hidden),
+        "noVisibleWindows": True,
         "windows": closed,
         "userTrayQuit": "not-tested",
     }

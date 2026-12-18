@@ -353,6 +353,39 @@ describe("PetBubble controlled rows", () => {
     expectNoNewPresentation();
   });
 
+  it("does not let a previous Bridge's navigation outcome close a replacement row", async () => {
+    const item = notification("A", { navigation: { sessionId: "original" } });
+    const navigating = deferred<void>();
+    mocks.invoke.mockReturnValueOnce(navigating.promise);
+    await mount(item);
+    await clickOperation("A", "查看");
+    await act(async () => {
+      resetNotificationsForTests();
+      useNotificationStore.getState().merge([notification("A", { text: "新的提醒" })]);
+      useNotificationStore.setState({ ready: true });
+    });
+    await act(async () => navigating.resolve());
+    expect(mocks.dismiss).not.toHaveBeenCalled();
+    expect(text("A").textContent).toBe("新的提醒");
+  });
+
+  it("does not block a replacement notification on a pending close from the old instance", async () => {
+    const closing = deferred<{ notification: AgentNotification }>();
+    mocks.dismiss.mockReturnValueOnce(closing.promise);
+    const original = notification("A");
+    await mount(original);
+    await act(async () => closeButton("A").click());
+    await act(async () => {
+      resetNotificationsForTests();
+      useNotificationStore.getState().merge([notification("A", { text: "新的提醒" })]);
+      useNotificationStore.setState({ ready: true });
+    });
+    expect(activeIds()).toEqual(["A"]);
+    await act(async () => closing.resolve({ notification: dismissed(original) }));
+    expect(text("A").textContent).toBe("新的提醒");
+    expect(closeButton("A").disabled).toBe(false);
+  });
+
   it("retains the notification when navigation fails and allows retry", async () => {
     const item = notification("A", { navigation: { sessionId: "session-1" } });
     mocks.invoke.mockRejectedValueOnce(new Error("unavailable"));

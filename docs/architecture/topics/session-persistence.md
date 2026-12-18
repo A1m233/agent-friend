@@ -29,21 +29,22 @@ flowchart TD
 
 ## 发送后没拿到回执，能否再发
 
-超时或 503 既可能发生在写入前，也可能发生在日志追加后。保留原会话、消息 ID 和请求内容，按桌面的 [submitWithReceipt][transport] 核对。**先确认是提交报错，还是查询回执报错。下表的 404 只指后者。** 收件只证明这条输入已保存。[执行归属与采纳][semantics]另有依据。
+超时或 503 既可能发生在写入前，也可能发生在日志追加后。普通桌面发送和启动首发都通过[带目标的收件路由][routes]提交。响应丢失后，[桌面收件协调][delivery]保留原目标、消息 ID 和内容，携原请求查 `POST /ag-ui/input/targeted/receipt`。**重连校准和历史刷新只核对，不补交。** 发送时丢失确认、手动重试或同一会话准备提交下一条时，按下表处理先前的未确认输入。
 
-| 发送路径 | 响应丢失后如何核对 | 核对返回 404 时 |
-| --- | --- | --- |
-| 普通 `POST /ag-ui/input` | `GET /v1/sessions/{session_id}/inputs/{message_id}` 按原 ID 查询 | 可补交原请求。此路径没有启动目标的创建身份校验 |
-| 启动时向已有会话 `POST /ag-ui/input/targeted` | 用原请求 `POST /ag-ui/input/targeted/receipt`，核对原 `createdAt` 和请求指纹 | 已核实原会话且查无收件，才可补交原请求 |
-| 启动时明确新建会话 | 同一核对接口，服务端按原请求查创建记录 | 查无收件也保留未确认，不能据此再建会话 |
+| 核对结果 | 可以做什么 |
+| --- | --- |
+| 已找到匹配回执 | 恢复原消息与 `ownerRunId`。[执行归属与采纳][semantics]另有依据。 |
+| 已有会话的创建时间仍匹配、允许写入，回查明确返回 `404 input_not_found` | 同次核对期间实例未变、原目标和发送条件仍有效，才可原样补交。 |
+| 明确新建的请求查不到收件 | 保留未确认，不能再次创建。 |
+| 未知路由的 404、回查冲突、同名重建或暂时读不到 | 保留未确认，不换 ID、不改投、不降级到无目标接口。回查失败不能据此认定原提交被拒。 |
 
-启动核对接口通过 [SessionRequestService.lookup_target_input][py:SessionRequestService.lookup_target_input] 查证收件，不提交输入。若原消息正在提交，[路由][routes]会限时等待。目标或指纹冲突返回 409，停止补交。核对仍不可用时保持未确认，不换消息 ID、不降级到普通接口。
+[SessionRequestService.lookup_target_input][py:SessionRequestService.lookup_target_input] 限时等待在途写入。新建记录用提交时的请求指纹定位，包含有序的附件草稿 ID 和类型。核对已写入消息时，[verified_receipt][py:verified_receipt] 从原事件还原已发布附件和当时确定的引用来源角色，再比对落盘指纹。草稿过期或引用锚点后来失活都不需要重新上传或改写原消息。
 
 新建请求已有匹配的[创建记录][py:SessionRequestStore.input_creation]，却查不到对应会话时，服务端无法区分创建中断和事后删除。此时返回 `503 input_unconfirmed`，客户端保留未确认状态，不自动补建。
 
 Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receive_human] 先查原消息，包括已失活的记录。重复提交匹配时返回原回执及其 `ownerRunId`，避免重复执行。[查到收件记录][py:confirmed_input_event]还须[确认对应日志版本已同步][py:JsonlSessionStore.confirm_journal_version]。遇到索引短锁，只对纯读做有限重试。持续争用或同步无法确认时可返回 503。即使执行绑定失败后找回回执，也不能据此补写采纳或重跑。
 
-回归覆盖[丢回执与同步失败][py:test_recover_original_receipt_without_replaying_failed_execution]、[收件前后索引争用][py:test_targeted_input_can_claim_preload_after_index_contention]、[原目标被重建][py:test_conditional_first_input_and_replay]及桌面的[普通请求补交][ordinary-test]与[已有启动目标原样补交、新建禁止重复创建][startup-test]。
+回归覆盖[丢回执与同步失败][py:test_recover_original_receipt_without_replaying_failed_execution]、[收件前后索引争用][py:test_targeted_input_can_claim_preload_after_index_contention]、[原目标被重建][py:test_conditional_first_input_and_replay]、[附件过期、引用变化和归档后回查][ordinary-receipts]，以及桌面的[换代回查与连续输入][ordinary-test]和[已有启动目标原样补交、新建禁止重复创建][startup-test]。
 
 ## 谁能继续写历史
 
@@ -65,7 +66,9 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 
 历史验收与局限见 [193 会话持久化][history-193]、[195 启动与收件][history-195]。
 
-[transport]: ../../../frontend/src/stores/chatInputTransport.ts
+[delivery]: ../../../frontend/src/stores/chatInputDelivery.ts
+[py:verified_receipt]: ../../../agent_bridge/src/agent_bridge/session_requests/human.py
+[ordinary-receipts]: ../../../agent_bridge/tests/test_ordinary_input_target.py
 [semantics]: session-semantics.md
 [py:SessionRequestService.lookup_target_input]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
 [py:SessionRequestStore.input_creation]: ../../../agent/src/agent/session_requests/store.py

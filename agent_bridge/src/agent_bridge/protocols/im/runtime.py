@@ -513,7 +513,7 @@ class IMRuntime:
 
     def migration_snapshot_credentials(self) -> list[ImCredential]:
         """返回可跨设备重新加密的凭据对象，仅供 owner-only 迁移控制面。"""
-        return self._credentials.list_all()
+        return self._credentials.migration_snapshot()
 
     def migration_snapshot_state(self) -> dict[str, Any]:
         """Return non-secret IM routing/capability state for device migration."""
@@ -1211,6 +1211,8 @@ class IMRuntime:
         return cb
 
     def _reconcile_legacy_binding(self, cred: ImCredential) -> None:
+        if self._state.snapshot().get("legacy_lookup_disabled"):
+            return
         bind_id = _provider_bind_id(cred)
         key = self._primary_binding_key(cred.im_type, bind_id)
         if self._state.get_binding(key) is not None:

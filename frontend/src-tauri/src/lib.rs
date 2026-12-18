@@ -16,8 +16,10 @@ mod bubble_window;
 mod data_migration;
 mod desktop_instance;
 mod diagnostics;
+mod exit_windows;
 pub mod install_contract;
 mod link_navigation;
+mod maintenance;
 mod model_connections;
 pub mod native_crash;
 mod notification_sound;
@@ -197,6 +199,8 @@ impl VoiceLaunchState {
 #[serde(rename_all = "camelCase")]
 struct VoiceStartRequest {
     session_id: Option<String>,
+    expected_session_created_at: Option<String>,
+    new_session: Option<bool>,
     persona: Option<String>,
     model: Option<String>,
     defer_start: Option<bool>,
@@ -466,6 +470,9 @@ fn schedule_pet_overlay_bounds_correction(
 /// 发现变化或窗口 bounds 被系统改写时重新 set_position/set_size，并通知前端刷新
 /// monitor viewports。
 fn reconcile_pet_overlay(app: &tauri::AppHandle, reason: &'static str, force: bool) {
+    if exit_windows::closing() {
+        return;
+    }
     let Some(pet) = app.get_webview_window("pet") else {
         return;
     };
@@ -545,7 +552,7 @@ fn reconcile_pet_overlay(app: &tauri::AppHandle, reason: &'static str, force: bo
 fn spawn_pet_overlay_reconciler(app: &tauri::AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        loop {
+        while !exit_windows::closing() {
             tokio::time::sleep(Duration::from_millis(PET_OVERLAY_RECONCILE_INTERVAL_MS)).await;
             reconcile_pet_overlay(&handle, "poll", false);
         }
@@ -629,6 +636,9 @@ fn plan_window_reveal(is_visible: bool, is_minimized: bool) -> WindowRevealPlan 
 fn show_and_focus(app: &tauri::AppHandle, label: &'static str) -> Result<(), String> {
     let app_clone = app.clone();
     app.run_on_main_thread(move || {
+        if exit_windows::closing() {
+            return;
+        }
         if let Some(w) = app_clone.get_webview_window(label) {
             log::info!("show_and_focus: window={label} requested");
             #[cfg(target_os = "macos")]
@@ -1346,6 +1356,7 @@ pub fn run() {
 
     // 028 · 启动期同步读盘，拼 js_init_script；所有 webview 加载前注入，保证首帧主题正确。
     let settings_phase = runtime_observer.phase("settings-load", serde_json::json!({}));
+    maintenance::block();
     let bootstrap_settings = settings::load_from_disk_or_default();
     let init_script = format!(
         "{}\n{}",
@@ -1529,6 +1540,9 @@ pub fn run() {
         webview_diagnostics::record_pet_webview_visibility,
         webview_diagnostics::simulate_webview2_gpu_process_failure,
         data_migration::coordinator::get_migration_inventory,
+        data_migration::coordinator::get_migration_recovery_status,
+        data_migration::coordinator::retry_migration_recovery,
+        data_migration::coordinator::restore_confirmed_migration_backup,
         data_migration::coordinator::export_migration_package,
         data_migration::coordinator::preflight_migration_package,
         data_migration::coordinator::preflight_latest_migration_backup,
@@ -1576,6 +1590,7 @@ pub fn run() {
         runtime_credentials::report_runtime_credential_auth_failure,
         todos::mutate_todo,
         runtime_services::get_runtime_service_snapshot,
+        runtime_services::probe_runtime_service,
         runtime_services::start_runtime_service,
         runtime_services::stop_runtime_service,
         runtime_services::restart_runtime_service,
@@ -1633,6 +1648,9 @@ pub fn run() {
         open_settings,
         consume_pending_workspace_navigation,
         data_migration::coordinator::get_migration_inventory,
+        data_migration::coordinator::get_migration_recovery_status,
+        data_migration::coordinator::retry_migration_recovery,
+        data_migration::coordinator::restore_confirmed_migration_backup,
         data_migration::coordinator::export_migration_package,
         data_migration::coordinator::preflight_migration_package,
         data_migration::coordinator::preflight_latest_migration_backup,
@@ -1690,6 +1708,7 @@ pub fn run() {
         runtime_credentials::report_runtime_credential_auth_failure,
         todos::mutate_todo,
         runtime_services::get_runtime_service_snapshot,
+        runtime_services::probe_runtime_service,
         runtime_services::start_runtime_service,
         runtime_services::stop_runtime_service,
         runtime_services::restart_runtime_service,
@@ -1877,14 +1896,7 @@ pub fn run() {
             )?;
 
             setup_runtime_observer.record("lifecycle", "logger-attached", serde_json::json!({}));
-            if let Err(error) = runtime_credentials::cleanup_all_staging() {
-                log::error!("runtime credential staging cleanup failed: {error}");
-            }
-            if let Err(error) =
-                model_connections::cleanup_pending_credentials(app.handle(), &setup_settings_state)
-            {
-                log::error!("model credential cleanup pending: {error}");
-            }
+            setup_runtime_service_supervisor.spawn_observer(app.handle().clone());
             log::info!(
                 "desktop lifecycle: logger attached; process_session_id={}",
                 setup_runtime_observer.process_session_id()
@@ -1940,16 +1952,13 @@ pub fn run() {
             power_policy_manager.start(app.handle().clone());
             setup_tray(app.handle())?;
             spawn_cursor_feed(app.handle());
-            // 015 · 启动 push channel 长 SSE 订阅；事件经 emit_to("pet", "agent://push", ...) 透传到 pet webview
-            push_subscriber::spawn_push_subscriber(app.handle(), bridge_base_url());
-            let setup_command =
-                onboarding::activate(app.handle(), &std::env::args().collect::<Vec<_>>());
             let handle = app.handle().clone();
             let supervisor = setup_runtime_service_supervisor.clone();
             let recovery_settings = setup_settings_state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = supervisor.verify_before_recovery(&handle).await {
                     log::info!("runtime startup preparation ended: {error}");
+                    supervisor.finish_bootstrap();
                     return;
                 }
                 let recovered = match data_migration::coordinator::recover_incomplete_transaction(
@@ -1962,6 +1971,9 @@ pub fn run() {
                     Ok(recovered) => recovered,
                     Err(error) => {
                         log::error!("migration recovery failed; runtime startup blocked: {error}");
+                        data_migration::coordinator::mark_startup_blocked(&handle, &error);
+                        supervisor.finish_bootstrap();
+                        let _ = show_and_focus(&handle, "chat");
                         supervisor
                             .publish_startup_error(
                                 &handle,
@@ -1976,6 +1988,44 @@ pub fn run() {
                 if recovered {
                     log::warn!("migration: recovered an incomplete import");
                 }
+                if let Err(error) = settings::finish_settings_bootstrap(&handle, &recovery_settings)
+                {
+                    data_migration::coordinator::mark_startup_blocked(&handle, &error);
+                    supervisor.finish_bootstrap();
+                    supervisor
+                        .publish_startup_error(
+                            &handle,
+                            runtime_services::RuntimeServicePhase::Blocked,
+                            "settings_read_failed",
+                            &error,
+                        )
+                        .await;
+                    let _ = show_and_focus(&handle, "chat");
+                    return;
+                }
+                if let Err(error) = runtime_credentials::cleanup_all_staging() {
+                    log::error!("runtime credential staging cleanup failed: {error}");
+                }
+                if let Err(error) =
+                    model_connections::cleanup_pending_credentials(&handle, &recovery_settings)
+                {
+                    log::error!("model credential cleanup pending: {error}");
+                }
+                if let Err(error) = maintenance::open() {
+                    data_migration::coordinator::mark_startup_blocked(&handle, &error);
+                    supervisor.finish_bootstrap();
+                    let _ = show_and_focus(&handle, "chat");
+                    return;
+                }
+                data_migration::coordinator::mark_startup_complete(&handle);
+                supervisor.finish_bootstrap();
+                push_subscriber::spawn_push_subscriber(
+                    &handle,
+                    bridge_base_url(),
+                    supervisor.subscribe(runtime_services::RuntimeServiceKind::Bridge),
+                );
+                let setup_command =
+                    onboarding::activate(&handle, &std::env::args().collect::<Vec<_>>());
                 let avatar_supervisor = supervisor.clone();
                 let avatar_handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
@@ -2077,6 +2127,20 @@ pub fn run() {
     app_result
         .expect("error while building tauri application")
         .run(move |app_handle, event| {
+            // WM_QUIT can go straight to Exit. Repeat the release in case any
+            // queued operation ran between the two events. Never await JS here.
+            #[cfg(windows)]
+            if matches!(
+                &event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                let failures = exit_windows::before_cleanup(app_handle);
+                exit_runtime_observer.record(
+                    "lifecycle",
+                    "exit-windows-withdrawn",
+                    serde_json::json!({"failedOperations": failures}),
+                );
+            }
             if let tauri::RunEvent::ExitRequested { code, .. } = &event {
                 // No code path vetoes this application's ExitRequested. Revoke
                 // in-flight restarts before their callbacks can publish Ready.
@@ -2088,6 +2152,7 @@ pub fn run() {
                 );
             }
             if matches!(event, tauri::RunEvent::Resumed) {
+                exit_runtime_service_supervisor.request_probe();
                 permissions::schedule_refresh(
                     app_handle,
                     permissions::manager::PermissionRefreshReason::Resumed,
@@ -2122,16 +2187,31 @@ pub fn run() {
                 {
                     manager.shutdown();
                 }
+                exit_runtime_observer.record(
+                    "lifecycle",
+                    "exit-diagnostics-stopped",
+                    serde_json::json!({}),
+                );
                 tauri::async_runtime::block_on(async {
                     if let Some(manager) =
                         app_handle.try_state::<Arc<power_policy::PowerPolicyManager>>()
                     {
                         manager.shutdown().await;
                     }
+                    exit_runtime_observer.record(
+                        "lifecycle",
+                        "exit-service-cleanup-started",
+                        serde_json::json!({}),
+                    );
                     exit_runtime_service_supervisor
                         .cleanup_owned_children()
                         .await;
                 });
+                exit_runtime_observer.record(
+                    "lifecycle",
+                    "exit-service-cleanup-finished",
+                    serde_json::json!({}),
+                );
                 if let Some(manager) =
                     app_handle.try_state::<pet_input_evidence::PetInputEvidence>()
                 {
@@ -2184,6 +2264,8 @@ mod tests {
         let state = VoiceLaunchState::default();
         let req = VoiceStartRequest {
             session_id: Some("session-1".to_string()),
+            expected_session_created_at: Some("2026-12-17T00:00:00Z".to_string()),
+            new_session: Some(false),
             persona: None,
             model: None,
             defer_start: Some(true),

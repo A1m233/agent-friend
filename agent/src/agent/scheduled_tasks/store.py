@@ -44,6 +44,8 @@ _OCCURRENCE_REFS = ReferenceSource(
 
 
 class ScheduledTaskStore:
+    attachment_sources = (_TASK_REFS, _OCCURRENCE_REFS)
+
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or scheduled_tasks_db_path()
         self._reconcile: Callable[[ScheduledOccurrence], None] | None = None

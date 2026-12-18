@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{
     env,
     io::{Read, Write},
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
 };
 
 const BRIDGE: RuntimeServiceKind = RuntimeServiceKind::Bridge;
@@ -80,6 +80,7 @@ fn fixture_main() {
             json!({
                 "status": if maintenance {"maintenance"} else if accepting {"ready"} else {"not_ready"},
                 "service": service, "accepting": accepting,
+                "voiceInstanceId": id, "supervisorGeneration": boot, "supportsTargetedCalls": true,
                 "runtime": {"supervisorGeneration": boot, "bridgeInstanceId": id},
                 "activity": {"pendingCallIds": [], "activeCallIds": ["call"]},
             })
@@ -87,6 +88,9 @@ fn fixture_main() {
         let mut status = "200 OK";
         let mut done = false;
         let body = match route.as_str() {
+            "/internal/lifecycle/readiness" if case == "old_voice" => {
+                json!({"status": "ready", "service": service, "accepting": true})
+            }
             "/internal/lifecycle/readiness" => {
                 let current = if resumed && case == "changed" {
                     "other"
@@ -94,6 +98,10 @@ fn fixture_main() {
                     &id
                 };
                 ready(accepting, current)
+            }
+            "/internal/lifecycle/shutdown" if service == "voice" && case == "normal" => {
+                done = true;
+                json!({"status": "shutting_down"})
             }
             "/internal/lifecycle/shutdown" if service == "voice" => {
                 assert_eq!(payload, Value::Null);
@@ -162,21 +170,350 @@ fn fixture_main() {
     }
 }
 
+// A temporary TCP bind to :0 releases its port before the supervisor or
+// subprocess can use it. Reserve the number across fixture processes on UDP,
+// leaving TCP available for the real port check, startup and later restarts.
+fn reserve_fixture_port() -> UdpSocket {
+    for _ in 0..128 {
+        // Keep test listeners away from the normal ephemeral client port range
+        // and the production and installer-smoke service ports.
+        let address = (Ipv4Addr::LOCALHOST, 21000 + rand::random::<u16>() % 6000);
+        let Ok(lease) = UdpSocket::bind(address) else {
+            continue;
+        };
+        if TcpListener::bind(address).is_ok() {
+            return lease;
+        }
+    }
+    panic!("no available loopback port for the lifecycle fixture");
+}
+
 fn fixture(scenario: &'static str) -> RuntimeServiceSupervisor {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let lease = reserve_fixture_port();
+    let port = lease.local_addr().unwrap().port();
     let root = std::env::temp_dir().join(format!("af-control-{}", rand::random::<u64>()));
     let mut supervisor = RuntimeServiceSupervisor::with_discovery(
-        Discovery::new(move |_| Ok(RuntimeLaunchContext::Fixture { port, scenario })),
+        Discovery::new(move |_| {
+            // Discovery owns the closure for the entire supervisor lifetime.
+            let _reservation = &lease;
+            Ok(RuntimeLaunchContext::Fixture { port, scenario })
+        }),
         None,
         root,
         None,
     );
     supervisor.control_url = Some(format!("http://127.0.0.1:{port}"));
     supervisor
+}
+
+fn expected(snapshot: &RuntimeServiceSnapshot) -> ExpectedService {
+    serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap()
+}
+
+// Simulate an external exit of our isolated test subprocess without advancing
+// the supervisor's state. The next observation must reap the original handle.
+async fn exit_tree(supervisor: &RuntimeServiceSupervisor, service: RuntimeServiceKind) {
+    supervisor
+        .slot(service)
+        .lock()
+        .await
+        .child
+        .as_mut()
+        .unwrap()
+        .terminate()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn post_ready_exit_is_observed_and_concurrent_clients_share_one_replacement() {
+    for service in [BRIDGE, VOICE] {
+        let supervisor = fixture("normal");
+        let mut events = supervisor.subscribe(service);
+        let initial = supervisor.start(None, service).await.unwrap();
+        assert!(initial.desired && !initial.recovering);
+        events.borrow_and_update();
+        exit_tree(&supervisor, service).await;
+        let failed = supervisor.checked_snapshot(None, service, None).await;
+        assert_eq!(failed.phase, RuntimeServicePhase::Failed);
+        assert!(failed.recovering && failed.instance_id.is_none());
+        assert_eq!(events.borrow_and_update().revision, failed.revision);
+
+        let ((), first, second) = tokio::join!(
+            supervisor.observe(None, service, false),
+            supervisor.start(None, service),
+            supervisor.start(None, service)
+        );
+        let ready = first.unwrap();
+        assert_eq!(ready.instance_id, second.unwrap().instance_id);
+        assert_ne!(ready.instance_id, initial.instance_id);
+        assert_eq!(ready.boot_generation, initial.boot_generation + 1);
+        assert_eq!(events.borrow_and_update().revision, ready.revision);
+        let stale = supervisor
+            .stop_checked(None, service, expected(&initial))
+            .await
+            .unwrap_err();
+        assert!(stale.starts_with("stale_service_control"));
+        let stale = supervisor
+            .restart_checked(
+                None,
+                service,
+                "controlled_restart",
+                Some(expected(&initial)),
+            )
+            .await
+            .unwrap_err();
+        assert!(stale.starts_with("stale_service_control"));
+        let verified = supervisor
+            .checked_snapshot(None, service, Some(&expected(&ready)))
+            .await;
+        assert_eq!(verified.revision, ready.revision);
+        let stopped = supervisor
+            .stop_checked(None, service, expected(&ready))
+            .await
+            .unwrap();
+        assert!(!stopped.desired && stopped.instance_id.is_none());
+        supervisor.observe(None, service, true).await;
+        assert!(supervisor
+            .start(None, service)
+            .await
+            .unwrap_err()
+            .contains("service_stopped"));
+        assert_eq!(
+            supervisor.snapshot(service).await.revision,
+            stopped.revision
+        );
+        supervisor.cleanup_owned_children().await;
+    }
+}
+
+#[tokio::test]
+async fn loss_of_control_keeps_the_tree_and_rechecks_the_original_boot() {
+    let mut supervisor = fixture("normal");
+    let original = supervisor.start(None, BRIDGE).await.unwrap();
+    // Fail the management connection, leaving the service itself running.
+    let real_url = supervisor
+        .control_url
+        .replace("http://127.0.0.1:0".to_string());
+    let blocked = supervisor
+        .checked_snapshot(None, BRIDGE, Some(&expected(&original)))
+        .await;
+    assert_eq!(blocked.phase, RuntimeServicePhase::Blocked);
+    assert!(!blocked.recovering);
+    assert_eq!(blocked.instance_id, original.instance_id);
+    assert!(supervisor.start(None, BRIDGE).await.is_err());
+    supervisor.observe(None, BRIDGE, false).await;
+    supervisor.control_url = real_url;
+    supervisor.observe(None, BRIDGE, true).await;
+    let refreshed = supervisor.snapshot(BRIDGE).await;
+    assert_eq!(refreshed.instance_id, original.instance_id);
+    assert_eq!(refreshed.generation, original.generation);
+    assert_eq!(refreshed.phase, RuntimeServicePhase::Ready);
+    assert!(refreshed.revision > blocked.revision);
+    assert!(supervisor
+        .stop_checked(None, BRIDGE, expected(&original))
+        .await
+        .is_err());
+    supervisor.cleanup_owned_children().await;
+}
+
+#[tokio::test]
+async fn recovery_yields_to_migration_and_exit() {
+    let supervisor = fixture("normal");
+    supervisor.start(None, BRIDGE).await.unwrap();
+    exit_tree(&supervisor, BRIDGE).await;
+    let failed = supervisor.checked_snapshot(None, BRIDGE, None).await;
+    assert!(failed.recovering);
+    let reservation = supervisor.reserve_data_migration().await;
+    supervisor.observe(None, BRIDGE, true).await;
+    assert_eq!(supervisor.snapshot(BRIDGE).await.revision, failed.revision);
+    reservation.start_maintenance(None).await.unwrap();
+    assert!(supervisor.snapshot(BRIDGE).await.desired);
+    assert_eq!(
+        supervisor.snapshot(BRIDGE).await.phase,
+        RuntimeServicePhase::Starting
+    );
+    reservation.stop(None, BRIDGE).await.unwrap();
+    drop(reservation);
+    supervisor.cancel_startup();
+    supervisor.observe(None, BRIDGE, true).await;
+    assert!(supervisor.start(None, BRIDGE).await.is_err());
+    supervisor.cleanup_owned_children().await;
+    assert!(!supervisor.snapshot(BRIDGE).await.desired);
+}
+
+#[tokio::test]
+async fn incompatible_voice_and_foreign_port_do_not_trigger_replacement() {
+    let supervisor = fixture("old_voice");
+    assert!(supervisor
+        .start(None, VOICE)
+        .await
+        .unwrap_err()
+        .contains("runtime_identity_mismatch"));
+    let failed = supervisor.snapshot(VOICE).await;
+    assert!(!failed.recovering);
+    supervisor.observe(None, VOICE, true).await;
+    assert_eq!(supervisor.snapshot(VOICE).await.revision, failed.revision);
+    let supervisor = fixture("normal");
+    let address = supervisor
+        .control_url
+        .as_ref()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap();
+    let _occupied = TcpListener::bind(address).unwrap();
+    assert!(supervisor
+        .start(None, BRIDGE)
+        .await
+        .unwrap_err()
+        .contains("port_conflict"));
+    let failed = supervisor.snapshot(BRIDGE).await;
+    assert!(!failed.recovering);
+    supervisor.observe(None, BRIDGE, true).await;
+    assert_eq!(supervisor.snapshot(BRIDGE).await.revision, failed.revision);
+}
+
+#[tokio::test]
+async fn first_client_waits_for_bootstrap_but_can_see_a_credential_free_verification_failure() {
+    let supervisor = fixture("normal");
+    supervisor.bootstrapping.send_replace(true);
+    let client = supervisor.start(None, BRIDGE);
+    tokio::pin!(client);
+    tokio::select! {
+        biased;
+        result = &mut client => panic!("start overtook bootstrap: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let slot_ref = supervisor.slot(BRIDGE);
+    let mut slot = slot_ref.lock().await;
+    slot.fail(
+        RuntimeServicePhase::Unavailable,
+        "install_integrity_unavailable",
+        "fixture error".into(),
+    );
+    supervisor.publish(None, &mut slot);
+    let previous = slot.snapshot.clone();
+    drop(slot);
+    assert!(client
+        .await
+        .unwrap_err()
+        .contains("install_integrity_unavailable"));
+    let retry = supervisor.retry_start(None, BRIDGE, expected(&previous));
+    tokio::pin!(retry);
+    tokio::select! {
+        biased;
+        result = &mut retry => panic!("retry overtook bootstrap: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    supervisor.finish_bootstrap();
+    assert_eq!(retry.await.unwrap().phase, RuntimeServicePhase::Ready);
+    supervisor.cleanup_owned_children().await;
+}
+
+#[tokio::test]
+async fn short_lived_services_share_one_budget_until_explicit_retry() {
+    let supervisor = fixture("normal");
+    supervisor.start(None, BRIDGE).await.unwrap();
+    for (index, delay) in [0, 2, 8].into_iter().enumerate() {
+        exit_tree(&supervisor, BRIDGE).await;
+        let failed = supervisor.checked_snapshot(None, BRIDGE, None).await;
+        assert!(failed.recovering);
+        if delay > 0 {
+            assert!(supervisor
+                .start(None, BRIDGE)
+                .await
+                .unwrap_err()
+                .contains("service_recovery_wait"));
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(delay)).await;
+            tokio::time::resume();
+        }
+        supervisor.observe(None, BRIDGE, false).await;
+        let ready = supervisor.snapshot(BRIDGE).await;
+        assert_eq!(ready.boot_generation, index as u64 + 2);
+        assert_eq!(ready.phase, RuntimeServicePhase::Ready);
+    }
+    exit_tree(&supervisor, BRIDGE).await;
+    supervisor.observe(None, BRIDGE, false).await;
+    let failed = supervisor.snapshot(BRIDGE).await;
+    assert!(!failed.recovering);
+    assert_eq!(
+        failed.error.as_ref().unwrap().code,
+        "service_recovery_exhausted"
+    );
+    assert!(supervisor.start(None, BRIDGE).await.is_err());
+    assert_eq!(supervisor.snapshot(BRIDGE).await.revision, failed.revision);
+    let recovered = supervisor
+        .retry_start(None, BRIDGE, expected(&failed))
+        .await
+        .unwrap();
+    assert_eq!(recovered.boot_generation, 5);
+    supervisor.cleanup_owned_children().await;
+}
+
+#[tokio::test]
+async fn late_hangup_cannot_release_the_new_call_or_disrupt_its_service() {
+    let supervisor = fixture("normal");
+    let original = supervisor.start(None, VOICE).await.unwrap();
+    let tunnel = command(0, "normal", VOICE)
+        .env("AGENT_FRIEND_LIFECYCLE_TOKEN", "test-tunnel")
+        .env("AGENT_FRIEND_BRIDGE_SUPERVISOR_GENERATION", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    *supervisor.tunnel.lock().await = Some(voice::VoiceTunnel {
+        request_id: "old".into(),
+        public_url: "https://fixture.invalid".into(),
+        child: tunnel,
+    });
+    let second = supervisor
+        .prepare_voice_runtime(None, "new", &expected(&original))
+        .await
+        .unwrap();
+    assert_eq!(second.instance_id, original.instance_id);
+    assert!(second.revision > original.revision);
+    supervisor.stop_voice_tunnel(None, "old").await.unwrap();
+    assert_eq!(supervisor.snapshot(VOICE).await.revision, second.revision);
+    assert_eq!(
+        supervisor.tunnel.lock().await.as_ref().unwrap().request_id,
+        "new"
+    );
+    assert!(supervisor
+        .prepare_voice_runtime(None, "old", &expected(&original))
+        .await
+        .is_err());
+    let local = supervisor.stop_voice_tunnel(None, "new").await.unwrap();
+    assert_ne!(local.instance_id, second.instance_id);
+    assert!(supervisor.tunnel.lock().await.is_none());
+    assert_eq!(local.phase, RuntimeServicePhase::Ready);
+    supervisor.cleanup_owned_children().await;
+}
+
+#[tokio::test]
+async fn stable_period_replenishes_the_budget_and_health_reuse_avoids_http() {
+    let mut supervisor = fixture("normal");
+    let first = supervisor.start(None, BRIDGE).await.unwrap();
+    let url = supervisor.control_url.take();
+    supervisor.control_url = Some("http://127.0.0.1:0".into());
+    // A normal reuse checks the native tree alone. Only an explicit probe or
+    // a loss of contact requests a new HTTP admission check.
+    assert_eq!(
+        supervisor.start(None, BRIDGE).await.unwrap().revision,
+        first.revision
+    );
+    supervisor.control_url = url;
+    exit_tree(&supervisor, BRIDGE).await;
+    supervisor.observe(None, BRIDGE, false).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    exit_tree(&supervisor, BRIDGE).await;
+    supervisor.observe(None, BRIDGE, false).await;
+    let last = supervisor.snapshot(BRIDGE).await;
+    assert_eq!(last.boot_generation, 3);
+    assert_eq!(last.phase, RuntimeServicePhase::Ready);
+    supervisor.cleanup_owned_children().await;
 }
 
 async fn admission(supervisor: &RuntimeServiceSupervisor) -> Value {

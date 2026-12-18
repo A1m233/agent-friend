@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-from functools import partial
 from typing import TYPE_CHECKING
 
 from agent.runtime import PushEnvelope, Subscriber
@@ -29,6 +28,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from ..assembly import BridgeRuntime
+    from ..lifecycle import BridgeLifecycleController
 
 
 HEARTBEAT_INTERVAL_SECONDS = 15.0
@@ -63,10 +63,35 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             accept_kinds=accept_kinds,
         )
         listeners = runtime.agent_runtime.listeners
-        listeners.register(sub)
+
+        # A healthy SSE client may remain connected indefinitely. The server
+        # waits for responses to finish *before* lifespan teardown, so wake
+        # this stream at committed shutdown, never at a reversible drain.
+        def finish() -> None:
+            sub.disconnected.set()
+            if sub.queue.empty():
+                sub.queue.put_nowait(_heartbeat())
+
+        def wake() -> None:
+            try:
+                sub.loop.call_soon_threadsafe(finish)
+            except RuntimeError:
+                # The connection's event loop already closed.
+                listeners.unregister(sub.id)
+
+        controller: BridgeLifecycleController | None = getattr(
+            app.state, "lifecycle_controller", None
+        )
+        release = controller.track_subscription(wake) if controller is not None else None
+
+        def unregister() -> None:
+            if release is not None:
+                release()
+            listeners.unregister(sub.id)
 
         async def gen() -> AsyncGenerator[bytes, None]:
-            yield encode_envelope_sse(_heartbeat())
+            if not sub.disconnected.is_set():
+                yield encode_envelope_sse(_heartbeat())
             while not sub.disconnected.is_set():
                 try:
                     env = await asyncio.wait_for(
@@ -77,7 +102,16 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 if not sub.disconnected.is_set():
                     yield encode_envelope_sse(env)
 
-        return BridgeStream(gen(), on_close=partial(listeners.unregister, sub.id))
+        try:
+            listeners.register(sub)
+            stream = BridgeStream(gen(), on_close=unregister)
+            stream.headers["X-Bridge-Instance-Id"] = (
+                runtime.agent_runtime.runtime_identity.bridge_instance_id
+            )
+            return stream
+        except BaseException:
+            unregister()
+            raise
 
     app.include_router(router)
 

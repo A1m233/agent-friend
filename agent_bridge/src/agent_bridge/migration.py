@@ -6,8 +6,9 @@ payloads must never be logged or exposed through the public WebView API.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,7 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from agent import BUILTIN_DEFAULT_PERSONA_ID
 
 from .assembly import BridgeRuntime
+from .attachment_reconciliation import migration_attachment_ids
 from .lifecycle import BridgeLifecycleController
+from .migration_local.operation import LocalWork, OperationConflict
 from .protocols.im.credentials import ImCredential
 
 
@@ -30,11 +33,19 @@ class ImCredentialPayload(BaseModel):
     extra: dict[str, Any] = {}
 
 
-class ReplaceImCredentialsPayload(BaseModel):
+class LocalOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    credentials: list[ImCredentialPayload]
+    operation_id: str = Field(alias="operationId", pattern=r"^[0-9]{13}-[0-9a-f]{16}$")
+
+
+class PrepareLocalWork(LocalOperation):
     state: dict[str, Any] | None = Field(default=None)
+
+
+class ReplaceImCredentialsPayload(PrepareLocalWork):
+    credentials: list[ImCredentialPayload]
+    mode: Literal["import", "rollback"]
 
 
 def register_migration_routes(
@@ -43,6 +54,7 @@ def register_migration_routes(
     lifecycle: BridgeLifecycleController,
 ) -> None:
     router = APIRouter(prefix="/internal/migration", include_in_schema=False)
+    changes = asyncio.Lock()
 
     def authorize(token: str | None) -> None:
         lifecycle.authorize(token)
@@ -79,13 +91,16 @@ def register_migration_routes(
             if runtime.im_runtime is not None
             else 0
         )
-        return {
+        inventory: dict[str, object] = {
             "sessions": sessions,
             "semanticMemories": semantic_memories,
             "episodicMemories": episodic_memories,
             "personaModified": persona_modified,
             "imCredentials": im_credentials,
         }
+        if lifecycle.migration_only:
+            inventory["localAttachmentIds"] = migration_attachment_ids(runtime.settings)
+        return inventory
 
     @router.get("/im-credentials")
     def snapshot_im_credentials(
@@ -99,6 +114,23 @@ def register_migration_routes(
             "state": im_runtime.migration_snapshot_state(),
         }
 
+    def local_work(operation: LocalOperation) -> LocalWork:
+        lifecycle.require_exclusive_maintenance()
+        return LocalWork(runtime, require_im_runtime(), operation.operation_id)
+
+    @router.post("/prepare-local-work")
+    async def prepare_local_work(
+        payload: PrepareLocalWork,
+        x_agent_friend_lifecycle_token: str | None = Header(default=None),
+    ) -> dict[str, object]:
+        authorize(x_agent_friend_lifecycle_token)
+        async with changes:
+            try:
+                planned = local_work(payload).prepare(payload.state)
+            except OperationConflict as exc:
+                raise HTTPException(status_code=409, detail="migration_identity_conflict") from exc
+        return {"status": "ok", "state": planned}
+
     @router.post("/im-credentials/replace")
     async def replace_im_credentials(
         payload: ReplaceImCredentialsPayload,
@@ -106,14 +138,32 @@ def register_migration_routes(
     ) -> dict[str, object]:
         authorize(x_agent_friend_lifecycle_token)
         credentials = [ImCredential(**item.model_dump()) for item in payload.credentials]
-        await require_im_runtime().migration_replace_credentials(credentials, payload.state)
-        return {"status": "ok", "count": len(credentials)}
+        async with changes:
+            try:
+                result = await local_work(payload).replace(payload.mode, credentials, payload.state)
+            except OperationConflict as exc:
+                raise HTTPException(status_code=409, detail="migration_identity_conflict") from exc
+        return {"status": "ok", "count": len(credentials), "state": result}
+
+    @router.post("/retire-local-work")
+    async def retire_local_work(
+        payload: LocalOperation,
+        x_agent_friend_lifecycle_token: str | None = Header(default=None),
+    ) -> dict[str, object]:
+        authorize(x_agent_friend_lifecycle_token)
+        async with changes:
+            try:
+                paused = local_work(payload).retire()
+            except OperationConflict as exc:
+                raise HTTPException(status_code=409, detail="migration_identity_conflict") from exc
+        return {"status": "ok", "pausedTasks": paused}
 
     @router.post("/memory-index/rebuild")
     def rebuild_memory_index(
         x_agent_friend_lifecycle_token: str | None = Header(default=None),
     ) -> dict[str, object]:
         authorize(x_agent_friend_lifecycle_token)
+        lifecycle.require_exclusive_maintenance()
         if runtime.memory is None:
             raise HTTPException(status_code=503, detail="memory is unavailable")
         state = runtime.memory.rebuild_dense_index()

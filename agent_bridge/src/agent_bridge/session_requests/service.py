@@ -46,7 +46,7 @@ from agent.skills import SkillSelection, SkillTurnSnapshot
 from agent.system_prompt.surfaces import DESKTOP_CHAT_SURFACE, InteractionSurfaceId
 from fastapi import HTTPException
 
-from agent import AttachmentRef, Conversation
+from agent import Conversation
 
 from ..attachment_inputs import (
     AttachmentInput,
@@ -74,6 +74,43 @@ if TYPE_CHECKING:
     from ..session_bridge import PersistentBootstrap
 
 logger = logging.getLogger(__name__)
+
+
+def _submitted_input(
+    message_id: str,
+    text: str,
+    *,
+    target: DesktopInputTarget | None,
+    references: tuple[QuotedTextReference, ...],
+    skills: tuple[SkillSelection, ...],
+    draft_attachments: tuple[DraftAttachmentInput, ...],
+    options: RequestOptions | None = None,
+    source: dict[str, Any] | None = None,
+    surface: InteractionSurfaceId | None = None,
+    interaction_destination_id: str | None = None,
+    turn_context: str | None = None,
+    expected_session_created_at: datetime | None = None,
+) -> UserInput:
+    """Keep the same identity before draft consumption, during retries and after restart."""
+    metadata = dict(source or {})
+    if target is not None:
+        metadata["desktop_input"] = target.request
+        expected_session_created_at = target.created_at
+    if draft_attachments:
+        identity = json.dumps([(d.draft_id, d.kind) for d in draft_attachments])
+        metadata["attachment_request_hash"] = hashlib.sha256(identity.encode()).hexdigest()
+    return UserInput(
+        message_id,
+        text,
+        options.attachments if options is not None else (),
+        references,
+        skills,
+        metadata,
+        surface or DESKTOP_CHAT_SURFACE,
+        interaction_destination_id,
+        turn_context,
+        expected_session_created_at=expected_session_created_at,
+    )
 
 
 class SessionRequestService:
@@ -178,14 +215,36 @@ class SessionRequestService:
         return self._read(session_id, check)
 
     def lookup_target_input(
-        self, session_id: str, message_id: str, text: str, target: DesktopInputTarget
+        self,
+        session_id: str,
+        message_id: str,
+        text: str,
+        target: DesktopInputTarget,
+        *,
+        references: tuple[QuotedTextReference, ...] = (),
+        skills: tuple[SkillSelection, ...] = (),
+        draft_attachments: tuple[DraftAttachmentInput, ...] = (),
     ) -> InputReceipt | None:
         self.input_admission.wait_for_write(session_id, message_id)
-        message = UserInput(
-            message_id, text, source={"desktop_input": target.request}, surface=DESKTOP_CHAT_SURFACE
+        message = _submitted_input(
+            message_id,
+            text,
+            target=target,
+            references=references,
+            skills=skills,
+            draft_attachments=draft_attachments,
         )
         event = self._target_input_event(session_id, message, target)
-        return verified_receipt(session_id, event, message) if event is not None else None
+        if event is not None:
+            return verified_receipt(session_id, event, message)
+        if target.created_at is not None:
+            # Only an eligible, still-identical session may return a miss that
+            # allows this client to resubmit. Archived receipts remain readable.
+            self._read(
+                session_id,
+                lambda: self.validate_target(session_id, expected_created_at=target.created_at),
+            )
+        return None
 
     def lookup_human_source(
         self,
@@ -236,30 +295,27 @@ class SessionRequestService:
         if expected_session_created_at is not None and (target is not None or allow_create):
             raise InputTargetChanged()
         sid = boot.thread_id
-        surface = surface or DESKTOP_CHAT_SURFACE
-        source = dict(source or {})
-        if target is not None:
-            source["desktop_input"] = target.request
-        if draft_attachments:
-            # Keep stable request identity even after the temporary draft leases expire.
-            identity = json.dumps([(d.draft_id, d.kind) for d in draft_attachments])
-            source["attachment_request_hash"] = hashlib.sha256(identity.encode()).hexdigest()
-        message = UserInput(
+        submitted = _submitted_input(
             user_event_id,
             boot.new_user_input,
-            options.attachments,
-            references,
-            skills,
-            source,
-            surface,
-            interaction_destination_id,
-            turn_context,
+            target=target,
+            references=references,
+            skills=skills,
+            draft_attachments=draft_attachments,
+            options=options,
+            source=source,
+            surface=surface,
+            interaction_destination_id=interaction_destination_id,
+            turn_context=turn_context,
             expected_session_created_at=expected_session_created_at,
         )
+        # The creation claim uses the request as received. The journal fingerprint
+        # additionally binds the resolved attachments and authoritative quote roles.
+        message = submitted
 
         def existing_event() -> Event | None:
             if target is not None:
-                return self._target_input_event(sid, message, target)
+                return self._target_input_event(sid, submitted, target)
             return self._input_event(
                 sid, user_event_id, expected_created_at=expected_session_created_at
             )
@@ -280,20 +336,11 @@ class SessionRequestService:
             if pending is not None:
                 message, known_ticket = pending
                 return wait_for_receipt(known_ticket)
-            submitted_fingerprint = message.fingerprint
+            submitted_fingerprint = submitted.fingerprint
             existing = existing_event()
             if existing is not None:
-                if draft_attachments:
-                    # Reconstruct only from the confirmed receipt. No access to expired drafts.
-                    message = replace(
-                        message,
-                        attachments=tuple(
-                            AttachmentRef.from_dict(item)
-                            for item in existing.payload.get("attachments", ())
-                        ),
-                    )
                 return verified_receipt(sid, existing, message)
-            for key in source.get("platform_message_keys", ()):
+            for key in submitted.source.get("platform_message_keys", ()):
                 source_event = self._input_event(
                     sid, None, expected_created_at=expected_session_created_at, source_key=key
                 )
@@ -319,9 +366,22 @@ class SessionRequestService:
                 except AgentError as exc:
                     raise SessionRequestError("invalid_message_reference", str(exc)) from exc
                 message = replace(message, references=references)
+            new_target = target is not None and target.created_at is None
+            expected = target.created_at if target else expected_session_created_at
+            try_steering = not new_target
+            recheck_model = False
             if draft_attachments or options.attachments:
                 from ..session_bridge import SessionBridge
 
+                model = SessionBridge(runtime).persistent_model(sid, default=boot.default_model)
+                if target and target.apply_model_config and model != boot.default_model:
+                    # Only a new execution applies the draft's configuration. A
+                    # steer into an existing owner must pass that owner's policy.
+                    try_steering = try_steering and agent_runtime.can_offer_user_input(sid)
+                    if try_steering:
+                        recheck_model = True
+                    else:
+                        model = boot.default_model
                 entries: list[AttachmentInput] = [*draft_attachments]
                 entries.extend(ExistingAttachmentInput(item) for item in options.attachments)
                 with (
@@ -331,9 +391,7 @@ class SessionRequestService:
                 ):
                     plan = prepare_attachment_input(
                         entries,
-                        model_id=SessionBridge(runtime).persistent_model(
-                            sid, default=boot.default_model
-                        ),
+                        model_id=model,
                         store=runtime.attachment_store,
                         capability_resolver=runtime.attachment_capabilities,
                         session_files_available=runtime.session_files_available,
@@ -342,16 +400,23 @@ class SessionRequestService:
                         options, attachments=tuple(preparing.enter_context(plan.publishing()))
                     )
                     message = replace(message, attachments=options.attachments)
-            new_target = target is not None and target.created_at is None
-            expected = target.created_at if target else expected_session_created_at
             buffer = None
-            ticket = None if new_target else agent_runtime.offer_user_input(sid, message)
+            ticket = agent_runtime.offer_user_input(sid, message) if try_steering else None
             if ticket is None:
                 # The previous owner can flush a receipt and retire while admission validates
                 # attachments. Consult its journal again before scheduling a successor.
                 existing = existing_event()
                 if existing is not None:
                     return verified_receipt(sid, existing, message)
+                if recheck_model:
+                    # The previous owner closed while preparing this input.
+                    prepare_attachment_input(
+                        [ExistingAttachmentInput(item) for item in options.attachments],
+                        model_id=boot.default_model,
+                        store=runtime.attachment_store,
+                        capability_resolver=runtime.attachment_capabilities,
+                        session_files_available=runtime.session_files_available,
+                    )
                 try:
                     in_use = (
                         agent_runtime.get_run_snapshot(run_id) is not None
@@ -371,7 +436,7 @@ class SessionRequestService:
                 if new_target:
                     try:
                         expected = self.store.claim_input_creation(
-                            sid, user_event_id, message.fingerprint
+                            sid, user_event_id, submitted_fingerprint
                         )
                     except sqlite3.Error as exc:
                         raise InputNotConfirmed("input_creation_not_confirmed") from exc
@@ -409,8 +474,21 @@ class SessionRequestService:
     def _terminal(
         self, session_id: str, run_id: str, *, runtime_instance_id: str | None = None
     ) -> tuple[str, str] | None:
+        return self.persisted_terminal(
+            self.runtime, session_id, run_id, runtime_instance_id=runtime_instance_id
+        )
+
+    @staticmethod
+    def persisted_terminal(
+        runtime: BridgeRuntime,
+        session_id: str,
+        run_id: str,
+        *,
+        runtime_instance_id: str | None = None,
+    ) -> tuple[str, str] | None:
+        """The maintenance owner reads the original journal without starting request recovery."""
         try:
-            with self.runtime.persistent_session_manager.reader.input_snapshot(session_id) as read:
+            with runtime.persistent_session_manager.reader.input_snapshot(session_id) as read:
                 event = read.latest("run_terminal", run_id=run_id, active=False)
                 if event is None and read.diagnostics.unhandled_tail_corruption:
                     raise SessionCorruptError("会话尾部需要恢复，暂时不能确认运行终态")
@@ -421,7 +499,7 @@ class SessionRequestService:
             return None
         # A flushed terminal following a failed fsync is not yet a durable
         # result. The original writer can certify its own synced version cheaply.
-        confirm_journal_version(self.runtime.persistent_store, session_id, version)
+        confirm_journal_version(runtime.persistent_store, session_id, version)
         owner = event.meta.get("owner_runtime_instance_id")
         status = event.payload.get("status")
         if (

@@ -10,7 +10,8 @@ import { PetApp } from "./App";
 
 installProductContextMenuPolicy();
 const settingsReady = registerSettingsListener();
-startVoiceStateSubscriber();
+const stopVoiceState = startVoiceStateSubscriber();
+if (import.meta.hot) import.meta.hot.dispose(stopVoiceState);
 
 void initializePermissionSync();
 

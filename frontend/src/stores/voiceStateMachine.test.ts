@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   canStartVoiceCall,
+  isSameVoiceSession,
   isVoiceCallBlockingText,
   isVoiceCallLive,
   voiceActivityLabel,
@@ -10,6 +11,13 @@ import {
 } from "./voiceStateMachine";
 
 describe("voiceStateMachine", () => {
+  it("只阻止本次通话绑定的会话，不能影响同名重建", () => {
+    const voice = { sessionId: "same", sessionCreatedAt: "2026-12-01T00:00:00Z" };
+    expect(isSameVoiceSession(voice, "same", voice.sessionCreatedAt)).toBe(true);
+    expect(isSameVoiceSession(voice, "same", "2026-12-02T00:00:00Z")).toBe(false);
+    expect(isSameVoiceSession(voice, "other", voice.sessionCreatedAt)).toBe(false);
+    expect(isSameVoiceSession(voice, "same")).toBe(true);
+  });
   it("只在空闲、结束、错误态允许开始新通话", () => {
     expect(canStartVoiceCall("idle")).toBe(true);
     expect(canStartVoiceCall("ended")).toBe(true);

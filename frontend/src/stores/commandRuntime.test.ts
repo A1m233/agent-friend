@@ -294,6 +294,17 @@ describe("command runtime global sandbox capability", () => {
     expect(merged.requires_windows_sandbox_setup).toBe(false);
   });
 
+  it("discards an old pending response after disconnect even if nothing was cached", async () => {
+    const gate = deferred<CommandApprovalRequest[]>();
+    vi.mocked(commandRuntimeApi.pending).mockReturnValueOnce(gate.promise);
+    const store = useCommandRuntimeStore.getState();
+    const reading = store.refresh();
+    store.markDisconnected();
+    gate.resolve([approval()]);
+    await reading;
+    expect(useCommandRuntimeStore.getState().approvals).toEqual({});
+  });
+
   it("clears pending and running items missing from an authoritative refresh", async () => {
     vi.mocked(commandRuntimeApi.pending).mockResolvedValueOnce([approval()]);
     vi.mocked(commandRuntimeApi.processes).mockResolvedValueOnce([process()]);

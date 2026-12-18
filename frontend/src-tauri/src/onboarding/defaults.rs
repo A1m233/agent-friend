@@ -96,11 +96,18 @@ pub(crate) async fn after_change(app: &AppHandle) {
     }
 }
 
+// The normal save paths already hold their own permit across before/after_change.
+// Startup retries must obtain one per attempt, never across the idle wait.
+async fn recover_once(app: &AppHandle) -> Result<(), String> {
+    let _permit = crate::maintenance::admit()?;
+    observe(app).await
+}
+
 pub(crate) async fn recover(app: AppHandle, check_onboarding: bool) {
     let state = app.state::<DefaultsState>();
     // Finish any pending first-model selection before checking the two defaults.
     // Recovery retries only repair defaults; they must not reopen the assistant.
-    let mut observed = observe(&app).await;
+    let mut observed = recover_once(&app).await;
     if check_onboarding && observed.is_ok() {
         if let Err(error) = super::window::offer_at_startup(&app).await {
             log::warn!("setup assistant startup check failed: {error}");
@@ -114,7 +121,7 @@ pub(crate) async fn recover(app: AppHandle, check_onboarding: bool) {
                 tokio::time::sleep(Duration::from_secs(15)).await;
             }
         }
-        observed = observe(&app).await;
+        observed = recover_once(&app).await;
     }
 }
 

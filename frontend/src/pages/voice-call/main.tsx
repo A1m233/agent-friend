@@ -7,15 +7,14 @@ import "@/styles/index.css";
 import { registerSettingsListener } from "@/lib/settings/listen";
 import {
   startVoiceOwnerCommandListener,
-  startVoiceStateSubscriber,
   useVoiceStore,
 } from "@/stores/voice";
 import { VoiceCallApp } from "./App";
 
 installProductContextMenuPolicy();
 const settingsReady = registerSettingsListener();
-startVoiceStateSubscriber();
-startVoiceOwnerCommandListener();
+const stopCommands = startVoiceOwnerCommandListener();
+if (import.meta.hot) import.meta.hot.dispose(stopCommands);
 
 window.addEventListener("beforeunload", () => {
   if (useVoiceStore.getState().isOwner) {

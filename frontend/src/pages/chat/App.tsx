@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { startConnectionMonitor } from "@/stores/connection";
 import { SidebarProvider, Spinner } from "@/components/ui";
 import {
   startSessionSyncSubscriber,
@@ -27,6 +28,7 @@ import {
 import { HistorySidebar } from "./components/HistorySidebar";
 import { useStartupChatRestore } from "./useStartupChatRestore";
 import { useStartupChatTargetStore } from "@/stores/startupChatTarget";
+import { useStartupTextStore } from "@/stores/startupTextState";
 import { GlobalConversationSearchProvider } from "./components/GlobalConversationSearch";
 import { defaultModelRuntimeConfig, useModelCatalogStore } from "@/lib/model-config";
 import { startDesktopPresenceReporter } from "@/lib/desktop-presence";
@@ -59,6 +61,17 @@ const MemoryInspectorApp = lazy(() =>
   })),
 );
 
+function activeChatSelection() {
+  const { currentSessionId: sessionId } = useConversationStore.getState();
+  const { target } = useStartupChatTargetStore.getState();
+  const pending = useStartupTextStore.getState().entry;
+  if (target.kind === "new" && !sessionId && pending?.target !== target) {
+    return { sessionId, newSession: true };
+  }
+  const createdAt = target.kind === "existing" && target.sessionId === sessionId ? target.createdAt : undefined;
+  return { sessionId, createdAt };
+}
+
 /**
  * 093 · 统一主窗口：左侧工作区导航 + 右侧平级内容 surface。
  */
@@ -67,7 +80,6 @@ export function ChatApp() {
   const status = useConnectionStore((s) => s.status);
   useStartupChatRestore(status);
   const startupTarget = useStartupChatTargetStore((state) => state.target);
-  const ping = useConnectionStore((s) => s.ping);
   const currentSessionId = useConversationStore((s) => s.currentSessionId);
   const newSession = useConversationStore((s) => s.newSession);
   const openSession = useConversationStore((s) => s.openSession);
@@ -96,17 +108,7 @@ export function ChatApp() {
     }
   }, [loadModelCatalog, resolveNewConversationDraftRuntimeConfig, status]);
 
-  useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    // A probe may be waiting for native startup. Schedule the next one after it finishes.
-    const check = async () => {
-      await ping();
-      if (active) timer = setTimeout(() => void check(), 3000);
-    };
-    void check();
-    return () => { active = false; clearTimeout(timer); };
-  }, [ping]);
+  useEffect(startConnectionMonitor, []);
 
   useEffect(() => startSessionSyncSubscriber(), []);
   useEffect(() => startRuntimeCredentialSync(), []);
@@ -154,17 +156,11 @@ export function ChatApp() {
     };
   }, [status]);
 
-  useEffect(
-    () =>
-      subscribeActiveChatSessionRequests(
-        () => useConversationStore.getState().currentSessionId,
-      ),
-    [],
-  );
+  useEffect(() => subscribeActiveChatSessionRequests(activeChatSelection), []);
 
   useEffect(() => {
-    void publishActiveChatSession(currentSessionId);
-  }, [currentSessionId]);
+    void publishActiveChatSession(activeChatSelection());
+  }, [currentSessionId, startupTarget]);
 
   useEffect(
     () => status === "online" ? retainSessionUsage(currentSessionId) : undefined,

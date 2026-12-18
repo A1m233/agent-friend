@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { DEFAULT_AVATAR_MODEL_ID } from "@/avatar-models";
 import { syncDocumentTheme } from "@/lib/settings/theme";
@@ -124,6 +124,7 @@ export function getAvatarModelScalePercent(
 const EVENT_CHANGED = "settings://changed";
 
 type SettingsSnapshotPayload = Partial<Settings> & {
+  settingsRevision?: number;
   deepseekModel?: DeepseekModel;
   deepseekMemoryModel?: DeepseekModel;
   petDisplayMode?: LegacyPetDisplayMode;
@@ -138,7 +139,7 @@ declare global {
 function normalizeSettingsSnapshot(
   payload?: SettingsSnapshotPayload,
 ): Settings {
-  const { petDisplayMode, deepseekModel, deepseekMemoryModel, ...current } =
+  const { petDisplayMode, deepseekModel, deepseekMemoryModel, settingsRevision: _revision, ...current } =
     payload ?? {};
   const settings = { ...DEFAULT_SETTINGS, ...current };
   if (!["auto_review", "full_access"].includes(settings.authorizationMode)) {
@@ -190,17 +191,58 @@ function normalizeSettingsSnapshot(
   return settings;
 }
 
-/** Rust's initialization script seeds this cache; page bootstrap refreshes it from get_setting. */
-export function getSettingsSnapshot(): Settings {
-  return normalizeSettingsSnapshot(
-    typeof window === "undefined"
-      ? undefined
-      : window.__AGENT_FRIEND_SETTINGS__,
-  );
+type NativeSnapshot = Settings & { settingsRevision?: number };
+type Change = { key: string; value: unknown; snapshot?: NativeSnapshot };
+type WriteReceipt = { snapshot: NativeSnapshot; notified: boolean; applicationFailed: boolean };
+
+const observers = new Set<(settings: Settings) => void>();
+const pending = new Map<keyof Settings, { value: Settings[keyof Settings]; preview: boolean }>();
+let cacheWrites = 0;
+
+/** Do not use optimistic controls as evidence for authorizing another operation. */
+export function getCommittedSettingsSnapshot(): Settings {
+  return normalizeSettingsSnapshot(typeof window === "undefined" ? undefined : window.__AGENT_FRIEND_SETTINGS__);
 }
 
-export function replaceSettingsCache(settings: Partial<Settings>): void {
-  window.__AGENT_FRIEND_SETTINGS__ = normalizeSettingsSnapshot(settings);
+function revision(): number | undefined {
+  return window.__AGENT_FRIEND_SETTINGS__?.settingsRevision;
+}
+
+/** Optimistic writes are a window-local overlay. They never replace the confirmed baseline. */
+export function getSettingsSnapshot(): Settings {
+  const snapshot = getCommittedSettingsSnapshot();
+  for (const [key, { value, preview }] of pending) {
+    if (preview) Object.assign(snapshot, { [key]: value });
+  }
+  return snapshot;
+}
+
+function notifyObservers() {
+  const settings = getSettingsSnapshot();
+  syncDocumentTheme(settings.theme);
+  for (const update of observers) update(settings);
+}
+
+function replaceSettingsCache(snapshot: NativeSnapshot, changedKey?: string) {
+  const received = snapshot.settingsRevision;
+  const current = revision();
+  if (current !== undefined && (received === undefined || received <= current)) return;
+  const previous = getCommittedSettingsSnapshot();
+  const next = normalizeSettingsSnapshot(snapshot);
+  // Avoid resetting another panel's model draft when only a simple preference changed.
+  for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
+    if (typeof next[key] === "object" && JSON.stringify(previous[key]) === JSON.stringify(next[key])) {
+      Object.assign(next, { [key]: previous[key] });
+    }
+  }
+  // A later confirmed value must be visible even if an earlier command's IPC
+  // response is delayed indefinitely. Keep unrelated previews in place.
+  for (const [key, write] of pending) {
+    if (key === changedKey || previous[key] !== next[key]) write.preview = false;
+  }
+  window.__AGENT_FRIEND_SETTINGS__ = { ...next, settingsRevision: received };
+  cacheWrites += 1;
+  notifyObservers();
 }
 
 /** 兼容旧调用名；新代码优先用 getSettingsSnapshot 表达"当前快照"。 */
@@ -208,98 +250,140 @@ export function getInitialSettings(): Settings {
   return getSettingsSnapshot();
 }
 
-export function applySettingCache<K extends keyof Settings>(
-  key: K,
-  value: Settings[K],
-): void {
-  window.__AGENT_FRIEND_SETTINGS__ = {
-    ...getSettingsSnapshot(),
-    [key]: value,
+export function applySettingCache<K extends keyof Settings>(key: K, value: Settings[K]): void {
+  window.__AGENT_FRIEND_SETTINGS__ = { ...window.__AGENT_FRIEND_SETTINGS__, [key]: value };
+  cacheWrites += 1;
+  notifyObservers();
+}
+
+export async function refreshSettings(current = () => true): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const beforeRead = cacheWrites;
+    try {
+      const snapshot = await invoke<NativeSnapshot>("get_setting");
+      if (!current()) return false;
+      if (!snapshot || typeof snapshot !== "object" || !snapshot.theme) return false;
+      // Old shells only supplied unversioned key/value events.
+      if (snapshot.settingsRevision === undefined && beforeRead !== cacheWrites) continue;
+      replaceSettingsCache(snapshot);
+      return true;
+    } catch (error) {
+      console.warn("current settings unavailable; using cached bootstrap settings", error);
+      return false;
+    }
+  }
+  console.warn("settings changed during bootstrap; retaining the latest received cache");
+  return false;
+}
+
+interface SettingsSubscription {
+  users: number;
+  ready: Promise<UnlistenFn>;
+  stop?: UnlistenFn;
+}
+
+let subscription: SettingsSubscription | undefined;
+
+/** Page bootstrap and standalone controls share one native subscription per WebView. */
+export function subscribeSettings() {
+  if (!subscription) {
+    const owner: SettingsSubscription = {
+      users: 0,
+      ready: listen<Change>(EVENT_CHANGED, ({ payload }) => {
+        if (subscription !== owner) return;
+        if (payload.snapshot) {
+          replaceSettingsCache(payload.snapshot, payload.key);
+        } else if (revision() === undefined && Object.hasOwn(DEFAULT_SETTINGS, payload.key)) {
+          applySettingCache(payload.key as keyof Settings, payload.value as Settings[keyof Settings]);
+        }
+      }),
+    };
+    subscription = owner;
+    void owner.ready.then((stop) => {
+      if (subscription !== owner) stop();
+      else owner.stop = stop;
+    }, () => {
+      if (subscription === owner) subscription = undefined;
+    });
+  }
+  const current = subscription;
+  current.users += 1;
+  return {
+    ready: current.ready,
+    dispose() {
+      if (--current.users !== 0 || subscription !== current) return;
+      subscription = undefined;
+      current.stop?.();
+    },
   };
 }
 
-export async function setSetting<K extends keyof Settings>(
-  key: K,
-  next: Settings[K],
-): Promise<void> {
-  const previous = getSettingsSnapshot()[key];
-  applySettingCache(key, next);
-  if (key === "theme") {
-    syncDocumentTheme(next);
-  }
-
+export async function setSetting<K extends keyof Settings>(key: K, next: Settings[K]): Promise<void> {
+  const write = { value: next, preview: true };
+  const beforeWrite = cacheWrites;
+  pending.set(key, write);
+  notifyObservers();
   try {
-    await invoke("set_setting", { payload: { key, value: next } });
+    const result = await invoke<WriteReceipt | null>("set_setting", { payload: { key, value: next } });
+    if (result?.snapshot) {
+      replaceSettingsCache(result.snapshot);
+      if (pending.get(key) === write && result.snapshot.settingsRevision === revision()) {
+        if (result.applicationFailed) toast.warning("设置已保存，当前窗口未能应用更改");
+        else if (!result.notified) toast.warning("设置已保存，部分窗口可能尚未同步");
+      }
+    } else if (pending.get(key) === write && beforeWrite === cacheWrites && revision() === undefined) {
+      applySettingCache(key, next);
+    }
   } catch (error) {
-    applySettingCache(key, previous);
-    if (key === "theme") {
-      syncDocumentTheme(previous);
+    if (pending.get(key) === write) {
+      const verified = await refreshSettings(() => pending.get(key) === write);
+      // A lost IPC response does not establish failure. Explicit command rejections
+      // (including a maintenance refusal) must still reach the original caller.
+      if (verified && error instanceof Error && cacheWrites !== beforeWrite
+        && JSON.stringify(getCommittedSettingsSnapshot()[key]) === JSON.stringify(next)) return;
     }
     throw error;
+  } finally {
+    if (pending.get(key) === write) {
+      pending.delete(key);
+      notifyObservers();
+    }
   }
 }
 
-/**
- * 单 key 订阅 + 写入 hook。
- *
- * - 初值直接读 window.__AGENT_FRIEND_SETTINGS__，零异步、零闪屏。
- * - 监听主进程广播的 settings://changed，让其他窗口的写入反映到本窗口。
- * - 写入采用乐观更新：本地 state 立即变 → invoke 后端；失败时回滚并 toast。
- */
 export function useSetting<K extends keyof Settings>(
   key: K,
 ): [Settings[K], (next: Settings[K]) => Promise<void>, (confirmed: Settings[K]) => void] {
-  const [value, setValueState] = useState<Settings[K]>(
-    () => getSettingsSnapshot()[key],
-  );
-
+  const [value, setValueState] = useState<Settings[K]>(() => getSettingsSnapshot()[key]);
   useEffect(() => {
-    let mounted = true;
-    const unlistenPromise = listen<{ key: string; value: Settings[K] }>(
-      EVENT_CHANGED,
-      (event) => {
-        if (!mounted) return;
-        if (event.payload.key === key) {
-          setValueState(event.payload.value);
-        }
-      },
-    );
-    // The page-level listener may receive a change between render and this
-    // hook's native subscription becoming active, including StrictMode remounts.
-    void unlistenPromise
-      .then(() => {
-        if (mounted) setValueState(getSettingsSnapshot()[key]);
-      })
-      .catch((error) => {
-        console.warn("setting subscription unavailable", error);
-      });
+    const update = (settings: Settings) => setValueState(settings[key]);
+    const listener = subscribeSettings();
+    observers.add(update);
+    update(getSettingsSnapshot());
+    void listener.ready.catch((error) => console.warn("setting subscription unavailable", error));
     return () => {
-      mounted = false;
-      void unlistenPromise
-        .then((unlisten) => unlisten())
-        .catch(() => undefined);
+      observers.delete(update);
+      listener.dispose();
     };
   }, [key]);
 
-  const setValue = useCallback(
-    async (next: Settings[K]) => {
-      const previous = value;
-      setValueState(next);
-      try {
-        await setSetting(key, next);
-      } catch (error) {
-        setValueState(previous);
-        toast.error("设置保存失败", { description: String(error) });
+  const setValue = useCallback(async (next: Settings[K]) => {
+    try {
+      await setSetting(key, next);
+    } catch (error) {
+      if (error === "data_maintenance_in_progress" || error === "data_maintenance_busy") {
+        toast.error("正在维护本机数据，请稍后再保存设置");
+      } else {
+        toast.error(error instanceof Error ? "设置保存结果未确认" : "设置保存失败", { description: String(error) });
       }
-    },
-    [key, value],
-  );
+    }
+  }, [key]);
 
-  // Domain commands (e.g. importing an asset) persist settings themselves.
-  // Accept their authoritative result locally even if native event delivery fails.
+  // Domain commands return a value without a revision. An older reply must not
+  // override a later selection made in another window.
   const acceptConfirmed = useCallback((confirmed: Settings[K]) => {
-    applySettingCache(key, confirmed);
-    setValueState(confirmed);
+    if (revision() !== undefined) void refreshSettings();
+    else applySettingCache(key, confirmed);
   }, [key]);
 
   return [value, setValue, acceptConfirmed];

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{paths, settings::Settings, ui_state::ChatUiPersistence};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, path::Path};
 
 const PACKAGE_NAME: &str = "backup.afrollback";
 const KEY_NAME: &str = "key.dpapi";
@@ -20,20 +20,19 @@ pub struct BackupMetadata {
 }
 
 pub fn create_latest(
+    root: &Path,
     settings: &Settings,
     ui_continuity: &ChatUiPersistence,
     runtime_secrets: &BTreeMap<String, String>,
     im_credentials: &serde_json::Value,
     source: &str,
 ) -> Result<BackupMetadata, String> {
-    let root = paths::migration_backups_dir();
-    fs::create_dir_all(&root).map_err(|error| format!("backup_root_create_failed: {error}"))?;
+    fs::create_dir_all(root).map_err(|error| format!("backup_root_create_failed: {error}"))?;
     let nonce = format!("{:016x}", rand::random::<u64>());
     let pending = root.join(format!(".pending-{nonce}"));
     let previous = root.join(format!(".previous-{nonce}"));
     let latest = root.join("latest");
-    fs::create_dir_all(&pending)
-        .map_err(|error| format!("backup_pending_create_failed: {error}"))?;
+    fs::create_dir(&pending).map_err(|error| format!("backup_pending_create_failed: {error}"))?;
 
     let result = (|| {
         let code = crypto::generate_transfer_code()?;
@@ -82,7 +81,10 @@ pub fn create_latest(
         )
         .map_err(|error| format!("backup_metadata_write_failed: {error}"))?;
 
-        if latest.exists() {
+        if latest
+            .try_exists()
+            .map_err(|e| format!("backup_read_failed: {e}"))?
+        {
             fs::rename(&latest, &previous)
                 .map_err(|error| format!("backup_rotation_prepare_failed: {error}"))?;
         }
@@ -105,7 +107,10 @@ pub fn latest_metadata() -> Result<Option<BackupMetadata>, String> {
     let path = paths::migration_backups_dir()
         .join("latest")
         .join(META_NAME);
-    if !path.exists() {
+    if !path
+        .try_exists()
+        .map_err(|e| format!("backup_metadata_read_failed: {e}"))?
+    {
         return Ok(None);
     }
     let bytes = fs::read(path).map_err(|error| format!("backup_metadata_read_failed: {error}"))?;
@@ -128,9 +133,28 @@ pub fn extract_latest(destination: &std::path::Path) -> Result<archive::Extracte
     manifest.ok_or_else(|| "backup_manifest_missing".to_string())
 }
 
+/// Bind the exact verified ciphertext, DPAPI key and metadata. A newer
+/// "latest" must not become the source for an unrelated interrupted commit.
+pub(super) fn identity(root: &Path) -> Result<String, String> {
+    let latest = root.join("latest");
+    let id = super::asset_swap::digest(&latest)?.ok_or("migration_backup_mismatch")?;
+    verify_directory(&latest).map_err(|_| "migration_backup_mismatch".to_string())?;
+    Ok(id)
+}
+
+pub(super) fn check(root: &Path, expected: &str) -> Result<(), String> {
+    if identity(root).as_deref() != Ok(expected) {
+        return Err("migration_backup_mismatch".into());
+    }
+    Ok(())
+}
+
 pub fn delete_latest() -> Result<(), String> {
     let latest = paths::migration_backups_dir().join("latest");
-    if latest.exists() {
+    if latest
+        .try_exists()
+        .map_err(|e| format!("backup_read_failed: {e}"))?
+    {
         fs::remove_dir_all(latest).map_err(|error| format!("backup_delete_failed: {error}"))?;
     }
     Ok(())
@@ -160,4 +184,43 @@ fn json_source(
         archive_path: archive_path.to_string(),
         group,
     })
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+
+    fn write_valid_backup(root: &Path, label: &str) {
+        let latest = root.join("latest");
+        fs::create_dir_all(&latest).unwrap();
+        let code = crypto::generate_transfer_code().unwrap();
+        let payload = json_source("state/settings.json", AssetGroup::Settings, &label).unwrap();
+        crypto::encrypt_with(&latest.join(PACKAGE_NAME), &code, |writer| {
+            archive::create_archive(writer, &[payload])?;
+            Ok(())
+        })
+        .unwrap();
+        fs::write(
+            latest.join(KEY_NAME),
+            dpapi::protect_current_user(code.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        fs::write(latest.join(META_NAME), label).unwrap();
+    }
+
+    #[test]
+    fn another_verified_backup_does_not_match_the_interrupted_transaction() {
+        let root = std::env::temp_dir().join(format!("af-backup-{:016x}", rand::random::<u64>()));
+        write_valid_backup(&root, "first");
+        let original = identity(&root).unwrap();
+        fs::rename(root.join("latest"), root.join("saved")).unwrap();
+        write_valid_backup(&root, "second");
+        assert!(identity(&root).is_ok());
+        assert_eq!(
+            check(&root, &original).unwrap_err(),
+            "migration_backup_mismatch"
+        );
+        assert!(root.join("saved").join(PACKAGE_NAME).is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

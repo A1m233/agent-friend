@@ -12,10 +12,17 @@ const mocks = vi.hoisted(() => ({
   dismiss: vi.fn(),
   invoke: vi.fn(),
   listen: vi.fn(),
+  subscribe: vi.fn(),
+  readService: vi.fn(),
+  forRuntime: vi.fn(),
   isTauri: vi.fn(() => true),
 }));
 
 vi.mock("@/services/api/notifications", () => ({ notificationsApi: mocks }));
+vi.mock("@/services/runtime", () => ({
+  subscribeLocalService: mocks.subscribe,
+  getLocalServiceSnapshot: mocks.readService,
+}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: mocks.listen }));
 vi.mock("@/utils/tauri", () => ({ isTauri: mocks.isTauri }));
@@ -104,6 +111,12 @@ beforeEach(() => {
   resetNotificationsForTests();
   vi.clearAllMocks();
   mocks.snapshot.mockResolvedValue({ notifications: [] });
+  mocks.forRuntime.mockReturnValue(mocks);
+  mocks.subscribe.mockImplementation((_, notify) => {
+    notify({ phase: "ready", instanceId: "A" });
+    return vi.fn();
+  });
+  mocks.readService.mockResolvedValue({ phase: "ready", instanceId: "A" });
   mocks.invoke.mockResolvedValue(undefined);
   mocks.listen.mockResolvedValue(vi.fn());
   mocks.isTauri.mockReturnValue(true);
@@ -207,6 +220,21 @@ describe("notification presentation ownership", () => {
     await prepareNotification("n1");
     expect(mocks.prepare).toHaveBeenCalledTimes(1);
     expect(useNotificationStore.getState().ownedAttempts.n1).toBe(3);
+  });
+
+  it("does not acknowledge a recycled DOM row for another Bridge or presentation attempt", async () => {
+    const item = notification();
+    ready(item);
+    const claimed = prepared(item, 4);
+    mocks.prepare.mockResolvedValueOnce(claimed);
+    await prepareNotification(item.notificationId);
+    const generation = useNotificationStore.getState().deliveryGeneration;
+    await recordNotificationPresented("n1", item.text, false, { generation: generation - 1, attempt: 4 });
+    await recordNotificationPresented("n1", item.text, false, { generation, attempt: 3 });
+    expect(mocks.presented).not.toHaveBeenCalled();
+    mocks.presented.mockResolvedValueOnce(receipt(claimed.notification));
+    await recordNotificationPresented("n1", item.text, false, { generation, attempt: 4 });
+    expect(mocks.presented).toHaveBeenCalledExactlyOnceWith("n1", 4, item.text, false);
   });
 
   it("reclaims an old window's prepared item before sending its presentation receipt", async () => {
@@ -468,6 +496,140 @@ describe("notifications that replace a closed row", () => {
 });
 
 describe("notification subscriber initialization", () => {
+  it("removes superseded listeners and probes only the current ledger on repeated reconnects", async () => {
+    vi.useFakeTimers();
+    const off = vi.fn();
+    const detach = vi.fn();
+    mocks.listen.mockResolvedValue(off);
+    mocks.subscribe.mockImplementation((_, notify) => {
+      notify({ phase: "ready", instanceId: "A" });
+      return detach;
+    });
+    mocks.snapshot.mockResolvedValue({ notifications: [], cursor: "ledger.7" });
+    const first = startNotificationSubscriber();
+    await vi.advanceTimersByTimeAsync(0);
+    const second = startNotificationSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      first();
+      expect(off).toHaveBeenCalledTimes(3);
+      expect(detach).toHaveBeenCalledTimes(1);
+      expect(useNotificationStore.getState().ready).toBe(true);
+      const [stale, current] = mocks.listen.mock.calls.filter(([name]) => name === "notification://push-reconnected");
+      stale[1]({ payload: { runtimeInstanceId: "A" } });
+      mocks.subscribe.mock.calls[0][1]({ phase: "ready", instanceId: "old" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.snapshot).toHaveBeenCalledTimes(2);
+      for (let i = 0; i < 100; i++) current[1]({ payload: { runtimeInstanceId: "A" } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.snapshot.mock.calls).toEqual([[undefined], [undefined], ["ledger.7"]]);
+      expect(mocks.forRuntime.mock.calls).toEqual([["A"], ["A"]]);
+      expect(mocks.readService).not.toHaveBeenCalled();
+    } finally { second(); }
+    expect(off).toHaveBeenCalledTimes(6);
+    expect(detach).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("holds delivery until the host confirms a ready Bridge and ignores late events from the old one", async () => {
+    vi.useFakeTimers();
+    mocks.subscribe.mockImplementationOnce(() => vi.fn());
+    const oldSnapshot = deferred<{ notifications: AgentNotification[] }>();
+    mocks.snapshot.mockReturnValueOnce(oldSnapshot.promise)
+      .mockResolvedValue({ notifications: [notification("B")], cursor: "ledger.2" });
+    const stop = startNotificationSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const notify = mocks.subscribe.mock.calls[0][1];
+      const events = new Map(mocks.listen.mock.calls.map(([name, callback]) => [name, callback]));
+      notify({ phase: "starting", instanceId: "A" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.snapshot).not.toHaveBeenCalled();
+      notify({ phase: "ready", instanceId: "A" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.snapshot).toHaveBeenCalledTimes(1);
+      notify({ phase: "blocked", instanceId: "A" });
+      notify({ phase: "ready", instanceId: "B" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.forRuntime.mock.calls).toEqual([["A"], ["B"]]);
+      expect(mocks.snapshot).toHaveBeenCalledTimes(2);
+      oldSnapshot.resolve({ notifications: [notification("A")] });
+      const change = events.get("notification://changed")!;
+      change({ payload: { runtime_instance_id: "A", notification: dismissed(notification("B")) } });
+      change({ payload: { runtime_instance_id: "B", notification: notification("C") } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getNotificationRecord("A")).toBeUndefined();
+      expect(useNotificationStore.getState().bubbleCandidates.map((row) => row.notificationId)).toEqual(["B", "C"]);
+      expect(mocks.invoke).not.toHaveBeenCalled();
+    } finally { stop(); }
+  });
+
+  it("invalidates old delivery attempts and in-flight callbacks without discarding the cursor", async () => {
+    vi.useFakeTimers();
+    const first = deferred<PreparedNotification>();
+    const second = deferred<PreparedNotification>();
+    mocks.prepare.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const item = notification();
+    mocks.snapshot.mockResolvedValueOnce({ notifications: [item], cursor: "ledger.1" })
+      .mockResolvedValue({ notifications: [], cursor: "ledger.1" });
+    const stop = startNotificationSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const notify = mocks.subscribe.mock.calls[0][1];
+      const oldPrepare = prepareNotification("n1");
+      notify({ phase: "ready", instanceId: "B" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.snapshot).toHaveBeenLastCalledWith("ledger.1");
+      const newPrepare = prepareNotification("n1");
+      first.resolve(prepared(item, 7));
+      await oldPrepare;
+      expect(getNotificationRecord("n1")!.version).toBe(1);
+      expect(useNotificationStore.getState().ownedAttempts).toEqual({});
+      // The old request's cleanup must not release the new owner's in-flight slot.
+      void prepareNotification("n1");
+      expect(mocks.prepare).toHaveBeenCalledTimes(2);
+      const valid = prepared(item, 8);
+      second.resolve(valid);
+      await newPrepare;
+      expect(useNotificationStore.getState().ownedAttempts.n1).toBe(8);
+      const oldAck = deferred<NotificationPresentationReceipt>();
+      mocks.presented.mockReturnValueOnce(oldAck.promise);
+      const operation = recordNotificationPresented("n1", item.text, false);
+      notify({ phase: "stopped", instanceId: null });
+      oldAck.resolve(receipt(valid.notification));
+      await operation;
+      expect(getNotificationRecord("n1")!.delivery.status).toBe("prepared");
+      expect(useNotificationStore.getState().ownedAttempts).toEqual({});
+      expect(useNotificationStore.getState().ready).toBe(false);
+      await dismissNotification("n1");
+      expect(mocks.dismiss).not.toHaveBeenCalled();
+    } finally { stop(); }
+  });
+
+  it.each(["two.1", "one.1"])("handles replaced or rewound ledger %s without losing a concurrent push", async (cursor) => {
+    vi.useFakeTimers();
+    const old = notification("old");
+    const replaced = notification("id", { version: 9, delivery: { status: "dismissed" } });
+    const current = notification("id", { version: 2 });
+    const incoming = deferred<{ notifications: AgentNotification[]; cursor: string }>();
+    mocks.snapshot.mockResolvedValueOnce({ notifications: [old, replaced], cursor: "one.9" })
+      .mockReturnValueOnce(incoming.promise);
+    const stop = startNotificationSubscriber();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      mocks.subscribe.mock.calls[0][1]({ phase: "ready", instanceId: "B" });
+      await vi.advanceTimersByTimeAsync(0);
+      const change = mocks.listen.mock.calls.find(([event]) => event === "notification://changed")![1];
+      change({ payload: { runtime_instance_id: "B", notification: current } });
+      incoming.resolve({ cursor, notifications: [notification("id")] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getNotificationRecord("old")).toBeUndefined();
+      expect(getNotificationRecord("id")).toBe(current);
+      expect(useNotificationStore.getState().bubbleCandidates).toEqual([current]);
+      expect(useNotificationStore.getState().unsettledCount).toBe(1);
+    } finally { stop(); }
+  });
+
   it("does not restore an old snapshot after its subscriber has stopped", async () => {
     vi.useFakeTimers();
     const pending = deferred<{ notifications: AgentNotification[] }>();
@@ -500,7 +662,7 @@ describe("idle notification catch-up", () => {
       await vi.advanceTimersByTimeAsync(0);
       const events = new Map(mocks.listen.mock.calls.map(([name, callback]) => [name, callback]));
       const pushed = dismissed(notification("A"));
-      events.get("notification://changed")!({ payload: { notification: pushed } });
+      events.get("notification://changed")!({ payload: { runtime_instance_id: "A", notification: pushed } });
       events.get("notification://changed")!({ payload: { kind: "notification_changed" } });
       events.get("notification://push-reconnected")!({});
       events.get("settings://changed")!({});
@@ -526,7 +688,8 @@ describe("idle notification catch-up", () => {
       await vi.advanceTimersByTimeAsync(29_000);
       expect(mocks.snapshot).toHaveBeenCalledTimes(1);
       const restored = notification("missed", { version: 3, delivery: { status: "dismissed" } });
-      mocks.snapshot.mockResolvedValueOnce({ notifications: [restored], cursor: "db.2" });
+      mocks.snapshot.mockResolvedValueOnce({ notifications: [restored], cursor: "db.2" })
+        .mockResolvedValue({ notifications: [], cursor: "db.2" });
       await vi.advanceTimersByTimeAsync(1_000);
       expect(mocks.snapshot).toHaveBeenLastCalledWith("db.1");
       expect(getNotificationRecord("missed")).toEqual(restored);

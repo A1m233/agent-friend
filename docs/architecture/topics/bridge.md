@@ -15,8 +15,8 @@ sequenceDiagram
     participant Store as 会话存储
     participant Push as 运行事件与订阅分发
     Native->>Bridge: GET /push/subscribe 并指定 kinds
-    Bridge-->>Native: 心跳
-    UI->>Bridge: POST /ag-ui/input
+    Bridge-->>Native: 响应头标明实例，随后发送心跳
+    UI->>Bridge: POST /ag-ui/input/targeted
     Bridge->>Runtime: 按会话和消息核对请求
     Runtime->>Push: 依次发布 queued 和 running 快照
     Push-->>Bridge: run_changed
@@ -26,7 +26,7 @@ sequenceDiagram
     Store-->>Runtime: 确认原消息与所属执行
     par 回应提交者
         Runtime-->>Bridge: 返回收件凭据
-        Bridge-->>UI: messageId 和 ownerRunId
+        Bridge-->>UI: messageId、ownerRunId 和 sessionCreatedAt
     and 传递对话增量
         Runtime->>Push: 记录运行事件并向订阅者分发
         Push-->>Bridge: run_event
@@ -59,14 +59,14 @@ sequenceDiagram
 
 | 入口 | 历史和输入来源 | 调用方收到什么 |
 | --- | --- | --- |
-| [普通收件][ag-ui] `POST /ag-ui/input` | [AG-UI 解码][py:decode_run_agent_input]只取末条用户消息，历史由服务端提供。允许只有附件或引用。图片和文档使用本机托管草稿，引用和技能另行校验。 | JSON 收件凭据。按会话和消息查 `GET /v1/sessions/{id}/inputs/{messageId}` 可以找回已确认收件。 |
-| 启动收件 `POST /ag-ui/input/targeted` | 仅普通文字，明确新建或指定旧会话创建时间。 | 收件凭据还带会话创建时间。携原请求调用 `POST /ag-ui/input/targeted/receipt` 时，服务限时等待同消息的提交结束，再[核对创建身份和请求指纹][py:SessionRequestService.lookup_target_input]。此查询只读。 |
-| 独立执行 `POST /ag-ui/run` | [按执行提交][py:SessionRequestService.submit]，保留服务器历史，拒绝启动目标约束。重复提交已登记的执行 ID 会收到 409。 | 默认以 SSE 传递本次执行。指定 `enqueue=true` 后，执行可独立于连接继续，返回 202 和当时的执行快照。 |
+| [桌面收件][ag-ui] `POST /ag-ui/input/targeted` | 明确新建或指定原会话创建时间。[AG-UI 解码][py:decode_run_agent_input]只取末条用户消息，历史由服务端提供。`inputTarget.purpose=ordinary` 允许附件、引用与技能，图片和文档使用本机托管草稿。[启动首发][performance]沿用不带用途的纯文字格式。 | JSON 回执包含原会话创建时间。携原请求调用 `POST /ag-ui/input/targeted/receipt` 只[核对创建身份和请求指纹][py:SessionRequestService.lookup_target_input]，不提交。 |
+| 兼容入口 `POST /ag-ui/input` | 仍接受不带目标的请求。 | `GET /v1/sessions/{id}/inputs/{messageId}` 仅按 ID 查收件，无法证明同名会话仍为原目标。 |
+| 独立执行 `POST /ag-ui/run` | [按执行提交][py:SessionRequestService.submit]，保留服务器历史，拒绝 `inputTarget`。重复提交已登记的执行 ID 会收到 409。 | 默认以 SSE 传递本次执行。指定 `enqueue=true` 后，执行可独立于连接继续，返回 202 和当时的执行快照。 |
 | [OpenAI 兼容请求][openai] `POST /v1/chat/completions` | 未指定会话时，[过滤后的客户端历史][py:decode_chat_completion_request]写入[临时会话][py:SessionBridge.start_transient]，会话日志不落盘。携带 `X-Agent-Friend-Session-Id` 时先查[可用会话][py:SessionBridge.session_exists]，缺失或内部会话返回 404。通过后[绑定持久历史][py:SessionBridge.bind_persistent]，只采用请求中的最新用户输入。 | 按 `stream` 返回文本增量 SSE 或汇总 JSON。响应的 `chatcmpl-` ID 只标识本次回包。 |
 
 OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非空用户输入。多段内容只拼接文本。服务端负责系统指令和工具执行，忽略客户端的系统、工具消息。[语音通话][voice]的追踪 ID、通话 ID 和可解析的轮次头共同选择通话入口，单传会话 ID 仍走文本。
 
-**收件未确认时如何重试？** 业务解码错误通常返回 400，目标或请求冲突返回 409，`503 input_unconfirmed` 表示写入结果待核实。即使[停止已让提交请求返回][py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]，原写入仍可能完成。普通回执和启动回执都按会话、消息[限时等原写入结束][py:HumanInputAdmissions.wait_for_write]，等不到就保持未确认。[客户端回查][transport]优先采用已确认凭据。可靠查无后，[启动首发][performance]仅对创建身份仍匹配的原会话补交原请求，新建目标不能凭 404 再创建。见[会话写入与恢复][persistence]。
+**收件未确认时如何重试？** 业务解码错误通常返回 400，目标或请求冲突返回 409，`503 input_unconfirmed` 表示写入结果待核实。即使[停止已让提交请求返回][py:test_lookup_waits_for_writer_after_stop_has_released_the_http_caller]，原写入仍可能完成。回查按会话、消息[限时等原写入结束][py:HumanInputAdmissions.wait_for_write]。只有已核实身份和写入资格的已有会话返回的 `404 input_not_found` 才可作为[原样补交的依据][persistence]。新建目标不能凭 404 再创建。
 
 **怎样把 HTTP 错误与存储耗时对上？** [请求观测中间件][py:RequestObservationMiddleware]给每次 HTTP 请求分配独立 ID，写入响应头 `x-agent-friend-request-id`，用它关联路由模板、响应开始与结束时间、字节数和会话存储观测。重查回执会获得另一个请求 ID，输入仍沿用原消息 ID。
 
@@ -101,15 +101,17 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 | 对话内容 | `/history` 返回活动历史窗口、修订号、历史游标与世代。[向前翻页][history]时带回 `before` 和 `history_epoch`。命中[历史已变化][py:read_session]的 409 时重开窗口。详情的 `view=active` 也支持分页，默认 `full` 同时返回历史事件和活动事件。 |
 | 哪些内容能显示 | [聊天展示投影][py:display_event]把收件转换为用户消息，去除上下文计量信息。即使读取完整详情，[供应商推理续接数据][py:public_reasoning_payload]也只保留允许公开的元信息与计数。诊断导出另走 `/diagnostics` 或有界的 [NDJSON 流][py:stream_session_records]。 |
 | 预热和驻留 | `/prepare` 管理执行准备。`/usage` 的 SSE 连接各持一个使用凭据，断开只释放本连接的凭据。 |
-| 仍在执行或等审批吗 | [运行路由][runs]的 `/runtime-snapshot` 汇集当前实例、会话驻留状态、执行、待审批与命令进程，正文另查历史。`/requests` 查请求账本，普通输入的逐条收件查上面的消息接口。审批、通知各有[审批查询][approvals]和[通知快照][notifications]。 |
+| 仍在执行或等审批吗 | [运行路由][runs]的 `/v1/runs` 即使列表为空也返回当前实例。`/runtime-snapshot` 汇集当前实例、会话驻留状态、执行、待审批与命令进程，正文另查历史。`/requests` 查请求账本，普通输入的逐条收件查上面的消息接口。审批、通知各有[审批查询][approvals]和[通知快照][notifications]。 |
 
 编辑重发与显式继续由会话路由校验原目标，随后返回 AG-UI 流。改名、归档、删除和配置变更各自交给会话管理器等对应服务，变更通过[会话修订通知][py:SessionChangeBroker.record_change]使[已有视图][frontend]失效。修订分配或发布失败会记录日志，漏收通知时仍须核对持久记录。
 
 ## 推送经过哪些窗口？断线后能补到哪里？
 
+仅停收或排空时，原实例仍有机会恢复，推送和会话使用凭据继续有效。确认停机后，[生命周期控制器][py:BridgeLifecycleController.track_subscription]拒绝新订阅，唤醒 `/push/subscribe` 和各窗口的 `/usage` 长连接。每条连接只释放自己的凭据。客户端即使不主动断开，[本机服务也能结束空闲订阅][py:test_uvicorn_exits_with_a_push_client_that_never_disconnects]。不能等到服务所有 HTTP 请求退出后才发出这个信号。
+
 [订阅端点][push]按 `kinds` 注册独立订阅者。默认只收 `agent_turn,user_turn`。连接建立和空闲时发送心跳。[事件分发][py:ListenerRegistry.fan_out_event]先把带执行 ID 的事件记入进程内的运行事件日志（run journal），再按订阅类别分发。用户执行和以 `conversation` 呈现的系统执行可逐条推送 `run_event`。整轮事件按订阅者、会话和执行累积，在[执行结束][py:ListenerRegistry.finish_run]时发送。中途加入的订阅者只能积累加入后的事件。正式装配下 `ambient` 展示交给通知服务，避免同一内容再次按整轮弹出。
 
-- [Tauri 订阅者][native]显式订阅增量和状态变化。聊天窗口接收 `run_event`、`run_changed`、`session_changed`、审批、进程和定时任务等事件。通知变更交给原生提示音处理和气泡窗口，整轮 `agent_turn` 送到气泡与桌宠窗口。心跳留在原生层。慢订阅者超出队列、待投递回调或整轮缓存上限会被断开。原生订阅者退避重连，成功后分别通知聊天和气泡窗口校准。
+- [Tauri 订阅者][native]只连接主管确认就绪的 Bridge，先核对响应头 `X-Bridge-Instance-Id`。分发前排除来自旧实例的事件与运行快照，缺少实例标记的事件沿用已核实的连接身份。聊天窗口接收 `run_event`、`run_changed`、`session_changed`、审批、进程和定时任务等事件。通知变更交给原生提示音处理和气泡窗口，整轮 `agent_turn` 送到气泡与桌宠窗口。心跳留在原生层。慢订阅者超出队列、待投递回调或整轮缓存上限会被断开。连接失败时退避重连，实例撤换时放弃旧订阅。连接成功后通知聊天和气泡窗口校准。
 - [Web 普通聊天][transport]收到收件凭据后按所属执行轮询，先取快照再取事件，处理最后一批事件后再应用终态。观察只在原会话和原实例有效，失去确认时见[窗口校准][frontend]。[编辑与继续][conversation]在 Web 直接应用响应流，在 Tauri 读取响应状态并以原生推送更新正文，避免重复追加。
 
 | 序号 | 有效范围与用法 |
@@ -119,7 +121,7 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 | `version` | 单次执行快照的版本，防止过期状态覆盖新状态。 |
 | `revision` | 会话的持久修订号，提示列表或详情重读。历史分页另用 `history_epoch`，执行补读另用 `afterSeq`。 |
 
-例如已应用第 12 条运行事件，下一条收到第 15 条。[桌面同步][sync]暂存重连期间的运行推送，查询会话运行快照并核对 Bridge 实例。对同实例的活动执行请求 `GET /v1/runs/{runId}/events?afterSeq=12`。核对实例、会话和执行后，按事件序号补读，再合入暂存推送，已经应用的第 15 条只展示一次。
+例如第 12 条运行事件已写入视图，第 13 条仍在批次里等待应用，此时连接中断。[桌面同步][sync]暂存补读期间的运行推送，查询会话运行快照并核对 Bridge 实例。若补读时仍只应用了前 12 条，就对同实例的活动执行请求 `GET /v1/runs/{runId}/events?afterSeq=12`。[增量队列][queue]用已入队位置去重、用已应用位置续读。第 13 条即使同时来自原批次和补读响应，也只展示一次。
 
 **日志有容量上限。** 即使 `truncated=true`，只要首条仍是第 13 条，就能补齐。首条已是第 14 条时，`gap_before_requested_seq=true`，同步层转而刷新当前会话历史。尚无视图的非当前会话不会提前消耗增量游标。终态快照过期或超出保留数量时，[执行运行时][py:AgentRuntime]同时淘汰对应日志。日志缺失可能返回 404，快照与日志的实例不一致返回 409。跨实例无法沿用旧游标，重读持久历史只能恢复已保存的内容。
 
@@ -194,12 +196,15 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 [notifications]: ../../../agent_bridge/src/agent_bridge/routes/notifications.py
 [py:SessionChangeBroker.record_change]: ../../../agent/src/agent/sessions/changes.py
 [push]: ../../../agent_bridge/src/agent_bridge/push/__init__.py
+[py:BridgeLifecycleController.track_subscription]: ../../../agent_bridge/src/agent_bridge/lifecycle.py
+[py:test_uvicorn_exits_with_a_push_client_that_never_disconnects]: ../../../agent_bridge/tests/test_push_channel.py
 [py:ListenerRegistry.fan_out_event]: ../../../agent/src/agent/runtime/listeners.py
 [py:ListenerRegistry.finish_run]: ../../../agent/src/agent/runtime/listeners.py
 [native]: ../../../frontend/src-tauri/src/push_subscriber.rs
 [conversation]: ../../../frontend/src/stores/conversation.ts
 [py:ListenerRegistry.run_event_journal]: ../../../agent/src/agent/runtime/listeners.py
 [sync]: ../../../frontend/src/stores/sessionSync.ts
+[queue]: ../../../frontend/src/stores/sessionSync/runEventQueue.ts
 [py:AgentRuntime]: ../../../agent/src/agent/runtime/__init__.py
 [py:test_shutdown_during_recovery_never_starts_the_dispatcher]: ../../../agent_bridge/tests/test_lifecycle.py
 [py:test_shutdown_calls_callback_only_after_successful_drain]: ../../../agent_bridge/tests/test_lifecycle.py
