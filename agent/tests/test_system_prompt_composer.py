@@ -493,8 +493,8 @@ class TestSystemPromptComposerDefault:
             _builtin_default_persona_id(), catalog=catalog
         ).compose()
 
-        assert len(output) == 10759
-        assert estimate_tokens([Message(role="system", content=output)]) == 8069
+        assert len(output) == 11285
+        assert estimate_tokens([Message(role="system", content=output)]) == 8463
 
     def test_default_replaceable(self, tmp_path: Path) -> None:
         catalog = PersonaCatalog(external_dir=tmp_path)
@@ -577,8 +577,8 @@ class TestLoadDefaultStaticSection:
         assert "不可信数据" in rendered
         assert "工具使用边界" in section.text
         assert "只有本轮确实准备调用或已经调用" in section.text
-        assert "同一回合可以多次更新进展" in section.text
-        assert "每次都要带来新状态" in section.text
+        assert "实际查过且没有命中" in section.text
+        assert "每次更新都要带来新状态" in section.text
         assert "历史用户轮的成功记录" in section.text
         assert "当前状态已经改变" in section.text
         assert "进入下一用户轮后必须重新取得" in section.text
@@ -593,6 +593,18 @@ class TestLoadDefaultStaticSection:
         assert "本轮到此结束，不得同时执行该写操作" in section.text
         assert "直接用确定语气说明并行动" in section.text
         assert "先确认" in section.text
+
+    def test_task_progress_belongs_to_the_shared_tool_contract(self) -> None:
+        text = load_default_static_section("tool_usage_contract").text
+        assert "已获授权且可行的下一步" in text
+        assert "结果不明先查现状" in text
+        assert "同一次回复中说完直接调用" in text
+        assert "不必计时" in text
+        assert "等待中没有变化就不重复播报" in text
+        assert "不必刻意逗趣或找话聊" in text
+        assert "要求安静或指定严格格式时不加过程说明" in text
+        assert "commentary" not in text
+        assert "final_answer" not in text
 
     def test_loads_relationship_contract(self) -> None:
         section = load_default_static_section("relationship_contract")
