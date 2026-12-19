@@ -13,7 +13,8 @@
 | `persona_switch_strategy.md` | `persona_switch_strategy` | 切换人格时的语言风格策略（保留事实、重塑表达层） |
 | `relationship_contract.md` | `relationship_contract` | 所有 persona 共用的关系目标、独立性与非操控底线 |
 | `untrusted_content.md` | `untrusted_content` | 第三方内容、工具结果与历史片段的指令权限和事实证据边界 |
-| `tool_usage_contract.md` | `tool_usage_contract` | 工具调用与工具结果陈述的通用边界（不虚构工具动作、不暴露工具机制） |
+| `tool_usage_contract.md` | `tool_usage_contract` | 任务推进、失败恢复、工作中的交流与工具事实边界，适用于有无原生阶段说明的普通对话 |
+| `assistant_phase.md` | `RunScope.system_prompt` 按条件追加 | 原生 `commentary` 与 `final_answer` 标记的用法，何时开口与推进任务由公共工具规则负责 |
 | `memory_consistency.md` | `memory_consistency` | 被追问记忆矛盾时的回应边界（不暴露存储机制、不圆机制故事） |
 | `output_contract.md` | `output_contract` | 跨通道的默认输出表达约束（Markdown、链接、代码、清单等格式边界） |
 | `channel_voice.md` | `channel` | 语音通道下的表达约束（文字通道默认不输出） |

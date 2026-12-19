@@ -26,6 +26,7 @@ from agent.filesystem import FilesystemService, ProtectedPathPolicy
 from agent.filesystem.tools import FilesystemOperationTool, RequestFilesystemAccessTool
 from agent.latency import RunLatencyContext, monotonic_ms
 from agent.system_prompt import IM_QQ_SURFACE
+from agent.system_prompt.assistant_phase import phase_instruction
 from agent.tool_runtime import ToolRunContext, ToolRunPolicy
 from agent.tool_runtime.evidence import evidence_result_meta, make_public_evidence
 from agent.tools.builtin.nearby_place_search import (
@@ -73,7 +74,10 @@ from agent import (
 )
 from llm_providers import (
     LanguageModel,
+    LanguageModelCapabilities,
     LLMActivity,
+    LLMAssistantItemDone,
+    LLMAssistantItemStart,
     LLMClient,
     LLMEmptyResponseError,
     LLMNetworkError,
@@ -1027,6 +1031,41 @@ def test_hidden_reasoning_activity_becomes_transient_model_status(tmp_path: Path
     assert statuses[0].after_tool is False
     assert any(status.phase == "reasoning" for status in statuses)
     assert all("reasoning" not in event.type for event in conv.session.events)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_task_instructions_survive_tool_continuation(tmp_path: Path, native: bool) -> None:
+    """首轮和工具续轮共用任务规则，只有原生模式追加阶段说明。"""
+
+    class Model(_ScriptedLLMClient):
+        capabilities = LanguageModelCapabilities("native" if native else "unavailable")
+
+    fake = Model(
+        script=[
+            [
+                LLMToolCallDelta(0, "call_1", "echo", '{"message":"hi"}'),
+                LLMTurnDone(stop_reason="tool_use"),
+            ],
+            [
+                LLMAssistantItemStart("reply", 0, "final_answer"),
+                LLMTextDelta("echo: hi", item_id="reply", output_index=0, phase="final_answer"),
+                LLMAssistantItemDone("reply", 0, "final_answer"),
+                LLMTurnDone(stop_reason="end_turn"),
+            ]
+            if native
+            else [LLMTextDelta("echo: hi"), LLMTurnDone(stop_reason="end_turn")],
+        ]
+    )
+    conv = _make_conversation(tmp_path, fake_llm=fake, registry=ToolRegistry([EchoTool()]))
+    list(conv.stream("检查回声"))
+
+    first, continuation = fake.received
+    assert continuation[-1]["role"] == "tool"
+    assert first[0] == continuation[0]
+    prompt = first[0]["content"]
+    assert prompt.count("## 推进任务") == 1
+    assert prompt.count("## 工作中的交流") == 1
+    assert prompt.count(phase_instruction()) == int(native)
 
 
 def test_tool_call_happy_path(tmp_path: Path) -> None:
