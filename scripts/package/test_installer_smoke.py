@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -186,19 +187,31 @@ def test_installer_timeout_fails_scenario_and_blocks_verification(
         )
 
 
-def test_run_smoke_cleans_isolated_state_on_keyboard_interrupt(monkeypatch) -> None:
+def test_run_smoke_cleans_isolated_state_on_keyboard_interrupt(tmp_path, monkeypatch) -> None:
     cleaned: list[bool] = []
     monkeypatch.setattr(installer_smoke, "verify_smoke_environment", lambda: None)
+    monkeypatch.setattr(installer_smoke, "_windows_paths", lambda: {"local": tmp_path})
+    monkeypatch.setattr(installer_smoke, "smoke_storage", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(
         installer_smoke,
-        "_run_smoke",
+        "_resolve_build_report",
+        lambda *_args, **_kw: (
+            {"candidate": {"buildId": "candidate"}},
+            tmp_path,
+            tmp_path,
+            tmp_path,
+        ),
+    )
+    monkeypatch.setattr(
+        installer_smoke,
+        "_exercise_installation",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
     )
     monkeypatch.setattr(installer_smoke, "cleanup_smoke_state", lambda: cleaned.append(True))
 
     with pytest.raises(KeyboardInterrupt):
         installer_smoke.run_smoke(
-            object(),
+            _roots(tmp_path),
             build_report_path=Path("unused.json"),
             installed_smoke=None,
             expected_verification_inputs=_inputs(),
@@ -281,6 +294,8 @@ def test_protocol_change_remeasures_retained_candidate_without_rebinding_old_rep
     original_build = build_report.read_bytes()
     monkeypatch.setattr(installer_smoke, "_windows_paths", lambda: {"local": tmp_path})
     monkeypatch.setattr(installer_smoke, "SMOKE_DISK_MARGIN_BYTES", 0)
+    monkeypatch.setattr(installer_smoke, "smoke_storage", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(installer_smoke, "cleanup_smoke_state", lambda: None)
     # Exercise the report lifecycle without executing any Windows installer scenario.
     monkeypatch.setattr(
         installer_smoke, "_scenario", lambda name, fn: {"name": name, "result": "passed"}

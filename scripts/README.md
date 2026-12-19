@@ -214,7 +214,7 @@ Python通知代码调整后可显式执行 `restart-bridge`，复用前端的 `r
 
 > frozen runtime 的 doctor 还覆盖 QQ 授权详情/按钮序列化、可信 run、单次审批回调与旧按钮拒绝。它使用本地假传输，不发送 QQ 消息、不调用 LLM，也不替代真实 QQ 客户端联合验收。
 
-> 构建存储由 `build-storage` 统一管理。未配置时 package 保持既有默认根；配置 `buildRoot` 后标准构建按类别使用仓库外目录。显式 package state/release 覆盖仍有效，实际路径以 `package plan` 为准。快速状态查询不安装构建依赖；精确扫描用 `--scan`。构建前默认按需安全回收，满足空间与预算要求即停止；额外的构建后维护默认关闭，仅在显式启用的类别中执行；旧目录需接管并确认旧消费者退出，安装包、manifest、native symbols 与必要证据均不在缓存回收范围。`version-status` 查询稳定产品版本、本机最新有效正式制品和下一 trusted-beta 版本；准备安装到当前机器时先用 `production-install-plan` 读取真实 production 注册表、active receipt 与 build identity，实际构建再附带 `--for-current-install`，降级会在创建 build workspace 前被拒绝。`version-set <semver>` 显式同步稳定产品版本。每个开发周期用 `trusted-beta-configure <next-stable-semver>` 配置一次下一稳定版本，之后脚本自动生成 `<target>-beta.<UTC YYYYMMDD>.<sequence>`；`--trusted-beta --local-test` 沿用该下一 beta 版本，只把制品标记为不可发布。正式 release 与可分发 trusted-beta 都要求 clean worktree 且同一制品不可覆盖；验证未提交代码时使用 `--local-test`，产物会标记 `NOT-FOR-DISTRIBUTION`。
+> [构建存储管理](#构建存储管理)负责空间预检、安全回收和授权位置之间的自动切换。`package plan` 可预览各卷需求，实际构建会重新核对。`version-status` 查询稳定产品版本、本机最新有效正式制品和下一 trusted-beta 版本；准备安装到当前机器时先用 `production-install-plan` 读取真实 production 注册表、active receipt 与 build identity，实际构建再附带 `--for-current-install`，降级会在创建 build workspace 前被拒绝。`version-set <semver>` 显式同步稳定产品版本。每个开发周期用 `trusted-beta-configure <next-stable-semver>` 配置一次下一稳定版本，之后脚本自动生成 `<target>-beta.<UTC YYYYMMDD>.<sequence>`；`--trusted-beta --local-test` 沿用该下一 beta 版本，只把制品标记为不可发布。正式 release 与可分发 trusted-beta 都要求 clean worktree 且同一制品不可覆盖；验证未提交代码时使用 `--local-test`，产物会标记 `NOT-FOR-DISTRIBUTION`。
 
 > 桌面端额外需要 **Node 22+ / pnpm（`corepack enable pnpm`）/ Rust（[rustup.rs](https://rustup.rs)）**；`setup` 会检测并提示，但不替你装系统级工具。只想跑后端 CLI 可忽略这三项。
 
@@ -245,7 +245,7 @@ Python通知代码调整后可显式执行 `restart-bridge`，复用前端的 `r
 | `command-runtime/` 宿主命令与工作区预留 | `host-lifecycle-probe` 在 Windows 临时用户目录和独立 Job 中经真实宿主工具执行固定离线夹具，覆盖正常退出、非零退出、取消、超时、执行器丢失和根退出后仍存活的子进程。增加跨会话对照，在另一命令留下子进程时验证 12 次正常退出和一次超时。核对产品 Job、两类工作区预留、业务结果与下一条健康命令。执行器丢失用例显式关闭并重开隔离运行时。只使用已校验的本机固定后端，不读生产沙箱身份，不初始化沙箱，不提权，不请求模型。报告及同名 `.sources.zip` 必须使用新路径。mac/linux 返回 `not_applicable` | `./scripts/command-runtime/run.sh host-lifecycle-probe --report <新JSON路径>` | `.\scripts\command-runtime\run.ps1 host-lifecycle-probe --report <新JSON路径>` |
 | `command-runtime/` 受限命令故障与受管 Python 验收 | Windows 仅在候选隔离 GUI 已关闭、同一 installer-smoke 身份仍为 `guarded` 时串行运行。默认 `--case lifecycle` 对两种工具各丢弃一次真实启动成功回复，保留后续退出通知，并验证受限命令的非零退出、取消、超时、执行器丢失、存活后代和重开后的健康调用。另用 `--case managed-recovery` 验证同一候选的受管 Python 准备、重建及后续执行。两个 case 各用新报告和独立临时目录，禁止生产身份、初始化、修复和提权。外层 Job 限时 480/900 秒，清场不计为业务结清。 | `./scripts/command-runtime/run.sh workspace-failure-lifecycle-probe --help`（非 Windows 不运行） | `.\scripts\command-runtime\run.ps1 workspace-failure-lifecycle-probe --case lifecycle --smoke-build-report <标准构建报告> --release-sha256 <构建时的release.json摘要> --approved-plan <保护摘要> --report <新JSON路径>` |
 | `command-runtime/` 跨重启预留核对 | 只覆盖并恢复本脚本使用的三个环境变量，保留其它变量及 Windows 子进程继承的空值。Windows 下 `prepare` 创建合成的未知预留，输出 `fixture_id` 与 `receipt_sha256`。用户自行在同一机器选择“重新启动”后，以同一用户和同一份源码运行 `verify`，传入原始标识和摘要。脚本不会重启系统，不启动业务进程，不使用生产会话、沙箱或模型，不提权。测试目录通常为 `%LOCALAPPDATA%\agent-friend-reboot-probe-<ID>`，保留 `prepare.json` 和 `verified.json` 供复核，验收后可自行移除对应的测试目录。mac/linux 返回 `not_applicable` | `./scripts/command-runtime/run.sh workspace-reboot-probe --case prepare`，复验用 `--case verify --fixture-id <ID> --receipt-sha256 <摘要>` | `.\scripts\command-runtime\run.ps1 workspace-reboot-probe --case prepare`，复验用 `--case verify --fixture-id <ID> --receipt-sha256 <摘要>` |
-| `build-storage/` | 轻量配置、盘点、缓存回收、保留与中断操作核对；仅需已安装的 Python 3.12，不同步项目依赖 | `./scripts/build-storage/run.sh status\|inventory --scan\|gc [--apply]` | `.\scripts\build-storage\run.ps1 status\|inventory --scan\|gc [--apply]` |
+| `build-storage/` | [配置首选与备选根、盘点、回收、复核固定与中断对象](#构建存储管理)。仅需已安装的 Python 3.12，不同步项目依赖 | `./scripts/build-storage/run.sh status\|inventory [--scan]\|configure --fallback-root PATH\|gc [--apply]` | `.\scripts\build-storage\run.ps1 status\|inventory [--scan]\|configure --fallback-root PATH\|gc [--apply]` |
 | `setup/` | 一键环境初始化（检查 uv → `uv sync` → 准备固定命令运行时 → 提示配置系统凭据 → 尽力装前端依赖 → 检查 cargo（桌面开发）和 rustfmt（完整 Rust 检查）；命令运行时失败会阻止 setup，缺 node/pnpm/Rust 只提示不报错） | `./scripts/setup/run.sh [--clean]` | `.\scripts\setup\run.ps1 [--clean]` |
 | `command-runtime/` | 准备、校验并输出产品固定版本的官方 Codex 命令运行时；`ensure` 使用按 vendor lock 内容寻址的用户级共享 cache，供 setup/dev/bridge 幂等调用并跨 worktree 复用，下载或完整性失败会阻止开发 runtime；`dev status/stop` 保持只读。`status` 检查产品隔离的 Windows 沙箱身份，`setup` 通过管理员流程初始化或修复，提权前由宿主准备目录；旧目录访问失败时只为当前用户补充明确产品目录的权限及 Codex home 内的继承权限，保留其它 ACE 与受保护子目录 ACL；已授权命令的有界自动恢复可进入同一流程；`home-smoke --home <已有沙箱目录> --report <JSON路径>` 是 Windows 专项，验证管理员新建配置的可读性，并用真实只读/可写命令验证宿主目录修复，禁止重新初始化共享沙箱账户，无网络、无真实 LLM；`smoke` 无网络、无真实 LLM 地验证 buffered、streaming、显式 host-user、模型可见精确终止、只读沙箱与直接 PowerShell argv；`network-smoke` 显式访问 GitHub API，验证公共 Tool 的 managed HTTPS 通道；`skill-install-smoke` 把公开测试 Skill 安装进隔离临时 catalog 并验证无重启发现 | `./scripts/command-runtime/run.sh ensure\|prepare\|doctor\|path\|status\|setup\|smoke\|network-smoke\|skill-install-smoke\|home-smoke` | `.\scripts\command-runtime\run.ps1 ensure\|prepare\|doctor\|path\|status\|setup\|smoke\|network-smoke\|skill-install-smoke\|home-smoke` |
 | `agent-friend-guide/` | 准备并校验受管的公开 Guide checkout；`verify` 只读并在成功/失败时回显 checkout 身份，非默认 `--guide-repo` 必须配 `--guide-commit <预期完整 SHA>`，不联网确认最新版本或自动更新，dirty 状态表示校验工作树而非已提交快照；生成完整 Skill ZIP + 兼容 manifest，或通过 `gh` 以 draft-assets-publish 顺序创建并复核 immutable release；仅在桌面基线需要刷新时从已提交且 origin 可见的精确 commit 同步 builtin。包允许 references/scripts/assets 等任意正常资源，构建和更新均不执行包内脚本 | `./scripts/agent-friend-guide/run.sh prepare\|status\|verify ...` / `build-release\|publish-release --release-sequence N --min-product-version X --max-product-version-exclusive Y ...` / `sync --guide-commit SHA` | `.\scripts\agent-friend-guide\run.ps1 prepare\|status\|verify ...` / `build-release\|publish-release --release-sequence N --min-product-version X --max-product-version-exclusive Y ...` / `sync --guide-commit SHA` |
@@ -357,33 +357,61 @@ NSIS 模板适配对受控 payload 的规范绝对路径使用 Windows 扩展长
 
 管理命令需要本机已有 Python 3.12，缺少时提示安装，不自动下载解释器或创建 `.venv`。下面以 Windows 为例，macOS/Linux 使用对应 `run.sh`。
 
+### 查看状态与构建计划
+
 ```powershell
 .\scripts\build-storage\run.ps1 status
-.\scripts\build-storage\run.ps1 inventory --scan
-.\scripts\package\run.ps1 plan --purpose runtime-verify --state-dir D:\agent-friend-packaging
-.\scripts\build-storage\run.ps1 configure --build-root D:\agent-friend-builds --budget-gib 80 --low-water-gib 60
-.\scripts\build-storage\run.ps1 configure --automatic on --category package-cache --category package-build
-.\scripts\build-storage\run.ps1 gc --scan
-.\scripts\build-storage\run.ps1 gc --apply
-.\scripts\build-storage\run.ps1 pin --object-id <ID> --reason "等待检查"
-.\scripts\build-storage\run.ps1 unpin --object-id <ID>
+.\scripts\build-storage\run.ps1 inventory --root D:\agent-friend-packaging
+.\scripts\package\run.ps1 plan --purpose all
 ```
 
-盘符只是显式配置示例，不会自动选择或迁移已有目录。标准构建入口默认按需回收本仓库已登记且空闲、未受保护的构建缓存和中间目录，统一满足缓存预算与本次各卷所需空间后立即停止；不会为了固定低水位继续删除，也不会仅因缓存过期就清理。pin、保留期、活动状态、对象锁和归属校验始终优先，安装包、manifest、symbols、下载缓存及用户资产不参与回收。构建前回收无需启用持久自动维护配置。
+`status` 和 `inventory` 默认只读，合并已登记目录、首选与备选根、历史已知根（包括 `~/.cache/agent-friend`）。`--root` 可重复传入，只增加发现范围，不授权换盘或接管。查看 `coverage`、`discoveryErrors` 和 `summary.sizeComplete` 区分已覆盖范围和实际测量完整性。快速盘点只枚举有限层级，未知或过期体积不能当作零。`inventory --scan` 递归测量并刷新已登记对象的统计记录。`package workspace-status` 复用统一盘点。
 
-`configure --automatic on/off` 与 `automaticCategories` 只控制构建结束后的可选维护，默认关闭；类别可选择 `package-cache`、`package-build`、`dev`、`rust-check`、`runtime-regression`。默认预算 80 GiB；可选维护/显式 GC 的低水位为 60 GiB、闲置缓存期限为 7 天；失败/等待续跑工作区默认保留 48 小时。体积是逻辑文件大小，实际释放量以删除后重新读取的卷空间为准。
+`package run.* plan --purpose runtime-verify|runtime|installer|all|installer-smoke-build` 只预览。`storage.locations` 列出各处的空间需求，`paths.state` 和 `paths.work` 展示本次预览选中的位置。顶层 `allowed` 综合各卷可用量、并发预留和缓存预算，不预支 `storage.candidates` 可能释放的空间。即使预览选中备选盘，实际构建仍会先在首选盘尝试回收并复核。预览不能代替 Guide、冻结及安装验证。
 
-`package workspace-status` 复用统一目录盘点，`workspace-gc` 仍仅回收 package 类别。`build-storage inventory --root <PATH>` 可增加只读发现根；默认合并受管记录、当前与历史已知根，说明未管和可接管范围。快速查询仅有限枚举布局，不递归读取所有缓存；`--scan` 显式更新体积，取消或读取失败标记不完整，不当成零占用。重叠根不重复计数，未知目录不取得删除资格。仓库内旧 target、虚拟环境和全局依赖缓存不被自动接管。
+### 本机配置与自动回收
 
-旧 package 目录先执行 `package run.ps1 workspace-adopt --path <ABSOLUTE_PATH>` 预览；核实目标后加 `--apply`。接管后默认 pin，确认旧构建进程及其后代全部退出再 unpin。未知目录、错误 identity、链接或 junction 都拒绝接管删除。
+没有配置备选根的机器继续使用原位置。以下命令会立即保存本机配置，按需单独执行。示例保留当前首选根，授权 D 盘的一个仓库外目录承接新构建。
+
+```powershell
+.\scripts\build-storage\run.ps1 configure --fallback-root D:\agent-friend-builds
+.\scripts\build-storage\run.ps1 configure --budget-gib 80 --low-water-gib 60 --reclaim-target-gib 80
+```
+
+`--build-root <PATH>` 设置首选根。一次 `configure` 中可重复传入 `--fallback-root <绝对路径>`，按顺序替换整个备选列表。`configure --clear-fallback-roots` 清空备选列表。设置仅影响后续选址，不搬迁已有目录。标准入口在仓库外按用途、仓库和工作树隔离可再生成的构建目录。为兼容旧工作树，备选根和回收目标单独保存在 `config.json` 同目录的 `placement.json` 中，统一通过 `configure` 管理。
+
+| 约束 | 默认值 | 行为 |
+|---|---|---|
+| 各盘剩余空间低水位 | 60 GiB | 结合已有预留与本次写入估算剩余量，低于水位时尝试安全回收。 |
+| 各盘回收目标 | 80 GiB | 达标后停止额外回收。未达目标但满足实际空间与预算要求时提示压力并继续。 |
+| 本仓库受管缓存预算 | 80 GiB | 跨根统计逻辑占用，受保护对象仍计入。切换位置不会重置预算。 |
+| 闲置缓存及失败现场 | 7 天、48 小时 | 失败和待续跑工作区默认保护 48 小时。到期不自动解除人工固定。 |
+
+标准入口先在首选位置按需回收，以实测空间复核。仍不足时依次评估授权备选位置，必要时也在备选盘回收。仅当所有允许的安排都不满足空间要求时，才需要用户处理容量问题。按报告核对每个卷的可用量、固定写入、回收结果和缺口，权限、锁或身份冲突单独处理。
+
+任务触发的空间维护无需打开 `--automatic`。`configure --automatic on --category package-cache --category package-build` 额外启用指定类别的建后维护，处理闲置过期等对象。`configure --automatic off` 关闭该项，默认关闭。可选类别还有 `dev`、`rust-check` 和 `runtime-regression`。
+
+### 固定位置与跨盘续跑
+
+- 打包使用 `--state-dir` 或 `AGENT_FRIEND_PACKAGE_STATE_DIR` 时，限定本次构建位置。`--releases-dir` 或 `AGENT_FRIEND_RELEASES_DIR` 指定制品库。临时切换只影响新工作文件，不改写首选配置。制品、符号、临时文件和安装验证仍需满足实际写入卷的空间要求。
+- 在 `plan --purpose installer` 中用 `--reuse-build-id <ID>` 指定已保留的 runtime，在 `plan --purpose installer-smoke-build` 中用 `--smoke-baseline-build-id <ID>` 指定历史基线。执行时沿用精确身份，隔离安装验证传入原 `--smoke-build-report`。即使首选盘恢复可用，也不猜测新路径或替换候选。
+- Windows 开发准备要检查命令运行时、执行环境等固定目录。启动助手按 `dev` 类别登记，使用独立的 `desktop-launcher` 编译目录，运行期间保留程序及匹配的身份清单。Tauri 开发、Rust 检查与原生专项使用受管 target。`CARGO_TARGET_DIR` 可限定这些 target，Rust 检查两阶段共用该值，不接受单阶段 `--target-dir`。运行时回归的 `unit` 和 `stress` 以显式 `--target-dir` 优先。启动助手不继承该覆盖。
+
+### 历史接管与人工维护
+
+`build-storage run.* gc` 预览回收候选。`package run.* workspace-gc` 限定在打包类别。显式清理需加 `--apply`。仅处理归属明确、已登记且未被活动任务、锁、固定或保留期保护的对象。安装包、manifest、符号、必要证据、共享下载缓存和用户资产不随缓存回收。仓库内旧 target、虚拟环境及全局依赖缓存不自动接管。
+
+`build-storage run.* pin --object-id <ID> --reason <原因>` 固定对象。验收结束后查看 `status` 的 `pinReview`，按对象、原工作树及理由复核。确认依赖已结束且获准解除时才用 `unpin --object-id <ID>`。
+
+旧打包目录先执行 `package run.* workspace-adopt --path <ABSOLUTE_PATH>` 预览，核实目标并获准后加 `--apply`。接管后默认 pin，确认旧构建进程及其后代全部退出再 unpin。未知目录、错误身份、链接或 junction 都拒绝接管删除。
 
 原 workspace receipt 缺失时，纯 `build-cache/cargo-target` 可用 `workspace-adopt --path <PATH> --cargo-evidence` 预览。脚本校验固定目录布局、当前仓库身份、Cargo 标记及有限 `.d` 记录中的唯一源码根，并要求源码路径哈希匹配 worktree ID；有效归属证据先保存到稳定控制目录，再允许显式 `--apply` 登记。该参数不回退损坏的既有 receipt，不表示进程已停止；解除 pin 前仍须确认使用者。build-storage 的 `adopt` 同样支持此参数。
 
-`build-storage run.* gc --only-object-id <ID> [--only-object-id <ID> ...]` 仅预览指定对象中的策略候选；加 `--apply` 后复用标准 collector。达到容量/空间目标会停止，pin/保留期/运行保护不可绕过；没有匹配对象时报错。Windows/macOS/Linux 双端入口语义相同。
+`build-storage run.* gc --only-object-id <ID> [--only-object-id <ID> ...]` 仅预览指定对象中的策略候选。加 `--apply` 后执行标准回收，不能绕过固定、保留期或运行保护。对象未登记时报错，已登记但受保护的对象不会成为候选。
 
 纯冻结验证使用 `package run.* runtime-verify --local-test` 并传既有必需的 Guide/verification 参数；成功后归档报告并回收工作区。`runtime` 保持分步续跑用途，后续仍必须提供精确 `--reuse-build-id`。完整安装包及 symbols 保留在 release 根。
 
-开发、Rust 检查与 runtime 回归入口均使用受保护的仓库外 target。`CARGO_TARGET_DIR` 可显式覆盖；Rust check 两阶段共同使用该值，不接受只影响单阶段的 `--target-dir`。未接管的旧 target 可继续使用，但不会自动删除。构建前统一检查预算、实际卷空间及其它操作的预留，必要时安全回收；保护期间为并发操作预留容量。运行中对象的占用按已有体积与所属操作的预留增长量保守估算，每个操作的预留只计一次；无法估算的对象仍阻塞准入。安全回收后仍不足时报告缺口，不降低门槛或解除保护。
+运行中对象按已有体积与所属操作的预留增长量保守估算，每个操作的预留只计一次。无法估算时保留保护并报告。`build-storage run.* benchmark` 仅在隔离夹具中比较快速盘点和递归计数，不扫描或清理真实缓存。
 
 Windows 源码与构建根分属不同卷时，Tauri 封装使用源码卷上的临时 junction 读取资源，实际 payload 仍留在受管构建卷；正常结束只移除已核实的链接，不递归删除其目标。通用接管和缓存删除仍拒绝链接。
 
@@ -393,10 +421,16 @@ Windows 源码与构建根分属不同卷时，Tauri 封装使用源码卷上的
 
 `package run.* artifact-status` 查看制品及保护原因。`artifact-configure --automatic on --keep-count 3 --keep-days 14` 默认预览策略影响，加 `--apply` 才保存；自动维护只在成功构建后执行。默认关闭，按 platform/distribution/profile 分组，最近 3 份或 14 天内均保留（数量是保底，不是硬上限）。
 
-历史包通过 `artifact-adopt --path <精确制品目录>` 预览，显式 `--apply` 登记；新生成 local-test 由发布入口登记。未登记、损坏和未知制品不自动删除。`artifact-pin --path <目录> --reason <原因>` 保护人工验收或验证依赖，`artifact-unpin --path <目录>` 解除；installer-smoke profile 始终保护。
+历史包通过 `artifact-adopt --path <精确制品目录>` 预览，显式 `--apply` 登记。新生成 local-test 由发布入口登记。未登记、损坏和未知制品不自动删除。`artifact-pin --path <目录> --reason <原因>` 保护人工验收或验证依赖，`artifact-unpin --path <目录>` 解除人工固定。
 
-`artifact-gc` 预览，`artifact-gc --apply` 执行显式清理，不要求启用自动策略；执行复用 release-root 锁并复核最新身份与保留状态。正式包及 `_symbols` 不进入目标。删除日志持久化在稳定控制目录，部分失败用 `artifact-retry --path <精确目录> --apply` 复核后续删，未知新增内容阻止重试。以上命令均支持 `--releases-dir`，不加载构建依赖。Windows 用 `.\scripts\package\run.ps1`，macOS/Linux 用 `./scripts/package/run.sh`。
+`installer-smoke` 包默认保持验证保护，矩阵通过后仍可能用于复验、基线或发布。用以下命令预览单个包的收尾条件。
 
-`build-storage run.* benchmark` 只在自动移除的隔离 fixture 中比较快速盘点与递归计数，输出环境、样本规模和耗时；不扫描或清理真实缓存。`package run.* plan --purpose runtime-verify|runtime|installer|all|installer-smoke-build` 展示对应用途与生命周期；顶层 `allowed` 合并空间、并发预留与缓存预算，不应只读 `space.allowed`。计划不执行回收，也不代替实际构建时的安全回收与验证门禁。
+```powershell
+.\scripts\package\run.ps1 artifact-close-validation --path <精确制品目录> --smoke-build-report <构建报告> --smoke-report <矩阵报告>
+```
+
+仅在验收与复用全部结束、有明确依据并获准收尾时追加 `--reason <依据> --confirm-no-dependencies --apply`。脚本核对登记、固定状态、候选与基线依赖、报告及制品身份。收尾保存验证证据，让该包进入独立数量和期限策略，不直接删除。再次使用时恢复保护。
+
+`artifact-gc` 预览，`artifact-gc --apply` 执行显式清理，无需启用自动策略。执行时复用 release-root 锁并复核最新身份与保留状态。正式包及 `_symbols` 不进入目标。删除日志持久化在稳定控制目录，部分失败用 `artifact-retry --path <精确目录> --apply` 复核后续删，未知新增内容阻止重试。以上命令均支持 `--releases-dir`，不加载构建依赖。Windows 用 `.\scripts\package\run.ps1`，macOS/Linux 用 `./scripts/package/run.sh`。
 
 Windows 安装器的隔离矩阵还会在复制主程序前强制结束一个测试安装进程，再运行同一安装器，检查两次日志独立、阶段起止时间完整。导出诊断压缩包时可在 `install/attempts/index.json` 查看最近五次安装尝试。

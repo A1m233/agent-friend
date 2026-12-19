@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from paths import (
+    BuildPaths,
     PackageRoots,
     create_build_paths,
     path_identity,
@@ -254,7 +255,10 @@ def apply_workspace_gc(roots: PackageRoots, report: dict[str, Any]) -> dict[str,
                     if not child.is_dir():
                         raise RuntimeError(f"unexpected package cache entry: {child}")
                     paths = create_build_paths(candidate_roots, build_id="gc-safety-context")
-                    safe_cache_rmtree(child, build_paths=paths)
+                    # This older inventory explicitly identified the original cache, never
+                    # the managed sibling selected for a new build.
+                    legacy = replace(paths, cargo_target_dir=cache_root / "cargo-target")
+                    safe_cache_rmtree(child, build_paths=legacy)
                 cache_root.rmdir()
         else:
             raise RuntimeError(f"unsupported workspace cleanup kind: {kind}")
@@ -283,19 +287,18 @@ def cleanup_build_after_success(roots: PackageRoots, build_id: str) -> None:
         safe_rmtree(paths.build_dir, build_paths=paths)
 
 
-def cleanup_smoke_builds_after_success(roots: PackageRoots, build_report_path: Path) -> list[str]:
-    value = json.loads(build_report_path.read_text(encoding="utf-8"))
-    baseline = value.get("baseline")
-    candidate = value.get("candidate")
-    if not isinstance(baseline, dict) or not isinstance(candidate, dict):
-        raise RuntimeError("installer smoke build report is incomplete for workspace cleanup")
-    build_ids = [str(baseline.get("buildId", "")), str(candidate.get("buildId", ""))]
-    if any(not build_id for build_id in build_ids):
-        raise RuntimeError("installer smoke build report lacks build ids for workspace cleanup")
+def cleanup_smoke_builds_after_success(candidate: BuildPaths, baseline: BuildPaths) -> list[str]:
+    """Use the exact verified roots; a mutable report cannot retarget cleanup."""
+    from build_storage import Storage
+    from build_storage.execution import complete_build
+
+    storage = Storage(candidate.roots.repo_root)
     deleted: list[str] = []
-    for build_id in dict.fromkeys(build_ids):
-        cleanup_build_after_success(roots, build_id)
-        deleted.append(build_id)
+    for fixture in dict.fromkeys((candidate, baseline)):
+        complete_build(storage, fixture.build_dir, remove=True, outcome="passed")
+        if fixture.build_dir.exists():
+            raise RuntimeError(f"unresolved installer fixture ownership: {fixture.build_id}")
+        deleted.append(fixture.build_id)
     return deleted
 
 

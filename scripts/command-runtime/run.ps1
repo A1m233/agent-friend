@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+# dev passes --dev-storage to reserve the fixed cache volume only for cold preparation.
 # home-smoke --home PATH --report FILE verifies Windows host ACL recovery without provisioning.
 # lifecycle-probe --report NEW_FILE observes isolated host/RPC behavior, not sandbox readiness.
 # host-lifecycle-probe --report NEW_FILE checks real host commands, cross-session Job isolation and workspace leases.

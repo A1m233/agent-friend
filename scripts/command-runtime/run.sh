@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# dev passes --dev-storage to reserve the fixed cache volume only for cold preparation.
 set -euo pipefail
 # home-smoke --home PATH --report FILE verifies Windows host ACL recovery without provisioning.
 # lifecycle-probe --report NEW_FILE observes isolated host/RPC behavior, not sandbox readiness.

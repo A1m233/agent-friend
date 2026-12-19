@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -36,6 +38,67 @@ def test_candidate_guard_requires_exact_installer():
     with pytest.raises(ValueError):
         STRESS.candidate_guard(manifest(), Path("other.exe"), "candidate-123")
     STRESS.candidate_guard(manifest(), Path("candidate.exe"), "candidate-123")
+
+
+@pytest.mark.parametrize("reclaimed", [True, False])
+def test_stress_protects_exact_staging_and_reserves_actual_volumes(
+    tmp_path, monkeypatch, reclaimed
+):
+    roots = SimpleNamespace(state_pinned=False)
+    local = tmp_path / "local"
+    artifacts = tmp_path / "output"
+    candidate = tmp_path / "other-volume" / "candidate-123"
+    build = SimpleNamespace(
+        build_dir=candidate,
+        runtime_stage=candidate / "runtime",
+        payload_stage=candidate / "payload",
+    )
+    if not reclaimed:
+        build.runtime_stage.mkdir(parents=True)
+        build.payload_stage.mkdir()
+    events = []
+
+    def find(checked, build_id, *, smoke, from_report):
+        assert checked is roots and build_id == "candidate-123" and smoke and from_report
+        return None if reclaimed else build
+
+    @contextmanager
+    def reserve(checked, **kwargs):
+        assert checked is roots
+        assert kwargs == {
+            "install_volume": local,
+            "install_bytes": 40 if reclaimed else 9,
+            "fixtures": set() if reclaimed else {candidate},
+            "report_root": artifacts,
+        }
+        events.append("reserve")
+        yield
+        events.append("release")
+
+    def protect(checked, *, candidate_build_id):
+        assert checked is roots and candidate_build_id == "candidate-123"
+        events.append("protect")
+
+    def exercise(*args):
+        events.append("install")
+        assert args[-1]["requiredBytes"] == (40 if reclaimed else 9)
+        return True
+
+    for name, module in {
+        "storage_governance": SimpleNamespace(find_build=find, smoke_storage=reserve),
+        "release_retention": SimpleNamespace(protect_smoke_use=protect),
+        "workspace_gc": SimpleNamespace(PACKAGE_MIN_FREE_BYTES=40),
+        "installer_smoke": SimpleNamespace(_smoke_disk_need=lambda *_: 9),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        STRESS, "shutil", SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=42))
+    )
+    monkeypatch.setattr(STRESS, "_exercise_stress", exercise)
+    assert STRESS._admit_stress(
+        roots, Path("candidate.exe"), manifest(), {"local": local}, artifacts, 60
+    )
+    assert events == ["reserve", "protect", "install", "release"]
 
 
 def test_environment_removes_provider_secrets_and_runtime_overrides():

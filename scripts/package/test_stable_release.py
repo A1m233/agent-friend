@@ -77,17 +77,21 @@ def test_dispatch_passes_pinned_worktree_and_rejects_direct_run(product, monkeyp
         source_checkout.release_checkout_source(product)
     invocations = []
 
+    def select(args):
+        invocations.append("preflight")
+        return [*args, "--state-dir", str(product.parent / "selected")]
+
+    monkeypatch.setattr(dispatch, "_select_build_roots", select)
+
     def invoke(command, *, cwd, env=None):
         assert cwd == product
-        if "storage-preflight" in command:
-            invocations.append("preflight")
-        else:
-            checkout = Path(command[command.index("--project") + 1])
-            assert checkout != product and env[source_checkout.OWNER_ENV] == str(product)
-            monkeypatch.setenv(source_checkout.OWNER_ENV, str(product))
-            pin = source_checkout.release_checkout_source(checkout)
-            assert pin["commit"] == _git(product, "rev-parse", "HEAD")
-            invocations.append("runtime")
+        assert command[-2:] == ["--state-dir", str(product.parent / "selected")]
+        checkout = Path(command[command.index("--project") + 1])
+        assert checkout != product and env[source_checkout.OWNER_ENV] == str(product)
+        monkeypatch.setenv(source_checkout.OWNER_ENV, str(product))
+        pin = source_checkout.release_checkout_source(checkout)
+        assert pin["commit"] == _git(product, "rev-parse", "HEAD")
+        invocations.append("runtime")
         return 0
 
     monkeypatch.setattr(dispatch.subprocess, "call", invoke)
@@ -111,6 +115,7 @@ def test_other_package_paths_do_not_fetch_main(tmp_path, monkeypatch, args):
     monkeypatch.setattr(dispatch, "maybe_relay", lambda _: None)
     monkeypatch.setattr(sys, "argv", ["dispatch.py", *args])
     monkeypatch.setattr(dispatch, "fetch_release_main", lambda _: pytest.fail("unexpected fetch"))
+    monkeypatch.setattr(dispatch, "_select_build_roots", lambda args: args)
     monkeypatch.setattr(dispatch.subprocess, "call", lambda *a, **kw: 0)
     assert dispatch.main() == 0
 

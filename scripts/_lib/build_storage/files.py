@@ -60,12 +60,31 @@ def safe_directory(path: Path, repo: Path, control: Path) -> Path:
     return target
 
 
+class VolumeUnavailable(OSError):
+    """The entire drive is absent. Missing individual files are a separate failure."""
+
+
 def nearest_existing(path: Path) -> Path:
     while not path.exists():
         if path.parent == path:
-            raise ValueError(f"cannot identify volume for {path}")
+            raise VolumeUnavailable(f"cannot identify volume for {path}")
         path = path.parent
     return path
+
+
+def managed_target(path: Path) -> Path:
+    """Keep a deterministic sibling when a legacy target predates ownership records."""
+    for candidate in (path, path.with_name(path.name + "-managed")):
+        target = no_links(candidate)
+        if (target / MARKER).exists():
+            no_links(target / MARKER)
+            return target
+        if not target.exists() or not any(target.iterdir()):
+            # Keep using the sibling if an old directory was subsequently removed.
+            if candidate == path and (path.with_name(path.name + "-managed") / MARKER).is_file():
+                continue
+            return target
+    raise ValueError(f"existing unmanaged directories require explicit adoption: {path}")
 
 
 def volume(path: Path) -> tuple[str, int]:

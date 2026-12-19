@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop"
-# Build admission reclaims only necessary safe caches; --automatic controls post-build maintenance.
+# --fallback-root authorizes ordered alternatives. --reclaim-target-gib sets the free-space goal.
 # inventory --root discovers history without adoption; reconcile --outcome records confirmed exit.
 # adopt --cargo-evidence verifies receipt-less Cargo caches; gc --only-object-id narrows policy targets.
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)

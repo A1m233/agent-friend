@@ -32,6 +32,7 @@ def main() -> int:
             "artifact-status",
             "artifact-configure",
             "artifact-adopt",
+            "artifact-close-validation",
             "artifact-pin",
             "artifact-unpin",
             "artifact-gc",
@@ -40,6 +41,8 @@ def main() -> int:
     )
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--releases-dir", type=Path)
+    parser.add_argument("--reuse-build-id")
+    parser.add_argument("--smoke-baseline-build-id")
     parser.add_argument("--scan", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--path", type=Path)
@@ -47,6 +50,9 @@ def main() -> int:
     parser.add_argument("--automatic", choices=("on", "off"))
     parser.add_argument("--keep-count", type=int)
     parser.add_argument("--keep-days", type=int)
+    parser.add_argument("--smoke-build-report", type=Path)
+    parser.add_argument("--smoke-report", type=Path)
+    parser.add_argument("--confirm-no-dependencies", action="store_true")
     parser.add_argument("--reason")
     parser.add_argument(
         "--purpose",
@@ -54,8 +60,17 @@ def main() -> int:
         choices=("runtime-verify", "runtime", "installer", "all", "installer-smoke-build"),
     )
     args = parser.parse_args()
+    if (args.reuse_build_id or args.smoke_baseline_build_id) and args.step not in {
+        "plan",
+        "storage-preflight",
+    }:
+        parser.error("build dependencies require plan or storage-preflight")
     if args.cargo_evidence and args.step != "workspace-adopt":
         parser.error("--cargo-evidence requires workspace-adopt")
+    if args.step != "artifact-close-validation" and (
+        args.smoke_build_report or args.smoke_report or args.confirm_no_dependencies
+    ):
+        parser.error("validation closure options require artifact-close-validation")
     root = Path(__file__).resolve().parents[2]
     roots = resolve_package_roots(root, state_dir=args.state_dir, releases_dir=args.releases_dir)
     if args.step == "release-verify":
@@ -72,10 +87,11 @@ def main() -> int:
         "workspace-adopt",
         "artifact-configure",
         "artifact-adopt",
+        "artifact-close-validation",
         "artifact-gc",
         "artifact-retry",
     }:
-        parser.error("--apply requires workspace-gc or workspace-adopt")
+        parser.error("--apply is not supported for this operation")
     if args.step.startswith("artifact-"):
         from release_retention import Retention
 
@@ -94,6 +110,20 @@ def main() -> int:
             )
         elif args.step == "artifact-adopt":
             result = retention.register(args.path, apply=args.apply)
+        elif args.step == "artifact-close-validation":
+            if not (args.path and args.smoke_build_report and args.smoke_report):
+                parser.error(
+                    "artifact-close-validation requires --path, --smoke-build-report "
+                    "and --smoke-report"
+                )
+            result = retention.close_validation(
+                args.path,
+                build_report=args.smoke_build_report,
+                smoke_report=args.smoke_report,
+                reason=args.reason or "",
+                confirm_no_dependencies=args.confirm_no_dependencies,
+                apply=args.apply,
+            )
         elif args.step in {"artifact-pin", "artifact-unpin"}:
             if args.step == "artifact-pin" and not (args.reason or "").strip():
                 parser.error("artifact-pin requires --reason")
@@ -112,11 +142,20 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1 if result.get("failed") or result.get("complete") is False else 0
     if args.step == "plan":
-        emit_plan(roots, purpose=args.purpose)
+        emit_plan(
+            roots,
+            purpose=args.purpose,
+            reuse_build_id=args.reuse_build_id,
+            baseline_build_id=args.smoke_baseline_build_id,
+        )
         return 0
     if args.step == "storage-preflight":
-        with package_guard(roots, lock):
-            result = preflight(roots)
+        result = preflight(
+            roots,
+            purpose=args.purpose,
+            reuse_build_id=args.reuse_build_id,
+            baseline_build_id=args.smoke_baseline_build_id,
+        )
     elif args.step == "workspace-adopt":
         if args.path is None:
             parser.error("workspace-adopt requires --path")

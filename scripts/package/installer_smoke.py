@@ -28,6 +28,7 @@ from install_contract import (
 )
 from paths import PackageRoots, create_build_paths
 from releases import validate_release_directory
+from storage_governance import smoke_storage
 from windows_shell_paths import shell_paths, verify_smoke_environment
 
 SMOKE_REPORT_SCHEMA = 4
@@ -74,6 +75,15 @@ def _tree_size(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
+def _smoke_disk_need(baseline_runtime: Path, candidate_payload: Path, installer: Path) -> int:
+    return (
+        _tree_size(baseline_runtime)
+        + _tree_size(candidate_payload)
+        + installer.stat().st_size
+        + SMOKE_DISK_MARGIN_BYTES
+    )
+
+
 def _smoke_disk_preflight(
     *,
     baseline_runtime: Path,
@@ -81,12 +91,11 @@ def _smoke_disk_preflight(
     installer: Path,
     available_bytes: int,
 ) -> dict[str, int]:
-    required_bytes = (
-        _tree_size(baseline_runtime)
-        + _tree_size(candidate_payload)
-        + installer.stat().st_size
-        + SMOKE_DISK_MARGIN_BYTES
-    )
+    required_bytes = _smoke_disk_need(baseline_runtime, candidate_payload, installer)
+    return _check_install_space(required_bytes, available_bytes)
+
+
+def _check_install_space(required_bytes: int, available_bytes: int) -> dict[str, int]:
     if available_bytes < required_bytes:
         raise RuntimeError(
             "installer smoke requires more free disk space before any install mutation: "
@@ -102,8 +111,9 @@ def write_build_report(
     baseline_build_id: str,
     candidate_build_id: str,
     candidate_installer: Path,
+    baseline_roots: PackageRoots | None = None,
 ) -> Path:
-    baseline = create_build_paths(roots, build_id=baseline_build_id)
+    baseline = create_build_paths(baseline_roots or roots, build_id=baseline_build_id)
     candidate = create_build_paths(roots, build_id=candidate_build_id)
     baseline_shell = baseline.build_dir / "smoke-baseline-shell.exe"
     required = [baseline_shell, baseline.runtime_stage, candidate_installer]
@@ -131,7 +141,7 @@ def write_build_report(
         "verificationInputs": verification_inputs.to_json_dict(),
         "baseline": {
             "buildId": baseline_build_id,
-            "workRelative": baseline.build_dir.relative_to(roots.work_root).as_posix(),
+            "workRelative": baseline.build_dir.relative_to(baseline.roots.work_root).as_posix(),
             "shellSha256": sha256(baseline_shell),
             "payloadManifestSha256": sha256(baseline.payload_stage / "payload-manifest.json"),
         },
@@ -177,6 +187,8 @@ def _resolve_build_report(
     report_path: Path,
     *,
     expected_verification_inputs: InstallerVerificationInputs,
+    baseline_roots: PackageRoots | None = None,
+    expected_fixture_ids: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], Path, Path, Path]:
     report = _read_json(report_path)
     if (
@@ -200,7 +212,9 @@ def _resolve_build_report(
         )
     baseline_build_id = str(baseline.get("buildId", ""))
     candidate_build_id = str(candidate.get("buildId", ""))
-    baseline_paths = create_build_paths(roots, build_id=baseline_build_id)
+    if expected_fixture_ids and (candidate_build_id, baseline_build_id) != expected_fixture_ids:
+        raise RuntimeError("installer smoke fixture identities changed during admission")
+    baseline_paths = create_build_paths(baseline_roots or roots, build_id=baseline_build_id)
     candidate_paths = create_build_paths(roots, build_id=candidate_build_id)
     installer = (roots.releases_root / str(candidate.get("installerRelative", ""))).resolve()
     installer.relative_to(roots.releases_root.resolve())
@@ -692,17 +706,18 @@ def run_smoke(
     build_report_path: Path,
     installed_smoke: Any,
     expected_verification_inputs: InstallerVerificationInputs,
+    baseline_roots: PackageRoots | None = None,
+    expected_fixture_ids: tuple[str, str] | None = None,
 ) -> Path:
     verify_smoke_environment()
-    try:
-        return _run_smoke(
-            roots,
-            build_report_path=build_report_path,
-            installed_smoke=installed_smoke,
-            expected_verification_inputs=expected_verification_inputs,
-        )
-    finally:
-        cleanup_smoke_state()
+    return _run_smoke(
+        roots,
+        build_report_path=build_report_path,
+        installed_smoke=installed_smoke,
+        expected_verification_inputs=expected_verification_inputs,
+        baseline_roots=baseline_roots,
+        expected_fixture_ids=expected_fixture_ids,
+    )
 
 
 def _run_smoke(
@@ -711,25 +726,61 @@ def _run_smoke(
     build_report_path: Path,
     installed_smoke: Any,
     expected_verification_inputs: InstallerVerificationInputs,
+    baseline_roots: PackageRoots | None = None,
+    expected_fixture_ids: tuple[str, str] | None = None,
 ) -> Path:
     validate_profile_isolation()
     build_report, baseline_shell, baseline_payload, installer = _resolve_build_report(
         roots,
         build_report_path,
         expected_verification_inputs=expected_verification_inputs,
+        baseline_roots=baseline_roots,
+        expected_fixture_ids=expected_fixture_ids,
     )
+    paths = _windows_paths()
+    candidate_payload = create_build_paths(
+        roots, build_id=str(build_report["candidate"]["buildId"])
+    ).payload_stage
+    required = _smoke_disk_need(baseline_payload / "runtime", candidate_payload, installer)
+    with smoke_storage(
+        roots,
+        install_volume=paths["local"],
+        install_bytes=required,
+        fixtures={baseline_payload.parent, candidate_payload.parent},
+    ):
+        disk_preflight = _check_install_space(required, shutil.disk_usage(paths["local"]).free)
+        # Validation and admission must finish before even a cleanup can touch the install.
+        try:
+            return _exercise_installation(
+                roots,
+                build_report,
+                baseline_shell,
+                baseline_payload,
+                installer,
+                paths,
+                disk_preflight,
+                installed_smoke,
+                expected_verification_inputs,
+            )
+        finally:
+            cleanup_smoke_state()
+
+
+def _exercise_installation(
+    roots: PackageRoots,
+    build_report: dict[str, Any],
+    baseline_shell: Path,
+    baseline_payload: Path,
+    installer: Path,
+    paths: dict[str, Path],
+    disk_preflight: dict[str, int],
+    installed_smoke: Any,
+    expected_verification_inputs: InstallerVerificationInputs,
+) -> Path:
     candidate = build_report["candidate"]
     baseline = build_report["baseline"]
     candidate_version = str(build_report["projectVersion"])
     candidate_build_id = str(candidate["buildId"])
-    paths = _windows_paths()
-    candidate_payload = create_build_paths(roots, build_id=str(candidate["buildId"])).payload_stage
-    disk_preflight = _smoke_disk_preflight(
-        baseline_runtime=baseline_payload / "runtime",
-        candidate_payload=candidate_payload,
-        installer=installer,
-        available_bytes=shutil.disk_usage(paths["local"]).free,
-    )
     scenarios: list[dict[str, Any]] = []
 
     scenarios.append(

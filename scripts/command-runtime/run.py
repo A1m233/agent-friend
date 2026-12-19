@@ -126,7 +126,7 @@ def _exclusive_cache_lock(
         thread_lock.release()
 
 
-def ensure_source_runtime(repo_root: Path = ROOT) -> Path:
+def ensure_source_runtime(repo_root: Path = ROOT, *, dev_storage: bool = False) -> Path:
     """Return a verified pinned runtime, preparing it once when necessary."""
 
     try:
@@ -140,6 +140,12 @@ def ensure_source_runtime(repo_root: Path = ROOT) -> Path:
         try:
             return _verify_source_runtime(repo_root)
         except RuntimeError:
+            if dev_storage:
+                sys.path.insert(0, str(ROOT / "scripts/dev"))
+                from dependency_storage import prepare_dependency
+
+                with prepare_dependency(repo_root, cache_base, command=True):
+                    return prepare(repo_root, cache_base=cache_base)
             return prepare(repo_root, cache_base=cache_base)
 
 
@@ -939,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--home", type=Path, help="Existing sandbox home for home-smoke only")
+    parser.add_argument("--dev-storage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--case",
         choices=(
@@ -956,6 +963,8 @@ def main(argv: list[str] | None = None) -> int:
         "--report", type=Path, help="New JSON evidence file for home-smoke or a qualification probe"
     )
     args = parser.parse_args(argv)
+    if args.dev_storage and args.action != "ensure":
+        parser.error("--dev-storage requires ensure")
     if args.case is not None and args.action != "workspace-probe":
         parser.error("--case is only accepted by workspace-probe")
     if args.action == "home-smoke" and (args.home is None or args.report is None):
@@ -1001,7 +1010,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result["status"] == ("completed" if windows else "not_applicable") else 1
     if args.action in {"ensure", "prepare", "setup"}:
         try:
-            executable = ensure_source_runtime(ROOT)
+            executable = (
+                ensure_source_runtime(ROOT, dev_storage=True)
+                if args.dev_storage
+                else ensure_source_runtime(ROOT)
+            )
         except Exception as error:
             if args.action == "ensure":
                 print(_concise_error(error))

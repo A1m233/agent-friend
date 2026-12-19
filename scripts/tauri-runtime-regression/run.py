@@ -11,10 +11,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "_lib"))
 from build_storage import Storage
-from build_storage.execution import admit, use_target
-from build_storage.files import GIB
-from build_storage.policy import maintain
-from build_storage.reservations import reserve
+from build_storage.execution import cargo_target
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -72,26 +69,15 @@ def main() -> None:
     print("[ok] Cargo resolves local tauri-runtime-wry 2.11.2", flush=True)
     if args.mode == "check":
         return
+    if args.mode == "stress" and os.name != "nt":
+        raise SystemExit("Native runtime stress is Windows-only; no desktop runtime was started")
     storage = Storage(ROOT)
-    target = storage.target(
-        "runtime-regression",
-        args.target_dir
-        or (Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else None),
-    )
-    admit(storage, [("runtime-regression", target, 12 * GIB)])
-    with (
-        reserve(storage, [("runtime-regression", target, 12 * GIB)]),
-        use_target(storage, target, "runtime-regression") as record,
-    ):
+    with cargo_target(storage, "runtime-regression", override=args.target_dir) as (target, record):
         common = [*base[1:], "-p", "tauri-runtime-wry", "--locked", "--target-dir", str(target)]
         if args.mode == "unit":
             for features in ([], ["--features", "tauri-runtime-wry/tracing"]):
                 subprocess.run(["cargo", "test", *common, "--lib", *features], cwd=ROOT, check=True)
         else:
-            if os.name != "nt":
-                raise SystemExit(
-                    "Native runtime stress is Windows-only; no desktop runtime was started"
-                )
             command = ["cargo", "build", *common, "--example", "owner_thread_regression"]
             if args.release:
                 command.append("--release")
@@ -114,7 +100,6 @@ def main() -> None:
 
         if record:
             storage.archive(record, "passed", [])
-    maintain(storage)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import portalocker
@@ -21,7 +22,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("prepare", "verify", "smoke"))
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--dev-storage", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.dev_storage and args.action != "prepare":
+        parser.error("--dev-storage requires prepare")
     if os.name != "nt":
         raise SystemExit("Packaged execution dependencies currently support Windows x64 only")
     identity = hashlib.sha256(
@@ -34,18 +38,31 @@ def main() -> None:
     cache.mkdir(parents=True, exist_ok=True)
     with portalocker.Lock(str(cache / f"{identity}.lock"), timeout=300):
         if args.action == "prepare":
-            if not (destination / "python").exists():
-                managed_python.stage_for_package(
-                    ROOT,
-                    destination / "python",
-                    cache_base=cache,
-                    offline=args.offline,
+            python_needed = not (destination / "python").exists()
+            native_needed = not (destination / "native").exists()
+            if args.dev_storage:
+                sys.path.insert(0, str(ROOT / "scripts/dev"))
+                from dependency_storage import prepare_dependency
+
+                reservation = prepare_dependency(
+                    ROOT, cache, python=python_needed, native=native_needed
                 )
-            native_tools.stage_for_package(
-                destination / "native",
-                cache_base=cache,
-                offline=args.offline,
-            )
+            else:
+                reservation = nullcontext()
+            with reservation:
+                if python_needed:
+                    managed_python.stage_for_package(
+                        ROOT,
+                        destination / "python",
+                        cache_base=cache,
+                        offline=args.offline,
+                    )
+                if native_needed or not args.dev_storage:
+                    native_tools.stage_for_package(
+                        destination / "native",
+                        cache_base=cache,
+                        offline=args.offline,
+                    )
         managed_python.verify_prepared(destination / "python")
         native_tools.verify(destination / "native")
     if args.action == "smoke":

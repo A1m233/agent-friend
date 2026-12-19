@@ -75,12 +75,12 @@ from paths import (
     BuildPaths,
     PackageRoots,
     create_build_paths,
-    load_build_paths,
     new_build_id,
     resolve_package_roots,
     safe_cache_rmtree,
     safe_rmtree,
 )
+from release_retention import protect_smoke_use
 from releases import (
     ReleaseRecord,
     discover_formal_releases,
@@ -96,7 +96,17 @@ from source_checkout import (
     release_checkout_source,
     validate_main_at_build,
 )
-from storage_governance import build_storage, finalize, package_guard, preflight
+from storage_governance import (
+    build_storage,
+    finalize,
+    locate_build,
+    package_guard,
+    preflight,
+    protect_baseline,
+    recheck_package,
+    release_guard,
+    smoke_fixtures,
+)
 from vendor.codex import load_lock as load_codex_lock
 from vendor.codex import stage_for_package as stage_codex_for_package
 from vendor.managed_python import load_lock as load_managed_python_lock
@@ -2019,6 +2029,7 @@ def _build_installer_smoke_pair(
     *,
     offline: bool,
     baseline_build_id: str | None = None,
+    baseline_roots: PackageRoots | None = None,
 ) -> Path:
     candidate_build_id: str | None = None
     candidate_installer: Path | None = None
@@ -2031,7 +2042,7 @@ def _build_installer_smoke_pair(
         if not baseline_shell.is_file():
             raise RuntimeError("smoke child did not preserve its exact baseline shell")
     else:
-        baseline_paths = create_build_paths(roots, build_id=baseline_build_id)
+        baseline_paths = create_build_paths(baseline_roots or roots, build_id=baseline_build_id)
         baseline_shell = baseline_paths.build_dir / "smoke-baseline-shell.exe"
         identity = read_build_identity(baseline_paths.payload_stage / "build-identity.json")
         manifest = read_payload_manifest(baseline_paths.payload_stage / "payload-manifest.json")
@@ -2046,16 +2057,25 @@ def _build_installer_smoke_pair(
             raise RuntimeError("reused installer smoke baseline is incomplete or mismatched")
     _validate_desktop_shell_role(baseline_shell)
     if candidate_build_id is None:
+        # The child's own publication may run artifact retention before it returns.
+        with release_guard(roots):
+            protect_smoke_use(roots, candidate_build_id=baseline_build_id)
         candidate_build_id, candidate_installer = _child_smoke_build(roots, offline=offline)
     assert candidate_installer is not None
     project = read_project_version(REPO_ROOT)
-    return write_installer_smoke_build_report(
-        roots,
-        project_version=str(project.version),
-        baseline_build_id=baseline_build_id,
-        candidate_build_id=candidate_build_id,
-        candidate_installer=candidate_installer,
-    )
+    # The child owns the release lock while building; acquire it only after the child exits.
+    with release_guard(roots):
+        protect_smoke_use(
+            roots, candidate_build_id=candidate_build_id, baseline_build_id=baseline_build_id
+        )
+        return write_installer_smoke_build_report(
+            roots,
+            project_version=str(project.version),
+            baseline_build_id=baseline_build_id,
+            candidate_build_id=candidate_build_id,
+            candidate_installer=candidate_installer,
+            baseline_roots=baseline_paths.roots,
+        )
 
 
 def _effective_package_verification_level(
@@ -2495,11 +2515,13 @@ def _execute(args: argparse.Namespace) -> int:
             or args.expect_trusted_credentials
         ):
             raise RuntimeError("installer-smoke-build only builds ordinary isolated artifacts")
-        report = _build_installer_smoke_pair(
-            roots,
-            offline=args.offline,
-            baseline_build_id=args.smoke_baseline_build_id,
-        )
+        with protect_baseline(roots, args.smoke_baseline_build_id) as original:
+            report = _build_installer_smoke_pair(
+                roots,
+                offline=args.offline,
+                baseline_build_id=args.smoke_baseline_build_id,
+                baseline_roots=original,
+            )
         print(f"installer_smoke_build_report: {report}")
         return 0
     if args.step == "installer-smoke":
@@ -2508,15 +2530,23 @@ def _execute(args: argparse.Namespace) -> int:
         if args.smoke_build_report is None:
             raise RuntimeError("installer-smoke requires --smoke-build-report")
         verification_inputs = _installer_verification_inputs()
-        with package_guard(roots, _package_build_lock):
+        candidate, baseline = smoke_fixtures(roots, args.smoke_build_report)
+        with package_guard(candidate.roots, _package_build_lock):
+            if smoke_fixtures(roots, args.smoke_build_report) != (candidate, baseline):
+                raise RuntimeError("installer smoke fixtures changed while acquiring lock")
+            protect_smoke_use(
+                roots, candidate_build_id=candidate.build_id, baseline_build_id=baseline.build_id
+            )
             report = run_installer_smoke(
-                roots,
+                candidate.roots,
                 build_report_path=args.smoke_build_report,
                 installed_smoke=_smoke_installed_runtime,
                 expected_verification_inputs=verification_inputs,
+                baseline_roots=baseline.roots,
+                expected_fixture_ids=(candidate.build_id, baseline.build_id),
             )
             try:
-                deleted_builds = cleanup_smoke_builds_after_success(roots, args.smoke_build_report)
+                deleted_builds = cleanup_smoke_builds_after_success(candidate, baseline)
             except (OSError, RuntimeError) as error:
                 deleted_builds = []
                 print(f"warning: installer smoke workspace cleanup failed: {error}")
@@ -2535,12 +2565,18 @@ def _execute(args: argparse.Namespace) -> int:
             raise RuntimeError(
                 "installer-smoke-verify requires --smoke-report, --candidate-build-id, and --candidate-installer"
             )
-        verify_smoke_report(
-            args.smoke_report,
-            candidate_build_id=args.candidate_build_id,
-            candidate_installer=args.candidate_installer,
-            expected_verification_inputs=_installer_verification_inputs(),
-        )
+        with release_guard(roots):
+            verified = verify_smoke_report(
+                args.smoke_report,
+                candidate_build_id=args.candidate_build_id,
+                candidate_installer=args.candidate_installer,
+                expected_verification_inputs=_installer_verification_inputs(),
+            )
+            protect_smoke_use(
+                roots,
+                candidate_build_id=verified["candidate"]["buildId"],
+                baseline_build_id=verified.get("baseline", {}).get("buildId"),
+            )
         print("installer smoke report verified")
         return 0
     if args.step == "installed-smoke":
@@ -2588,25 +2624,6 @@ def _execute(args: argparse.Namespace) -> int:
     print(f"impact_base_commit: {impact['baseCommit']}")
     print(f"minimum_verification_level: {impact['minimumVerificationLevel']}")
     print(f"effective_verification_level: {effective_level.value}")
-    verified = _verify_installer_smoke_gate(
-        roots,
-        step=args.step,
-        profile=profile,
-        effective_level=effective_level,
-        smoke_report=args.smoke_report,
-        verification_inputs=verification_inputs,
-    )
-    if verified is not None:
-        assert args.smoke_report is not None
-        assert verification_inputs is not None
-        print(
-            "installer_smoke_evidence: "
-            f"{args.smoke_report.resolve()} "
-            f"candidate={verified['candidate']['buildId']} "
-            f"package_input_sha256={verification_inputs.package_input_sha256}"
-            f" verification_protocol_sha256={verification_inputs.verification_protocol_sha256}"
-        )
-
     project = read_project_version(REPO_ROOT)
     source = _source_metadata()
     if pin:
@@ -2623,7 +2640,30 @@ def _execute(args: argparse.Namespace) -> int:
         print("production_install_plan: " + json.dumps(install_plan, separators=(",", ":")))
         _require_install_candidate_allowed(install_plan)
     with package_guard(roots, _package_build_lock):
-        preflight(roots)
+        verified = _verify_installer_smoke_gate(
+            roots,
+            step=args.step,
+            profile=profile,
+            effective_level=effective_level,
+            smoke_report=args.smoke_report,
+            verification_inputs=verification_inputs,
+        )
+        if verified is not None:
+            assert args.smoke_report is not None
+            assert verification_inputs is not None
+            protect_smoke_use(
+                roots,
+                candidate_build_id=verified["candidate"]["buildId"],
+                baseline_build_id=verified.get("baseline", {}).get("buildId"),
+            )
+            print(
+                "installer_smoke_evidence: "
+                f"{args.smoke_report.resolve()} "
+                f"candidate={verified['candidate']['buildId']} "
+                f"package_input_sha256={verification_inputs.package_input_sha256}"
+                f" verification_protocol_sha256={verification_inputs.verification_protocol_sha256}"
+            )
+        recheck_package(roots)
         disk = ensure_package_disk_headroom(roots)
         mark_workspace_used(roots)
         print(
@@ -2646,7 +2686,7 @@ def _execute(args: argparse.Namespace) -> int:
         if target_release_version is not None:
             print(f"target_release_version: {target_release_version}")
         if args.reuse_build_id:
-            build_paths = load_build_paths(roots, build_id=args.reuse_build_id)
+            build_paths = locate_build(roots, args.reuse_build_id)
         else:
             build_paths = create_build_paths(
                 roots,

@@ -13,7 +13,15 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
-from .config import CATEGORIES, control_root, default_build_root, load_config
+from .config import (
+    CATEGORIES,
+    control_root,
+    default_build_root,
+    fallback_roots,
+    load_config,
+    save_config,
+    validate_config,
+)
 from .files import (
     MARKER,
     identity,
@@ -58,7 +66,7 @@ class Storage:
         return self.records / f"{object_id}.json"
 
     def target(self, category: str, override: Path | None = None) -> Path:
-        if category not in CATEGORIES:
+        if category not in (*CATEGORIES, "desktop-launcher"):
             raise ValueError("unknown build storage category")
         base = Path(self.config["buildRoot"] or default_build_root())
         return safe_directory(
@@ -74,27 +82,13 @@ class Storage:
                 value["buildRoot"] = str(
                     safe_directory(Path(value["buildRoot"]), self.repo, self.control)
                 )
-            # Validate before atomic publication without mutating the live config on failure.
-            import math
-
-            from .config import DEFAULTS
-
-            if set(value) != set(DEFAULTS):
-                raise ValueError("unknown configuration fields")
-            for key in ("budgetBytes", "lowWaterBytes", "cacheDays", "retentionHours"):
-                number = value[key]
-                if (
-                    isinstance(number, bool)
-                    or not isinstance(number, (int, float))
-                    or not math.isfinite(number)
-                    or number <= 0
-                ):
-                    raise ValueError(f"invalid {key}")
-            if not isinstance(value["automaticCategories"], list) or any(
-                c not in CATEGORIES for c in value["automaticCategories"]
-            ):
-                raise ValueError("unknown cleanup category")
-            write_json(self.control / "config.json", value)
+            validate_config(value)
+            roots = [safe_directory(p, self.repo, self.control) for p in fallback_roots(value)]
+            primary = Path(value["buildRoot"] or default_build_root())
+            if len(set([primary, *roots])) != 1 + len(roots):
+                raise ValueError("duplicate build storage root")
+            value["fallbackRoots"] = [str(p) for p in roots]
+            save_config(self.control, value)
         return value
 
     def _validate(self, record: dict[str, Any]) -> Path:

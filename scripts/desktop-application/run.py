@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -14,19 +13,14 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "_lib"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "dev"))
+
+import runtime_guard
+from build_storage import Storage
+from build_storage.execution import cargo_target
+
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def build_paths() -> tuple[Path, Path]:
-    path = ROOT / "scripts/package/paths.py"
-    spec = importlib.util.spec_from_file_location("desktop_package_paths", path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    roots = module.resolve_package_roots(ROOT)
-    paths = module.create_build_paths(roots, build_id="desktop-application-dev")
-    return paths.cargo_target_dir, paths.build_dir
 
 
 def main() -> int:
@@ -34,7 +28,10 @@ def main() -> int:
     parser.add_argument("action", choices=("ensure", "build", "test", "smoke", "e2e"))
     parser.add_argument("--config", type=Path)
     parser.add_argument("--real-calls-authorized", action="store_true")
+    parser.add_argument("--runtime-owner-pid", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.runtime_owner_pid is not None and args.action != "ensure":
+        parser.error("--runtime-owner-pid requires ensure")
     if os.name != "nt":
         print(json.dumps({"status": "unsupported", "platform": sys.platform}))
         return 0
@@ -51,10 +48,28 @@ def main() -> int:
             cwd=ROOT,
             check=False,
         ).returncode
-    target, work = build_paths()
+    return build_launcher(Storage(ROOT), args.action, args.runtime_owner_pid)
+
+
+def build_launcher(storage: Storage, action: str, owner_pid: int | None) -> int:
+    fixed = []
+    if owner_pid is not None:
+        # Include the bridge's private executable + identity copy on the lease volume.
+        fixed.append(("dev-launcher", runtime_guard.runtime_state_dir(), 256 * 1024**2))
+    with cargo_target(storage, "desktop-launcher", fixed_needs=fixed) as (target, record):
+        if owner_pid is not None:
+            runtime_guard.bind_storage_operation(ROOT, owner_pid, record["operationId"])
+        evidence = compile_and_verify(target, action, owner_pid)
+        archive = storage.archive(record, "passed", [evidence] if evidence else [])
+        if evidence:
+            print(f"Launcher smoke evidence: {archive}", file=sys.stderr)
+    return 0
+
+
+def compile_and_verify(target: Path, action: str, owner_pid: int | None) -> Path | None:
     command = [
         "cargo",
-        "test" if args.action == "test" else "build",
+        "test" if action == "test" else "build",
         "--manifest-path",
         str(ROOT / "frontend/src-tauri/Cargo.toml"),
         "--target-dir",
@@ -62,12 +77,10 @@ def main() -> int:
         "--bin",
         "agent-friend-app-launcher",
     ]
-    subprocess.run(
-        command, cwd=ROOT, check=True, stdout=sys.stderr if args.action == "ensure" else None
-    )
-    executable = target / "debug/agent-friend-app-launcher.exe"
-    if args.action == "test":
-        return 0
+    subprocess.run(command, cwd=ROOT, check=True, stdout=sys.stderr if action == "ensure" else None)
+    if action == "test":
+        return None
+    executable = target / "debug" / runtime_guard.LAUNCHER_NAME
     identity = json.loads(subprocess.check_output([str(executable), "--identity"]))
     manifest = {
         "schema_version": 1,
@@ -77,16 +90,18 @@ def main() -> int:
     executable.with_suffix(".identity.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
-    if args.action == "ensure":
+    if owner_pid is not None:
+        executable = runtime_guard.stage_launcher(ROOT, owner_pid, executable)
+    if action == "ensure":
         print(executable, flush=True)
     else:
         print(json.dumps({"executable": str(executable), "identity": identity}), flush=True)
-    if args.action == "smoke":
-        smoke(executable, work)
-    return 0
+    if action == "smoke":
+        return smoke(executable, target)
+    return None
 
 
-def smoke(executable: Path, work: Path) -> None:
+def smoke(executable: Path, work: Path) -> Path:
     """Put only the launcher in a kill-on-close Job; ask Explorer to start our fixture."""
     from ctypes import wintypes
 
@@ -209,6 +224,7 @@ def smoke(executable: Path, work: Path) -> None:
             json.dumps(report, indent=2) + "\n", encoding="utf-8"
         )
         print(json.dumps({"report": str(directory / "report.json"), **report}), flush=True)
+        return directory / "report.json"
     finally:
         (directory / "stop").touch()
         if target_process:

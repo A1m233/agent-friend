@@ -110,20 +110,17 @@ if ($devCommand -eq "stop") {
 }
 
 Write-Host "===> 确保命令运行时"
-$commandRuntimeOutput = @(& uv run python scripts/command-runtime/run.py ensure)
+$commandRuntimeOutput = @(& uv run python scripts/command-runtime/run.py ensure --dev-storage)
 $commandRuntimeExitCode = $LASTEXITCODE
 $codexExecutable = (($commandRuntimeOutput | ForEach-Object { "$_" }) -join [Environment]::NewLine).Trim()
 if ($commandRuntimeExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($codexExecutable)) {
     Write-Error "命令运行时准备失败，dev 未启动：$codexExecutable"
 }
 $env:AGENT_FRIEND_CODEX_EXECUTABLE = $codexExecutable
-$executionEnvironment = @(& uv run python scripts/execution-environment/run.py prepare)
+$executionEnvironment = @(& uv run python scripts/execution-environment/run.py prepare --dev-storage)
 if ($LASTEXITCODE -ne 0) { throw "Execution environment preparation failed" }
 $env:AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT = ($executionEnvironment -join [Environment]::NewLine).Trim()
 Write-Host "  [OK] $codexExecutable"
-$appLauncherOutput = @(& uv run python scripts/desktop-application/run.py ensure)
-if ($LASTEXITCODE -ne 0) { throw "Application launcher build failed" }
-$env:AGENT_FRIEND_APP_LAUNCHER = (($appLauncherOutput | ForEach-Object { "$_" }) -join [Environment]::NewLine).Trim()
 
 $guardCommand = if ($devCommand -eq "takeover") { "takeover" } else { "acquire" }
 $runtimePortsText = (Get-DevRuntimePorts) -join ","
@@ -132,6 +129,9 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 $runtimeLeaseAcquired = $true
+$appLauncherOutput = @(& uv run python scripts/desktop-application/run.py ensure --runtime-owner-pid $PID)
+if ($LASTEXITCODE -ne 0) { throw "Application launcher build failed" }
+$env:AGENT_FRIEND_APP_LAUNCHER = (($appLauncherOutput | ForEach-Object { "$_" }) -join [Environment]::NewLine).Trim()
 
 . (Join-Path $PSScriptRoot "..\frontend\_ensure-node.ps1")
 Ensure-NodePnpm
