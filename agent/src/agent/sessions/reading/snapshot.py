@@ -114,14 +114,26 @@ class SessionRead:
             EventFilter(kinds=(*USER_INPUT_EVENT_TYPES, "assistant_message"), active=False)
         )
 
-    def run_events(self, run_id: str, kind: EventType, *, reverse: bool = False) -> Iterator[Event]:
+    def latest_run_position(self, run_id: str, kind: EventType) -> int:
+        """Seek a boundary without loading the event body (e.g. a large tool result)."""
+        check_cancel(self._cancel)
+        row = self._db.execute(
+            "SELECT position FROM events WHERE active=1 AND json_extract(body,'$.meta.run_id')=? "
+            "AND kind=? ORDER BY position DESC LIMIT 1",
+            (run_id, kind),
+        ).fetchone()
+        return int(row[0]) if row else -1
+
+    def run_events(
+        self, run_id: str, kind: EventType, *, reverse: bool = False, after: int = -1
+    ) -> Iterator[Event]:
         """Stream active business events of one kind in this run's journal order."""
         check_cancel(self._cancel)
         order = "DESC" if reverse else "ASC"
         for (body,) in self._db.execute(
             "SELECT body FROM events WHERE active=1 AND json_extract(body,'$.meta.run_id')=? "
-            f"AND kind=? ORDER BY position {order}",
-            (run_id, kind),
+            f"AND kind=? AND position>? ORDER BY position {order}",
+            (run_id, kind, after),
         ):
             check_cancel(self._cancel)
             self.cost.rows += 1

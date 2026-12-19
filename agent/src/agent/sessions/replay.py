@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 from ..assistant_phase import normalize_phase
@@ -127,7 +128,7 @@ def _completed(
     replies: list[Event] = []
     supplements: list[Event] = []
     adopted = {original.uuid}
-    phase = None
+    phases: dict[str | None, Event] = {}
     for i in range(position + 1, len(events)):
         if check and (i - position) % 128 == 0:
             check()
@@ -152,7 +153,7 @@ def _completed(
             adopted.update(applied_receipt_ids([*supplements, event]))
             supplements = [e for e in supplements if e.uuid not in adopted]
         if event.type == "assistant_phase":
-            phase = event
+            phases[event.meta.get("assistant_segment_id")] = event
         if event.type == "assistant_message":
             if event.meta.get("reply_to_user_message_id", original.uuid) not in adopted:
                 raise ReplayConflict("无法核对原回复对象。")
@@ -163,21 +164,39 @@ def _completed(
             replies.append(event)
     if needs_terminal or not replies:
         raise ReplayConflict("没有可安全回放的答复。")
-    return _emit(replies, phase, run_id or owner, check)
+    return _emit(replies, phases, run_id or owner, check)
+
+
+def _ordered_replies(replies: list[Event]) -> Iterator[Event]:
+    # Images can be saved ahead of earlier text. Only compare item positions
+    # inside one reply: an older or unindexed item must not cross a follow-up.
+    for _, items in groupby(
+        replies,
+        key=lambda e: (e.meta.get("assistant_segment_id"), e.meta.get("reply_to_user_message_id")),
+    ):
+        yield from sorted(items, key=lambda e: e.payload.get("item_index", 0))
+
+
+def _phase_status(phase: Event, run_id: str) -> AssistantPhaseStatus:
+    return AssistantPhaseStatus(
+        run_id,
+        "native" if phase.payload.get("mode") == "native" else "legacy",
+        cast(Any, phase.payload.get("validation", "pending")),
+        assistant_segment_id=phase.meta.get("assistant_segment_id"),
+        reply_to_user_message_id=phase.meta.get("reply_to_user_message_id"),
+    )
 
 
 def _emit(
-    replies: list[Event], phase: Event | None, run_id: str | None, check: Callable[[], None] | None
+    replies: list[Event],
+    phases: dict[str | None, Event],
+    run_id: str | None,
+    check: Callable[[], None] | None,
 ) -> Iterator[ConversationEvent]:
-    if phase is not None and run_id:
-        yield AssistantPhaseStatus(
-            run_id,
-            "native" if phase.payload.get("mode") == "native" else "legacy",
-            cast(Any, phase.payload.get("validation", "pending")),
-        )
-    # Images can be persisted before earlier text is committed. An output
-    # item's provider order survives that inversion and any subsequent reopen.
-    for index, item in enumerate(sorted(replies, key=lambda e: e.payload.get("item_index", 0))):
+    # Old journals carry one run-wide status, even when replies have segment IDs.
+    if run_id and (legacy := phases.pop(None, None)) is not None:
+        yield _phase_status(legacy, run_id)
+    for index, item in enumerate(_ordered_replies(replies)):
         if check:
             check()
         payload = item.payload
@@ -185,6 +204,11 @@ def _emit(
             "assistant_segment_id": item.meta.get("assistant_segment_id"),
             "reply_to_user_message_id": item.meta.get("reply_to_user_message_id"),
         }
+        phase = phases.pop(context["assistant_segment_id"], None)
+        if phase is not None and run_id:
+            target = phase.meta.get("reply_to_user_message_id")
+            if target is None or target == context["reply_to_user_message_id"]:
+                yield _phase_status(phase, run_id)
         offset = payload.get("item_index", index)
         if "generated_image" in payload:
             yield AssistantImage(

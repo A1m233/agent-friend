@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from llm_providers.assistant_content import content_metadata
 from llm_providers.image_output import LLMImageResult, LLMImageStart
+from llm_providers.stream_events import PhaseOrigin
 
 from llm_providers import (
     LLMAssistantItemDone,
@@ -60,6 +61,10 @@ class AssistantOutput:
         self._settled = False
 
     def prepare_response(self) -> None:
+        # Select before sampling checks whether the previous image batch
+        # permits an empty continuation. New input needs its own response.
+        if self.run.model and self.run.inputs and self.run.inputs.segment_id:
+            self.run.model.phase.select_segment(self.run.inputs.segment_id)
         # Cancellation during request preparation cannot borrow the last reply.
         self._response = None
         self._settled = False
@@ -104,6 +109,7 @@ class AssistantOutput:
                     interruption_reason=interruption_reason,
                     message_id=item.message_id,
                     phase=item.phase,
+                    phase_origin=item.phase_origin,
                     content_parts=content_metadata(item.content_parts),
                     item_index=state.response_offset + item.index
                     if item.source_id is not None
@@ -136,6 +142,7 @@ class AssistantOutput:
         interruption_reason: str | None = None,
         message_id: str | None = None,
         phase: Literal["commentary", "final_answer", "unknown"] = "unknown",
+        phase_origin: PhaseOrigin | None = None,
         content_parts: list[dict[str, Any]] | None = None,
         item_index: int | None = None,
         image: AssistantImage | None = None,
@@ -153,6 +160,8 @@ class AssistantOutput:
         if self.run.tool_state is not None:
             meta["tool_run"] = self.run.tool_state.diagnostics()
         payload: dict[str, Any] = {"content": content, "partial": partial, "phase": phase}
+        if phase_origin is not None:
+            payload["phase_origin"] = phase_origin
         if item_index is not None:
             payload["item_index"] = item_index
         if image is not None:
@@ -180,7 +189,7 @@ class AssistantOutput:
             uuid=str(uuid4()),
             ts=datetime.now(UTC),
             payload={"mode": state.mode, "validation": state.validation},
-            meta={"run_id": state.run_id},
+            meta=self.run.event_meta({"run_id": state.run_id}),
         )
         if state.visible:
             append_to_session(self._store, self._session, event)
@@ -254,10 +263,8 @@ class AssistantOutput:
                 elif isinstance(event, LLMAssistantItemDone):
                     item = state.items[event.item_id]
                     phase = normalize_phase(event.phase)
-                    if item.phase != phase:
-                        item.phase = phase
-                        if item.text:
-                            yield AssistantMessagePhase(item.message_id, phase)
+                    if item.update_phase(phase) and item.text:
+                        yield AssistantMessagePhase(item.message_id, phase)
                     item.done = True
                     if item.text:
                         yield AssistantMessageEnd(item.message_id)

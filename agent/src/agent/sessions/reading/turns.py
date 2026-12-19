@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ..events import USER_INPUT_EVENT_TYPES, Event, EventType
 from ..query import CancelCheck, check_cancel
 from ..steering import continuation_source, starts_execution
+from .result_text import result_events, select_result_text
 from .snapshot import SessionRead
 
 
@@ -17,6 +18,7 @@ class RecoveredEvents:
     def __init__(self) -> None:
         self._inputs: dict[str, Event] = {}
         self._events: dict[tuple[str, EventType], list[Event]] = {}
+        self._results: list[Event] = []
 
     @classmethod
     def for_runs(
@@ -30,15 +32,27 @@ class RecoveredEvents:
         """One reverse pass. Each attempt can see its source only before its own start."""
         views = {rid: cls() for rid in run_ids}
         interested = {rid: {view} for rid, view in views.items()}
+        # Only the target run can supply result text. A continuation may inherit
+        # its source's inputs, never its replies.
+        reading_results = set(run_ids) if include_replies else set()
         for event in reversed(active):
             check_cancel(cancel_check)
-            if (
-                event.type not in USER_INPUT_EVENT_TYPES
-                and event.type not in ("run_started", "input_applied")
-                and not (include_replies and event.type == "assistant_message")
+            owner = event.meta.get("run_id")
+            if reading_results and isinstance(owner, str) and owner in reading_results:
+                if event.type in (
+                    "assistant_message",
+                    "assistant_phase",
+                    "tool_call_request",
+                    "tool_call_result",
+                ):
+                    views[owner]._results.append(event)
+                elif event.type == "input_applied":
+                    reading_results.remove(owner)
+            if event.type not in USER_INPUT_EVENT_TYPES and event.type not in (
+                "run_started",
+                "input_applied",
             ):
                 continue
-            owner = event.meta.get("run_id")
             if event.type == "run_started":
                 owner = event.payload.get("run_id")
             if not isinstance(owner, str) or owner not in interested:
@@ -62,6 +76,9 @@ class RecoveredEvents:
 
     def event(self, uid: str) -> Event | None:
         return self._inputs.get(uid)
+
+    def result_events(self) -> Iterator[Event]:
+        return iter(self._results)
 
 
 def _source(history: SessionRead | RecoveredEvents, run_id: str) -> str | None:
@@ -127,25 +144,12 @@ def turn_inputs(history: SessionRead | RecoveredEvents, run_id: str) -> TurnInpu
 
 def completed_reply(history: SessionRead | RecoveredEvents, run_id: str) -> str:
     """Only the last response to the current input can supply a completion notice."""
-    messages = history.run_events(run_id, "assistant_message", reverse=True)
-    last = next(messages, None)
-    if last is None or last.payload.get("partial") or last.payload.get("phase") == "commentary":
-        return ""
     latest = next(history.run_events(run_id, "input_applied", reverse=True), None)
-    if latest:
-        targets = latest.payload.get("message_ids")
-        if not targets or last.meta.get("reply_to_user_message_id") != targets[-1]:
-            return ""
-    parts = [str(last.payload.get("content", ""))]
-    if last.payload.get("phase") == "final_answer":
-        for item in messages:
-            if (
-                item.payload.get("phase") != "final_answer"
-                or item.payload.get("partial")
-                or item.meta.get("assistant_segment_id") != last.meta.get("assistant_segment_id")
-                or item.meta.get("reply_to_user_message_id")
-                != last.meta.get("reply_to_user_message_id")
-            ):
-                break
-            parts.append(str(item.payload.get("content", "")))
-    return "\n".join(reversed(parts))
+    candidates = (
+        history.result_events()
+        if isinstance(history, RecoveredEvents)
+        else result_events(history, run_id)
+    )
+    return select_result_text(
+        candidates, run_id, completed=True, channel="notification", applied=latest
+    )

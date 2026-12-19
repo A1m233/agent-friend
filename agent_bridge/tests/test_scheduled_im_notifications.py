@@ -450,6 +450,130 @@ def test_final_phase_and_tool_boundaries_exclude_private_and_partial_text() -> N
     )
 
 
+@pytest.mark.parametrize("mode", ["native", "legacy"])
+@pytest.mark.parametrize(
+    "origin,expected", [("absent", "answer"), ("withdrawn", ""), ("unrecognized", "")]
+)
+def test_unknown_result_needs_evidence_of_an_unlabelled_reply(
+    mode: str, origin: str, expected: str
+) -> None:
+    message = event(
+        "assistant_message", "run", content="answer", phase="unknown", phase_origin=origin
+    )
+    validation = event("assistant_phase", "run", mode=mode, validation="missing_final")
+    progress = event("assistant_message", "run", phase="commentary", content="working")
+    boundary = event("tool_call_result", "run", content="not a reply")
+    events = [progress, boundary, validation, message]
+    assert final_run_text(events, "run") == expected
+    assert final_run_text(events, "run", completed=False) == ""
+    assert final_run_text([validation, progress, message], "run") == ""
+    assert final_run_text([validation, message, message], "run") == ""
+    assert final_run_text([*events, boundary], "run") == ""
+
+
+@pytest.mark.parametrize("mode", ["native", "legacy"])
+def test_inconsistent_finals_are_not_results_even_for_historical_runs(mode: str) -> None:
+    final = event("assistant_message", "run", content="answer", phase="final_answer")
+    correction = event("assistant_message", "run", content="wait", phase="commentary")
+    conflict = event("assistant_phase", "run", mode=mode, validation="conflict")
+    tool = event("tool_call_request", "run")
+    assert final_run_text([conflict, tool, final], "run") == ""
+    assert final_run_text([final, correction], "run") == ""
+    assert final_run_text([final, correction, final], "run") == ""
+    assert final_run_text([correction, final], "run") == "answer"
+    assert final_run_text([final], "run", completed=False) == "answer"
+    old = event("assistant_message", "run", content="old", phase="unknown")
+    validation = event("assistant_phase", "run", mode=mode, validation="missing_final")
+    assert final_run_text([validation, old], "run") == ("old" if mode == "legacy" else "")
+
+
+def test_latest_applied_input_owns_result_even_after_a_conflicted_segment(tmp_path: Path) -> None:
+    _, _, _, occurrence, sessions, _, _ = setup(tmp_path, empty=True)
+    run = occurrence.run_id
+    old = event("assistant_message", run, content="private", phase="final_answer")
+    old.meta.update(assistant_segment_id="first", reply_to_user_message_id="old")
+    events = [
+        event("assistant_phase", run, mode="legacy", validation="conflict"),
+        old,
+        event("input_applied", run, message_ids=["change", "latest"]),
+    ]
+    sessions.append_events("session", events)
+    with session_reader(sessions).snapshot("session") as read:
+        assert final_run_text(read, run) == ""
+    phase = event("assistant_phase", run, mode="legacy", validation="valid")
+    answer = event("assistant_message", run, content="current", phase="final_answer")
+    for item in (phase, answer):
+        item.meta.update(assistant_segment_id="second", reply_to_user_message_id="latest")
+    sessions.append_events("session", [phase, answer])
+    with session_reader(sessions).snapshot("session") as read:
+        assert final_run_text(read, run) == "current"
+    assert final_run_text([old, answer], run) == "current"
+    assert final_run_text([*events, old], run) == ""
+    assert final_run_text([*events, phase, old], run) == ""
+
+
+@pytest.mark.parametrize("mode", ["native", "legacy"])
+@pytest.mark.parametrize("answer_position", ["before_image", "after_image", "none"])
+def test_scheduled_result_skips_image_receipts_in_either_order(
+    tmp_path: Path, mode: str, answer_position: str
+) -> None:
+    _, _, _, occurrence, sessions, im, worker = setup(tmp_path, empty=True)
+    run = occurrence.run_id
+    answer = event(
+        "assistant_message", run, content="answer", phase="unknown", phase_origin="absent"
+    )
+    image = event(
+        "assistant_message",
+        run,
+        generated_image={"error_code": None},
+        content="PRIVATE file_ref",
+        phase="unknown",
+    )
+    events = [
+        event("assistant_message", run, content="PRIVATE progress", phase="unknown"),
+        event("tool_call_result", run, content="PRIVATE" * 10000),
+        event(
+            "assistant_phase",
+            run,
+            mode=mode,
+            validation="valid" if answer_position == "none" else "missing_final",
+        ),
+        image,
+    ]
+    if answer_position != "none":
+        events.insert(-1 if answer_position == "before_image" else len(events), answer)
+    sessions.append_events("session", events)
+    with session_reader(sessions).snapshot("session") as read:
+        text = final_run_text(read, run)
+        assert text == ("" if answer_position == "none" else "answer")
+        assert read.cost.body_chars < 5000
+    worker.deliver_pending()
+    worker.deliver_pending()
+    assert im.send_proactive.call_count == 2
+    for call in im.send_proactive.call_args_list:
+        assert "PRIVATE" not in call.args[1]
+        assert call.args[1].endswith(text or "请在原会话查看执行记录。")
+
+
+@pytest.mark.parametrize("outcome", ["failed", "interrupted"])
+def test_unlabelled_text_cannot_replace_failure_status(tmp_path: Path, outcome: str) -> None:
+    _, _, _, occurrence, sessions, im, worker = setup(tmp_path, outcome=outcome, empty=True)
+    sessions.append_event(
+        "session",
+        event(
+            "assistant_message",
+            occurrence.run_id,
+            content="PRIVATE incomplete",
+            phase="unknown",
+            phase_origin="absent",
+        ),
+    )
+    worker.deliver_pending()
+    assert im.send_proactive.call_count == 2
+    message = im.send_proactive.call_args.args[1]
+    assert "PRIVATE" not in message and "请在原会话查看执行记录。" in message
+
+
 def test_slow_delivery_does_not_block_tracker_and_stop_prevents_next_target(tmp_path: Path) -> None:
     from agent_bridge.scheduled_tasks import ScheduledRunTracker
 

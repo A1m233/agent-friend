@@ -176,6 +176,13 @@ def test_item_identity_and_phase_survive_agui_without_provider_decisions() -> No
                 yield AssistantMessageEnd(identity)
                 yield AssistantMessagePhase(identity, "final_answer")
             yield TextDelta("resumed", message_id="item-c", phase="final_answer")
+            yield AssistantPhaseStatus(
+                "run-a",
+                "native",
+                "valid",
+                assistant_segment_id="segment",
+                reply_to_user_message_id="input",
+            )
             yield TurnDone()
 
     body = b"".join(
@@ -194,7 +201,17 @@ def test_item_identity_and_phase_survive_agui_without_provider_decisions() -> No
     assert b'"phase":"final_answer"' in body
     assert b'"messageId":"item-a"' in body and b'"messageId":"item-b"' in body
     assert b'"phase":"commentary"' in body and b'"phase":"unknown"' in body
-    assert b'"name":"agent_friend.assistant_phase"' in body
+    events = [json.loads(line[5:]) for line in body.splitlines() if line.startswith(b"data:")]
+    assert [e["value"] for e in events if e.get("name") == "agent_friend.assistant_phase"] == [
+        {"runId": "run-a", "mode": "native", "validation": "pending"},
+        {
+            "runId": "run-a",
+            "mode": "native",
+            "validation": "valid",
+            "assistantSegmentId": "segment",
+            "replyToUserMessageId": "input",
+        },
+    ]
 
 
 def test_encode_stream_waits_for_session_turn_lock() -> None:

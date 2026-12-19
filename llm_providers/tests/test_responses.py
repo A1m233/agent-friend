@@ -390,6 +390,85 @@ def test_phase_is_only_from_its_item(phase: str | None) -> None:
     ] * 2
 
 
+@pytest.mark.parametrize(
+    "start,done,completed,expected_phase,expected_origin",
+    [
+        (None, None, None, None, "absent"),
+        ("future", None, None, None, "unrecognized"),
+        (None, "future", None, None, "unrecognized"),
+        (None, None, "future", None, "unrecognized"),
+        (None, None, "", None, "unrecognized"),
+        (None, None, {"other": True}, None, "unrecognized"),
+        ("commentary", None, None, None, "withdrawn"),
+        (None, "final_answer", None, None, "withdrawn"),
+        ("final_answer", "future", None, None, "withdrawn"),
+        (None, "commentary", "future", None, "withdrawn"),
+        ("future", None, "commentary", "commentary", None),
+        ("commentary", None, "final_answer", "final_answer", None),
+    ],
+)
+def test_completed_phase_evidence_stays_local_to_the_item(
+    start: str | None,
+    done: str | None,
+    completed: object,
+    expected_phase: str | None,
+    expected_origin: str | None,
+) -> None:
+    spec = build_provider_spec(provider_id="kimi", model_id="kimi/kimi-k3", api_key="fixture")
+    state = ResponsesState(spec)
+    state.feed(added(message("m1", "hello", start), 0))
+    item = message("m1", "hello", done)
+    state.feed({"type": "response.output_item.done", "output_index": 0, "item": item})
+    # Also exercise null vs omitted fields and an item seen only in the terminal snapshot.
+    state.feed(terminal([{**message("m1", "hello"), "phase": completed}, message("m2", "world")]))
+    turn = state.finish(LLMResponseDiagnostics()).assistant_turn
+    assert turn is not None
+    assert [(item.phase, item.phase_origin) for item in turn.text_items] == [
+        (expected_phase, expected_origin),
+        (None, "absent"),
+    ]
+    request = prepare_request(spec, turn.to_openai_messages(), None, {})
+    assert request["input"] == [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}],
+            **({"phase": expected_phase} if expected_phase else {}),
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "world"}],
+        },
+    ]
+
+
+def test_sdk_preserves_phase_evidence_without_promoting_an_unverified_route(http_mock: Any) -> None:
+    items = [
+        message("m1", "a", "future"),
+        message("m2", "b", "commentary"),
+        message("m3", "c"),
+        message("m4", "d", "final_answer"),
+    ]
+    requests = http_mock(
+        [added(item, i) for i, item in enumerate(items)]
+        + [terminal([message("m1", "a"), message("m2", "b"), *items[2:]])]
+    )
+    spec = build_provider_spec(provider_id="kimi", model_id="kimi/kimi-k3", api_key="fixture")
+    client = LLMClient(spec)
+    events = list(client.stream(ModelRequest(messages=[{"role": "user", "content": "hi"}])))
+    assert len(requests) == 1
+    assert client.capabilities.assistant_message_phase == "unverified"
+    done = events[-1]
+    assert isinstance(done, LLMTurnDone) and done.assistant_turn is not None
+    assert [(item.phase, item.phase_origin) for item in done.assistant_turn.text_items] == [
+        (None, "unrecognized"),
+        (None, "withdrawn"),
+        (None, "absent"),
+        ("final_answer", None),
+    ]
+
+
 def test_interleaved_items_do_not_share_phase() -> None:
     state = ResponsesState(ProviderSpec("fixture", "fixture"))
     first, second = message("m1", "ab", "commentary"), message("m2", "xy", "final_answer")
@@ -835,7 +914,12 @@ def test_catalog_capabilities_and_hidden_legacy_provider() -> None:
             expected = provider.provider_id == "deepseek" or model.id == "kimi/kimi-k3"
             assert (spec.responses is not None) == expected
             capability = get_model_capabilities(LLMClient(spec)).assistant_message_phase
-            assert capability == ("native" if provider.provider_id == "deepseek" else "unavailable")
+            if provider.provider_id == "deepseek":
+                assert capability == "native"
+            elif model.id == "kimi/kimi-k3":
+                assert capability == "unverified"
+            else:
+                assert capability == "unavailable"
             usage_scope = get_model_capabilities(LLMClient(spec)).input_usage_scope
             assert usage_scope == "request"
             checkpoint_mode = get_model_capabilities(LLMClient(spec)).context_checkpoint_mode
@@ -847,6 +931,7 @@ def test_catalog_capabilities_and_hidden_legacy_provider() -> None:
 def test_capability_query_preserves_old_model_contract() -> None:
     legacy = SimpleNamespace(context_window=100, generate=lambda _: None, stream=lambda _: iter(()))
     assert get_model_capabilities(legacy) == LanguageModelCapabilities()
+    assert get_model_capabilities(legacy).assistant_message_phase == "unavailable"
     assert get_model_capabilities(legacy).input_usage_scope == "opaque"
     assert get_model_capabilities(legacy).context_checkpoint_mode == "unavailable"
     legacy.capabilities = {"assistant_message_phase": "native"}

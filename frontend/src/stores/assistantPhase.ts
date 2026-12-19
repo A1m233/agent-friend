@@ -17,7 +17,13 @@ export function parseAssistantPhaseState(value: unknown): AssistantPhaseState | 
 export function applyAssistantPhase(msg: ChatMessage, value: unknown, runId?: string): ChatMessage {
   if (runId && msg.runId && runId !== msg.runId) return msg;
   const assistantPhase = parseAssistantPhaseState(value);
-  return assistantPhase ? { ...msg, assistantPhase } : msg;
+  if (!assistantPhase) return msg;
+  const raw = value as Record<string, unknown>;
+  const segment = raw.assistant_segment_id ?? raw.assistantSegmentId;
+  const target = raw.reply_to_user_message_id ?? raw.replyToUserMessageId;
+  if (segment && msg.assistantSegmentId && segment !== msg.assistantSegmentId) return msg;
+  if (target && msg.replyToUserMessageId && target !== msg.replyToUserMessageId) return msg;
+  return { ...msg, assistantPhase };
 }
 
 export function setAssistantItem(

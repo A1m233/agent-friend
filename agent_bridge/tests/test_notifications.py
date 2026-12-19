@@ -16,7 +16,7 @@ from agent.runtime.models import RunOutcome, RunSnapshot, RunStatus
 from agent.sessions import ToolTransactionReconciler
 from agent.sessions.metadata import SessionMetadataStore
 from agent.sessions.reading import session_reader
-from agent.sessions.reading.turns import RecoveredEvents, turn_inputs
+from agent.sessions.reading.turns import RecoveredEvents, completed_reply, turn_inputs
 from agent.sessions.steering import applied_input_event, received_input_event
 from agent.todos import (
     AgentResponseStatus,
@@ -431,6 +431,72 @@ def test_multiple_recovered_notifications_reuse_verified_projection(
         ("a", "a"),
         ("b", "b"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("origin", "before", "expected"),
+    [
+        ("absent", None, "text"),
+        ("unrecognized", None, ""),
+        ("withdrawn", None, ""),
+        ("absent", "commentary", ""),
+        ("absent", "unknown", ""),
+        (None, "commentary", "text"),  # Existing histories lack origin evidence.
+        ("absent", "final_answer", ""),
+    ],
+)
+def test_completed_notice_uses_same_reply_evidence_live_and_recovered(
+    tmp_path: Path, origin: str | None, before: str | None, expected: str
+) -> None:
+    svc, generator = service(tmp_path)
+    meta = {"run_id": "r", "reply_to_user_message_id": "first", "assistant_segment_id": "seg"}
+    payload = {"content": "text", "phase": "unknown"}
+    if origin:
+        payload["phase_origin"] = origin
+    rows = [
+        _turn_receipt("first", "整理照片", first=True),
+        applied_input_event("r", 1, ["first"]),
+        Event("assistant_message", "pre", NOW, {"content": "pre", "phase": "unknown"}, meta),
+        Event("tool_call_result", "tool", NOW, {"content": "raw"}, meta),
+        Event("assistant_phase", "status", NOW, {"validation": "missing_final"}, meta),
+    ]
+    if before:
+        rows.append(Event("assistant_message", "a", NOW, {"content": "a", "phase": before}, meta))
+    rows.append(Event("assistant_message", "b", NOW, payload, meta))
+    rows.append(_turn_receipt("not-applied", "稍等"))
+    for row in rows:
+        svc.sessions.append_event("s", row)
+    assert completed_reply(RecoveredEvents.for_run(rows, "r"), "r") == expected
+    svc.on_terminal(_completed_run())
+    assert [item.fact.reply for item in svc.store.list()] == ([expected] if expected else [])
+    assert svc.run_once() == bool(expected)
+    assert generator.calls == int(bool(expected))
+
+
+@pytest.mark.parametrize("kind", ["image", "new_input", "conflict", "tool"])
+def test_no_notification_borrows_an_earlier_answer(tmp_path: Path, kind: str) -> None:
+    svc, generator = service(tmp_path)
+    meta = {"run_id": "r", "reply_to_user_message_id": "first", "assistant_segment_id": "seg"}
+    rows = [_turn_receipt("first", "整理照片", first=True), applied_input_event("r", 1, ["first"])]
+    if kind == "image":
+        payload = {"content": "internal", "generated_image": {}, "phase": "unknown"}
+        rows.append(Event("assistant_message", "receipt", NOW, payload, meta))
+    else:
+        answer = {"content": "old", "phase": "final_answer"}
+        rows.append(Event("assistant_message", "old", NOW, answer, meta))
+        if kind == "new_input":
+            rows.extend([_turn_receipt("new", "先预览"), applied_input_event("r", 2, ["new"])])
+        elif kind == "conflict":
+            rows.append(Event("assistant_phase", "status", NOW, {"validation": "conflict"}, meta))
+        else:
+            rows.append(Event("tool_call_request", "tool", NOW, {}, meta))
+    for row in rows:
+        svc.sessions.append_event("s", row)
+    assert completed_reply(RecoveredEvents.for_run(rows, "r"), "r") == ""
+    svc.on_terminal(_completed_run())
+    assert not svc.store.list()
+    assert not svc.run_once()
+    assert generator.calls == 0
 
 
 def test_one_notice_uses_the_applied_inputs_in_order_even_after_another_run(tmp_path: Path) -> None:

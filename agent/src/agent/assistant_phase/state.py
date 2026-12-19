@@ -7,6 +7,7 @@ from typing import Literal
 from uuid import uuid4
 
 from llm_providers.assistant_content import AssistantContentPart
+from llm_providers.stream_events import PhaseOrigin
 
 from llm_providers import (
     LLMAssistantItemStart,
@@ -38,6 +39,19 @@ class TextItem:
     persisted: bool = False
     content_parts: tuple[AssistantContentPart, ...] = ()
     is_image: bool = False
+    phase_origin: PhaseOrigin | None = None
+
+    def update_phase(self, phase: Phase, origin: PhaseOrigin | None = None) -> bool:
+        """Keep the reason for unknown even when the normalized phase didn't change."""
+        changed = self.phase != phase
+        if phase != "unknown":
+            self.phase_origin = None
+        elif changed:
+            self.phase_origin = "withdrawn"
+        elif origin is not None:
+            self.phase_origin = origin
+        self.phase = phase
+        return changed
 
 
 @dataclass
@@ -55,6 +69,16 @@ class PhaseRun:
     reserved_output_count: int = 0
     image_tool_batch_delivered: bool = False
     visible: bool = True
+    segment_id: str | None = None
+
+    def select_segment(self, segment_id: str) -> None:
+        """Only adoption starts a new reply. Ordering and model binding span the run."""
+        if self.segment_id == segment_id:
+            return
+        self.segment_id = segment_id
+        self.saw_final = self.conflict = self.published = False
+        self.validation = "pending"
+        self.image_tool_batch_delivered = False
 
     def begin_response(self) -> None:
         self.response_offset += max(self.reserved_output_count, self.output_count())
@@ -101,6 +125,7 @@ class PhaseRun:
                 item.text,
                 None if item.phase == "unknown" else item.phase,
                 item.content_parts,
+                phase_origin=item.phase_origin,
             )
             for item in self.ordered_text()
             if item.source_id is not None
@@ -124,13 +149,17 @@ class PhaseRun:
                 raise ValueError("completed assistant item does not match streamed identity/text")
             phase = normalize_phase(complete.phase)
             item.content_parts = complete.content_parts
-            if item.phase != phase:
-                item.phase = phase
+            if item.update_phase(phase, complete.phase_origin):
                 changed.append(item)
         return changed
 
     def finish(self, event: LLMTurnDone) -> None:
         """Validate source order, never delta arrival order or last text position."""
+        # Chat streams have no item snapshots. Only a completed text stream
+        # can supply evidence of absence, never a partial or an image receipt.
+        for item in self.items.values():
+            if item.phase == "unknown" and item.phase_origin is None and not item.is_image:
+                item.phase_origin = "absent"
         sequence: list[tuple[int, Phase | None]] = [
             (item.index, item.phase)
             for item in self.ordered_text()
