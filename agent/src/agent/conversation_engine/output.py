@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -38,6 +39,7 @@ from ..sessions import (
     Event,
 )
 from ..sessions.mutations import append_to_session
+from .output_commit import OutputCommit
 from .run import _interruption_reason_code
 
 if TYPE_CHECKING:
@@ -50,12 +52,9 @@ class AssistantOutput:
     def __init__(self, owner: Conversation, run: RunScope, usage: Usage) -> None:
         self.run = run
         self.usage = usage
-        self._cache_epoch = owner._cache_epoch
+        self._commit = OutputCommit(owner)
         self._generated_image_store = owner._generated_image_store
-        self._rollout_recorder = owner._rollout_recorder
         self._session = owner._session
-        self._session_model_context = owner._session_model_context
-        self._session_model_history = owner._session_model_history
         self._store = owner._store
         self._response: PhaseRun | None = None
         self._settled = False
@@ -368,6 +367,11 @@ class AssistantOutput:
         )
         append_to_session(self._store, self._session, event)
 
+    def publish_interrupted_response(self) -> None:
+        """Reuse cold projection for a partial reply, leaving any request candidate private."""
+        with self._commit.stage("assistant_interrupted") as history:
+            history.reconcile(self._session)
+
     def append_completed_provider_assistant(
         self,
         turn_done: LLMTurnDone | None,
@@ -376,6 +380,7 @@ class AssistantOutput:
         event: Event | None,
         timestamp: datetime | None = None,
         turn_terminal: bool = True,
+        count_request: bool = False,
     ) -> None:
         assistant = (
             turn_done.assistant_turn
@@ -386,20 +391,50 @@ class AssistantOutput:
                 text_items=(self.run.model.phase.provider_items() if self.run.model else ()),
             )
         )
-        self._session_model_history.append_provider_assistant(
+        self.publish_assistant(
             assistant,
-            timestamp=event.ts if event is not None else timestamp or datetime.now(UTC),
-            event_uuid=event.uuid if event is not None else None,
-            item_event_uuids=self.assistant_event_ids(),
-            run_id=self.run.run_id,
+            event=event,
+            timestamp=timestamp,
+            turn_terminal=turn_terminal,
+            count_request=count_request,
         )
-        self._session_model_history.note_active_events(self._session)
-        if self._rollout_recorder is not None:
-            has_tool_calls = bool(assistant.tool_calls)
-            self._rollout_recorder.commit(
-                history=self._session_model_history,
-                model_context=self._session_model_context,
-                cache_epoch=self._cache_epoch,
-                boundary="tool_call_received" if has_tool_calls else "assistant_completed",
-                turn_terminal=turn_terminal and not has_tool_calls,
+
+    def publish_assistant(
+        self,
+        assistant: ProviderAssistantTurn,
+        tool_event_uuids: tuple[str, ...] = (),
+        *,
+        event: Event | None,
+        turn_terminal: bool,
+        timestamp: datetime | None = None,
+        count_request: bool = False,
+        delivery_checkpoint: Event | None = None,
+    ) -> None:
+        """Publish a complete response group before its first tool may run."""
+        has_tools = bool(assistant.tool_calls or tool_event_uuids)
+        with self._commit.stage(
+            "tool_call_received" if has_tools else "assistant_completed",
+            terminal=turn_terminal and not has_tools,
+        ) as history:
+            if count_request:
+                history.note_provider_request()
+            history.append_provider_assistant(
+                assistant,
+                timestamp=event.ts if event is not None else timestamp or datetime.now(UTC),
+                event_uuid=event.uuid if event is not None else None,
+                item_event_uuids=self.assistant_event_ids(),
+                tool_event_uuids=tool_event_uuids,
+                run_id=self.run.event_meta().get("run_id"),
             )
+            if delivery_checkpoint is not None:
+                # Deliveries received during the request follow this reply. Do
+                # not reconcile the live cursor before the terminal is durable.
+                history.note_active_events(self._session)
+                append_to_session(self._store, self._session, delivery_checkpoint)
+                history.reconcile(self._session)
+                logging.getLogger("agent.conversation").info(
+                    "delivery_applied session_id=%s run_id=%s event_ids=%s",
+                    self._session.session_id,
+                    self.run.run_id,
+                    delivery_checkpoint.payload["delivery_event_ids"],
+                )

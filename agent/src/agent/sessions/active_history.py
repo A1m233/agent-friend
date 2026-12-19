@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from ..attachments.input_projection import INPUT_PROJECTION_VERSION
 from .events import ROLLOUT_EVENT_TYPES, USER_INPUT_EVENT_TYPES, Event, EventType
+from .rollout_encoding import IdentityPrefix
 from .steering import active_application, iter_application_events
 from .tool_pairing import ToolPairing
 
 if TYPE_CHECKING:
     from ..context.checkpoints import SummarySource
+    from ..memory_feed import _SemanticTail
 
 _MODEL_RELEVANT_EVENT_TYPES = frozenset(
     {
@@ -59,10 +63,18 @@ class AppliedHistory:
     position: int = 0
     pending: dict[str, Event] = field(default_factory=dict)
     model_ids: tuple[str, ...] = ()
-    compaction_ids: tuple[str, ...] = ()
+    # Index applied rows, not raw receipts. A delayed delivery can be much
+    # older than the last model commit while still belonging to its suffix.
+    model_events: list[Event] = field(default_factory=list)
+    model_positions: dict[str, int] = field(default_factory=dict)
+    conflicting_sources: set[str] = field(default_factory=set)
+    tool_sources: dict[tuple[str | None, str], list[Event]] = field(default_factory=dict)
+    reasoning_sources: dict[str | None, list[Event]] = field(default_factory=dict)
+    compaction: IdentityPrefix = field(default_factory=IdentityPrefix)
     boundary: Event | None = None
     review: list[Event] = field(default_factory=list)
     failed_runs: set[str] = field(default_factory=set)
+    interrupted_runs: dict[str, str] = field(default_factory=dict)
 
     def extend(self, active: list[Event]) -> None:
         if self.position == len(active):
@@ -73,16 +85,38 @@ class AppliedHistory:
         for row in iter_application_events(suffix, self.pending):
             if row.type in _MODEL_RELEVANT_EVENT_TYPES:
                 model.append(row.uuid)
+                index = self.model_positions.setdefault(row.uuid, len(self.model_events))
+                if index < len(self.model_events):
+                    if self.model_events[index] != row:
+                        self.conflicting_sources.add(row.uuid)
+                elif row.type in {"tool_call_request", "provider_reasoning_state"}:
+                    owner = row.meta.get("run_id")
+                    run = owner if isinstance(owner, str) and owner else None
+                    if row.type == "provider_reasoning_state":
+                        self.reasoning_sources.setdefault(run, []).append(row)
+                    elif isinstance(call := row.payload.get("tool_call_id"), str) and call:
+                        self.tool_sources.setdefault((run, call), []).append(row)
+                self.model_events.append(row)
             if row.type in _COMPACTION_EVENT_TYPES:
                 compaction.append(row.uuid)
             if row.type in {"user_message", "system_trigger"}:
                 self.boundary = row
             if row.type == "run_error" and isinstance(run_id := row.payload.get("run_id"), str):
                 self.failed_runs.add(run_id)
+            if (
+                row.type == "run_terminal"
+                and row.payload.get("status") == "interrupted"
+                and isinstance(run_id := row.payload.get("run_id"), str)
+                and run_id
+            ):
+                self.interrupted_runs[run_id] = str(row.payload.get("reason_code") or "interrupted")
             if row.type in REVIEW_EVENT_TYPES:
                 self.review.append(row)
         self.model_ids += tuple(model)
-        self.compaction_ids += tuple(compaction)
+        if compaction:
+            self.compaction = IdentityPrefix(
+                self.compaction.ids + tuple(compaction), previous=self.compaction
+            )
         self.position = len(active)
 
 
@@ -99,11 +133,58 @@ class ActiveHistory:
     applied: AppliedHistory = field(default_factory=AppliedHistory)
     latest_compaction: Event | None = None
     summary_source: SummarySource | None = None
+    semantic_tail: _SemanticTail | None = None
     latest_tool_edit: Event | None = None
     tool_results: set[str] = field(default_factory=set)
     raw_by_id: dict[str, int] = field(default_factory=dict)
+    raw_checkpoints: dict[tuple[str, str], Event] = field(default_factory=dict)
     raw_position: int = 0
     tool_pairs: ToolPairing = field(default_factory=ToolPairing)
+    usage_positions: dict[tuple[str, str], int] = field(default_factory=dict)
+
+    def _note_usage(self, event: Event, position: int) -> None:
+        # Different observations can supply the last count, anchor, calibration,
+        # cache namespace and cross-turn lineage. None supersedes the others.
+        usage = event.meta.get("context_usage")
+        if not isinstance(usage, dict):
+            return
+        model = usage.get("model")
+        if isinstance(model, str):
+            tokens = usage.get("prompt_tokens")
+            if isinstance(tokens, int) and tokens > 0:
+                self.usage_positions["tokens", model] = position
+            if "input_anchor" in usage:
+                self.usage_positions["anchor", model] = position
+        key = usage.get("calibration_key")
+        factor = usage.get("calibration_factor")
+        if (
+            isinstance(key, str)
+            and len(key) == 64
+            and usage.get("attachment_input_projection") == INPUT_PROJECTION_VERSION
+            and isinstance(factor, (int, float))
+            and (isinstance(factor, int) or math.isfinite(factor))
+        ):
+            self.usage_positions["calibration", key] = position
+        diagnostics = usage.get("cache_diagnostics")
+        if not isinstance(diagnostics, dict):
+            return
+        namespace = diagnostics.get("cache_namespace")
+        if isinstance(namespace, str) and namespace:
+            self.usage_positions["cache", namespace] = position
+            lineage = diagnostics.get("cross_turn_lineage")
+            if isinstance(lineage, dict) and lineage.get("version") == 1:
+                self.usage_positions["lineage", ""] = position
+
+    def latest_usage(self, events: list[Event], reset: str | None) -> list[Event]:
+        self.active(events)
+        cutoff = -1
+        if reset is not None:
+            found = self.first(events, reset)
+            if found is None:
+                return []
+            cutoff = found[0]
+        positions = sorted(set(self.usage_positions.values()), reverse=True)
+        return [events[pos] for pos in positions if pos > cutoff]
 
     @classmethod
     def from_prefix(cls, generation: object, events: list[Event]) -> ActiveHistory:
@@ -133,6 +214,13 @@ class ActiveHistory:
         # sequence until a hidden or rewritten row requires a separate projection.
         for pos in range(self.position, len(events)):
             event = events[pos]
+            if (
+                event.type == "tool_execution_checkpoint"
+                and isinstance(owner := event.meta.get("run_id"), str)
+                and isinstance(call := event.payload.get("tool_call_id"), str)
+            ):
+                # An edit cannot undo an already launched operation.
+                self.raw_checkpoints.setdefault((owner, call), event)
             visible = None
             if event.type != "turn_rewrite" and event.type not in ROLLOUT_EVENT_TYPES:
                 if not self.inactive:
@@ -146,6 +234,8 @@ class ActiveHistory:
                     self.filtered.append(visible)
                 for bucket in self.subscribers.get(visible.type, ()):
                     bucket.append(visible)
+                if visible.type in {"assistant_message", "tool_call_request"}:
+                    self._note_usage(visible, pos)
                 if visible.type in USER_INPUT_EVENT_TYPES:
                     if visible.uuid in self.input_sources:
                         # Older journals can reuse an identity excluded by failure

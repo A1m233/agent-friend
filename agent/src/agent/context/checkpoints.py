@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import copy
-import json
-from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
-from hashlib import sha256
 from typing import TYPE_CHECKING, Literal
 
 from ..attachments import AttachmentRef
 from ..message_references import parse_quoted_text_references
 from ..messages import Message
 from ..request_context.source import request_source_meta
-from .protocol import CompactionRecord, PriorSummary
+from .errors import ContextCompactionUnavailableError
+from .protocol import CompactionRecord, PriorSummary, SummaryCoverage
+from .summary_coverage import (
+    bind_coverage,
+    checkpoint_prefix_digest,
+    verified_coverage,
+    with_summary_coverage,
+)
 from .summary_prompt import render_summary_as_context
 from .task_anchor import (
     TASK_ANCHOR_VERSION,
@@ -37,11 +41,6 @@ class PriorSummaryResolution:
     invalid_reason: str = ""
 
 
-def checkpoint_prefix_digest(uuids: Iterable[str]) -> str:
-    """Bind a boundary to its ordered immutable identities, including prior edits."""
-    return sha256(json.dumps(list(uuids), separators=(",", ":")).encode()).hexdigest()
-
-
 def summary_message(summary: str, message_uuid: str, checkpoint_id: str) -> Message:
     """A durable model item; its identity survives folding and rollout restoration."""
     return Message(
@@ -56,6 +55,14 @@ def compaction_payload(record: CompactionRecord) -> dict[str, object]:
     """Keep checkpoint serialization in sync with its versioned contract."""
     payload = asdict(record)
     payload.pop("activity_id", None)
+    if record.coverage is None:
+        payload.pop("coverage")
+    else:
+        coverage = payload["coverage"]
+        coverage["replaced_uuids"] = list(record.coverage.replaced_uuids)
+        coverage["summary_source_uuids"] = list(record.coverage.summary_source_uuids)
+        coverage["omitted_turns"] = [list(turn) for turn in record.coverage.omitted_turns]
+        coverage["source_event_uuids"] = [list(row) for row in record.coverage.source_event_uuids]
     return payload
 
 
@@ -133,10 +140,36 @@ def bind_business_boundary(
         ),
         None,
     )
+    previous = next((ev for ev in reversed(events) if ev.type == "compaction"), None)
+    if record.checkpoint_version == 5:
+        prior = resolve_prior_summary(events, history, scope="model")
+        if cut is None or prior.status == "invalid":
+            raise ContextCompactionUnavailableError(
+                "会话已变化，请按最新内容重新恢复。", reason="source_changed"
+            )
+        return bind_coverage(record, history[: cut + 1], events, prior.prior_summary)
+    if previous is not None and previous.payload.get("checkpoint_version") == 5:
+        # A failed parent lookup cannot turn an existing gap into full coverage.
+        raise ContextCompactionUnavailableError(
+            "会话已变化，请按最新内容重新恢复。", reason="source_changed"
+        )
     if cut is None:
         return record
     prefix = history[: cut + 1]
     covered_ids = {item.uuid for item in prefix}
+    if (
+        record.checkpoint_version >= 3
+        and record.summary_source_from_uuid not in covered_ids
+        and resolve_prior_summary(events, history, scope="model").status
+        in {"valid", "legacy_revalidated"}
+    ):
+        # A validated, unmaterialized prior was folded for the summary request.
+        # Restoration still checks the prefix in the original identity domain.
+        record = replace(
+            record,
+            summary_source_from_uuid=prefix[0].uuid,
+            model_prefix_sha256=checkpoint_prefix_digest(item.uuid for item in prefix),
+        )
     applied = _applied_receipts(events)
     folded_end = -1
     if applied and any(message.meta.get("synthetic") == "context_summary" for message in prefix):
@@ -219,6 +252,7 @@ class SummarySource:
     omitted: int
     business_covered: str
     task_anchor: Message | None
+    coverage: SummaryCoverage | None = None
 
     @property
     def reusable_on_append(self) -> bool:
@@ -245,17 +279,42 @@ def summary_source(
         omitted = int(comp.payload.get("omitted_before_count", 0))
     except (TypeError, ValueError):
         return _invalid("invalid_checkpoint_version")
-    if version not in {1, 2, 3, 4}:
+    if version not in {1, 2, 3, 4, 5}:
         return _invalid("unsupported_checkpoint_version")
     applied = _applied_receipts(events, before=comp) if version >= 3 else set()
-    task_anchor = _restore_task_anchor(comp, events, applied) if version == 4 else None
-    if version == 4 and task_anchor is None:
+    coverage = None
+    if version == 5:
+        try:
+            coverage = verified_coverage(events, comp)
+        except ContextCompactionUnavailableError:
+            return _invalid("summary_application_mismatch")
+        if coverage is None:
+            return _invalid("summary_coverage_mismatch")
+    elif comp.payload.get("coverage") is not None:
+        return _invalid("unexpected_summary_coverage")
+    needs_anchor = version == 4 or (
+        version == 5
+        and any(
+            comp.payload.get(key)
+            for key in (
+                "task_anchor_version",
+                "task_anchor_uuid",
+                "task_anchor_sha256",
+                "source_user_event_uuid",
+                "source_user_sha256",
+            )
+        )
+    )
+    task_anchor = _restore_task_anchor(comp, events, applied) if needs_anchor else None
+    if needs_anchor and task_anchor is None:
         return _invalid("task_anchor_source_mismatch")
     if version < 3:
         business_covered = covered if any(event.uuid == covered for event in events) else ""
     else:
         business_covered = _business_boundary(comp, events, applied)
-    return SummarySource(comp, version, prompt_version, omitted, business_covered, task_anchor)
+    return SummarySource(
+        comp, version, prompt_version, omitted, business_covered, task_anchor, coverage
+    )
 
 
 def resolve_summary_source(
@@ -291,14 +350,31 @@ def resolve_summary_source(
             return PriorSummaryResolution(
                 PriorSummary(summary, business_covered, checkpoint_version=version), "valid"
             )
-        message_uuid = str(comp.payload.get("summary_message_uuid", ""))
-        if not message_uuid:
+        summary_id = comp.payload.get("summary_message_uuid")
+        if not isinstance(summary_id, str) or not summary_id:
             return _invalid("missing_summary_identity")
+        message_uuid = summary_id
+    elif scope == "model" and comp.uuid:
+        # A verified legacy migration materializes its own model item. There
+        # was no durable summary item ID in v1/v2, so require a unique explicit
+        # checkpoint reference and the same content and tail checks as v3+.
+        marked = [item.uuid for item in messages if item.meta.get("compaction_id") == comp.uuid]
+        if marked:
+            if len(marked) != 1 or not marked[0] or covered in indices or source in indices:
+                return _invalid("materialized_summary_mismatch")
+            message_uuid = marked[0]
+    if message_uuid:
         summary_index = indices.get(message_uuid)
         if summary_index is not None:
             item = messages[summary_index]
             covered_item = messages[indices[covered]] if covered in indices else None
             retained_index = indices.get(retained) if retained else len(messages)
+            if evidence.coverage is not None and any(
+                uid in indices
+                and messages[indices[uid]].meta.get("synthetic") != "skill_catalog_state"
+                for uid in evidence.coverage.replaced_uuids
+            ):
+                return _invalid("materialized_summary_mismatch")
             if (
                 item.role != "system"
                 or item.meta.get("synthetic") != "context_summary"
@@ -337,6 +413,14 @@ def resolve_summary_source(
             return _invalid("covered_boundary_not_active")
         if version >= 2:
             source_index = indices.get(source)
+            if (
+                source_index is None
+                and evidence.coverage is not None
+                and evidence.coverage.parent_checkpoint_id
+            ):
+                # A folded parent summary was included in the transcript. The
+                # raw prefix itself is checked in full below.
+                source_index = 0
             retained_index = indices.get(retained) if retained else len(messages)
             if (
                 source_index is None
@@ -373,9 +457,16 @@ def resolve_summary_source(
             task_anchor_sha256=str(comp.payload.get("task_anchor_sha256", "")),
             task_anchor_version=TASK_ANCHOR_VERSION if task_anchor else 0,
             task_anchor=copy.deepcopy(task_anchor),
+            coverage=evidence.coverage,
         ),
         "materialized" if materialized else "legacy_revalidated" if version == 1 else "valid",
     )
 
 
-__all__ = ["CheckpointStatus", "PriorSummaryResolution", "resolve_prior_summary"]
+__all__ = [
+    "CheckpointStatus",
+    "PriorSummaryResolution",
+    "checkpoint_prefix_digest",
+    "resolve_prior_summary",
+    "with_summary_coverage",
+]

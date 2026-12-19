@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
@@ -34,7 +34,7 @@ from ..sessions import (
     PreparedModelHistory,
     SessionModelContext,
 )
-from ..sessions.mutations import append_to_session
+from ..sessions.mutations import append_to_session, serialized_session
 
 if TYPE_CHECKING:
     from llm_providers import LLMResponseDiagnostics, ProviderRequestWitness
@@ -44,6 +44,15 @@ if TYPE_CHECKING:
     from .usage import Usage
 
 logger = logging.getLogger("agent.conversation")
+
+
+@dataclass(frozen=True)
+class _RequestBasis:
+    created_at: datetime
+    creation_identity: str | None
+    commit_id: str | None
+    applied: tuple[str, ...]
+    scopes: frozenset[str]
 
 
 class RequestCommit:
@@ -64,6 +73,8 @@ class RequestCommit:
         self.last_cache_epoch_changed = False
         self.compaction: CompactionRecord | None = None
         self.compaction_control = CompactionControl()
+        self._control_basis: _RequestBasis | None = None
+        self._candidate_control: CompactionControl | None = None
         self.compaction_source = ""
         self.tool_context_edit: ToolContextEditRecord | None = None
         self.last_built_system_prompt = ""
@@ -107,41 +118,64 @@ class RequestCommit:
         self.filesystem_scope_announcements[message.uuid] = set(new_ids)
         return message
 
-    def compaction_source_fingerprint(self, event_ids: tuple[str, ...] | None = None) -> str:
+    def compaction_source_fingerprint(self, event_digest: str | None = None) -> str:
         """Bind a candidate to the active business branch and committed model view."""
         return digest(
             {
                 "generation": self._session_model_history.generation,
                 "messages": [m.uuid for m in self._session_model_history.items],
-                "events": event_ids
-                if event_ids is not None
-                else self._session.compaction_source()[0],
+                "events": event_digest or self._session.compaction_anchor()[0],
                 "input_scope": self.usage.usage_scope(None, compatibility_only=True),
             }
         )
 
+    def _request_basis(self) -> _RequestBasis:
+        context = self.run.tool_context
+        return _RequestBasis(
+            self._session.created_at,
+            self._session.creation_identity,
+            self._rollout_recorder.commit_id if self._rollout_recorder is not None else None,
+            self._session.model_event_uuids(),
+            frozenset(scope.scope_id for scope in context.filesystem_authorizations.scopes())
+            if context is not None
+            else frozenset(),
+        )
+
     def current_compaction_control(self) -> CompactionControl:
-        event_ids, boundary = self._session.compaction_source()
-        fingerprint = self.compaction_source_fingerprint(event_ids)
-        if self.compaction_control.source_fingerprint != fingerprint:
+        basis = self._request_basis()
+        event_digest, boundary = self._session.compaction_anchor()
+        fingerprint = self.compaction_source_fingerprint(event_digest)
+        if (
+            self.compaction_control.source_fingerprint != fingerprint
+            or self._control_basis != basis
+        ):
             messages = (
                 self._messages_from_events([self._session.events[0], boundary])
                 if boundary is not None and boundary.type == "user_message"
                 else []
             )
+            self._control_basis = basis
             self.compaction_control = CompactionControl(
                 mode=self.compaction_control.mode,
                 current_user=next((m for m in messages if m.role == "user"), None),
                 source_fingerprint=fingerprint,
+                read_active_events=lambda: self._session.active_events,
+                validate_source=lambda: (
+                    basis == self._request_basis()
+                    and fingerprint == self.compaction_source_fingerprint()
+                ),
             )
         return self.compaction_control
 
     def validate_pending_compaction_source(self) -> None:
-        if (
-            self.compaction is not None
-            and self.compaction_source
-            and self.compaction_source != self.compaction_source_fingerprint()
-        ):
+        control = self._candidate_control
+        if control is not None and control.validate_source is not None:
+            valid = control.validate_source()
+        else:
+            valid = not self.compaction_source or (
+                self.compaction_source == self.compaction_source_fingerprint()
+            )
+        if not valid:
             self.discard()
             raise ContextCompactionUnavailableError(
                 "会话已变化，请按最新内容重新恢复。", reason="source_changed"
@@ -187,16 +221,17 @@ class RequestCommit:
         system_prompt: str,
     ) -> None:
         """Keep a candidate private until acceptance of its exact source."""
+        self._candidate_control = runtime.compaction_control
         self.model_context_plan = plan
         self.compaction = (
             bind_business_boundary(build.new_compaction, raw_history, self._session.active_events)
             if build.new_compaction is not None
             else None
         )
+        if self.compaction is not None and not self.compaction.activity_id:
+            self.compaction = replace(self.compaction, activity_id=str(uuid4()))
         self.compaction_source = (
-            runtime.compaction_control.source_fingerprint
-            if build.new_compaction is not None and runtime.compaction_control is not None
-            else ""
+            runtime.compaction_control.source_fingerprint if runtime.compaction_control else ""
         )
         self.validate_pending_compaction_source()
         self.tool_context_edit = (
@@ -205,22 +240,11 @@ class RequestCommit:
         self.usage.built_messages = list(build.messages)
         self.last_built_system_prompt = system_prompt
 
-    def add_recovery_message(self, recovery_message: Message) -> None:
-        if self.model_history is not None:
-            self.model_history = replace(
-                self.model_history,
-                items=(*self.model_history.items, recovery_message),
-                update=replace(
-                    self.model_history.update,
-                    current_items=len(self.model_history.items) + 1,
-                ),
-            )
-
     def _clear_candidate(self) -> None:
+        self._candidate_control = None
         self.model_history = None
         self.model_context_plan = None
         self.cache_epoch = None
-        self.filesystem_scope_announcements.clear()
         self.compaction = None
         self.compaction_source = ""
         self.tool_context_edit = None
@@ -261,6 +285,9 @@ class RequestCommit:
         for message_uuid, scope_ids in tuple(self.filesystem_scope_announcements.items()):
             if message_uuid in built_uuids:
                 self.announced_filesystem_scope_ids.update(scope_ids)
+        # A rejected attempt may reuse the exact same frozen announcement.
+        # Retire it only when this logical request is durably accepted.
+        self.filesystem_scope_announcements.clear()
 
     def commit_user_input(
         self,
@@ -282,18 +309,15 @@ class RequestCommit:
             if edit_events is not None
             else self._session
         )
-        tail = candidate.projected_input_tail(user_id) if edit_events is None else None
-        if tail is None:
-            business = candidate.business_llm_messages
-            user_index = next(i for i, item in enumerate(business) if item.uuid == user_id)
-            suffix = business[user_index:]
-        else:
-            suffix = [tail]
+        suffix = candidate.projected_input_suffix(user_id)
         history = copy.copy(self._session_model_history)
-        prepared = history.prepare(
-            [*prefix, *suffix], stable_system_prompt="", reason="user_input_accepted"
-        )
-        history.commit(prepared)
+        if edit_events is None and prefix == history.items:
+            history.append(suffix)
+        else:
+            prepared = history.prepare(
+                [*prefix, *suffix], stable_system_prompt="", reason="user_input_accepted"
+            )
+            history.commit(prepared)
         history.note_active_events(candidate)
         if edit_events is not None and self._rollout_recorder is not None:
             boundary = history.active_event_uuids.index(user_id)
@@ -316,18 +340,24 @@ class RequestCommit:
         elif edit_events is not None:
             self.run.check_cancel(cancel_check)
             append_to_session(self._store, self._session, edit_events)
-        self._session_model_history.commit(prepared)
-        self._session_model_history.active_event_uuids = history.active_event_uuids
+        self._session_model_history.publish_committed(history)
         if prefix_identities is not None and self._rollout_recorder is not None:
             self._session_model_history.remember_edit_prefix(
                 self._session, user_id, prefix_identities, prefix
             )
 
     def stage(self) -> None:
+        self.validate_pending_compaction_source()
         recorder = self._rollout_recorder
         history = self.model_history
         epoch = self.cache_epoch
-        if recorder is None or history is None or epoch is None:
+        if history is None or epoch is None:
+            if recorder is not None or self.usage.built_messages is not None:
+                raise ContextCompactionUnavailableError(
+                    "请求缺少可提交的模型历史，已保留已采纳的输入。", reason="history_not_prepared"
+                )
+            return
+        if recorder is None:
             return
         plan = self.model_context_plan
         context_snapshot = (
@@ -335,6 +365,8 @@ class RequestCommit:
         )
         recorder.stage_request(
             history=history.items,
+            relation=history.update.relation,
+            compaction_id=self.compaction.activity_id if self.compaction else None,
             model_context=context_snapshot,
             cache_epoch=epoch,
             history_generation=(
@@ -346,6 +378,12 @@ class RequestCommit:
 
     def accept(self) -> ContextCompactionStatus | None:
         """Commit accepted history and its checkpoints in one rollout boundary."""
+        if self.model_history is None:
+            return None
+        with serialized_session(self._session.session_id):
+            return self._accept_locked()
+
+    def _accept_locked(self) -> ContextCompactionStatus | None:
         self.validate_pending_compaction_source()
         compaction = self.compaction
         tool_context_edit = self.tool_context_edit
@@ -367,6 +405,8 @@ class RequestCommit:
         """丢弃尚未被 provider 接受的候选，并返回可清理 UI 的活动事件。"""
 
         compaction = self.compaction
+        if self._rollout_recorder is not None:
+            self._rollout_recorder.discard_request()
         self._clear_candidate()
         self.last_model_history_relation = self._session_model_history.last_relation
         self.last_cache_epoch_changed = False
@@ -383,7 +423,6 @@ class RequestCommit:
         *,
         tools: list[dict[str, Any]] | None,
         settings: dict[str, Any],
-        host_advisory: str | None = None,
         forced_rebase_reason: str | None = None,
     ) -> list[dict[str, Any]]:
         """Stage canonical model items; provider acceptance commits them."""

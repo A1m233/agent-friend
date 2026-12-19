@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -26,8 +27,10 @@ from agent.messages import Message
 from agent.runtime.steering import RunInputBuffer
 from agent.session_requests.user_input import UserInput
 from agent.sessions import Event, Session, SessionCorruptError
+from agent.sessions.errors import HistoryRecoveryError
 from agent.sessions.events import EventType
 from agent.sessions.history_sequence import HistorySequence
+from agent.sessions.model_history import SessionModelHistory, message_source_uuids
 from agent.sessions.steering import events_at_application
 from agent.system_prompt import DESKTOP_CHAT_SURFACE
 from agent.time_provider import CallableTimeProvider
@@ -45,6 +48,146 @@ def _session() -> Session:
     session = Session.new("test", "test", "fake", session_id="s", created_at=NOW)
     session.use_committed_history()
     return session
+
+
+def test_history_candidates_are_isolated_and_stale_even_after_an_append() -> None:
+    session = _session()
+    session.append(_event("user_message", "old", content="old"))
+    history = SessionModelHistory.from_session(session)
+    messages = history.snapshot()
+    messages[0].meta["nested"] = {"value": [1]}
+    candidate = history.prepare(messages, stable_system_prompt="")
+    messages[0].meta["nested"]["value"].clear()
+    assert candidate.items[0].meta["nested"]["value"] == [1]
+    assert "nested" not in history.items[0].meta
+    staged = copy.copy(history)
+    staged.append([Message(role="assistant", content="answer")])
+    assert len(history.items) == 1
+    staged.note_provider_request()
+    history.publish_committed(staged)
+    assert history.provider_request_count == 1
+    with pytest.raises(HistoryRecoveryError) as exc:
+        history.commit(candidate)
+    assert exc.value.reason == "stale_history"
+    assert [m.content for m in history.items] == ["old", "answer"]
+
+
+def test_reconciliation_requires_a_verified_branch_and_unique_source() -> None:
+    session = _session()
+    first = _event("user_message", "u", content="covered raw text")
+    session.append(first)
+    summary = summary_message("summary", "summary", "cp")
+    history = SessionModelHistory(items=[summary], active_event_uuids=session.model_event_uuids())
+    session.append(first)
+    assert history.reconcile(session).relation == "unchanged"
+    before = history.active_event_uuids
+    session.append(_event("user_message", "u", content="conflict"))
+    with pytest.raises(HistoryRecoveryError) as exc:
+        history.reconcile(session)
+    assert exc.value.reason == "source_conflict"
+    session.append(_event("turn_rewrite", "edit", inactive_event_uuids=["u"]))
+    with pytest.raises(HistoryRecoveryError) as exc:
+        history.reconcile(session)
+    assert exc.value.reason == "unverified_model_prefix"
+    assert history.items == [summary]
+    assert history.active_event_uuids == before
+    replacement = Session.new("another", "test", "fake", session_id="s")
+    with pytest.raises(HistoryRecoveryError) as exc:
+        history.reconcile(replacement)
+    assert exc.value.reason == "session_replaced"
+
+
+def test_source_projection_uses_applied_order_and_newly_closed_tool_groups() -> None:
+    session = _session()
+    session.append(_event("user_input_received", "early", content="pending"))
+    history = SessionModelHistory.from_session(session)
+    indirect = Message(role="user", content="pending", meta={"source_user_event_uuid": "early"})
+    assert message_source_uuids(indirect, session) == ()
+    session.append(_event("user_message", "first", content="first"))
+    session.append(_event("input_applied", "apply", message_ids=["early"]))
+    session.append(_event("assistant_message", "a", content="inspect"))
+    args = {"tool_call_id": "call", "event_tool_call_id": "stable", "tool_name": "read"}
+    session.append(_event("tool_call_request", "q", **args))
+    with pytest.raises(HistoryRecoveryError) as exc:
+        history.reconcile(session)
+    assert exc.value.reason == "unverified_response"
+    assert history.items == []
+    session.append(_event("tool_call_result", "r", **args, content="ok"))
+    assert history.reconcile(session).relation == "append"
+    assert [m.uuid for m in history.items] == ["first", "early", "a", "r"]
+    assert message_source_uuids(history.items[2], session) == ("a", "q")
+    assert message_source_uuids(indirect, session) == ("early",)
+    assert message_source_uuids(replace(indirect, content="forged"), session) == ()
+    assert history.items == session.llm_messages
+
+
+@pytest.mark.parametrize("size", [0, 1_000, 100_000])
+def test_incremental_reminder_work_ignores_unrelated_business_history(
+    size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _session()
+    for i in range(size):
+        session.append(_event("run_started", f"irrelevant-{i}"))
+    history = SessionModelHistory.from_session(session)
+    counts = _measure(monkeypatch)
+    session.append(_event("todo_reminder", "fact", title="test"))
+    session.append(_event("system_trigger", "trigger", source_kind="todo_reminder"))
+    session.append(_event("assistant_message", "reply", content="done"))
+    history.reconcile(session)
+    assert [message_source_uuids(item, session) for item in history.items] == [
+        ("fact",),
+        ("reply",),
+    ]
+    assert counts["visits"] <= 6 and counts["copied"] == 0
+
+
+def test_reused_provider_id_does_not_steal_another_proposals_result() -> None:
+    session = _session()
+    args = {"tool_call_id": "same", "tool_name": "read"}
+    session.append(_event("tool_call_request", "old", **args, event_tool_call_id="one"))
+    session.append(_event("tool_call_result", "done", **args, event_tool_call_id="one"))
+    session.append(_event("tool_call_request", "new", **args, event_tool_call_id="two"))
+    request = Message(
+        role="assistant",
+        content="",
+        meta={
+            "provider_run_id": "run",
+            "tool_calls": [{"name": "read", "id": "same", "source_event_uuid": "new"}],
+        },
+    )
+    assert message_source_uuids(request, session) == ("new",)
+    history = SessionModelHistory(items=[request], active_event_uuids=session.model_event_uuids())
+    session.append(_event("tool_call_result", "wrong", **args, event_tool_call_id="one"))
+    with pytest.raises(HistoryRecoveryError):
+        history.reconcile(session)
+    assert history.items == [request]
+    session.append(_event("turn_rewrite", "undo", inactive_event_uuids=["wrong"]))
+    session.append(_event("tool_call_result", "expected", **args, event_tool_call_id="two"))
+    history.reconcile(session)
+    assert history.items[1].uuid == "expected"
+
+
+def test_suffix_group_cannot_substitute_a_different_stable_identity() -> None:
+    session = _session()
+    history = SessionModelHistory.from_session(session)
+    args = {"tool_call_id": "call", "tool_name": "read"}
+    session.append(_event("tool_call_request", "q", **args, event_tool_call_id="one"))
+    session.append(_event("tool_call_result", "r", **args, event_tool_call_id="two"))
+    with pytest.raises(HistoryRecoveryError) as exc:
+        history.reconcile(session)
+    assert exc.value.reason == "unverified_response"
+    assert not history.items and history.active_event_uuids == ("s",)
+
+
+def test_unaccepted_host_material_and_cancel_before_first_delta_are_not_replayed() -> None:
+    session = _session()
+    history = SessionModelHistory.from_session(session)
+    session.append(_event("user_message", "accepted", content="hello"))
+    session.append(_event("skill_context", "prepared", rendered="candidate only"))
+    session.append(_event("assistant_message", "cancel", partial=True, content=""))
+    history.reconcile(session)
+    assert [message.uuid for message in history.items] == ["accepted"]
+    assert history.active_event_uuids == session.model_event_uuids()
 
 
 @pytest.mark.parametrize("size", [10, 1000, 10_000])
@@ -186,7 +329,9 @@ def test_incremental_source_and_approval_match_replay_after_each_commit() -> Non
         _event("user_message", "old", content="replacement"),
     ):
         current.append(event)
-        assert current.compaction_source() == _fresh_source(current)
+        ordered, boundary = _fresh_source(current)
+        assert current.compaction_source() == (ordered, boundary)
+        assert current.compaction_anchor() == (digest(ordered), boundary)
         assert visible_review_transcript(current) == visible_review_transcript(
             Session.from_events(current.events).active_events
         )
@@ -409,7 +554,7 @@ def test_runtime_build_and_review_growth(
         {
             "generation": history.generation,
             "messages": [m.uuid for m in history.items],
-            "events": list(_fresh_source(current)[0]),
+            "events": digest(_fresh_source(current)[0]),
             "input_scope": execution.usage.usage_scope(None, compatibility_only=True),
         }
     )

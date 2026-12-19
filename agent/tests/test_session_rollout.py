@@ -1089,14 +1089,30 @@ def test_legacy_session_is_checkpointed_before_runtime_and_never_restored_from_b
             type="user_message",
             uuid="business-only-suffix",
             ts=datetime.now(UTC),
-            payload={"content": "must not enter restored rollout history"},
+            payload={"content": "accepted after migration"},
+        ),
+    )
+    store.append_event(
+        legacy.session_id,
+        Event(
+            type="user_input_received",
+            uuid="receipt-awaiting-application",
+            ts=datetime.now(UTC),
+            payload={"content": "not yet adopted"},
         ),
     )
     restored = restore_rollout(store.load(legacy.session_id))
     assert restored.reason == "business_history_changed"
+    assert restored.commit is not None
+    assert restored.commit.commit_id == migration_commits[0].uuid
+    assert [item.content for item in restored.commit.messages] == [
+        "legacy question",
+        "legacy answer",
+    ]
     assert [item.content for item in restored.history.items] == [
         "legacy question",
         "legacy answer",
+        "accepted after migration",
     ]
 
 
@@ -1525,7 +1541,9 @@ def test_accepted_but_unsent_user_event_is_preserved_once_and_not_auto_submitted
     assert llm.received == []
     assert conversation.cache_epoch_diagnostics["recovery_disposition"] == "interrupted"
     restored = restore_rollout(JsonlSessionStore(tmp_path / "sessions").load(session_id))
-    assert [item.content for item in restored.history.items].count("accepted but unsent") == 0
+    assert restored.commit is not None
+    assert all(item.uuid != "accepted-unsent-user" for item in restored.commit.messages)
+    assert [item.content for item in restored.history.items].count("accepted but unsent") == 1
     assert [
         item.content
         for item in JsonlSessionStore(tmp_path / "sessions").load(session_id).business_llm_messages

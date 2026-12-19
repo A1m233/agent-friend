@@ -14,7 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from time import perf_counter, thread_time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ..business_index.cancellation import sticky_cancellation
 from ..errors import SessionCorruptError
@@ -22,8 +22,9 @@ from ..query import CancelCheck, check_cancel
 from ..session import Session
 from ..store_types import SourceVersion
 from .codec import RECOVERY_SEMANTICS_VERSION, SNAPSHOT_SCHEMA_VERSION, decode_state, encode_state
-from .digests import SourceDigestTracker, SourceHasher
+from .digests import SnapshotPrefix, SourceDigestTracker, SourceHasher
 from .receipts import ReceiptSuffixes
+from .suffix import TerminalSuffix
 
 if TYPE_CHECKING:
     from ..rollout import RolloutCommitState
@@ -52,6 +53,7 @@ class ExecutionCacheObservation:
     write_flush_cpu_ms: float = 0.0
     atomic_publish_ms: float = 0.0
     atomic_publish_cpu_ms: float = 0.0
+    suffix_bytes: int = 0
 
 
 def _encode(value: object) -> bytes:
@@ -60,7 +62,7 @@ def _encode(value: object) -> bytes:
     ).encode("utf-8")
 
 
-# In the canonical v1 envelope, state is the last body field. The fixed
+# In the canonical envelope, state is the last body field. The fixed
 # framing lets us verify the exact stored bytes without re-encoding the state.
 _BODY = b'{"body":'
 _STATE = b',"state":'
@@ -81,7 +83,7 @@ def _finite_float(token: str) -> float:
     return value
 
 
-def _header(encoded: bytes) -> tuple[dict[str, Any], int]:
+def _header(encoded: bytes, session_id: str) -> tuple[dict[str, Any], int]:
     # Metadata contains only version numbers, session identity and source digest.
     # Never search an unbounded or damaged state for its own start marker.
     boundary = encoded.find(_STATE, len(_BODY), 4096)
@@ -92,6 +94,18 @@ def _header(encoded: bytes) -> tuple[dict[str, Any], int]:
         parse_constant=_finite_float,
         parse_float=_finite_float,
     )
+    version = header.get("source_version")
+    if (
+        header.get("schema") != SNAPSHOT_SCHEMA_VERSION
+        or header.get("semantics") != RECOVERY_SEMANTICS_VERSION
+        or header.get("session_id") != session_id
+        or not isinstance(header.get("source_sha256"), str)
+        or not isinstance(version, list)
+        or len(version) != 5
+        or any(type(item) is not int for item in version)
+        or version[2] <= 0
+    ):
+        raise ValueError("snapshot metadata mismatch")
     return header, boundary + len(_STATE)
 
 
@@ -162,6 +176,32 @@ class ExecutionSnapshotCache:
             # An optional log sink must never alter read/write success semantics.
             pass
 
+    def _terminal_suffix(
+        self,
+        session_id: str,
+        header: dict[str, Any],
+        version: SourceVersion,
+        cancel_check: CancelCheck,
+    ) -> TerminalSuffix:
+        # This sidecar stores only two source identities and the endpoint.
+        # Neither business content nor any rollout messages are duplicated.
+        with self.path(session_id).with_suffix(".tail").open("rb") as stream:
+            encoded = stream.read(4097)
+        if len(encoded) > 4096:
+            raise ValueError("oversized snapshot suffix proof")
+        terminal, start = _header(encoded, session_id)
+        proof = _verified_state(encoded, start, cancel_check)
+        if (
+            terminal["source_version"] != list(version)
+            or not isinstance(proof, dict)
+            or proof.get("base_sha256") != header["source_sha256"]
+            or not isinstance(proof.get("commit_id"), str)
+        ):
+            raise ValueError("snapshot suffix metadata mismatch")
+        return TerminalSuffix(
+            version[2] - header["source_version"][2], terminal["source_sha256"], proof["commit_id"]
+        )
+
     def try_load(
         self,
         session_id: str,
@@ -176,37 +216,47 @@ class ExecutionSnapshotCache:
         # snapshot step. Never interpret a cancellation as cache corruption.
         cancel_check = sticky_cancellation(cancel_check)
         check_cancel(cancel_check)
-        suffix = None
+        receipt = None
+        terminal = None
+        completed = source_version
         try:
             encoded = self.path(session_id).read_bytes()
             check_cancel(cancel_check)
-            header, state_start = _header(encoded)
-            if header.get("source_version") != list(source_version):
-                suffix = self.receipts.get(session_id, source_version)
-                if (
-                    suffix is None
-                    or read_with_suffix is None
-                    or header.get("source_version") != list(suffix.before)
-                ):
+            header, state_start = _header(encoded, session_id)
+            base_version = cast(SourceVersion, tuple(header["source_version"]))
+            if base_version != source_version:
+                if read_with_suffix is None:
                     raise ValueError("snapshot source mismatch")
-            if (
-                header.get("schema") != SNAPSHOT_SCHEMA_VERSION
-                or header.get("semantics") != RECOVERY_SEMANTICS_VERSION
-                or header.get("session_id") != session_id
-            ):
-                raise ValueError("snapshot metadata mismatch")
+                receipt = self.receipts.get(session_id, source_version)
+                completed = receipt.before if receipt is not None else source_version
+                if base_version != completed:
+                    terminal = self._terminal_suffix(session_id, header, completed, cancel_check)
             state = _verified_state(encoded, state_start, cancel_check)
             snapshot_bytes = len(encoded)
             del encoded
             check_cancel(cancel_check)
             session = decode_state(state, session_id)
             del state
+            restored = session.restored_rollout
+            if restored is None or restored.commit is None:
+                raise ValueError("missing snapshot commit")
+            prefix = SnapshotPrefix(
+                base_version,
+                header["source_sha256"],
+                snapshot_bytes,
+                restored.commit.segment_id,
+                restored.commit.schema_version,
+            )
+            if terminal is not None and not prefix.covers_growth(completed):
+                raise ValueError("snapshot suffix exceeds replay bound")
         except FileNotFoundError:
             check_cancel(cancel_check)
+            self._tracker.forget_snapshot(session_id)
             self._observe(session_id, ExecutionCacheObservation("absent"))
             return None
         except (OSError, ValueError, TypeError, KeyError, AttributeError, SessionCorruptError):
             check_cancel(cancel_check)
+            self._tracker.forget_snapshot(session_id)
             self._observe(session_id, ExecutionCacheObservation("invalid"))
             return None
         check_cancel(cancel_check)
@@ -215,20 +265,31 @@ class ExecutionSnapshotCache:
         # are unchanged. An early receipt can have invalidated a perfectly good
         # snapshot before speculative preparation finished. In that case hash
         # the original prefix and read the small suffix from the same handle.
-        if suffix is not None and read_with_suffix is not None:
-            verified_version, hasher, data = read_with_suffix(suffix.size)
+        suffix_size = source_version[2] - base_version[2]
+        if suffix_size and read_with_suffix is not None:
+            verified_version, hasher, data = read_with_suffix(suffix_size)
         else:
             verified_version, hasher = read_source()
             data = b""
-        valid = verified_version == source_version and hasher.hexdigest() == header.get(
-            "source_sha256"
+        valid = (
+            verified_version == source_version
+            and hasher.hexdigest() == prefix.source_sha256
+            and len(data) == suffix_size
         )
-        if valid and suffix is not None:
+        if valid and suffix_size:
             try:
-                for event in suffix.decode(data):
-                    session.append(event)
-                hasher.update(data)
-            except (ValueError, TypeError, KeyError, SessionCorruptError):
+                if terminal is not None:
+                    journal, data = data[: terminal.size], data[terminal.size :]
+                    hasher.update(journal)
+                    if hasher.hexdigest() != terminal.source_sha256:
+                        raise ValueError("snapshot suffix source mismatch")
+                    terminal.replay(session, journal, cancel_check)
+                if receipt is not None:
+                    for event in receipt.decode(data):
+                        session.append(event)
+                    hasher.update(data)
+            except (ValueError, TypeError, KeyError, AttributeError, SessionCorruptError):
+                check_cancel(cancel_check)
                 valid = False
         elapsed = (perf_counter() - started) * 1000
         if not valid or not is_current():
@@ -241,12 +302,14 @@ class ExecutionSnapshotCache:
             )
             return None
         check_cancel(cancel_check)
-        self._tracker.accept(session_id, source_version, hasher)
+        self._tracker.accept(session_id, source_version, hasher, prefix=prefix)
         session.loaded_source_version = source_version
         session.execution_snapshot_digest = hasher.hexdigest()
         self._observe(
             session_id,
-            ExecutionCacheObservation("hit", elapsed, source_version[2], snapshot_bytes),
+            ExecutionCacheObservation(
+                "hit", elapsed, source_version[2], snapshot_bytes, suffix_bytes=suffix_size
+            ),
         )
         return session
 
@@ -266,6 +329,7 @@ class ExecutionSnapshotCache:
         session_id = session.session_id
         status = "ineligible"
         size = 0
+        suffix_size = 0
         phases: dict[str, float] = {}
         try:
             if (
@@ -280,13 +344,25 @@ class ExecutionSnapshotCache:
                 status = "unverified_source"
                 return False
             phase_started, phase_cpu = perf_counter(), thread_time()
+            prefix = self._tracker.snapshot_prefix(session_id, source_version)
+            if (
+                prefix is not None
+                and prefix.covers_growth(source_version)
+                and prefix.segment_id == commit.segment_id
+                and prefix.schema_version == commit.schema_version
+                and self.path(session_id).is_file()
+            ):
+                suffix_size = source_version[2] - prefix.version[2]
+                state = {"base_sha256": prefix.source_sha256, "commit_id": commit.commit_id}
+            else:
+                state = encode_state(session, commit)
             body = {
                 "schema": SNAPSHOT_SCHEMA_VERSION,
                 "semantics": RECOVERY_SEMANTICS_VERSION,
                 "session_id": session_id,
                 "source_version": list(source_version),
                 "source_sha256": source_digest,
-                "state": encode_state(session, commit),
+                "state": state,
             }
             phases["state_capture_ms"] = (perf_counter() - phase_started) * 1000
             phases["state_capture_cpu_ms"] = (thread_time() - phase_cpu) * 1000
@@ -300,7 +376,20 @@ class ExecutionSnapshotCache:
             phases["serialization_cpu_ms"] = (thread_time() - phase_cpu) * 1000
             size = sum(map(len, encoded))
             self._root.mkdir(parents=True, exist_ok=True)
-            published = self._publish_encoded(session_id, encoded, is_current, phases)
+            published = self._publish_encoded(
+                session_id, encoded, is_current, phases, suffix=bool(suffix_size)
+            )
+            if published and not suffix_size:
+                self._tracker.note_snapshot(
+                    session_id,
+                    SnapshotPrefix(
+                        source_version,
+                        source_digest,
+                        size,
+                        commit.segment_id,
+                        commit.schema_version,
+                    ),
+                )
             status = "stored" if published else "source_changed"
             return published
         except Exception:
@@ -326,6 +415,7 @@ class ExecutionSnapshotCache:
                     write_flush_cpu_ms=phases.get("write_flush_cpu_ms", 0.0),
                     atomic_publish_ms=phases.get("atomic_publish_ms", 0.0),
                     atomic_publish_cpu_ms=phases.get("atomic_publish_cpu_ms", 0.0),
+                    suffix_bytes=suffix_size,
                 ),
             )
 
@@ -335,12 +425,17 @@ class ExecutionSnapshotCache:
         encoded: tuple[bytes, bytes, bytes],
         is_current: Callable[[], bool],
         phases: dict[str, float],
+        *,
+        suffix: bool,
     ) -> bool:
         # Reuse the authoritative store's cross-process maintenance guard. One
         # fixed temporary per session bounds crash debris and can be replaced
         # safely only while no other publisher or source writer holds the guard.
         target = self.path(session_id)
         temporary = target.with_suffix(".tmp")
+        tail = target.with_suffix(".tail")
+        if suffix:
+            target = tail
         phase_started, phase_cpu = perf_counter(), thread_time()
         with self._maintenance_guard(session_id), self._lock:
             phases["guard_wait_ms"] = (perf_counter() - phase_started) * 1000
@@ -358,6 +453,10 @@ class ExecutionSnapshotCache:
                 if not is_current():
                     return False
                 os.replace(temporary, target)
+                if not suffix:
+                    # A stale proof can never match the new base digest.
+                    with suppress(OSError):
+                        tail.unlink(missing_ok=True)
                 phases["atomic_publish_ms"] = (perf_counter() - phase_started) * 1000
                 phases["atomic_publish_cpu_ms"] = (thread_time() - phase_cpu) * 1000
                 return True
@@ -373,6 +472,7 @@ class ExecutionSnapshotCache:
         self.receipts.discard(session_id)
         self._tracker.discard(session_id)
         self.path(session_id).unlink(missing_ok=True)
+        self.path(session_id).with_suffix(".tail").unlink(missing_ok=True)
         self.path(session_id).with_suffix(".tmp").unlink(missing_ok=True)
         with self._lock:
             self._observations.pop(session_id, None)

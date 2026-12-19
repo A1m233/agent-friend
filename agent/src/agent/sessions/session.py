@@ -29,7 +29,7 @@ from ..message_references import parse_quoted_text_references
 from ..messages import Message
 from ..request_context.source import request_source_meta
 from .active_history import ActiveHistory, AppliedHistory
-from .errors import SessionCorruptError
+from .errors import HistoryRecoveryError, SessionCorruptError
 from .event_positions import RawEventPositions, ReceiptKind
 from .events import (
     ROLLOUT_EVENT_TYPES,
@@ -247,9 +247,9 @@ class Session:
             "compaction",
         } or event.meta.get("deferred_delivery"):
             payload = protect(event.payload)
-        elif event.type in {"tool_call_request", "tool_call_result"}:
-            # Pairing uses top-level, immutable string IDs. Large structured tool
-            # arguments and results can retain their existing representation.
+        elif event.type in {"assistant_message", "tool_call_request", "tool_call_result"}:
+            # Pairing and memory projection read top-level IDs, reply text and
+            # partial status. Opaque tool payloads can retain their representation.
             payload = immutable_top(event.payload)
         else:
             payload = event.payload
@@ -443,6 +443,18 @@ class Session:
             self._active_history = ActiveHistory.from_prefix(events.generation, events)
         return self._active_history
 
+    @contextmanager
+    def _active_prefix(self) -> Iterator[tuple[ActiveHistory, list[Event]]]:
+        """Borrow a stable active prefix. Only owned histories can reuse derived state."""
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    view = self._view_for(events)
+                    yield view, view.active(events)
+                    return
+        yield ActiveHistory(object()), self.active_events
+
     @property
     def committed_event_generation(self) -> object | None:
         """Identity of the raw prefix that can only grow through a committed append."""
@@ -510,6 +522,15 @@ class Session:
                     return self._view_for(events).matching(events, kinds)
         return [event for event in self.active_events if event.type in kinds]
 
+    def latest_usage_events(self, *, reset_through: str | None) -> list[Event]:
+        """Newest-first evidence for usage restoration, ignoring pre-repair observations."""
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    return self._view_for(events).latest_usage(events, reset_through)
+        return ActiveHistory.from_prefix(object(), events).latest_usage(events, reset_through)
+
     def active_inputs_for(self, ids: set[str]) -> list[Event]:
         """Resolve the last active input of each requested UUID in journal order per UUID."""
         if not ids:
@@ -545,8 +566,8 @@ class Session:
         """Project one newly accepted input only when it is the entire model suffix.
 
         The receipt itself may have arrived much earlier. Use the applied row, with
-        the same routing redaction as full replay. Edits, mixed suffixes and old
-        failed runs require the usual business history normalization.
+        the same routing redaction as full replay. Mixed suffixes and edits
+        require normalization at their applied input boundary.
         """
         events = self.events
         if not isinstance(events, HistorySequence):
@@ -559,6 +580,7 @@ class Session:
             row = applied.boundary
             if (
                 row is None
+                or uid in applied.conflicting_sources
                 or row.type != "user_message"
                 or row.uuid != uid
                 or not applied.model_ids
@@ -573,10 +595,72 @@ class Session:
                 return None
         return self._project_messages([row], include_model_only=False)[0]
 
+    def projected_input_suffix(self, uid: str) -> list[Message]:
+        """Keep skill facts following the accepted user without projecting older turns."""
+        from .history_sources import checked_suffix
+
+        tail = self.projected_input_tail(uid)
+        if tail is not None:
+            return [tail]
+        with self._application_history() as applied:
+            position = applied.model_positions.get(uid)
+            if position is None or applied.model_events[position].type != "user_message":
+                raise HistoryRecoveryError("unverified_model_prefix")
+            rows = checked_suffix(applied, position)
+        messages = self.project_applied_messages(rows)
+        if not messages or messages[0].uuid != uid:
+            raise HistoryRecoveryError("unverified_model_prefix")
+        return messages
+
     def compaction_source(self) -> tuple[tuple[str, ...], Event | None]:
         """Take the ordered fingerprint input and the current task from one prefix."""
         with self._application_history() as applied:
-            return applied.compaction_ids, applied.boundary
+            return applied.compaction.ids, applied.boundary
+
+    def compaction_anchor(self) -> tuple[str, Event | None]:
+        """Reuse the ordered source digest across model attempts and acceptance."""
+        with self._application_history() as applied:
+            return applied.compaction.digest, applied.boundary
+
+    def interrupted_runs_for(self, messages: Iterable[Message]) -> dict[str, str]:
+        """Only interruptions anchored in the surviving model window may reappear."""
+        with self._application_history() as applied:
+            if not applied.interrupted_runs:
+                return {}
+            found: dict[str, str] = {}
+            for message in messages:
+                position = applied.model_positions.get(message.uuid)
+                for run in (
+                    message.meta.get("provider_run_id"),
+                    message.meta.get("provider_reasoning_run_id"),
+                    message.meta.get("run_id"),
+                    applied.model_events[position].meta.get("run_id")
+                    if position is not None
+                    else None,
+                ):
+                    if isinstance(run, str) and run in applied.interrupted_runs:
+                        found[run] = applied.interrupted_runs[run]
+            return found
+
+    def original_tool_checkpoint(self, run_id: str, call_id: str) -> Event | None:
+        """Look up the first launch fact, including one hidden by an edit."""
+        events = self.events
+        if isinstance(events, HistorySequence):
+            with events.lock:
+                if events.owned:
+                    view = self._view_for(events)
+                    view.active(events)
+                    return view.raw_checkpoints.get((run_id, call_id))
+        return next(
+            (
+                event
+                for event in events
+                if event.type == "tool_execution_checkpoint"
+                and event.meta.get("run_id") == run_id
+                and event.payload.get("tool_call_id") == call_id
+            ),
+            None,
+        )
 
     def tool_evidence_events(self) -> list[Event]:
         """Only applied user text and prior tool results can restore tool evidence."""
@@ -1002,9 +1086,15 @@ class Session:
     def _normalized_model_messages(self, *, include_model_only: bool) -> list[Message]:
         from .steering import events_at_application
 
-        active_events, partial_history_normalized = self._normalize_partial_assistants(
-            events_at_application(self.active_events)
+        return self.project_applied_messages(
+            events_at_application(self.active_events), include_model_only=include_model_only
         )
+
+    def project_applied_messages(
+        self, rows: list[Event], *, include_model_only: bool = False
+    ) -> list[Message]:
+        """Use the same normalization for a closed applied group as for a legacy import."""
+        active_events, partial_history_normalized = self._normalize_partial_assistants(rows)
         run_ids_with_tool_results = {
             run_id
             for event in active_events
@@ -1125,7 +1215,9 @@ class Session:
         return normalized, changed
 
     @staticmethod
-    def _normalize_tool_transactions(events: list[Event]) -> tuple[list[Event], bool]:
+    def _normalize_tool_transactions(
+        events: list[Event], *, strict_sources: bool = False
+    ) -> tuple[list[Event], bool]:
         """Canonicalize tool transactions for the model-only projection.
 
         Startup reconciliation is append-only, so a recovered result can be persisted
@@ -1166,6 +1258,8 @@ class Session:
             exact_key = stable_tool_key(event)
             exact_request = request_by_event_key.get(exact_key) if exact_key is not None else None
             if exact_request is not None:
+                if strict_sources and provider_key(events[exact_request]) != provider_key(event):
+                    continue
                 if exact_request < result_index and exact_request not in result_for_request:
                     request_index = exact_request
             else:
@@ -1176,6 +1270,10 @@ class Session:
                 for candidate in candidates:
                     if candidate >= result_index:
                         break
+                    # Legacy aliases may compensate for a missing stable ID,
+                    # never for conflicting IDs in a newly recovered group.
+                    if strict_sources and exact_key and stable_tool_key(events[candidate]):
+                        continue
                     if candidate not in result_for_request:
                         request_index = candidate
                         break
@@ -1305,7 +1403,7 @@ class Session:
         """最近一次上下文摘要折叠点（009 M3）；无则 ``None``。
 
         驻留会话按追加顺序维护最近一条活动 ``compaction``，普通历史按需逆序查找。最新
-        compaction 的 summary 已蒸馏了此前全部内容，折叠永远只认最近一条。
+        compaction 记录替换范围。实际归纳材料及此前的省略由该检查点的来源链说明。
         老文件（无 compaction 事件）返回 ``None``，自然退化为全量上下文。
 
         由 :class:`Conversation` 派生 :class:`agent.context.PriorSummary` 放进
@@ -1351,6 +1449,17 @@ class Session:
         from ..context.checkpoints import resolve_summary_source
 
         return resolve_summary_source(self._summary_source(), history, scope="model")
+
+    def business_summary(self) -> PriorSummaryResolution:
+        """Resolve memory's contiguous cutoff without projecting unrelated messages."""
+        from ..context.checkpoints import SummarySource, resolve_summary_source
+
+        evidence = self._summary_source()
+        # Only checkpoints predating separate business proofs need a replay.
+        legacy = isinstance(evidence, SummarySource) and evidence.version < 3
+        return resolve_summary_source(
+            evidence, self.llm_messages if legacy else [], scope="business"
+        )
 
     def latest_tool_context_edit(self) -> Event | None:
         """最近一次 tool result 模型视图清理点；无则 ``None``。"""

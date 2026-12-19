@@ -14,8 +14,9 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from threading import Lock
 
 from memory import (
@@ -25,7 +26,6 @@ from memory import (
     Utterance,
 )
 
-from .context import resolve_prior_summary
 from .message_references import parse_quoted_text_references, render_memory_user_text
 from .request_context.source import render_request_source
 from .sessions import Event, Session
@@ -257,54 +257,28 @@ def project_post_turn_observation(
     if target.is_empty():
         return target
 
-    active_events = list(session.active_events)
     target_event_uuids = {utterance.source_ref.partition("#")[2] for utterance in target.utterances}
-    target_start = next(
-        (index for index, event in enumerate(active_events) if event.uuid in target_event_uuids),
-        None,
-    )
-    if target_start is None:
+    with session._active_prefix() as (view, active):
+        resolution = session.business_summary()
+        covered = resolution.prior_summary
+        tail = view.semantic_tail or _SemanticTail()
+        # A malformed projection must never leave a half-advanced cursor.
+        view.semantic_tail = None
+        context = tail.project(
+            active,
+            session.session_id,
+            target_event_uuids,
+            covered.covered_through_uuid if covered is not None else None,
+            max_context_turns,
+        )
+        view.semantic_tail = tail
+    if context is None:
         logger.info(
             "semantic update context unavailable session=%s reason=target_not_active",
             session.session_id,
         )
         return target
 
-    resolution = resolve_prior_summary(active_events, session.llm_messages, scope="business")
-    covered_uuid = (
-        resolution.prior_summary.covered_through_uuid
-        if resolution.prior_summary is not None
-        else None
-    )
-    candidate_start = 0
-    if covered_uuid is not None:
-        covered_index = next(
-            (index for index, event in enumerate(active_events) if event.uuid == covered_uuid),
-            None,
-        )
-        if covered_index is not None and covered_index < target_start:
-            candidate_start = covered_index + 1
-
-    candidate_turns = _complete_conversation_turns(
-        active_events[candidate_start:target_start],
-        session_id=session.session_id,
-    )
-    selected_turns = candidate_turns[-max_context_turns:]
-    omitted_turns = candidate_turns[: -len(selected_turns)] if selected_turns else candidate_turns
-    candidate_first_ref = candidate_turns[0].utterances[0].source_ref if candidate_turns else None
-    candidate_last_ref = candidate_turns[-1].utterances[-1].source_ref if candidate_turns else None
-    context = SemanticUpdateContext(
-        turns=tuple(selected_turns),
-        covered_through_source_ref=(
-            f"{session.session_id}#{covered_uuid}" if covered_uuid is not None else None
-        ),
-        candidate_first_source_ref=candidate_first_ref,
-        candidate_last_source_ref=candidate_last_ref,
-        range_omitted_turn_count=len(omitted_turns),
-        range_omitted_through_source_ref=(
-            omitted_turns[-1].utterances[-1].source_ref if omitted_turns else None
-        ),
-    )
     logger.info(
         "semantic update context session=%s target_first=%s target_last=%s "
         "checkpoint_status=%s covered_through=%s candidate_turns=%d selected_turns=%d "
@@ -314,9 +288,9 @@ def project_post_turn_observation(
         target.utterances[-1].source_ref,
         resolution.status,
         context.covered_through_source_ref or "none",
-        len(candidate_turns),
-        len(selected_turns),
-        len(omitted_turns),
+        len(context.turns) + context.range_omitted_turn_count,
+        len(context.turns),
+        context.range_omitted_turn_count,
         context.source_refs,
     )
     return replace(
@@ -353,33 +327,79 @@ def _project_utterance(event: Event, *, session_id: str) -> Utterance | None:
     return None
 
 
-def _complete_conversation_turns(
-    events: list[Event],
-    *,
-    session_id: str,
-) -> list[SemanticUpdateTurn]:
-    turns: list[SemanticUpdateTurn] = []
-    current: list[Utterance] = []
+@dataclass
+class _SemanticTail:
+    """A bounded projection of prior raw turns for one active branch.
 
-    for ev in events:
-        if ev.type in USER_INPUT_EVENT_TYPES:
-            if starts_execution(ev):
-                _append_complete_turn(turns, current)
-                current = []
-            utterance = _project_utterance(ev, session_id=session_id)
-            if utterance is not None:
-                current.append(utterance)
-        elif ev.type == "assistant_message":
-            utterance = _project_utterance(ev, session_id=session_id)
-            if current and utterance is not None:
-                current.append(utterance)
-    _append_complete_turn(turns, current)
-    return turns
+    An omission can freeze memory's cutoff for the rest of a long session.
+    Keep one extra completed turn for the omitted-through reference and keep
+    the open turn separate: another interjection may still be appended to it.
+    """
 
+    indexed: int = 0
+    positions: dict[str, int] = field(default_factory=dict)
+    start: int = 0
+    cursor: int = 0
+    closed: deque[SemanticUpdateTurn] = field(default_factory=deque)
+    count: int = 0
+    first: str | None = None
+    current: list[Utterance] = field(default_factory=list)
 
-def _append_complete_turn(
-    turns: list[SemanticUpdateTurn],
-    utterances: list[Utterance],
-) -> None:
-    if utterances and any(utterance.speaker == "agent" for utterance in utterances):
-        turns.append(SemanticUpdateTurn(utterances=tuple(utterances)))
+    def _complete(self) -> SemanticUpdateTurn | None:
+        if any(item.speaker == "agent" for item in self.current):
+            return SemanticUpdateTurn(utterances=tuple(self.current))
+        return None
+
+    def project(
+        self,
+        events: list[Event],
+        session_id: str,
+        targets: set[str],
+        covered: str | None,
+        limit: int,
+    ) -> SemanticUpdateContext | None:
+        for i in range(self.indexed, len(events)):
+            self.positions.setdefault(events[i].uuid, i)
+        self.indexed = len(events)
+        end = min((self.positions[uid] for uid in targets if uid in self.positions), default=None)
+        if end is None:
+            return None
+        boundary = self.positions.get(covered) if covered is not None else None
+        start = boundary + 1 if boundary is not None and boundary < end else 0
+        if start != self.start or end < self.cursor or self.closed.maxlen != limit + 1:
+            self.start = self.cursor = start
+            self.closed = deque(maxlen=limit + 1)
+            self.count = 0
+            self.first = None
+            self.current.clear()
+        for i in range(self.cursor, end):
+            event = events[i]
+            if event.type in USER_INPUT_EVENT_TYPES:
+                if starts_execution(event):
+                    if complete := self._complete():
+                        self.closed.append(complete)
+                        self.count += 1
+                        self.first = self.first or complete.utterances[0].source_ref
+                    self.current.clear()
+            elif event.type != "assistant_message" or not self.current:
+                continue
+            if item := _project_utterance(event, session_id=session_id):
+                self.current.append(item)
+        self.cursor = end
+
+        turns = list(self.closed)
+        pending = self._complete()
+        if pending:
+            turns.append(pending)
+        return SemanticUpdateContext(
+            turns=tuple(turns[-limit:]),
+            covered_through_source_ref=f"{session_id}#{covered}" if covered is not None else None,
+            candidate_first_source_ref=(
+                self.first or (turns[0].utterances[0].source_ref if turns else None)
+            ),
+            candidate_last_source_ref=turns[-1].utterances[-1].source_ref if turns else None,
+            range_omitted_turn_count=max(0, self.count + int(pending is not None) - limit),
+            range_omitted_through_source_ref=(
+                turns[-limit - 1].utterances[-1].source_ref if len(turns) > limit else None
+            ),
+        )

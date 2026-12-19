@@ -72,6 +72,15 @@ class Usage:
         self._message_renderer = owner._message_renderer
         self._prompt_cache_trace_tracker = owner._prompt_cache_trace_tracker
         self._session = owner._session
+        recorder = owner._rollout_recorder
+        restored = self._session.restored_rollout
+        self._usage_reset_through = (
+            recorder.usage_reset_through_event_uuid
+            if recorder is not None
+            else restored.commit.usage_reset_through_event_uuid
+            if restored is not None and restored.commit is not None
+            else None
+        )
         self._tool_registry = owner._tool_registry
         self.measurement: RequestMeasurement | None = None
         self.unreported_usage: dict[str, Any] | None = None
@@ -351,13 +360,14 @@ class Usage:
 
     def restore_context_usage(self) -> None:
         """从 active assistant event 恢复各模型最近的 usage 校准。"""
+        # A repair leaves original business events intact, including observations
+        # made against the discarded history. The cutoff survives later commits
+        # and can point at an inactive event after a subsequent edit.
         # This projection scans the session. Resolve it once, not for every
         # historical usage record (which makes cold recovery quadratic).
         current_model = self._session.current_model
         anchor_candidate_seen = False
-        for event in reversed(self._session.active_events):
-            if event.type not in {"assistant_message", "tool_call_request"}:
-                continue
+        for event in self._session.latest_usage_events(reset_through=self._usage_reset_through):
             usage = event.meta.get("context_usage")
             if not isinstance(usage, dict):
                 continue

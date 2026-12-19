@@ -52,6 +52,14 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 
 [收件写入][py:SessionManager.append_received_input]遇到未恢复的断尾时，冷会话在同一租约内校验已有提交、建立恢复段，再协调遗留工具事务、刷新读取快照并追加。普通写入不能跳过断尾。中段损坏、已提交历史无法校验或版本不兼容时保留现场，拒绝继续写入。见[断尾后的首次收件][py:test_first_http_input_after_a_torn_write_recovers_and_completes]和[中段损坏反例][py:test_new_torn_tail_cannot_hide_an_earlier_unrecovered_gap]。
 
+### 业务记录和模型历史的提交时点
+
+每个活动分支从最后可验证的模型提交继续。收件、采纳、模型接受和工具执行各有独立证据。新增事实按采纳顺序补入，允许一次提醒产生不同标识的历史状态。已有摘要仍有效时，保留它和未受影响的模型项。校验失败时保护原始记录，不能用全量聊天消息替换已建立的模型历史。
+
+新写入的 v2 段可以接续[已核验的 v1 父提交][py:test_read_v1_then_append_a_v2_segment_over_the_verified_parent]。摘要和工具精简行带有所属提交，业务读取和执行恢复都只展示[绑定成功的内容][py:committed_context_events]。进程在提交前退出时，即使每行都能解析，候选也不生效。物理维护仍保留原行。见[中断后的冷热读取对照][publication-tests]。
+
+旧会话完全没有模型历史时可初始化一次。检测到[旧版主动投递使历史重新展开][py:is_expanded_delivery]时暂停执行。维护入口默认在隔离副本上核验，明确应用才备份并发布。证据不足时不改动原件。见[旧历史恢复与拒绝用例][expansion-tests]。
+
 ## 编辑重发中断后看哪段历史
 
 [确定编辑目标][semantics]后，[Conversation.edit_resend_latest][py:Conversation.edit_resend_latest] 复核目标，发现冲突时拒绝覆盖。撤回标记、新输入与模型检查点一起增量提交。编辑意图发布前保留旧历史，发布后[按原意图补齐][py:recover_if_needed]，只有原前缀和已写部分都匹配才能续写。读取也须先处理未完成的编辑，不能把部分写入当普通断尾修复。后续生成失败保留已提交的新输入。
@@ -86,6 +94,11 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 [py:SessionManager.append_received_input]: ../../../agent/src/agent/sessions/manager.py
 [py:test_first_http_input_after_a_torn_write_recovers_and_completes]: ../../../agent_bridge/tests/test_human_input.py
 [py:test_new_torn_tail_cannot_hide_an_earlier_unrecovered_gap]: ../../../agent/tests/test_session_rollout.py
+[py:test_read_v1_then_append_a_v2_segment_over_the_verified_parent]: ../../../agent/tests/test_session_rollout_v2.py
+[py:committed_context_events]: ../../../agent/src/agent/sessions/context_publication.py
+[publication-tests]: ../../../agent/tests/test_context_publication.py
+[py:is_expanded_delivery]: ../../../agent/src/agent/sessions/delivery_expansion.py
+[expansion-tests]: ../../../agent/tests/test_delivery_expansion.py
 [py:Conversation.edit_resend_latest]: ../../../agent/src/agent/conversation.py
 [py:recover_if_needed]: ../../../agent/src/agent/sessions/edit_journal.py
 [edit-test]: ../../../agent/tests/test_session_edit_publication.py

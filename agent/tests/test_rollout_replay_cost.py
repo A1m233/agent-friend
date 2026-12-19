@@ -72,9 +72,10 @@ def test_commit_only_compares_reusable_staged_history(tmp_path: Path, case: str)
             turn_terminal=True,
             business_events=business,
         )
-    if case != "changed":
-        assert serialized.call_count == len(history.items)
-        assert sum(call.args[0] == "model-transcript" for call in digested.call_args_list) == 1
+    # A matching staged request already has verified bytes. A changed candidate
+    # or a new business source must be bound once, with no second full digest.
+    assert serialized.call_count == (0 if case == "matching" else len(history.items))
+    assert all(call.args[0] != "model-transcript" for call in digested.call_args_list)
 
     loaded = store.load(session.session_id)
     commit = loaded.events[-1].payload

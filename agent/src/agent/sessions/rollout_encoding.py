@@ -1,9 +1,10 @@
-"""Versioned storage encoding; logical rollout v1 hashes keep their original meaning."""
+"""Storage encoding shared by logical rollout v1 and v2."""
 
 from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
@@ -14,6 +15,7 @@ from .events import Event
 
 if TYPE_CHECKING:
     from .execution_cache.digests import SourceHasher
+    from .rollout import RolloutCommitState
 
 
 def _canonical_bytes(value: object) -> bytes:
@@ -26,10 +28,31 @@ def fingerprint(value: object) -> str:
     return sha256(_canonical_bytes(value)).hexdigest()
 
 
+class IdentityPrefix:
+    """A verified logical ID sequence and its JSON hash before the closing bracket."""
+
+    def __init__(self, ids: Sequence[str] = (), *, previous: IdentityPrefix | None = None) -> None:
+        self.ids = tuple(ids)
+        self.keep = 0
+        if previous and self.ids[: len(previous.ids)] == previous.ids:
+            self.keep = len(previous.ids)
+            self._prefix: SourceHasher = previous._prefix.copy()
+        else:
+            self._prefix = sha256(b"[")
+        suffix = self.ids[self.keep :]
+        if suffix:
+            if self.keep:
+                self._prefix.update(b",")
+            self._prefix.update(_canonical_bytes(suffix)[1:-1])
+        complete = self._prefix.copy()
+        complete.update(b"]")
+        self.digest = complete.hexdigest()
+
+
 class RolloutEncoder:
     def __init__(self) -> None:
         self._values: dict[str, str] = {}
-        self._active: list[str] = []
+        self._active = IdentityPrefix()
         self._commit: str | None = None
 
     def fork(self) -> RolloutEncoder:
@@ -39,7 +62,15 @@ class RolloutEncoder:
         encoder._commit = self._commit
         return encoder
 
-    def encode(self, event: Event) -> list[Event]:
+    def seed(self, commit_id: str, active: tuple[str, ...]) -> None:
+        """After a verified restore, encode the next append relative to its actual parent."""
+        self._active = IdentityPrefix(active)
+        self._commit = commit_id
+
+    def next_identities(self, base: str | None, active: Sequence[str]) -> IdentityPrefix:
+        return IdentityPrefix(active, previous=self._active if self._commit == base else None)
+
+    def encode(self, event: Event, *, identities: IdentityPrefix | None = None) -> list[Event]:
         if event.type not in {"rollout_commit", "rollout_request_prepared"}:
             return [event]
         payload = dict(event.payload)
@@ -76,18 +107,16 @@ class RolloutEncoder:
         payload["encoding_version"] = 1
         if event.type == "rollout_commit":
             active = payload.pop("active_event_uuids", [])
-            keep = 0
-            if payload.get("base_commit_id") == self._commit:
-                for old, new in zip(self._active, active, strict=False):
-                    if old != new:
-                        break
-                    keep += 1
+            updated = identities or self.next_identities(payload.get("base_commit_id"), active)
+            if updated.ids != tuple(active):
+                raise ValueError("rollout identity candidate changed")
+            keep = updated.keep
             payload["active_event_delta"] = {
                 "prefix": keep,
-                "suffix": active[keep:],
-                "sha256": fingerprint(active),
+                "suffix": list(updated.ids[keep:]),
+                "sha256": updated.digest,
             }
-            self._active = active
+            self._active = updated
             self._commit = payload.get("commit_id")
         records.append(replace(event, payload=payload))
         return records
@@ -99,6 +128,27 @@ class RolloutDecoder:
         self._active: list[str] = []
         self._active_prefix: SourceHasher | None = None
         self._commit: str | None = None
+
+    @classmethod
+    def from_commit(cls, commit: RolloutCommitState) -> RolloutDecoder:
+        """Resume reference validation at a verified terminal commit."""
+        from .rollout import serialize_epoch, serialize_model_context
+
+        decoder = cls()
+        decoder._active = list(commit.active_event_uuids)
+        decoder._commit = commit.commit_id
+        manifest = serialize_epoch(
+            commit.cache_epoch,
+            history_generation=commit.history_generation,
+            compaction_id=None,
+            schema_version=commit.schema_version,
+        )
+        values = {
+            "model_context": serialize_model_context(commit.model_context),
+            "epoch_envelope": manifest["envelope"],
+        }
+        decoder._values = {kind: (fingerprint(value), value) for kind, value in values.items()}
+        return decoder
 
     def _verify_active(self, keep: int, suffix: list[str], expected: object) -> list[str]:
         # Keep the SHA state immediately before the closing ']' of the verified

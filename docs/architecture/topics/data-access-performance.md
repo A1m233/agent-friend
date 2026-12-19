@@ -37,18 +37,24 @@
 
 驻留会话按[采纳顺序增量更新][py:AppliedHistory.extend]压缩来源、目标与审批可见证据。审批取提案当时可见的范围。摘要可复用已核实的业务前缀，每次仍需核对当前模型历史。改写、失效和冷恢复按原始资料重新确认。见[对照全量重放及读取成本回归][projection-cost]，其中的事件访问次数只度量指定内存路径。
 
+模型提交复用已核验的前缀，普通追加只编码新增项。改写前缀时重新计算。终态缓存复用基础快照和已验证的日志增量，累计变化达到合并条件时再写完整快照。冷读仍验证原文件，增量不能核实时放弃缓存。见[终态成本与冷恢复对照][snapshot-suffix]和[提交编码回归][rollout-cost]。
+
 ## 何时允许完整读取？
 
 [py:AppliedHistory.extend]: ../../../agent/src/agent/sessions/active_history.py
 [projection-cost]: ../../../agent/tests/test_session_request_history.py
+[snapshot-suffix]: ../../../agent/tests/test_execution_snapshot_suffix.py
+[rollout-cost]: ../../../agent/tests/test_session_rollout_v2.py
 
 - 首次建索引、来源变动无法证明前缀连续、损坏核验或执行恢复可能需要扫描日志。把这些成本与健康定点查询分开，取消或失败不能发布不完整结果。
+- 模型提交写入后丢失回执，且写入方能确认文件同步成功时，才用 `rollout_write_confirmation` 回读日志，核对本次完整追加、提交链与文件版本。同步结果仍未知时暂停，不能借重试再次追加。见[丢失回执回归][py:test_lost_write_reply_only_publishes_a_confirmed_identical_commit]。
 - 完整导出、旧版未分页历史和[全文召回][py:SessionReader.recall_text]按各自契约覆盖所需范围。全文排名需要相关文本，内部模型记录无需随之装载。
 - [维护读取][maintenance]声明具体用途。例如[附件回收][py:reconcile_attachments]要核对多处持有者，包含已失活记录。证明不足时重查，核对失败则放弃清理。完整范围见[原件回收条件][attachments]和[附件转交与回收回归][attachment-tests]。
 
 沿 [183 读取审计][audit]追查历史消费者时，先看实施后的迁移对账，再核对当前调用链。[结构检查][structure]覆盖已知全读入口与回调。判断业务范围是否合适，还需固定结果量，增加无关历史，覆盖命中、未命中和空页。对照[冷热读取回归][read-tests]与[输入查询回归][input-tests]，同时检查 SQL 步数、[正文解码量][read-cost]、[文件读取量][file-cost]和内存遍历。有效上下文或实际输出本身增长时，单独记录这部分开销。
 
 [startup-text]: ../../../frontend/src/stores/startupText.ts
+[py:test_lost_write_reply_only_publishes_a_confirmed_identical_commit]: ../../../agent/tests/test_session_rollout_v2.py
 [sync]: ../../../frontend/src/stores/sessionSync.ts
 [delivery]: ../../../frontend/src/stores/chatInputDelivery.ts
 [shell]: ../../../frontend/src-tauri/src/lib.rs

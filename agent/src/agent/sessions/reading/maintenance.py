@@ -15,7 +15,10 @@ from ..store_types import SessionReadState
 
 logger = logging.getLogger(__name__)
 MaintenancePurpose = Literal[
-    "attachment_reachability", "tool_transaction_recovery", "persona_editor_snapshot"
+    "attachment_reachability",
+    "tool_transaction_recovery",
+    "persona_editor_snapshot",
+    "rollout_write_confirmation",
 ]
 
 

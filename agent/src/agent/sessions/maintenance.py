@@ -19,7 +19,7 @@ from .store_types import SessionReadState
 def _logical_digest(store: JsonlSessionStore, session_id: str) -> str:
     state = SessionReadState()
     digest = hashlib.sha256()
-    for event in store.iter_events(session_id, state):
+    for event in store._iter_journal(session_id, state):
         if event.type != "rollout_value":
             digest.update(fingerprint(json.loads(event.to_jsonl())).encode())
     if state.diagnostics.parse_error_count:
@@ -55,7 +55,7 @@ def compact_session(
                 encoder = RolloutEncoder()
                 state = SessionReadState()
                 with staged.open("xb") as output:
-                    for event in store.iter_events(session_id, state):
+                    for event in store._iter_journal(session_id, state):
                         if event.type == "rollout_value":
                             continue
                         for record in encoder.encode(event):

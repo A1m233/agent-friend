@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 from agent.context import BuildResult, CompactionRecord, PriorSummary, assemble_messages
-from agent.conversation_engine.context import ContextBuilder
+from agent.conversation_engine.context import AssembledRequest, ContextBuilder
 from agent.conversation_engine.skills import TurnSkills
 from agent.sessions import Event
 
@@ -999,7 +999,7 @@ def test_edit_resend_latest_commits_new_branch_before_context_build(
 
     def assert_committed_before_build(
         *args: Any, **kwargs: Any
-    ) -> Generator[Any, None, list[dict[str, Any]]]:
+    ) -> Generator[Any, None, AssembledRequest]:
         assert [event.type for event in conv.session.events][-2:] == [
             "turn_rewrite",
             "user_message",

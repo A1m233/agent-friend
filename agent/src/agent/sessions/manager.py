@@ -42,7 +42,13 @@ from .cache_epoch import SessionCacheEpoch
 from .changes import SessionChangeBroker, session_mutation_context
 from .deletion import CleanupSteps, DeletionPendingError, SessionDeletions
 from .deletion_journal import DeleteOperation, DeleteTarget, DeletionJournal
-from .errors import SessionCorruptError, SessionPersistError, SessionWriterConflictError
+from .delivery_expansion import is_expanded_delivery
+from .errors import (
+    HistoryRecoveryError,
+    SessionCorruptError,
+    SessionPersistError,
+    SessionWriterConflictError,
+)
 from .events import Event
 from .input_receipts import InputAlreadyReceivedError, confirm_journal_version
 from .metadata import SessionMetadata, SessionMetadataStore
@@ -614,11 +620,11 @@ class SessionManager:
             else self.open(session_id, cancel_check=cancel_check)
         )
         restored = session.restored_rollout
-        if restored is not None and (
-            restored.runtime_blocked
-            or restored.disposition in {"corrupt_committed_history", "incompatible_rollout_schema"}
-        ):
-            raise SessionCorruptError("会话历史无法恢复，请检查会话状态")
+        if restored is not None:
+            if restored.disposition in {"corrupt_committed_history", "incompatible_rollout_schema"}:
+                raise SessionCorruptError("会话历史无法恢复，请检查会话状态")
+            if restored.runtime_blocked:
+                raise HistoryRecoveryError(restored.reason)
         return session
 
     def foreground_execution(self, session_id: str) -> AbstractContextManager[None]:
@@ -1060,7 +1066,17 @@ class SessionManager:
                         session.append(event)
                     if not during_execution:
                         state = self._runtime_states[session_id]
-                        state.model_history.reconcile(session)
+                        try:
+                            state.model_history.reconcile(session)
+                        except HistoryRecoveryError as exc:
+                            # The destination has already durably received the
+                            # message. Keep the last good prefix; execution will
+                            # revalidate the gap before its next model call.
+                            logger.warning(
+                                "delivery_history_pending session_id=%s reason=%s",
+                                session_id,
+                                exc.reason,
+                            )
                         state.cache_epoch.advance("external_message")
                 return message.uuid
 
@@ -1602,6 +1618,14 @@ class SessionManager:
                 f"会话 {session.session_id} 的历史未通过完整性校验，"
                 f"无法建立可写 runtime: {session.restored_rollout.reason}"
             )
+        if session.restored_rollout.runtime_blocked and not (
+            session.restored_rollout.reason == "unverified_response"
+            and self._transaction_reconciler is not None
+            and session.has_unresolved_tool_transactions()
+        ):
+            raise HistoryRecoveryError(session.restored_rollout.reason)
+        if is_expanded_delivery(session, session.restored_rollout.commit):
+            raise HistoryRecoveryError("expanded_delivery")
         # Reconciliation may append tool results or terminals. Establish the
         # recovery segment before giving any writer access to a truncated journal.
         tail_restore = None
@@ -1630,13 +1654,18 @@ class SessionManager:
         session.restored_rollout = None
         if restored is None:
             restored = restore_rollout(session, cancel_check=cancel_check)
-        elif tail_restore is None and restored.disposition not in {
+        elif restored.disposition not in {
             "incompatible_rollout_schema",
             "corrupt_committed_history",
         }:
             restored = finish_rollout_restore(session, restored.commit, cancel_check=cancel_check)
+            if tail_restore is not None and not restored.runtime_blocked:
+                # The reconciler may have closed an orphaned transaction after
+                # fencing the torn tail. Keep its verified suffix, but never
+                # carry forward the previous provider's exact continuation.
+                restored = dataclasses.replace(tail_restore, history=restored.history)
         check_cancel(cancel_check)
-        if restored.runtime_blocked or restored.disposition in {
+        if restored.disposition in {
             "corrupt_committed_history",
             "incompatible_rollout_schema",
         }:
@@ -1644,6 +1673,8 @@ class SessionManager:
                 f"会话 {session.session_id} 的历史未通过完整性校验，"
                 f"无法建立可写 runtime: {restored.reason}"
             )
+        if restored.runtime_blocked:
+            raise HistoryRecoveryError(restored.reason)
         bind_projection = getattr(self._store, "bind_execution_projection", None)
         if callable(bind_projection):
             bind_projection(session)

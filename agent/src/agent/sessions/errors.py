@@ -55,3 +55,22 @@ class SessionCorruptError(SessionError):
     - 某行不是合法 JSON
     - 某行缺必有字段（``type`` / ``uuid`` / ``ts`` / ``payload``）
     """
+
+
+class HistoryRecoveryError(SessionCorruptError):
+    """The original evidence must be retained until the branch can be verified."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        detail = {
+            "source_conflict": "同一来源标识对应的记录不一致，无法确认恢复目标",
+            "session_replaced": "会话已被替换",
+            "unverified_edit_prefix": "无法验证编辑前的历史",
+            "unverified_model_prefix": "无法确认当前分支的模型历史",
+            "unverified_context_change": "压缩或工具精简缺少对应提交",
+            "unverified_legacy_checkpoint": "旧会话的摘要或覆盖范围无法核实",
+            "unverified_response": "回复或工具执行记录不完整",
+            "stale_history": "模型请求准备后，已采纳的历史又发生了变化",
+            "expanded_delivery": "旧版主动消息使已压缩的历史重新展开，需要先核验并恢复原摘要",
+        }.get(reason, "无法验证会话的模型历史")
+        super().__init__(f"{detail}。已保留原始记录，请重新打开会话核对后再继续。")

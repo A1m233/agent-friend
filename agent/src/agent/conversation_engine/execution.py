@@ -65,7 +65,7 @@ from ..tool_runtime import (
     ToolRunState,
 )
 from .calls import ToolProposals
-from .context import ContextBuilder
+from .context import AssembledRequest, ContextBuilder
 from .inputs import TurnInputs, _compose_turn_context, _RewritePlan
 from .loop import TurnLoop
 from .output import AssistantOutput
@@ -111,7 +111,6 @@ class Execution:
             owner,
             self.run,
             self.usage,
-            self.pending,
             self.inputs,
             self.output,
             self.context,
@@ -185,6 +184,13 @@ class Execution:
         finally:
             self.run.inputs = None
 
+    def _prepare_history(self) -> None:
+        """Complete verified inputs and tool pairs before any entry freezes its prefix."""
+        with observe_run_phase(logger, self._run_latency_context, "history_reconcile"):
+            self._session_model_history.reconcile(self._session)
+        with observe_run_phase(logger, self._run_latency_context, "tool_transaction_repair"):
+            self.results.repair_incomplete_model_tool_transactions()
+
     def _execute(
         self,
         user_input: str,
@@ -212,10 +218,7 @@ class Execution:
         """Execute a tool-enabled turn, preserving the source of its initiating event."""
         autonomous = trigger is not None and trigger.source_kind == "companionship"
         skill_enabled = trigger is None or autonomous
-        with observe_run_phase(logger, self._run_latency_context, "history_reconcile"):
-            self._session_model_history.reconcile(self._session)
-        with observe_run_phase(logger, self._run_latency_context, "tool_transaction_repair"):
-            self.results.repair_incomplete_model_tool_transactions()
+        self._prepare_history()
         turn_attachments = list(attachments or [])
         requested_references = parse_quoted_text_references(references or [])
         self.pending.compaction_control = CompactionControl(mode=recovery_mode)
@@ -370,7 +373,7 @@ class Execution:
                 if receipt is not None and receipt[1].type == "user_input_received":
                     turn_start_idx = receipt[0]
 
-            def prepare_first_turn() -> Generator[ConversationEvent, None, list[dict[str, Any]]]:
+            def prepare_first_turn() -> Generator[ConversationEvent, None, AssembledRequest]:
                 if trigger is not None and not autonomous:
                     return (
                         yield from self.context.assemble_stream(
@@ -746,6 +749,8 @@ class Execution:
             )
             return
 
+        self.run.check_cancel(cancel_check)
+        self._prepare_history()
         self.run.model = self.run.capture_run_model_snapshot()
         try:
             self.run.tool_context = self.skills.make_tool_run_context(system_prompt_addendum)
@@ -819,34 +824,21 @@ class Execution:
         )
 
         # 2. 跑 LLM stream（注入引导话作 trailing user，021：role=user 才是 turn 切换信号）
-        if output_visibility == "user":
-            openai_messages = yield from self.context.assemble_stream(
-                trailing_user=system_prompt_addendum,
-                tool_specs=None,
-                cancel_check=cancel_check,
-            )
-        else:
-            openai_messages = self.context.assemble(
-                trailing_user=system_prompt_addendum,
-                tool_specs=None,
-                cancel_check=cancel_check,
-            )
-        openai_messages = self.pending.prepare_history(
-            openai_messages,
-            tools=None,
+        assembly = self.context.assemble_stream(
+            trailing_user=system_prompt_addendum,
+            tool_specs=None,
             settings={},
+            cancel_check=cancel_check,
+        )
+        request = (
+            (yield from assembly) if output_visibility == "user" else self.context.drain(assembly)
         )
         turn_done: LLMTurnDone | None = None
         for ev in self.sampling.stream(
-            openai_messages,
-            tools=None,
+            request.messages,
             trace_call_kind=f"system_turn:{source_kind}",
             cancel_check=cancel_check,
-            recovery_builder=lambda: self.context.assemble_stream(
-                trailing_user=system_prompt_addendum,
-                tool_specs=None,
-                cancel_check=cancel_check,
-            ),
+            source=request.source,
         ):
             self.run.check_cancel(cancel_check)
             if isinstance(
@@ -895,9 +887,8 @@ class Execution:
                 turn_done,
                 text=full_text,
                 event=assistant_event,
+                count_request=turn_done is not None,
             )
-            if turn_done is not None:
-                self._session_model_history.note_provider_request()
             yield TurnDone(stop_reason="end_turn", total_tool_calls=0)
             return
 
@@ -919,9 +910,8 @@ class Execution:
             text=full_text,
             event=None,
             timestamp=now,
+            count_request=turn_done is not None,
         )
-        if turn_done is not None:
-            self._session_model_history.note_provider_request()
         if self._memory is not None and full_text:
             fragment = ConversationFragment(
                 session_id=self._session.session_id,
@@ -1000,6 +990,7 @@ class Execution:
                 model=model_snapshot,
                 interruption_reason=interruption_reason,
             )
+            self.output.publish_interrupted_response()
         if persist_empty_partial and self.run.run_id:
             self.results.append_turn_aborted_history_fact(
                 run_id=self.run.run_id,

@@ -90,27 +90,17 @@ def _cleared_placeholder(message: Message, original_tokens: int) -> str:
     )
 
 
-def _result_retention(message: Message, *, recovery_available: bool) -> str:
+def _is_recoverable(message: Message) -> bool:
     explicit = message.meta.get("context_retention")
     if not isinstance(explicit, str):
         extra = message.meta.get("extra")
         if isinstance(extra, dict):
             explicit = extra.get("context_retention")
     if explicit == "pinned":
-        return "pinned"
+        return False
     if explicit == "recoverable":
-        return "recoverable" if recovery_available else "pinned"
-    if not recovery_available:
-        return "pinned"
-    return (
-        "recoverable"
-        if message.meta.get("tool_name") in LEGACY_RECOVERABLE_TOOL_NAMES
-        else "pinned"
-    )
-
-
-def _tool_result_tokens(messages: list[Message]) -> int:
-    return sum(estimate_tokens([message]) for message in messages if message.role == "tool")
+        return True
+    return message.meta.get("tool_name") in LEGACY_RECOVERABLE_TOOL_NAMES
 
 
 def _tool_result_batches(messages: list[Message]) -> list[tuple[int, ...]]:
@@ -161,33 +151,94 @@ def _recent_historical_tool_indices(
     }
 
 
-def _apply_cleared_results(
-    messages: list[Message], cleared_result_uuids: set[str]
-) -> tuple[list[Message], int, int]:
-    projected: list[Message] = []
-    cleared = 0
-    cleared_tokens = 0
-    for message in messages:
-        if message.role != "tool" or message.uuid not in cleared_result_uuids:
-            projected.append(message)
+def _cleared_result(message: Message, current_tokens: int) -> tuple[Message, int]:
+    original_tokens = int(
+        message.meta.get("context_projection", {}).get("original_estimated_tokens", current_tokens)
+    )
+    placeholder = _project_message(
+        message,
+        _cleared_placeholder(message, original_tokens),
+        stage="low_water_placeholder",
+        original_tokens=original_tokens,
+    )
+    return placeholder, original_tokens
+
+
+def _apply_low_water_edit(
+    projected: list[Message],
+    tool_costs: dict[int, int],
+    prior_ids: set[str],
+    *,
+    threshold: int,
+    protect_last_history_turn: bool,
+) -> ToolContextEditRecord | None:
+    """按单项估算的差值选择整批替换，达到最小收益后才改写本次视图。"""
+    high_water = min(
+        TOOL_EDIT_HIGH_WATER_MAX_TOKENS,
+        max(1, int(threshold * TOOL_EDIT_HIGH_WATER_RATIO)),
+    )
+    tokens_before = sum(tool_costs.values())
+    if tokens_before <= high_water:
+        return None
+    low_water = min(
+        TOOL_EDIT_LOW_WATER_MAX_TOKENS,
+        max(1, int(threshold * TOOL_EDIT_LOW_WATER_RATIO)),
+    )
+    current_turn_indices: set[int] = set()
+    if protect_last_history_turn:
+        last_user_index = max(
+            (index for index, message in enumerate(projected) if message.role == "user"),
+            default=len(projected),
+        )
+        current_turn_indices.update(index for index in tool_costs if index > last_user_index)
+    protected = current_turn_indices | _recent_historical_tool_indices(
+        projected, current_turn_indices
+    )
+
+    # 清理记录按结果身份生效，同一身份在视图中多次出现时仍逐项计费。
+    occurrences: dict[str, list[int]] = {}
+    for index in tool_costs:
+        occurrences.setdefault(projected[index].uuid, []).append(index)
+    replacements: dict[int, Message] = {}
+    newly_cleared: list[str] = []
+    tokens_after = tokens_before
+    for index in tool_costs:
+        message = projected[index]
+        if (
+            index in protected
+            or index in replacements
+            or message.uuid in prior_ids
+            or not _is_recoverable(message)
+        ):
             continue
-        original_tokens = int(
-            message.meta.get("context_projection", {}).get(
-                "original_estimated_tokens", estimate_tokens([message])
-            )
-        )
-        placeholder = _cleared_placeholder(message, original_tokens)
-        projected.append(
-            _project_message(
-                message,
-                placeholder,
-                stage="low_water_placeholder",
-                original_tokens=original_tokens,
-            )
-        )
-        cleared += 1
-        cleared_tokens += max(0, original_tokens - estimate_tokens([projected[-1]]))
-    return projected, cleared, cleared_tokens
+        newly_cleared.append(message.uuid)
+        for position in occurrences[message.uuid]:
+            placeholder, _ = _cleared_result(projected[position], tool_costs[position])
+            replacements[position] = placeholder
+            # 短结果换成占位符可能反而增加成本。这里只计算低水位，
+            # 最终请求仍由调用方按完整投影和用量锚点校验。
+            tokens_after += estimate_tokens([placeholder]) - tool_costs[position]
+        if tokens_after <= low_water:
+            break
+
+    saved = tokens_before - tokens_after
+    if not newly_cleared or saved < TOOL_EDIT_MIN_BATCH_TOKENS:
+        return None
+    for index, replacement in replacements.items():
+        projected[index] = replacement
+    effective = prior_ids.union(newly_cleared)
+    return ToolContextEditRecord(
+        cleared_result_uuids=tuple(
+            projected[i].uuid for i in tool_costs if projected[i].uuid in effective
+        ),
+        newly_cleared_result_uuids=tuple(newly_cleared),
+        tokens_before=tokens_before,
+        tokens_after=tokens_after,
+        cleared_tokens=saved,
+        high_water_tokens=high_water,
+        low_water_tokens=low_water,
+        policy_version=TOOL_CONTEXT_EDIT_POLICY_VERSION,
+    )
 
 
 def _truncate_middle(content: str, token_budget: int, original_tokens: int) -> str:
@@ -223,109 +274,51 @@ def project_tool_results(
         else set()
     )
     prior_ids.update(additional_cleared_result_uuids)
-    projected, cleared, cleared_tokens = _apply_cleared_results(messages, prior_ids)
-
-    capped: list[Message] = []
-    truncated = 0
-    for message in projected:
-        original_tokens = estimate_tokens([message])
-        if (
-            message.role != "tool"
-            or message.images
-            or message.uuid in prior_ids
-            or original_tokens <= per_result_cap
-        ):
-            capped.append(message)
+    projected = list(messages)
+    can_clear = allow_new_edit and runtime.tool_result_recovery_available
+    tool_costs: dict[int, int] = {}
+    cleared = cleared_tokens = truncated = 0
+    for index, message in enumerate(messages):
+        if message.role != "tool":
             continue
-        content = _truncate_middle(message.content, per_result_cap, original_tokens)
-        capped.append(
-            _project_message(
+        tokens = estimate_tokens([message])
+        if message.uuid in prior_ids:
+            projected[index], original_tokens = _cleared_result(message, tokens)
+            tokens = estimate_tokens([projected[index]])
+            cleared += 1
+            cleared_tokens += max(0, original_tokens - tokens)
+        elif not message.images and tokens > per_result_cap:
+            projected[index] = _project_message(
                 message,
-                content,
+                _truncate_middle(message.content, per_result_cap, tokens),
                 stage="per_result_cap",
-                original_tokens=original_tokens,
+                original_tokens=tokens,
             )
-        )
-        truncated += 1
-    projected = capped
+            truncated += 1
+            if can_clear:
+                tokens = estimate_tokens([projected[index]])
+        if can_clear:
+            tool_costs[index] = tokens
 
     new_edit: ToolContextEditRecord | None = None
-    if allow_new_edit:
-        high_water = min(
-            TOOL_EDIT_HIGH_WATER_MAX_TOKENS,
-            max(1, int(threshold * TOOL_EDIT_HIGH_WATER_RATIO)),
+    if can_clear:
+        new_edit = _apply_low_water_edit(
+            projected,
+            tool_costs,
+            prior_ids,
+            threshold=threshold,
+            protect_last_history_turn=protect_last_history_turn,
         )
-        low_water = min(
-            TOOL_EDIT_LOW_WATER_MAX_TOKENS,
-            max(1, int(threshold * TOOL_EDIT_LOW_WATER_RATIO)),
+    if new_edit is not None:
+        cleared += len(new_edit.newly_cleared_result_uuids)
+        cleared_tokens += new_edit.cleared_tokens
+        effective_ids = new_edit.cleared_result_uuids
+    else:
+        effective_ids = tuple(
+            message.uuid
+            for message in messages
+            if message.role == "tool" and message.uuid in prior_ids
         )
-        tokens_before = _tool_result_tokens(projected)
-        if tokens_before > high_water:
-            tool_indices = [
-                index for index, message in enumerate(projected) if message.role == "tool"
-            ]
-            current_turn_indices: set[int] = set()
-            if protect_last_history_turn:
-                last_user_index = max(
-                    (index for index, message in enumerate(projected) if message.role == "user"),
-                    default=len(projected),
-                )
-                current_turn_indices.update(
-                    index for index in tool_indices if index > last_user_index
-                )
-            protected_indices = current_turn_indices.union(
-                _recent_historical_tool_indices(projected, current_turn_indices)
-            )
-
-            newly_cleared: list[str] = []
-            candidate_ids = set(prior_ids)
-            candidate_projection = projected
-            tokens_after = tokens_before
-            for index in tool_indices:
-                message = projected[index]
-                if (
-                    index in protected_indices
-                    or message.uuid in candidate_ids
-                    or _result_retention(
-                        message,
-                        recovery_available=runtime.tool_result_recovery_available,
-                    )
-                    != "recoverable"
-                ):
-                    continue
-                candidate_ids.add(message.uuid)
-                newly_cleared.append(message.uuid)
-                candidate_projection, _, _ = _apply_cleared_results(projected, set(newly_cleared))
-                tokens_after = _tool_result_tokens(candidate_projection)
-                if tokens_after <= low_water:
-                    break
-            batch_cleared_tokens = max(0, tokens_before - tokens_after)
-            if newly_cleared and batch_cleared_tokens >= TOOL_EDIT_MIN_BATCH_TOKENS:
-                projected = candidate_projection
-                cleared += len(newly_cleared)
-                cleared_tokens += batch_cleared_tokens
-                active_prior_ids = {
-                    message.uuid
-                    for message in messages
-                    if message.role == "tool" and message.uuid in prior_ids
-                }
-                effective_ids = tuple(
-                    message.uuid
-                    for message in messages
-                    if message.role == "tool"
-                    and message.uuid in active_prior_ids.union(newly_cleared)
-                )
-                new_edit = ToolContextEditRecord(
-                    cleared_result_uuids=effective_ids,
-                    newly_cleared_result_uuids=tuple(newly_cleared),
-                    tokens_before=tokens_before,
-                    tokens_after=tokens_after,
-                    cleared_tokens=batch_cleared_tokens,
-                    high_water_tokens=high_water,
-                    low_water_tokens=low_water,
-                    policy_version=TOOL_CONTEXT_EDIT_POLICY_VERSION,
-                )
-                prior_ids.update(newly_cleared)
 
     omitted = 0
     if emergency and estimate_request_tokens(projected, runtime) > threshold:
@@ -337,11 +330,11 @@ def project_tool_results(
             ),
             key=lambda item: (-item[0], item[1]),
         )
-        for _, index in candidates:
+        for current_tokens, index in candidates:
             message = projected[index]
             original_tokens = int(
                 message.meta.get("context_projection", {}).get(
-                    "original_estimated_tokens", estimate_tokens([message])
+                    "original_estimated_tokens", current_tokens
                 )
             )
             placeholder = (
@@ -368,11 +361,7 @@ def project_tool_results(
         cleared=cleared,
         cleared_tokens=cleared_tokens,
         new_edit=new_edit,
-        effective_cleared_result_uuids=tuple(
-            message.uuid
-            for message in messages
-            if message.role == "tool" and message.uuid in prior_ids
-        ),
+        effective_cleared_result_uuids=effective_ids,
     )
 
 

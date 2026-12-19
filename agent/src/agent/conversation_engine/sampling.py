@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable, Generator, Iterator
 from typing import TYPE_CHECKING, Any
 
+from llm_providers.image_output import LLMImageResult, LLMImageStart
 from llm_providers.multimodal.tool_images import record_image_rejection
 from llm_providers.protocol import DEFAULT_MODEL_RETRIES
 
@@ -28,11 +29,7 @@ from ..context.errors import ContextCompactionUnavailableError
 from ..context.usage_anchor import (
     RequestMeasurement,
 )
-from ..conversation_events import (
-    AssistantImage,
-    AssistantImageStart,
-    ConversationEvent,
-)
+from ..conversation_events import ContextCompactionStatus, ConversationEvent
 from ..latency import (
     observe_run_phase,
 )
@@ -43,7 +40,7 @@ from ..system_prompt.surfaces import (
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
-    from .context import ContextBuilder
+    from .context import ContextBuilder, RequestSource
     from .output import AssistantOutput
     from .pending import RequestCommit
     from .run import RunScope
@@ -75,8 +72,9 @@ class ModelStream:
         self,
         messages: list[dict[str, Any]],
         *,
-        tools: list[dict[str, Any]] | None,
+        tools: list[dict[str, Any]] | None = None,
         overrides: dict[str, Any] | None = None,
+        source: RequestSource | None = None,
         recovery_builder: Callable[
             [],
             list[dict[str, Any]] | Generator[ConversationEvent, None, list[dict[str, Any]]],
@@ -91,19 +89,76 @@ class ModelStream:
         cancel_check: Callable[[], None] | None = None,
     ) -> Iterator[Any]:
         """Stream one model response with context and incomplete-output recovery."""
-        current_messages = self.usage.project_image_transport(messages)
+        if source is not None:
+            tools = source.tool_specs
+            overrides = source.settings
         request_overrides = dict(overrides or {})
         cache_key = self._session.session_id
-        recovery_builder = recovery_builder or (
-            lambda: self.context.assemble_stream(tool_specs=tools, cancel_check=cancel_check)
-        )
-        context_recovery_used = False
-        response_recovery_used = False
+        context_reason: str | None = None
+        recovery_message: Message | None = None
         request_attempt = 0
         retries_used = 0
-        while True:
-            request_accepted = False
+        request_accepted = False
+
+        def prepare_attempt(rendered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if recovery_message is not None:
+                rendered = [*rendered, recovery_message.to_openai()]
+                if self.usage.built_messages is not None:
+                    self.usage.built_messages = [*self.usage.built_messages, recovery_message]
+            canonical = self.pending.prepare_history(
+                rendered,
+                tools=tools,
+                settings=request_overrides,
+                forced_rebase_reason=context_reason,
+            )
+            return self.usage.project_image_transport(canonical)
+
+        def rebuild() -> Generator[ConversationEvent, None, list[dict[str, Any]]]:
+            previous_ratio = self.usage.emergency_ratio
+            previous_reason = self.context.context_trigger_reason
+            if context_reason is not None:
+                self.usage.emergency_ratio = 0.8
+                self.context.context_trigger_reason = context_reason
+            try:
+                if source is not None:
+                    rendered = yield from self.context.render_source(source)
+                elif recovery_builder is not None:
+                    # Standalone sampling has no conversation source to recreate.
+                    result = recovery_builder()
+                    rendered = result if isinstance(result, list) else (yield from result)
+                else:
+                    raise ContextCompactionUnavailableError(
+                        "缺少原始请求，无法重试。", reason="source_changed"
+                    )
+                return prepare_attempt(rendered)
+            finally:
+                self.usage.emergency_ratio = previous_ratio
+                self.context.context_trigger_reason = previous_reason
+
+        def accept() -> ContextCompactionStatus | None:
+            nonlocal request_accepted
+            if request_accepted:
+                return None
             self.run.check_cancel(cancel_check)
+            request_accepted = True
+            if source is not None:
+                self.context.validate_source(source)
+            return self.pending.accept()
+
+        def accepted_events(events: Iterator[Any]) -> Iterator[Any]:
+            # An image result can arrive without an image start. Commit the input
+            # before output tracking persists it or publishes a response item.
+            for item in events:
+                if isinstance(item, (LLMTextDelta, LLMTurnDone, LLMImageStart, LLMImageResult)):
+                    completed = accept()
+                    if completed is not None:
+                        yield completed
+                yield item
+
+        current_messages = prepare_attempt(messages)
+        while True:
+            self.run.check_cancel(cancel_check)
+            client = self.run.client()
             try:
                 with observe_run_phase(logger, self._run_latency_context, "provider_preparation"):
                     estimate = self.usage.estimate_rendered_input(
@@ -142,7 +197,6 @@ class ModelStream:
                     )
                     if request_observer is not None:
                         request_observer(current_messages, request_attempt, request_overrides)
-                    client = self.run.client()
                     trace_context = (
                         trace_context_builder(request_attempt)
                         if trace_context_builder is not None
@@ -170,6 +224,9 @@ class ModelStream:
                         else None
                     )
                     continuation_disposition = self.pending.model_history_disposition()
+                    self.run.check_cancel(cancel_check)
+                    if source is not None:
+                        self.context.validate_source(source)
                     self.pending.stage()
                     self.run.check_cancel(cancel_check)
                     self.pending.validate_pending_compaction_source()
@@ -196,21 +253,13 @@ class ModelStream:
                 self.run.check_cancel(cancel_check)
                 if self.run.tool_state is not None:
                     self.run.tool_state.model_calls += 1
-                stream = client.stream(request)
+                stream = accepted_events(client.stream(request))
                 for event in self.output.track_assistant_stream(stream, cancel_check):
                     if isinstance(event, LLMRetryScheduled):
                         retries_used = max(retries_used, event.attempt - 1)
-                    if isinstance(
-                        event, (LLMTextDelta, LLMTurnDone, AssistantImageStart, AssistantImage)
-                    ):
-                        self.run.check_cancel(cancel_check)
-                        request_accepted = True
-                        completed = self.pending.accept()
-                        if completed is not None:
-                            yield completed
                     yield event
                 self.run.check_cancel(cancel_check)
-                completed = self.pending.accept()
+                completed = accept()
                 if completed is not None:
                     yield completed
                 return
@@ -223,7 +272,7 @@ class ModelStream:
                     yield discarded
                 if (
                     request_accepted
-                    or context_recovery_used
+                    or context_reason is not None
                     or retries_used >= DEFAULT_MODEL_RETRIES
                 ):
                     if str(exc) == "input_cost_unknown":
@@ -231,48 +280,28 @@ class ModelStream:
                             "当前候选缺少可靠的输入用量证据。", reason="input_cost_unknown"
                         ) from None
                     raise
-                context_recovery_used = True
-                request_attempt += 1
-                retries_used += 1
-                previous_ratio = self.usage.emergency_ratio
-                previous_reason = self.context.context_trigger_reason
-                self.usage.emergency_ratio = 0.8
-                self.context.context_trigger_reason = (
+                context_reason = (
                     str(exc)
                     if str(exc) in {"final_request_budget_exceeded", "input_cost_unknown"}
                     else "provider_context_exceeded"
                 )
-                try:
-                    rebuilt = recovery_builder()
-                    rebuilt_messages = (
-                        rebuilt if isinstance(rebuilt, list) else (yield from rebuilt)
-                    )
-                    current_messages = self.pending.prepare_history(
-                        rebuilt_messages,
-                        tools=tools,
-                        settings=request_overrides,
-                        forced_rebase_reason=self.context.context_trigger_reason,
-                    )
-                finally:
-                    self.usage.emergency_ratio = previous_ratio
-                    self.context.context_trigger_reason = previous_reason
+                current_messages = yield from rebuild()
             except LLMBadRequestError as exc:
                 if (
                     request_accepted
                     or retries_used >= DEFAULT_MODEL_RETRIES
                     or not record_image_rejection(client, exc)
                 ):
+                    discarded = self.pending.discard()
+                    if discarded is not None:
+                        yield discarded
                     raise
                 self.usage.measurement = None
                 self.measurements.usage_anchor = None
                 discarded = self.pending.discard()
                 if discarded is not None:
                     yield discarded
-                request_attempt += 1
-                retries_used += 1
-                rebuilt = recovery_builder()
-                rebuilt_messages = rebuilt if isinstance(rebuilt, list) else (yield from rebuilt)
-                current_messages = self.usage.project_image_transport(rebuilt_messages)
+                current_messages = yield from rebuild()
             except LLMEmptyResponseError as exc:
                 if (
                     image_only_completion
@@ -282,7 +311,7 @@ class ModelStream:
                     # A completed image-only tool batch is already a visible answer.
                     # Some models close the continuation without additional prose.
                     self.run.check_cancel(cancel_check)
-                    checkpoint = self.pending.accept()
+                    checkpoint = accept()
                     if checkpoint is not None:
                         yield checkpoint
                     snapshot = self.run.model
@@ -295,16 +324,13 @@ class ModelStream:
                     return
                 if (
                     request_accepted
-                    or response_recovery_used
+                    or recovery_message is not None
                     or retries_used >= DEFAULT_MODEL_RETRIES
                 ):
                     discarded = self.pending.discard()
                     if discarded is not None:
                         yield discarded
                     raise
-                response_recovery_used = True
-                request_attempt += 1
-                retries_used += 1
                 recovery_instruction = (
                     "上一轮模型请求把输出预算耗尽在不可见推理中，没有产生可用响应项。"
                     "请保留当前目标，立即生成简洁的用户可见回答或合法工具调用；"
@@ -317,10 +343,6 @@ class ModelStream:
                     recovery_instruction,
                     kind="response_recovery",
                 )
-                current_messages = [
-                    *current_messages,
-                    {"role": "user", "content": recovery_packet},
-                ]
                 recovery_message = Message(
                     role="user",
                     content=recovery_packet,
@@ -331,18 +353,21 @@ class ModelStream:
                         "prompt_cache_domain": "runtime",
                     },
                 )
-                self.pending.add_recovery_message(recovery_message)
                 self.context.remember_prompt_item_domain(
                     recovery_message.to_openai(),
                     "runtime",
                 )
-                yield LLMRetryScheduled(
-                    attempt=retries_used + 1,
-                    max_attempts=DEFAULT_MODEL_RETRIES + 1,
-                    delay_seconds=0.0,
-                )
+                current_messages = prepare_attempt(current_messages)
             except Exception:
                 discarded = self.pending.discard()
                 if discarded is not None:
                     yield discarded
                 raise
+            request_attempt += 1
+            retries_used += 1
+            # The loop also uses this signal to forget incomplete tool arguments.
+            yield LLMRetryScheduled(
+                attempt=retries_used + 1,
+                max_attempts=DEFAULT_MODEL_RETRIES + 1,
+                delay_seconds=0.0,
+            )

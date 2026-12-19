@@ -5,39 +5,57 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from time import perf_counter
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from llm_providers import ProviderRequestWitness
 
 from ..messages import Message
 from .cache_epoch import CacheEnvelopeState, PreparedCacheEpoch, SessionCacheEpoch
+from .errors import SessionError, SessionPersistError, SessionWriterConflictError
 from .events import ROLLOUT_EVENT_TYPES, Event
 from .model_context import (
     CalendarState,
     ModelContextSnapshot,
     SessionModelContext,
 )
-from .model_history import SessionModelHistory, model_relevant_event_uuids
+from .model_history import (
+    HistoryRecoveryError,
+    HistoryRelation,
+    SessionModelHistory,
+    message_source_uuids,
+    model_relevant_event_uuids,
+)
 from .mutations import serialized_session
 from .query import CancelCheck, check_cancel
-from .rollout_encoding import RolloutEncoder
+from .rollout_encoding import IdentityPrefix, RolloutEncoder, fingerprint
+from .rollout_integrity import (
+    ROLLOUT_SCHEMA_VERSION,
+    CommitBindings,
+    commit_binding,
+    context_digest,
+    item_binding,
+    session_identity,
+    valid_context_binding,
+)
 from .rollout_items import RolloutItems
 from .session import Session
 from .store import SessionStore, append_session_events
 
-ROLLOUT_SCHEMA_VERSION = 1
+if TYPE_CHECKING:
+    from .execution_cache.digests import SourceHasher
 
 RolloutBoundary = Literal[
     "legacy_migration",
     "user_input_accepted",
     "provider_input_accepted",
     "assistant_completed",
+    "assistant_interrupted",
     "tool_call_received",
     "tool_result_completed",
     "model_output_rejected",
@@ -215,14 +233,15 @@ def _manifest_from_parts(
     envelope: CacheEnvelopeState | None,
     history_generation: int,
     compaction_id: str | None,
+    schema_version: int = ROLLOUT_SCHEMA_VERSION,
 ) -> dict[str, Any]:
     redacted_fields = 0
     manifest: dict[str, Any] = {
-        "version": 1,
+        "version": schema_version,
         "cache_epoch_id": epoch_id,
         "generation": generation,
         "reason": reason,
-        "transcript_schema_version": ROLLOUT_SCHEMA_VERSION,
+        "transcript_schema_version": schema_version,
         "history_generation": history_generation,
         "compaction_id": compaction_id,
         "envelope": None,
@@ -258,6 +277,7 @@ def serialize_epoch(
     *,
     history_generation: int,
     compaction_id: str | None,
+    schema_version: int = ROLLOUT_SCHEMA_VERSION,
 ) -> dict[str, Any]:
     return _manifest_from_parts(
         epoch_id=epoch.epoch_id,
@@ -266,6 +286,7 @@ def serialize_epoch(
         envelope=epoch.envelope,
         history_generation=history_generation,
         compaction_id=compaction_id,
+        schema_version=schema_version,
     )
 
 
@@ -311,7 +332,7 @@ def _replay_manifest_snapshot(value: object) -> dict[str, Any] | None:
 
 
 def deserialize_epoch(value: object) -> SessionCacheEpoch:
-    if not isinstance(value, dict) or value.get("version") != 1:
+    if not isinstance(value, dict) or value.get("version") not in (1, ROLLOUT_SCHEMA_VERSION):
         raise ValueError("unsupported epoch manifest")
     fingerprint = value.get("fingerprint")
     unsigned = dict(value)
@@ -426,6 +447,8 @@ class RolloutCommitState:
     cache_diagnostics: dict[str, Any] | None
     exact_eligible: bool
     exact_ineligibility_reason: str | None
+    schema_version: int = 1
+    usage_reset_through_event_uuid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -441,37 +464,63 @@ class RolloutRestoreResult:
     runtime_blocked: bool = False
 
 
-def _business_baseline(
-    session: Session,
-    *,
-    disposition: str,
-    reason: str,
-    migration_required: bool = False,
-) -> RolloutRestoreResult:
-    history = SessionModelHistory.from_business_session(session, reason=reason)
-    epoch = SessionCacheEpoch(reason=reason)
+def _no_rollout_baseline(session: Session) -> RolloutRestoreResult:
+    """Initialize only before the first rollout, preserving a verified legacy cut."""
+    history = SessionModelHistory.from_business_session(session)
+    if session.latest_compaction() is not None:
+        from ..context.summarizing import fold_with_prior
+        from ..context.turns import safe_compaction_boundaries
+
+        prior = session.model_summary(history.items).prior_summary
+        if prior is None:
+            return _degraded_restore(session, None, "unverified_legacy_checkpoint")
+        if not prior.materialized:
+            cut = next(
+                (
+                    i
+                    for i, item in enumerate(history.items, 1)
+                    if item.uuid == prior.covered_through_uuid
+                ),
+                None,
+            )
+            try:
+                if cut is None or cut not in safe_compaction_boundaries(history.items):
+                    return _degraded_restore(session, None, "unverified_legacy_checkpoint")
+                # The named item may exist today but have been applied *after*
+                # the checkpoint. Its receipt position cannot prove coverage.
+                with session._application_history() as applied:
+                    end = applied.model_positions.get(prior.checkpoint_id)
+                    covered = message_source_uuids(history.items[cut - 1], applied)
+                    if (
+                        end is None
+                        or not covered
+                        or any(applied.model_positions[uid] >= end for uid in covered)
+                    ):
+                        return _degraded_restore(session, None, "unverified_legacy_checkpoint")
+            except HistoryRecoveryError:
+                return _degraded_restore(session, None, "unverified_legacy_checkpoint")
+            except ValueError:
+                return _degraded_restore(session, None, "unverified_response")
+            folded = fold_with_prior(history.items, prior)
+            if session.model_summary(folded).status != "materialized":
+                return _degraded_restore(session, None, "unverified_legacy_checkpoint")
+            history = SessionModelHistory.from_persisted(
+                folded,
+                active_event_uuids=history.active_event_uuids,
+                generation=0,
+                provider_request_count=0,
+                reason="legacy_migration",
+            )
+    migration = bool(history.items)
+    reason = "legacy_migration" if migration else "session_start"
+    history.last_reason = reason
     return RolloutRestoreResult(
-        disposition=disposition,
+        disposition="legacy_migration_pending" if migration else "fresh",
         reason=reason,
         history=history,
         model_context=SessionModelContext(),
-        cache_epoch=epoch,
-        migration_required=migration_required,
-    )
-
-
-def _no_rollout_baseline(session: Session) -> RolloutRestoreResult:
-    if session.business_llm_messages:
-        return _business_baseline(
-            session,
-            disposition="legacy_migration_pending",
-            reason="legacy_migration",
-            migration_required=True,
-        )
-    return _business_baseline(
-        session,
-        disposition="fresh",
-        reason="session_start",
+        cache_epoch=SessionCacheEpoch(reason=reason),
+        migration_required=migration,
     )
 
 
@@ -508,14 +557,36 @@ def _degraded_restore(
         model_context=committed.model_context,
         cache_epoch=epoch,
         commit=committed,
+        runtime_blocked=True,
     )
 
 
 def restore_rollout(
-    session: Session, *, cancel_check: CancelCheck = None, events: Iterable[Event] | None = None
+    session: Session,
+    *,
+    cancel_check: CancelCheck = None,
+    events: Iterable[Event] | None = None,
+    reconcile: bool = True,
+    initial_commit: RolloutCommitState | None = None,
 ) -> RolloutRestoreResult:
     with RolloutItems() as items:
-        return _restore_rollout(session, items, cancel_check=cancel_check, events=events)
+        return _restore_rollout(
+            session,
+            items,
+            cancel_check=cancel_check,
+            events=events,
+            reconcile=reconcile,
+            initial_commit=initial_commit,
+        )
+
+
+def _transcript_seed(messages: Sequence[dict[str, Any]]) -> SourceHasher:
+    prefix = sha256(b"agent-friend:model-transcript:v1\0[")
+    for index, raw in enumerate(messages):
+        if index:
+            prefix.update(b",")
+        prefix.update(_canonical(raw).encode("utf-8"))
+    return prefix
 
 
 def _restore_rollout(
@@ -524,23 +595,58 @@ def _restore_rollout(
     *,
     cancel_check: CancelCheck,
     events: Iterable[Event] | None,
+    reconcile: bool,
+    initial_commit: RolloutCommitState | None,
 ) -> RolloutRestoreResult:
     """Apply only complete, hash-valid rollout commits from the session stream."""
 
-    committed: RolloutCommitState | None = None
+    committed = initial_commit
+    proofs = CommitBindings(session_identity(session))
+    if committed is not None:
+        proofs.committed(committed)
+    saw_rollout = False
     verified_manifest: dict[str, Any] | None = None
     # Same v1 canonical JSON digest, retained before the list's closing bracket.
     # Appends extend that prefix; rewrites start a new one. Every commit is still checked.
-    transcript_prefix = sha256(b"agent-friend:model-transcript:v1\0[")
-    transcript_items = 0
+    seed = committed.serialized_messages if committed is not None else ()
+    transcript_prefix = _transcript_seed(seed)
+    transcript_items = len(seed)
     for event in session.events if events is None else events:
         check_cancel(cancel_check)
-        if event.type == "rollout_segment":
-            if event.payload.get("schema_version") != ROLLOUT_SCHEMA_VERSION:
-                return _degraded_restore(session, committed, "incompatible_rollout_schema")
+        if event.type in {"compaction", "tool_context_edit"}:
+            owner = event.meta.get("rollout_commit_id")
+            if isinstance(owner, str):
+                proofs.contexts.setdefault(owner, []).append(event)
+        if event.type not in ROLLOUT_EVENT_TYPES:
             continue
+        saw_rollout = True
+        if event.type == "rollout_value":
+            continue
+        version = event.payload.get("schema_version")
+        if type(version) is not int or version not in (1, ROLLOUT_SCHEMA_VERSION):
+            return _degraded_restore(session, committed, "incompatible_rollout_schema")
+        if version < proofs.schema_version:
+            return _degraded_restore(session, committed, "corrupt_committed_history")
+        if event.type == "rollout_segment":
+            if version == 2 and not proofs.segment(event, committed):
+                return _degraded_restore(session, committed, "corrupt_committed_history")
+            continue
+        if version == 2 and not proofs.in_segment(event.payload):
+            return _degraded_restore(session, committed, "corrupt_committed_history")
+        if version == 2 and event.type == "rollout_request_prepared":
+            prepared_manifest = event.payload.get("epoch_manifest")
+            if (
+                not isinstance(prepared_manifest, dict)
+                or prepared_manifest.get("version") != version
+                or prepared_manifest.get("transcript_schema_version") != version
+                or event.payload.get("base_commit_id")
+                != (committed.commit_id if committed else None)
+            ):
+                return _degraded_restore(session, committed, "corrupt_committed_history")
         if event.type == "model_transcript_item":
-            if event.payload.get("schema_version") != ROLLOUT_SCHEMA_VERSION:
+            if version == 2 and event.uuid in item_events:
+                return _degraded_restore(session, committed, "corrupt_committed_history")
+            if version == 2 and not proofs.remember_item(event):
                 continue
             raw_message = event.payload.get("message")
             try:
@@ -560,14 +666,12 @@ def _restore_rollout(
         if event.type != "rollout_commit":
             continue
         payload = event.payload
-        if payload.get("schema_version") != ROLLOUT_SCHEMA_VERSION:
-            return _degraded_restore(session, committed, "incompatible_rollout_schema")
         base_commit_id = payload.get("base_commit_id")
         if base_commit_id != (committed.commit_id if committed is not None else None):
             return _degraded_restore(session, committed, "corrupt_committed_history")
         relation = payload.get("relation")
         refs = payload.get("item_event_uuids")
-        if relation not in {"append", "rewrite"} or not isinstance(refs, list):
+        if relation not in ("append", "rewrite") or not isinstance(refs, list):
             return _degraded_restore(session, committed, "corrupt_committed_history")
         if any(not isinstance(ref, str) or ref not in item_events for ref in refs):
             return _degraded_restore(session, committed, "corrupt_committed_history")
@@ -587,7 +691,7 @@ def _restore_rollout(
         if payload.get("item_count") != len(messages):
             return _degraded_restore(session, committed, "corrupt_committed_history")
         if relation == "rewrite":
-            transcript_prefix = sha256(b"agent-friend:model-transcript:v1\0[")
+            transcript_prefix = _transcript_seed(())
             transcript_items = 0
         for _raw, canonical_message, _message in selected:
             check_cancel(cancel_check)
@@ -604,6 +708,13 @@ def _restore_rollout(
             not isinstance(item, str) for item in raw_active
         ):
             return _degraded_restore(session, committed, "corrupt_committed_history")
+        if version == 2 and not proofs.valid_commit(event, len(messages) - len(refs), raw_active):
+            return _degraded_restore(session, committed, "corrupt_committed_history")
+        if any(
+            type(payload.get(key, 0)) is not int or payload.get(key, 0) < 0
+            for key in ("history_generation", "provider_request_count")
+        ):
+            return _degraded_restore(session, committed, "corrupt_committed_history")
         try:
             manifest = payload.get("epoch_manifest")
             snapshot = _replay_manifest_snapshot(manifest)
@@ -618,6 +729,10 @@ def _restore_rollout(
             return _degraded_restore(session, committed, "corrupt_committed_history")
         cache_diagnostics = payload.get("cache_diagnostics")
         committed = RolloutCommitState(
+            schema_version=version,
+            usage_reset_through_event_uuid=(
+                payload.get("usage_reset_through_event_uuid") if version == 2 else None
+            ),
             rollout_id=str(payload.get("rollout_id", "")),
             segment_id=str(payload.get("segment_id", "")),
             commit_id=str(payload.get("commit_id", "")),
@@ -625,7 +740,9 @@ def _restore_rollout(
             # Replay only reads these values. Isolate once at the return boundary,
             # rather than copying every cumulative historical prefix.
             serialized_messages=tuple(serialized),
-            active_event_uuids=tuple(raw_active),
+            active_event_uuids=(
+                proofs.active.ids if proofs.active is not None else tuple(raw_active)
+            ),
             history_generation=int(payload.get("history_generation", 0)),
             provider_request_count=int(payload.get("provider_request_count", 0)),
             model_context=context,
@@ -644,7 +761,27 @@ def _restore_rollout(
             ),
         )
 
-    return finish_rollout_restore(session, committed, cancel_check=cancel_check)
+        proofs.committed(committed)
+
+    if saw_rollout and committed is None:
+        # Only a provable first intake may be replayed from an interrupted
+        # first segment. A partial migration must never unfold old history.
+        active = model_relevant_event_uuids(session)
+        if (
+            proofs.first_reason not in {"user_input_accepted", "provider_request"}
+            or len(active) > 2
+            or (
+                len(active) == 2
+                and (
+                    (first := session.raw_event_by_id(active[-1])) is None
+                    or first.type not in {"user_message", "user_input_received", "system_trigger"}
+                )
+            )
+        ):
+            return _degraded_restore(session, None, "corrupt_committed_history")
+    return finish_rollout_restore(
+        session, committed, cancel_check=cancel_check, reconcile=reconcile
+    )
 
 
 def is_exact_rollout_candidate(session: Session, committed: RolloutCommitState) -> bool:
@@ -658,7 +795,11 @@ def is_exact_rollout_candidate(session: Session, committed: RolloutCommitState) 
 
 
 def finish_rollout_restore(
-    session: Session, committed: RolloutCommitState | None, *, cancel_check: CancelCheck = None
+    session: Session,
+    committed: RolloutCommitState | None,
+    *,
+    cancel_check: CancelCheck = None,
+    reconcile: bool = True,
 ) -> RolloutRestoreResult:
     """Compare verified model state with the current business/reconciliation state."""
     check_cancel(cancel_check)
@@ -675,7 +816,10 @@ def finish_rollout_restore(
         provider_request_count=committed.provider_request_count,
         reason="rollout_restored",
     )
-    if is_exact_rollout_candidate(session, committed):
+    repaired = (
+        reconcile and committed.schema_version == 1 and history.repair_legacy_reminder(session)
+    )
+    if not repaired and is_exact_rollout_candidate(session, committed):
         return RolloutRestoreResult(
             disposition="exact",
             reason=committed.cache_epoch.reason,
@@ -688,28 +832,25 @@ def finish_rollout_restore(
 
     current = model_relevant_event_uuids(session)
     business_history_matches = committed.active_event_uuids == current
-    if not business_history_matches:
-        # A receipt commits business facts without manufacturing an execution terminal.
-        # Preserve the provider prefix and recover only a suffix made of prepared messages.
-        previous = committed.active_event_uuids
-        suffix = set(current[len(previous) :])
-        if (
-            current[: len(previous)] == previous
-            and suffix
-            and all(
-                e.type in {"system_trigger", "assistant_message"}
-                and isinstance(source := e.meta.get("message_source"), dict)
-                and source.get("kind") == "agent_initiated"
-                for e in session.active_events
-                if e.uuid in suffix
-            )
-        ):
+    if reconcile and not business_history_matches:
+        try:
             history.reconcile(session)
+        except HistoryRecoveryError as exc:
+            # An orphaned call must first go through the execution owner's
+            # reconciliation, after a possible torn tail has been fenced. Leave
+            # its suffix outside the model history until that result is known.
+            if not (
+                session.load_diagnostics.unhandled_tail_corruption
+                and exc.reason == "unverified_response"
+                and session.has_unresolved_tool_transactions()
+            ):
+                return _degraded_restore(session, committed, exc.reason)
     tail_is_clean = not session.load_diagnostics.unhandled_tail_corruption
     if (
         committed.exact_ineligibility_reason == "legacy_migration"
         and business_history_matches
         and tail_is_clean
+        and not repaired
     ):
         return RolloutRestoreResult(
             disposition="legacy_migrated",
@@ -722,6 +863,9 @@ def finish_rollout_restore(
 
     if session.load_diagnostics.unhandled_tail_corruption:
         disposition = reason = "truncated_tail"
+    elif repaired:
+        disposition = "interrupted"
+        reason = "verified_delivery_gap"
     elif not committed.turn_terminal:
         disposition = "interrupted"
         reason = "interrupted_turn"
@@ -746,14 +890,44 @@ def finish_rollout_restore(
     )
 
 
-@dataclass
+@dataclass(frozen=True)
 class _PendingSnapshot:
-    serialized: list[dict[str, Any]]
+    serialized: tuple[dict[str, Any], ...]
+    messages: tuple[Message, ...]
     relation: Literal["append", "rewrite"]
     item_event_uuids: list[str]
     segment_id: str
     redacted_fields: int
     candidate_hash: str
+    transcript_prefix: SourceHasher
+    item_bindings_sha256: str
+    compaction_id: str | None
+
+
+def _same_json(left: object, right: object) -> bool:
+    """Equality of nested scalars must not make a changed 1/True a prefix hit."""
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_json(v, right[k]) for k, v in left.items())
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, float):
+        return repr(left) == repr(right)
+    return left == right
+
+
+def _has_prefix(current: Sequence[Message], durable: tuple[Message, ...]) -> bool:
+    return len(current) >= len(durable) and all(
+        new == old
+        and new.timestamp.isoformat() == old.timestamp.isoformat()
+        and _same_json(new.meta, old.meta)
+        for new, old in zip(current, durable, strict=False)
+    )
 
 
 @dataclass
@@ -770,7 +944,11 @@ class SessionRolloutRecorder:
     commit_id: str | None = field(init=False)
     latest_commit: RolloutCommitState | None = field(default=None, init=False, repr=False)
     latest_commit_capture_ms: float = field(default=0.0, init=False, repr=False)
-    _committed_serialized: list[dict[str, Any]] = field(init=False, repr=False)
+    usage_reset_through_event_uuid: str | None = field(default=None, init=False)
+    _committed_serialized: tuple[dict[str, Any], ...] = field(init=False, repr=False)
+    _committed_messages: tuple[Message, ...] = field(init=False, repr=False)
+    _transcript_prefix: SourceHasher = field(init=False, repr=False)
+    _redacted: int = field(default=0, init=False, repr=False)
     _pending: _PendingSnapshot | None = field(default=None, init=False, repr=False)
     _pending_witness: ProviderRequestWitness | None = field(default=None, init=False, repr=False)
     _pending_cache_diagnostics: dict[str, Any] | None = field(default=None, init=False, repr=False)
@@ -779,13 +957,21 @@ class SessionRolloutRecorder:
     def __post_init__(self) -> None:
         self.latest_commit = self.restored
         self.rollout_id = self.restored.rollout_id if self.restored is not None else str(uuid4())
-        self.segment_id = self.restored.segment_id if self.restored is not None else ""
+        # A verified v1 commit can be the parent, never the segment for new records.
+        self.segment_id = ""
         self.commit_id = self.restored.commit_id if self.restored is not None else None
         self._committed_serialized = (
-            copy.deepcopy(list(self.restored.serialized_messages))
-            if self.restored is not None
-            else []
+            copy.deepcopy(self.restored.serialized_messages) if self.restored is not None else ()
         )
+        self._committed_messages = tuple(
+            deserialize_message(raw) for raw in self._committed_serialized
+        )
+        self._transcript_prefix = _transcript_seed(self._committed_serialized)
+        if self.restored is not None:
+            if self.restored.schema_version == ROLLOUT_SCHEMA_VERSION:
+                self.segment_id = self.restored.segment_id
+            self._encoder.seed(self.restored.commit_id, self.restored.active_event_uuids)
+            self.usage_reset_through_event_uuid = self.restored.usage_reset_through_event_uuid
         # The seed is no longer needed once its current state has been adopted.
         self.restored = None
         if self.starts_after_corruption:
@@ -793,17 +979,79 @@ class SessionRolloutRecorder:
             self._append([segment])
             self.segment_id = segment.uuid
 
-    def _append(self, events: list[Event], *, cancel_check: CancelCheck = None) -> None:
+    def _append(
+        self,
+        events: list[Event],
+        *,
+        cancel_check: CancelCheck = None,
+        identities: IdentityPrefix | None = None,
+    ) -> None:
         encoder = self._encoder.fork()
-        encoded = [record for event in events for record in encoder.encode(event)]
+        encoded = [
+            record for event in events for record in encoder.encode(event, identities=identities)
+        ]
         check_cancel(cancel_check)
         with serialized_session(self.session.session_id):
-            append_session_events(self.store, self.session.session_id, encoded)
+            try:
+                append_session_events(self.store, self.session.session_id, encoded)
+            except SessionWriterConflictError:
+                raise
+            except (SessionPersistError, OSError):
+                if not self._confirm_append(events):
+                    raise
             self._encoder = encoder
             for event in events:
                 if self.session.journal_reader is None or event.type not in ROLLOUT_EVENT_TYPES:
                     self.session.append(event)
             self.session.loaded_source_version = None
+
+    def _confirm_append(self, events: list[Event]) -> bool:
+        """A notification can fail after durable append. Never retry a batch blindly."""
+        from .input_receipts import confirm_journal_version
+        from .reading.maintenance import maintenance_session
+
+        sid = self.session.session_id
+        # Edits have their own publication protocol shared with memory. Its
+        # owner must decide whether to abort, finish or wait for recovery.
+        if events[0].type == "turn_rewrite" or events[-1].type not in {
+            "rollout_commit",
+            "rollout_request_prepared",
+        }:
+            return False
+        try:
+            uncertain = getattr(self.store, "has_unconfirmed_write", None)
+            if not callable(uncertain) or uncertain(sid):
+                return False  # A poisoned lease requires a new owner and full recovery.
+            loaded = maintenance_session(
+                self.store, sid, purpose="rollout_write_confirmation", raw=True
+            )
+            version = loaded.loaded_source_version
+            if (
+                version is None
+                or loaded.created_at != self.session.created_at
+                or loaded.load_diagnostics.unhandled_tail_corruption
+            ):
+                return False
+            # Compare the whole logical tail, including source and context rows.
+            rows = (e for e in reversed(loaded.events) if e.type != "rollout_value")
+            for expected in reversed(events):
+                actual = next(rows, None)
+                if actual is None or _canonical(actual.to_json_object()) != _canonical(
+                    expected.to_json_object()
+                ):
+                    return False
+            restored = restore_rollout(loaded, reconcile=False)
+            target = events[-1].uuid if events[-1].type == "rollout_commit" else self.commit_id
+            if (
+                restored.runtime_blocked
+                or (restored.commit.commit_id if restored.commit else None) != target
+            ):
+                return False
+            confirm_journal_version(self.store, sid, version)
+            return True
+        except (OSError, ValueError, SessionError):
+            # Preserve the original append exception if confirmation also failed.
+            return False
 
     def _segment_event(self, reason: str, *, starts_after_corruption: bool = False) -> Event:
         segment_id = str(uuid4())
@@ -816,42 +1064,55 @@ class SessionRolloutRecorder:
                 "rollout_id": self.rollout_id,
                 "segment_id": segment_id,
                 "parent_commit_id": self.commit_id,
+                "session_identity": session_identity(self.session),
                 "reason": reason,
                 "starts_after_corruption": starts_after_corruption,
             },
         )
 
     def _prepare_snapshot(
-        self, messages: list[Message], *, reason: str, session: Session
+        self,
+        messages: Sequence[Message],
+        *,
+        reason: str,
+        session: Session,
+        relation: HistoryRelation,
+        compaction_id: str | None = None,
     ) -> tuple[_PendingSnapshot, list[Event]]:
+        prefix = relation != "rewrite" and _has_prefix(messages, self._committed_messages)
+        retained = self._committed_serialized if prefix else ()
+        selected = messages[len(retained) :]
         serialized: list[dict[str, Any]] = []
-        redacted = 0
-        for message in messages:
-            raw, count = serialize_message(message)
-            serialized.append(raw)
-            redacted += count
-        prefix = (
-            len(serialized) >= len(self._committed_serialized)
-            and serialized[: len(self._committed_serialized)] == self._committed_serialized
-        )
-        relation: Literal["append", "rewrite"] = "append" if prefix else "rewrite"
-        selected = serialized[len(self._committed_serialized) :] if prefix else serialized
+        redacted = self._redacted if prefix else 0
+        transcript = self._transcript_prefix.copy() if prefix else _transcript_seed(())
         segment_id = self.segment_id
         records: list[Event] = []
-        if not segment_id or relation == "rewrite":
+        if not segment_id or not prefix:
             segment = self._segment_event(reason)
             segment_id = segment.uuid
             records.append(segment)
-        start_ordinal = len(self._committed_serialized) if relation == "append" else 0
-        source_ids = {event.uuid for event in session.events}
         item_ids: list[str] = []
-        for offset, (raw, message) in enumerate(
-            zip(
-                selected,
-                messages[start_ordinal:] if relation == "append" else messages,
-                strict=True,
-            )
+        bindings: list[str] = []
+        with session._application_history() as sources:
+            origins = [message_source_uuids(item, sources) for item in selected]
+        for ordinal, (message, source_ids) in enumerate(
+            zip(selected, origins, strict=True), len(retained)
         ):
+            # Compaction and its model item are published together. It is not
+            # yet in the applied business index when the request is prepared.
+            if (
+                compaction_id
+                and message.meta.get("synthetic") == "context_summary"
+                and message.meta.get("compaction_id") == compaction_id
+            ):
+                source_ids = (compaction_id,)
+            raw, count = serialize_message(message)
+            serialized.append(raw)
+            redacted += count
+            canonical = _canonical(raw).encode("utf-8")
+            if ordinal:
+                transcript.update(b",")
+            transcript.update(canonical)
             event = Event(
                 type="model_transcript_item",
                 uuid=str(uuid4()),
@@ -860,21 +1121,34 @@ class SessionRolloutRecorder:
                     "schema_version": ROLLOUT_SCHEMA_VERSION,
                     "rollout_id": self.rollout_id,
                     "segment_id": segment_id,
-                    "ordinal": start_ordinal + offset,
-                    "message": raw,
-                    "message_sha256": _digest("model-message", raw),
-                    "source_event_uuids": [message.uuid] if message.uuid in source_ids else [],
+                    "ordinal": ordinal,
+                    "message": copy.deepcopy(raw),
+                    "message_sha256": sha256(
+                        b"agent-friend:model-message:v1\0" + canonical
+                    ).hexdigest(),
+                    "source_event_uuids": list(source_ids),
+                    "source_kind": "business"
+                    if source_ids
+                    else ("model" if message.role == "assistant" else "host"),
                 },
             )
             records.append(event)
             item_ids.append(event.uuid)
+            bindings.append(item_binding(event))
+        complete = transcript.copy()
+        complete.update(b"]")
         pending = _PendingSnapshot(
-            serialized=serialized,
-            relation=relation,
+            serialized=retained + tuple(serialized),
+            messages=(self._committed_messages if prefix else ())
+            + tuple(deserialize_message(raw) for raw in serialized),
+            relation="append" if prefix else "rewrite",
             item_event_uuids=item_ids,
             segment_id=segment_id,
             redacted_fields=redacted,
-            candidate_hash=_digest("model-transcript", serialized),
+            candidate_hash=complete.hexdigest(),
+            transcript_prefix=transcript,
+            item_bindings_sha256=fingerprint(bindings),
+            compaction_id=compaction_id,
         )
         return pending, records
 
@@ -886,10 +1160,16 @@ class SessionRolloutRecorder:
         cache_epoch: PreparedCacheEpoch,
         history_generation: int,
         run_id: str | None,
+        relation: HistoryRelation = "baseline",
+        compaction_id: str | None = None,
     ) -> None:
         with serialized_session(self.session.session_id):
             pending, item_events = self._prepare_snapshot(
-                list(history), reason="provider_request", session=self.session
+                history,
+                reason="provider_request",
+                session=self.session,
+                relation=relation,
+                compaction_id=compaction_id,
             )
             compaction = self.session.latest_compaction()
             prepared = Event(
@@ -905,19 +1185,30 @@ class SessionRolloutRecorder:
                     "item_event_uuids": list(pending.item_event_uuids),
                     "item_count": len(pending.serialized),
                     "transcript_sha256": pending.candidate_hash,
+                    "item_bindings_sha256": pending.item_bindings_sha256,
                     "model_context": serialize_model_context(model_context),
                     "epoch_manifest": serialize_prepared_epoch(
                         cache_epoch,
                         history_generation=history_generation,
-                        compaction_id=compaction.uuid if compaction is not None else None,
+                        compaction_id=compaction_id
+                        or (compaction.uuid if compaction is not None else None),
                     ),
                     "run_id": run_id,
                     "redacted_fields": pending.redacted_fields,
                 },
             )
             self._append([*item_events, prepared])
-            self.segment_id = pending.segment_id
             self._pending = pending
+            self._pending_witness = None
+            self._pending_cache_diagnostics = None
+
+    def discard_request(self) -> None:
+        """Discard an unaccepted attempt without invalidating an accepted witness."""
+        with serialized_session(self.session.session_id):
+            if self._pending is not None:
+                self._pending = None
+                self._pending_witness = None
+                self._pending_cache_diagnostics = None
 
     def note_final_wire(
         self,
@@ -942,21 +1233,45 @@ class SessionRolloutRecorder:
         business_events: list[Event] | None = None,
         candidate_session: Session | None = None,
         cancel_check: CancelCheck = None,
+        recovery_source_commit_id: str | None = None,
+        usage_reset_through_event_uuid: str | None = None,
     ) -> None:
         with serialized_session(self.session.session_id):
-            context_events = list(context_events or [])
+            if recovery_source_commit_id is not None and boundary != "manual_checkpoint":
+                raise ValueError("recovery source requires a manual checkpoint")
+            new_commit_id = str(uuid4())
+            context_events = [
+                replace(
+                    event,
+                    meta={
+                        **event.meta,
+                        "rollout_commit_id": new_commit_id,
+                        "rollout_parent_commit_id": self.commit_id,
+                    },
+                )
+                for event in context_events or ()
+            ]
+            active = history.active_event_uuids + tuple(event.uuid for event in context_events)
+            identities = self._encoder.next_identities(self.commit_id, active)
             session = candidate_session or self.session
             item_events: list[Event] = []
+            compaction_id = next(
+                (event.uuid for event in context_events if event.type == "compaction"), None
+            )
             pending = None if business_events else self._pending
-            if pending is not None:
-                serialized_now = [serialize_message(item)[0] for item in history.items]
-                if pending.candidate_hash != _digest("model-transcript", serialized_now):
-                    pending = None
+            if pending is not None and (
+                pending.compaction_id != compaction_id
+                or len(history.items) != len(pending.messages)
+                or not _has_prefix(history.items, pending.messages)
+            ):
+                pending = None
             if pending is None:
                 pending, item_events = self._prepare_snapshot(
-                    history.snapshot(),
+                    history.items,
                     reason="history_rewrite" if history.last_relation == "rewrite" else boundary,
                     session=session,
+                    relation=history.last_relation,
+                    compaction_id=compaction_id,
                 )
             compaction = next(
                 (event for event in reversed(context_events) if event.type == "compaction"),
@@ -973,7 +1288,6 @@ class SessionRolloutRecorder:
             effective_ineligibility_reason = exact_ineligibility_reason
             if redacted_fields and effective_ineligibility_reason is None:
                 effective_ineligibility_reason = "credential_redacted"
-            new_commit_id = str(uuid4())
             commit = Event(
                 type="rollout_commit",
                 uuid=new_commit_id,
@@ -984,14 +1298,24 @@ class SessionRolloutRecorder:
                     "segment_id": pending.segment_id,
                     "commit_id": new_commit_id,
                     "base_commit_id": self.commit_id,
+                    "session_identity": session_identity(self.session),
+                    "recovery_source_commit_id": recovery_source_commit_id,
+                    "usage_reset_through_event_uuid": (
+                        usage_reset_through_event_uuid or self.usage_reset_through_event_uuid
+                    ),
                     "relation": pending.relation,
                     "item_event_uuids": list(pending.item_event_uuids),
                     "item_count": len(pending.serialized),
                     "transcript_sha256": pending.candidate_hash,
-                    "active_event_uuids": [
-                        *history.active_event_uuids,
-                        *(event.uuid for event in context_events),
-                    ],
+                    # Only full (non-resident) sessions retain an unencoded
+                    # logical event. The resident path writes just the delta.
+                    "active_event_uuids": (
+                        list(active) if self.session.journal_reader is None else active
+                    ),
+                    "active_event_sha256": identities.digest,
+                    "context_event_uuids": [event.uuid for event in context_events],
+                    "context_events_sha256": context_digest(context_events),
+                    "item_bindings_sha256": pending.item_bindings_sha256,
                     "history_generation": history.generation,
                     "provider_request_count": history.provider_request_count,
                     "boundary": boundary,
@@ -1005,13 +1329,19 @@ class SessionRolloutRecorder:
                     "redacted_fields": redacted_fields,
                 },
             )
+            commit.payload["commit_sha256"] = commit_binding(commit.payload)
             self._append(
                 [*(business_events or ()), *item_events, *context_events, commit],
                 cancel_check=cancel_check,
+                identities=identities,
             )
             self.segment_id = pending.segment_id
             self.commit_id = new_commit_id
-            self._committed_serialized = copy.deepcopy(pending.serialized)
+            self.usage_reset_through_event_uuid = commit.payload["usage_reset_through_event_uuid"]
+            self._committed_serialized = pending.serialized
+            self._committed_messages = pending.messages
+            self._transcript_prefix = pending.transcript_prefix
+            self._redacted = pending.redacted_fields
             # A terminal commit is a pure recovery DTO. Retain only its current
             # state so the final run_terminal append can publish a cache without
             # replaying the complete journal. Derive from the persisted payload,
@@ -1041,11 +1371,13 @@ class SessionRolloutRecorder:
 
     def _terminal_commit_state(self, payload: dict[str, Any]) -> RolloutCommitState:
         return RolloutCommitState(
+            schema_version=payload["schema_version"],
+            usage_reset_through_event_uuid=payload["usage_reset_through_event_uuid"],
             rollout_id=payload["rollout_id"],
             segment_id=payload["segment_id"],
             commit_id=payload["commit_id"],
-            messages=tuple(deserialize_message(raw) for raw in self._committed_serialized),
-            serialized_messages=tuple(self._committed_serialized),
+            messages=self._committed_messages,
+            serialized_messages=self._committed_serialized,
             active_event_uuids=tuple(payload["active_event_uuids"]),
             history_generation=payload["history_generation"],
             provider_request_count=payload["provider_request_count"],
@@ -1091,4 +1423,5 @@ __all__ = [
     "restore_rollout",
     "serialize_message",
     "serialize_witness",
+    "valid_context_binding",
 ]

@@ -4,6 +4,7 @@ import httpx
 import openai
 import pytest
 from agent.context.errors import ContextCompactionUnavailableError
+from agent.sessions.errors import HistoryRecoveryError
 from agent_bridge.errors import map_exception
 from llm_providers.error_normalization import map_provider_error
 
@@ -84,6 +85,9 @@ def test_unprojected_attachment_is_a_local_history_error() -> None:
         ("source_changed", "retry"),
         ("compaction_no_progress", "adjust_input"),
         ("summary_attempt_limit", "adjust_input"),
+        ("summary_context_window_exceeded", "adjust_configuration"),
+        ("summary_input_too_large", "adjust_configuration"),
+        ("history_not_prepared", "retry"),
         ("task_source_unavailable", "adjust_input"),
     ],
 )
@@ -95,6 +99,30 @@ def test_compaction_reason_and_action_are_structured(reason: str, action: str) -
     assert "private" not in result.message
     if reason == "input_cost_unknown":
         assert "超过" not in result.message
+
+
+@pytest.mark.parametrize(
+    "reason,detail",
+    [
+        ("summary_context_window_exceeded", "无法确认"),
+        ("summary_input_too_large", "安全省略"),
+        ("summary_attempt_limit", "次数已用完"),
+    ],
+)
+def test_summary_limits_explain_the_actual_blocker(reason: str, detail: str) -> None:
+    failure = ContextCompactionUnavailableError("private", reason=reason)
+    failure.__cause__ = LLMContextWindowError("private")
+    result = map_exception(failure)
+    assert result.reason == reason
+    assert detail in result.message and "已保留原历史" in result.message
+    assert "private" not in result.message
+    assert "缩短" not in result.message
+
+
+def test_history_recovery_error_does_not_expose_raw_reasons() -> None:
+    result = map_exception(HistoryRecoveryError("private"))
+    assert "已保留原始记录" in result.message and "private" not in result.message
+    assert "回复或工具" in map_exception(HistoryRecoveryError("unverified_response")).message
 
 
 def test_http_401_with_generic_request_code_shows_credential_guidance() -> None:

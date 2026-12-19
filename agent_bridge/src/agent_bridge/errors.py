@@ -20,6 +20,7 @@ from typing import Any
 
 from agent.runtime import SessionBusyError
 from agent.session_requests.errors import SessionRequestError
+from agent.sessions.errors import HistoryRecoveryError
 
 from agent import (
     AttachmentError,
@@ -150,6 +151,36 @@ def map_exception(exc: BaseException) -> ProtocolError:
             recoverable=True,
         )
     if isinstance(exc, ContextCompactionUnavailableError):
+        # A summary rejection is about the historical transcript. Mapping the
+        # cause alone would tell the user to shorten an unrelated latest message.
+        detail = {
+            "summary_context_window_exceeded": (
+                "无法确认摘要请求的容量限制，已保留原历史。请核对模型配置后重试。",
+                "adjust_configuration",
+            ),
+            "summary_input_too_large": (
+                "摘要输入超过模型窗口，无法再安全省略历史。已保留原历史，请切换到容量更大的模型。",
+                "adjust_configuration",
+            ),
+            "summary_attempt_limit": (
+                "摘要重试次数已用完，已保留原历史。请调整任务范围或切换模型后继续。",
+                "adjust_input",
+            ),
+            "history_not_prepared": (
+                "本次请求的历史未准备完整，已保留输入。请重新打开会话后重试。",
+                "retry",
+            ),
+        }.get(exc.reason)
+        if detail is not None:
+            message, action = detail
+            return ProtocolError(
+                http_status=503,
+                code=exc.code,
+                message=message,
+                recoverable=True,
+                reason=exc.reason,
+                recovery_action=action,
+            )
         if isinstance(exc.__cause__, LLMError):
             cause = map_exception(exc.__cause__)
             return ProtocolError(
@@ -181,8 +212,7 @@ def map_exception(exc: BaseException) -> ProtocolError:
                 else "上下文压缩没有进一步缩小输入，已保留原历史。请调整任务范围或模型容量后继续。"
                 if exc.reason == "compaction_no_progress"
                 else "本次压缩已达到处理上限，已保留原历史。请调整任务范围或模型容量后继续。"
-                if exc.reason
-                in {"summary_segment_limit", "summary_attempt_limit", "summary_input_too_large"}
+                if exc.reason == "summary_segment_limit"
                 else "无法确认当前任务的原始目标，已保留原历史。请在原会话补充当前目标。"
                 if exc.reason == "task_source_unavailable"
                 else "会话压缩暂时失败，已保留原历史。可以尝试压缩后继续；若仍失败，请调整输入或模型配置。"
@@ -198,8 +228,6 @@ def map_exception(exc: BaseException) -> ProtocolError:
                     "retained_context_over_budget",
                     "compaction_no_progress",
                     "summary_segment_limit",
-                    "summary_attempt_limit",
-                    "summary_input_too_large",
                     "task_source_unavailable",
                 }
                 else "wait"
@@ -406,6 +434,13 @@ def map_exception(exc: BaseException) -> ProtocolError:
             http_status=404,
             code="session_not_found",
             message="找不到指定的会话。",
+            recoverable=False,
+        )
+    if isinstance(exc, HistoryRecoveryError):
+        return ProtocolError(
+            http_status=409,
+            code="session_io_error",
+            message=str(exc),
             recoverable=False,
         )
     if isinstance(exc, (SessionPersistError, SessionCorruptError)):

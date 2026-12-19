@@ -21,9 +21,11 @@ from llm_providers import ProviderAssistantTurn
 
 from ..attachments import AttachmentRef
 from ..messages import Message
-from .active_history import _MODEL_RELEVANT_EVENT_TYPES
+from .active_history import AppliedHistory
+from .errors import HistoryRecoveryError
+from .events import ROLLOUT_EVENT_TYPES, Event
+from .history_sources import checked_suffix, message_source_uuids
 from .session import Session
-from .steering import events_at_application
 
 HistoryRelation = Literal["baseline", "append", "rewrite", "unchanged"]
 
@@ -32,6 +34,56 @@ def model_relevant_event_uuids(session: Session) -> tuple[str, ...]:
     """Return business/model facts while excluding rollout bookkeeping itself."""
 
     return session.model_event_uuids()
+
+
+def _is_delivery(row: Event) -> bool:
+    source = row.meta.get("message_source")
+    return (
+        row.type in {"system_trigger", "assistant_message"}
+        and isinstance(source, dict)
+        and source.get("kind") == "agent_initiated"
+    )
+
+
+def _reminder_trigger(row: Event) -> bool:
+    return row.type == "system_trigger" and row.payload.get("source_kind") == "todo_reminder"
+
+
+def _resets_reminder(row: Event) -> bool:
+    return row.type in {"assistant_message", "tool_call_result", "model_output_rejection"} or (
+        row.type == "system_trigger"
+        and row.payload.get("source_kind") in {"todo_reminder", "cross_session_message"}
+    )
+
+
+def _validate_response_groups(rows: list[Event]) -> None:
+    """Legacy projection may suppress orphaned rows. An incremental replay cannot."""
+    if not any(
+        e.type in {"tool_call_request", "tool_call_result", "provider_reasoning_state"}
+        for e in rows
+    ):
+        return
+    normalized, _ = Session._normalize_tool_transactions(rows, strict_sources=True)
+    if len(normalized) != len(rows):
+        raise HistoryRecoveryError("unverified_response")
+    for i, row in enumerate(rows):
+        if row.type != "provider_reasoning_state":
+            continue
+        previous = rows[i - 1] if i else None
+        following = rows[i + 1] if i + 1 < len(rows) else None
+        if not (
+            (
+                previous
+                and previous.type == "assistant_message"
+                and previous.meta.get("run_id") == row.meta.get("run_id")
+            )
+            or (
+                following
+                and following.type == "tool_call_request"
+                and following.meta.get("run_id") == row.meta.get("run_id")
+            )
+        ):
+            raise HistoryRecoveryError("unverified_response")
 
 
 @dataclass(frozen=True)
@@ -46,6 +98,7 @@ class HistoryUpdate:
 class PreparedModelHistory:
     items: tuple[Message, ...]
     update: HistoryUpdate
+    base_revision: object = field(repr=False, compare=False)
 
 
 @dataclass
@@ -67,13 +120,16 @@ class SessionModelHistory:
     last_relation: HistoryRelation = "baseline"
     last_reason: str | None = "session_start"
     _edit_prefix: _EditPrefix | None = field(default=None, repr=False, compare=False)
+    _revision: object = field(default_factory=object, repr=False, compare=False)
+    _origin: tuple[str, datetime] | None = field(default=None, repr=False, compare=False)
+    _creation_identity: str | None = field(default=None, repr=False, compare=False)
 
     def remember_edit_prefix(
         self, session: Session, target: str, event_ids: tuple[str, ...], items: list[Message]
     ) -> None:
         # The caller's pre-turn snapshot already owns these messages. A cold
         # session, a later input or a changed set of surviving facts cannot hit.
-        self._edit_prefix = _EditPrefix(session, target, event_ids, tuple(items))
+        self._edit_prefix = _EditPrefix(session, target, event_ids, tuple(copy.deepcopy(items)))
 
     def edit_prefix(
         self, session: Session, target: str, event_ids: tuple[str, ...]
@@ -92,6 +148,21 @@ class SessionModelHistory:
     def from_session(
         cls, session: Session, *, reason: str = "session_start"
     ) -> SessionModelHistory:
+        # Direct Conversation construction can bypass the manager. Never treat
+        # a journal carrying model history as a fresh business-only session.
+        restored = session.restored_rollout
+        if restored is None and any(
+            row.type in ROLLOUT_EVENT_TYPES or row.type == "compaction" for row in session.events
+        ):
+            from .rollout import restore_rollout
+
+            restored = restore_rollout(session)
+        if restored is not None:
+            if restored.runtime_blocked:
+                raise HistoryRecoveryError(restored.reason)
+            history = copy.copy(restored.history)
+            history.reconcile(session)
+            return history
         return cls.from_business_session(session, reason=reason)
 
     @classmethod
@@ -105,6 +176,8 @@ class SessionModelHistory:
             active_event_uuids=model_relevant_event_uuids(session),
             last_relation="baseline",
             last_reason=reason,
+            _origin=(session.session_id, session.created_at),
+            _creation_identity=session.creation_identity,
         )
 
     @classmethod
@@ -129,81 +202,264 @@ class SessionModelHistory:
     def snapshot(self) -> list[Message]:
         return copy.deepcopy(self.items)
 
+    def _check_origin(self, session: Session) -> None:
+        origin = (session.session_id, session.created_at)
+        if self._origin is not None and self._origin != origin:
+            raise HistoryRecoveryError("session_replaced")
+        if self.active_event_uuids and self.active_event_uuids[0] != session.session_id:
+            raise HistoryRecoveryError("session_replaced")
+        if session.creation_identity is not None:
+            if self._creation_identity not in (None, session.creation_identity):
+                raise HistoryRecoveryError("session_replaced")
+            self._creation_identity = session.creation_identity
+        self._origin = origin
+
     def reconcile(self, session: Session) -> HistoryUpdate:
-        """Verify that a freshly loaded business Session still matches this runtime view.
+        """Reconcile applied sources against the last accepted model prefix.
 
-        Normal conversation code updates ``active_event_uuids`` after committing model
-        items. Any mismatch here therefore means an external append, edit/resend,
-        rollback, or an interrupted partial update. Rebuild conservatively and start a
-        new cache generation instead of guessing item placement around model-only data.
+        An applied fact need not have a message with the same ID (or any
+        message). Preserve model-only items, validate a private delta and
+        publish its source position together with its messages.
         """
-
-        if session.committed_event_generation is not None:
-            identities = model_relevant_event_uuids(session)
-            if identities == self.active_event_uuids:
-                return HistoryUpdate("unchanged", len(self.items), len(self.items))
-            if (
-                len(identities) == len(self.active_event_uuids) + 1
-                and identities[:-1] == self.active_event_uuids
-                and (message := session.projected_input_tail(identities[-1])) is not None
-                and all(item.uuid != message.uuid for item in self.items)
-            ):
-                previous = len(self.items)
-                self.append([message])
-                self.active_event_uuids = identities
-                self.last_relation = "append"
-                self.last_reason = None
-                return HistoryUpdate("append", previous, len(self.items))
-        current_events = [
-            event
-            for event in events_at_application(session.active_events)
-            if event.type in _MODEL_RELEVANT_EVENT_TYPES
-        ]
-        current = tuple(event.uuid for event in current_events)
-        if current == self.active_event_uuids:
-            return HistoryUpdate("unchanged", len(self.items), len(self.items))
-        if current[: len(self.active_event_uuids)] == self.active_event_uuids:
-            previous = len(self.items)
-            suffix_events = current_events[len(self.active_event_uuids) :]
-            unsafe_append_types = {
-                "provider_reasoning_state",
-                "tool_call_request",
-                "turn_rewrite",
-                "compaction",
-                "tool_context_edit",
-            }
-            if not any(event.type in unsafe_append_types for event in suffix_events):
-                suffix_uuids = {event.uuid for event in suffix_events}
-                existing_uuids = {message.uuid for message in self.items}
-                additions = [
-                    message
-                    for message in session.business_llm_messages
-                    if message.uuid in suffix_uuids and message.uuid not in existing_uuids
-                ]
-                if additions:
-                    self.append(additions)
-                self.active_event_uuids = current
-                relation: HistoryRelation = "append" if additions else "unchanged"
-                self.last_relation = relation
-                self.last_reason = None
-                return HistoryUpdate(relation, previous, len(self.items))
+        self._check_origin(session)
         previous = len(self.items)
-        from .turn_origin import recover_surviving_prefix
+        staged = copy.copy(self)
+        with session._application_history() as applied:
+            current = applied.model_ids
+            if applied.conflicting_sources:
+                raise HistoryRecoveryError("source_conflict")
+            if current == self.active_event_uuids:
+                return HistoryUpdate("unchanged", previous, previous)
+            start = len(self.active_event_uuids)
+            if current[:start] != self.active_event_uuids:
+                start = staged._recover_inserted_sources(session, applied)
+            if start >= 0:
+                staged._apply_suffix(session, applied, start)
 
-        restored = recover_surviving_prefix(session)
-        if restored is not None:
-            self.items = restored.items
-            self.active_event_uuids = current
-            self.generation += 1
-            self.last_relation = "rewrite"
-            self.last_reason = "surviving_rollout_prefix"
-            return HistoryUpdate("rewrite", previous, len(self.items), self.last_reason)
-        self.items = copy.deepcopy(session.business_llm_messages)
-        self.active_event_uuids = current
+        if start < 0:
+            from .turn_origin import recover_surviving_prefix
+
+            restored = recover_surviving_prefix(session)
+            if restored is None or restored.active_event_uuids != current:
+                raise HistoryRecoveryError("unverified_model_prefix")
+            staged.items = restored.items
+            staged.generation += 1
+            staged.last_relation = "rewrite"
+            staged.last_reason = "surviving_rollout_prefix"
+
+        if staged.generation == self.generation:
+            staged.last_relation = "append" if len(staged.items) > previous else "unchanged"
+            staged.last_reason = None
+        staged.active_event_uuids = current
+        staged._revision = object()
+        self.publish_committed(staged)
+        return HistoryUpdate(self.last_relation, previous, len(self.items), self.last_reason)
+
+    def _recover_inserted_sources(self, session: Session, applied: AppliedHistory) -> int:
+        """Accept a provable delivery gap anchored by a retained, unmodified reply.
+
+        Never splice across a replacement or infer a position from message
+        count. Edits and uncertain gaps need an earlier verified commit.
+        """
+        old = self.active_event_uuids
+        current = applied.model_ids
+        gap = next((i for i, uid in enumerate(old) if i >= len(current) or uid != current[i]), -1)
+        if gap < 0 or (resume := applied.model_positions.get(old[gap])) is None:
+            return -1
+        end = resume + len(old) - gap
+        if resume <= gap or current[resume:end] != old[gap:]:
+            return -1
+        rows = applied.model_events
+        missing = rows[gap:resume]
+        if not all(row.type == "todo_reminder" or _is_delivery(row) for row in missing):
+            return -1
+        if any(row.type in {"compaction", "tool_context_edit"} for row in rows[resume:]):
+            return -1
+        return self._insert_delivery(session, applied, gap, resume, end)
+
+    def repair_legacy_reminder(self, session: Session) -> bool:
+        """Detect v1 commits that advanced the cursor but dropped a derived state.
+
+        Require a retained reply to the same trigger on this branch. Anything
+        covered by a later replacement must stay out of the active window.
+        """
+        with session._application_history() as applied:
+            end = len(self.active_event_uuids)
+            if applied.conflicting_sources or applied.model_ids[:end] != self.active_event_uuids:
+                return False
+            rows = applied.model_events
+            existing = {item.uuid for item in self.items}
+            repaired = False
+            for gap in range(len(rows) - 1, 0, -1):
+                row = rows[gap]
+                if row.type in {"compaction", "tool_context_edit"}:
+                    break
+                if row.type != "todo_reminder" or gap + 2 >= end:
+                    continue
+                trigger, reply = rows[gap + 1], rows[gap + 2]
+                if (
+                    not _reminder_trigger(trigger)
+                    or reply.type != "assistant_message"
+                    or reply.payload.get("partial")
+                    or reply.uuid not in existing
+                    or reply.meta.get("run_id") != trigger.meta.get("run_id")
+                    or row.payload.get("occurrence_status", "delivered") != "delivered"
+                    or f"{row.uuid}-reminder-state" in existing
+                ):
+                    continue
+                if self._insert_delivery(session, applied, gap, gap + 1, end) == end:
+                    repaired = True
+            return repaired
+
+    def _insert_delivery(
+        self, session: Session, applied: AppliedHistory, gap: int, resume: int, end: int
+    ) -> int:
+        rows = applied.model_events
+        # A missing reminder can leave a legacy trigger-derived state behind.
+        # Project the pair once, preserving only the authoritative fact.
+        anchor = resume
+        discarded: set[str] = set()
+        if anchor < end and _reminder_trigger(rows[anchor]):
+            discarded.add(f"{rows[anchor].uuid}-reminder-state")
+            anchor += 1
+        if anchor >= end or rows[anchor].type not in {"assistant_message", "user_message"}:
+            return -1
+        target = rows[anchor]
+        retained = [item for item in self.items if item.uuid not in discarded]
+        positions = [
+            i
+            for i, item in enumerate(retained)
+            if item.role == ("assistant" if target.type == "assistant_message" else "user")
+            and (
+                item.uuid == target.uuid
+                or (item.role == "user" and target.uuid in message_source_uuids(item, applied))
+            )
+        ]
+        if len(positions) != 1:
+            return -1
+        index = positions[0]
+        if retained[index].content != target.payload.get("content", ""):
+            return -1
+        inserted = session.project_applied_messages(rows[gap:anchor])
+        known = {item.uuid for item in retained}
+        if not inserted or any(m.uuid in known for m in inserted):
+            return -1
+        self.items = [*retained[:index], *copy.deepcopy(inserted), *retained[index:]]
+        self._revision = object()
         self.generation += 1
         self.last_relation = "rewrite"
-        self.last_reason = "business_history_changed"
-        return HistoryUpdate("rewrite", previous, len(self.items), self.last_reason)
+        self.last_reason = "verified_delivery_gap"
+        return end
+
+    def _apply_suffix(self, session: Session, applied: AppliedHistory, start: int) -> None:
+        rows = checked_suffix(applied, start)
+        if not rows:
+            return
+        # Legacy no-op tool checkpoints carry no history replacement.
+        if (
+            self.items
+            or self.last_reason != "session_start"
+            or self.provider_request_count
+            or self.generation
+        ) and any(
+            e.type == "compaction"
+            or (e.type == "tool_context_edit" and e.payload.get("cleared_result_uuids") != [])
+            for e in rows
+        ):
+            raise HistoryRecoveryError("unverified_context_change")
+
+        # A previously committed request may acquire its result after restart.
+        # It must attach to the original call rather than becoming an orphan.
+        if any(e.type == "tool_call_result" for e in rows):
+            rows = self._bind_late_results(applied, rows, start)
+
+        # A cancellation before the first delta records a UI-only empty
+        # partial. Skill material becomes model history on acceptance only.
+        rows = [
+            row
+            for row in rows
+            if row.type not in {"skill_context", "skill_catalog_state"}
+            and not (
+                row.type == "assistant_message"
+                and row.payload.get("partial") is True
+                and not row.payload.get("content")
+                and not row.payload.get("attachments")
+            )
+        ]
+
+        # Suffixes can begin at the trigger even though its delivery was
+        # committed earlier. Supply only that boundary fact to the projector.
+        witness = None
+        if any(_reminder_trigger(e) for e in rows):
+            for pos in range(start - 1, -1, -1):
+                row = applied.model_events[pos]
+                if row.type == "todo_reminder":
+                    witness = row
+                    break
+                if _resets_reminder(row):
+                    break
+        if witness is not None:
+            rows = [witness, *rows]
+        _validate_response_groups(rows)
+        projected = session.project_applied_messages(rows, include_model_only=True)
+        if witness is not None:
+            projected = projected[1:]
+        existing = {item.uuid: item for item in self.items}
+        additions: list[Message] = []
+        for message in projected:
+            if (other := existing.get(message.uuid)) is not None:
+                if other.to_openai() != message.to_openai():
+                    raise HistoryRecoveryError("source_conflict")
+                continue
+            additions.append(message)
+            existing[message.uuid] = message
+        if additions:
+            # Keep the reason and generation of a preceding source repair.
+            self.items = [*self.items, *copy.deepcopy(additions)]
+
+    def _bind_late_results(
+        self, applied: AppliedHistory, rows: list[Event], start: int
+    ) -> list[Event]:
+        pending = {(run, call): uid for call, _, run, uid in self.unmatched_tool_sources()}
+        if not pending:
+            return rows
+        remaining: list[Event] = []
+        for row in rows:
+            run, call = row.meta.get("run_id"), row.payload.get("tool_call_id")
+            if row.type != "tool_call_result":
+                remaining.append(row)
+                continue
+            if not isinstance(call, str) or (run is not None and not isinstance(run, str)):
+                raise HistoryRecoveryError("unverified_response")
+            if (run, call) not in pending:
+                remaining.append(row)
+                continue
+            source = pending[(run, call)]
+            matches = [
+                event
+                for event in applied.tool_sources.get((run, call), ())
+                if not source or event.uuid == source
+            ]
+            if len(matches) != 1 or applied.model_positions[matches[0].uuid] >= start:
+                raise HistoryRecoveryError("unverified_response")
+            request = matches[0]
+            stable = request.payload.get("event_tool_call_id")
+            if stable and stable != row.payload.get("event_tool_call_id"):
+                raise HistoryRecoveryError("unverified_response")
+            result = Session._project_messages([row], include_model_only=False)[0]
+            self.insert_tool_result_after_call(
+                content=result.content,
+                tool_name=str(request.payload.get("tool_name", "")),
+                tool_call_id=call,
+                timestamp=row.ts,
+                event_uuid=row.uuid,
+                run_id=run,
+                source_event_uuid=source,
+                is_error=row.payload.get("is_error") is True,
+                images=result.images,
+            )
+            del pending[(run, call)]
+        return remaining
 
     def adopt_prepared(
         self,
@@ -248,10 +504,17 @@ class SessionModelHistory:
             len(candidate),
             reason if relation == "rewrite" else None,
         )
-        return PreparedModelHistory(tuple(candidate), update)
+        return PreparedModelHistory(tuple(candidate), update, self._revision)
 
     def commit(self, prepared: PreparedModelHistory) -> None:
-        self.items = copy.deepcopy(list(prepared.items))
+        if prepared.base_revision is not self._revision:
+            raise HistoryRecoveryError("stale_history")
+        count = prepared.update.previous_items
+        if prepared.update.relation != "rewrite" and self.items == list(prepared.items[:count]):
+            self.items = [*self.items, *copy.deepcopy(prepared.items[count:])]
+        else:
+            self.items = copy.deepcopy(list(prepared.items))
+        self._revision = object()
         if prepared.update.relation == "rewrite":
             self.generation += 1
         self.last_relation = prepared.update.relation
@@ -260,12 +523,20 @@ class SessionModelHistory:
     def publish_committed(self, staged: SessionModelHistory) -> None:
         """Take ownership of the staged model items after their durable commit succeeds."""
         self.items = staged.items
+        self._revision = staged._revision
+        self._origin = staged._origin
+        self._creation_identity = staged._creation_identity
+        self.active_event_uuids = staged.active_event_uuids
         self.generation = staged.generation
+        self.provider_request_count = staged.provider_request_count
         self.last_relation = staged.last_relation
         self.last_reason = staged.last_reason
 
     def append(self, messages: Sequence[Message]) -> None:
-        self.items.extend(copy.deepcopy(list(messages)))
+        # A writer may be operating on a private shallow copy while waiting
+        # for disk acknowledgement. Never extend the published list in place.
+        self.items = [*self.items, *copy.deepcopy(list(messages))]
+        self._revision = object()
         self.last_relation = "append"
         self.last_reason = None
 
@@ -277,7 +548,22 @@ class SessionModelHistory:
         event_uuid: str | None = None,
         run_id: str | None = None,
         item_event_uuids: Mapping[str, str] | None = None,
+        tool_event_uuids: tuple[str, ...] = (),
     ) -> Message:
+        # Only bindable proposals acquire a business event. Rejected duplicates
+        # must not consume the next parallel call's source identity.
+        source_by_call: dict[int, str] = {}
+        if tool_event_uuids:
+            seen: set[str] = set()
+            for call in assistant.tool_calls:
+                if not call.tool_call_id or not call.tool_name or call.tool_call_id in seen:
+                    continue
+                seen.add(call.tool_call_id)
+                if len(source_by_call) >= len(tool_event_uuids):
+                    raise HistoryRecoveryError("unverified_response")
+                source_by_call[id(call)] = tool_event_uuids[len(source_by_call)]
+            if len(source_by_call) != len(tool_event_uuids):
+                raise HistoryRecoveryError("unverified_response")
         if assistant.text_items:
             group_id = str(uuid4())
             ordered: list[tuple[int, ProviderAssistantTurn, str | None, str | None]] = [
@@ -308,6 +594,9 @@ class SessionModelHistory:
                     timestamp=timestamp,
                     event_uuid=identity,
                     run_id=run_id,
+                    tool_event_uuids=tuple(
+                        uid for call in part.tool_calls if (uid := source_by_call.get(id(call)))
+                    ),
                 )
                 # append() owns a copy: set the same metadata on both returned
                 # and stored objects before any serialization/checkpoint.
@@ -341,6 +630,7 @@ class SessionModelHistory:
                     "name": item.tool_name,
                     "args": {},
                     "arguments_json": item.arguments_json,
+                    **({"source_event_uuid": uid} if (uid := source_by_call.get(id(item))) else {}),
                 }
                 for item in assistant.tool_calls
             ]
@@ -408,6 +698,7 @@ class SessionModelHistory:
         is_error: bool,
         images: tuple[AttachmentRef, ...] = (),
         run_id: str | None = None,
+        source_event_uuid: str | None = None,
     ) -> Message:
         """Insert a repaired result next to its call instead of at the history tail."""
 
@@ -429,12 +720,16 @@ class SessionModelHistory:
         original_items = self.items
         existing = [item for item in original_items if item.uuid == event_uuid]
         self.items = [item for item in original_items if item.uuid != event_uuid]
-        insertion_index = self._tool_result_insertion_index(tool_call_id, run_id=run_id)
+        insertion_index = self._tool_result_insertion_index(
+            tool_call_id, run_id=run_id, source_event_uuid=source_event_uuid
+        )
         if insertion_index is None:
-            insertion_index = len(self.items)
+            self.items = original_items
+            raise HistoryRecoveryError("unverified_response")
         self.items.insert(insertion_index, message)
         if self.items == original_items:
             return existing[0] if existing else message
+        self._revision = object()
         if not existing and insertion_index == len(original_items):
             self.last_relation = "append"
             self.last_reason = None
@@ -445,10 +740,13 @@ class SessionModelHistory:
         return message
 
     def unmatched_tool_calls(self) -> tuple[tuple[str, str, str | None], ...]:
+        return tuple((call, name, run) for call, name, run, _ in self.unmatched_tool_sources())
+
+    def unmatched_tool_sources(self) -> tuple[tuple[str, str, str | None, str | None], ...]:
         """Return calls that would reach a non-tool boundary without a result."""
 
-        missing: list[tuple[str, str, str | None]] = []
-        pending: dict[str, tuple[str, str | None]] = {}
+        missing: list[tuple[str, str, str | None, str | None]] = []
+        pending: dict[str, tuple[str, str | None, str | None]] = {}
         pending_group: object = None
         for message in self.items:
             if message.role == "tool":
@@ -459,8 +757,7 @@ class SessionModelHistory:
             group = message.meta.get("assistant_response_id")
             if pending and not (message.role == "assistant" and group and group == pending_group):
                 missing.extend(
-                    (tool_call_id, tool_name, run_id)
-                    for tool_call_id, (tool_name, run_id) in pending.items()
+                    (tool_call_id, *details) for tool_call_id, details in pending.items()
                 )
                 pending = {}
             pending_group = group
@@ -482,14 +779,13 @@ class SessionModelHistory:
                     or message.meta.get("run_id")
                 )
                 run_id = raw_run_id if isinstance(raw_run_id, str) and raw_run_id else None
+                uid = raw_call.get("source_event_uuid")
                 pending[tool_call_id] = (
                     tool_name if isinstance(tool_name, str) else "",
                     run_id,
+                    uid if isinstance(uid, str) and uid else None,
                 )
-        missing.extend(
-            (tool_call_id, tool_name, run_id)
-            for tool_call_id, (tool_name, run_id) in pending.items()
-        )
+        missing.extend((tool_call_id, *details) for tool_call_id, details in pending.items())
         return tuple(missing)
 
     @staticmethod
@@ -548,15 +844,20 @@ class SessionModelHistory:
                 f"{sorted(pending)!r} at end of history"
             )
 
-    def _tool_result_insertion_index(self, tool_call_id: str, *, run_id: str | None) -> int | None:
-        fallback_index: int | None = None
+    def _tool_result_insertion_index(
+        self, tool_call_id: str, *, run_id: str | None, source_event_uuid: str | None
+    ) -> int | None:
         for index in range(len(self.items) - 1, -1, -1):
             message = self.items[index]
             if message.role != "assistant":
                 continue
             raw_calls = message.meta.get("tool_calls")
             if not isinstance(raw_calls, list) or not any(
-                isinstance(raw_call, dict) and raw_call.get("id") == tool_call_id
+                isinstance(raw_call, dict)
+                and raw_call.get("id") == tool_call_id
+                and (
+                    not source_event_uuid or raw_call.get("source_event_uuid") == source_event_uuid
+                )
                 for raw_call in raw_calls
             ):
                 continue
@@ -565,9 +866,7 @@ class SessionModelHistory:
                 or message.meta.get("provider_reasoning_run_id")
                 or message.meta.get("run_id")
             )
-            if fallback_index is None:
-                fallback_index = index
-            if run_id and message_run_id != run_id:
+            if run_id and message_run_id and message_run_id != run_id:
                 continue
             insertion_index = index + 1
             group = message.meta.get("assistant_response_id")
@@ -579,19 +878,14 @@ class SessionModelHistory:
             ):
                 insertion_index += 1
             return insertion_index
-        if fallback_index is None:
-            return None
-        insertion_index = fallback_index + 1
-        group = self.items[fallback_index].meta.get("assistant_response_id")
-        while insertion_index < len(self.items) and (
-            self.items[insertion_index].role == "tool"
-            or (group and self.items[insertion_index].meta.get("assistant_response_id") == group)
-        ):
-            insertion_index += 1
-        return insertion_index
+        return None
 
     def note_active_events(self, session: Session) -> None:
-        self.active_event_uuids = model_relevant_event_uuids(session)
+        self._check_origin(session)
+        current = model_relevant_event_uuids(session)
+        if current != self.active_event_uuids:
+            self.active_event_uuids = current
+            self._revision = object()
 
     def note_provider_request(self) -> None:
         self.provider_request_count += 1
@@ -607,9 +901,11 @@ class SessionModelHistory:
 
 
 __all__ = [
+    "HistoryRecoveryError",
     "HistoryRelation",
     "HistoryUpdate",
     "PreparedModelHistory",
     "SessionModelHistory",
+    "message_source_uuids",
     "model_relevant_event_uuids",
 ]

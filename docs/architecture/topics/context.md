@@ -32,7 +32,9 @@
 
 当原目标落在压缩范围内，[任务锚点][py:task_anchor_message]保留来源、原话、引用和附件标识。锚点不产生新收件或新权限。摘要、锚点、最新技能目录、保留的尾部及当前请求要一起通过预算检查。新输入已经单独拼入时避免再造一份目标。
 
-[摘要请求][py:_summarize_prefix]一次提交选定前缀的完整转录，跳过仅供模型使用的临时项，目标来源单列。摘要要保留多长与生成时能用多少输出额度[分别计算][summary-budget]。只接纳[完整终态正文][py:generate_summary]。短暂网络或服务故障可重试一次，输出耗尽且还有增量空间时可扩大一次输出额度。同一来源的自动恢复共用摘要请求上限，扩大输出额度也会占用次数。[摘要请求本身超窗][py:test_capacity_error_stops_after_one_call_without_fallback]就停止，保留原始覆盖范围。
+[摘要请求][py:_summarize_prefix]从当前有效窗口一次提交选定前缀的完整转录。保留已有摘要，跳过仅供模型使用的临时项，目标来源单列。摘要要保留多长与生成时能用多少输出额度[分别计算][summary-budget]。只接纳[完整终态正文][py:generate_summary]。短暂网络或服务故障可重试一次，输出耗尽且还有增量空间时可扩大一次输出额度。首次请求和所有重试合计最多四次，主请求收紧预算时继续使用剩余额度。
+
+只有提供方[明确拒绝本次摘要输入][py:summary_input_rejected]时，才检查[最早一轮能否省略][py:oldest_safe_turn]。每次拒绝最多移除一个有独立完成证据、无关联操作和引用的普通问答，核对完整转录确实缩短后再试。遇到需要保护的轮次就停，不越过它继续找。主请求超限、估算过大、错误类别未知和[缺少拒绝证据][py:test_capacity_error_stops_after_one_call_without_fallback]都不能触发省略。
 
 普通对话带有任务压缩控制，压缩失败会保留历史并返回原因。[默认工厂][py:default_context_manager]还为其他摘要路径配置先进先出的裁剪策略。[兜底检查][py:SummarizingContextManager._fallback_result]会拒绝丢掉整轮或省略工具结果的候选。
 
@@ -41,7 +43,7 @@
 - **尚未提交。** 进度开始、摘要生成成功和业务输入落盘都不能证明主请求已被接受。[主请求发送][py:ModelStream.stream]在最终预算超限或提供方报超窗时，若尚未接受且重试额度允许，丢弃候选，按更低的阈值最多重建一次。请求被接受后，不再因超窗重建。桌面对话在收到文本增量后断线，仍可能按[传输重试策略][providers]撤回未提交的草稿并重试。见[首个候选被拒后两次请求只提交一次压缩][py:test_provider_context_rejection_discards_candidate_and_commits_one_retry]。
 - **提交成功。** 收到文本增量、图片开始或内容、完成事件等接受信号，或流正常结束时，[检查点提交][py:RequestCommit.accept]再次校验历史和配置来源。摘要与工具清理记录随[模型历史、宿主上下文和缓存状态][py:RequestCommit._publish]一起提交，持久化成功后再发布驻留状态与完成进度。[取消或拒绝时的回归][py:test_candidate_checkpoints_follow_provider_acceptance]同时覆盖普通发送和编辑重发。
 - **重开或编辑。** 从[已验证的模型历史][py:restore_rollout]核对[最新摘要][py:resolve_prior_summary]。历史已含该摘要时验证身份、内容、保留尾部及适用的任务锚点，避免再折叠一次。尚未折叠时按记录版本核对连续边界和前缀，旧版只按可验证字段恢复。失效时放弃复用。工具清理记录只沿用仍有效的结果标识。
-- **记忆召回。** [业务覆盖范围][py:bind_business_boundary]只推进到能证明已覆盖的业务事件。日志里先收件、后写工具结果，模型却先见结果、后采纳插话时，边界可能停在收件前。不能把模型消息标识直接用作记忆召回截止点。这条边界决定[自然对话召回][memory]可否再次使用当前会话的记忆。见[两种边界与交错收件][checkpoint-tests]。
+- **记忆召回。** [业务覆盖范围][py:bind_business_boundary]只推进到能证明已覆盖的业务事件。日志里先收件、后写工具结果，模型却先见结果、后采纳插话时，边界可能停在收件前。含省略的 v5 检查点分别保存被替换的前缀、实际归纳来源和省略轮次。后续压缩继承缺口，不能把缺口后的摘要覆盖当成连续业务覆盖。[自然对话召回][memory]与轮后取材共用这个边界。见[两种边界与交错收件][checkpoint-tests]和[保留原文并重开十次][py:test_only_accepted_shortened_summary_survives_restart_with_raw_history]。
 
 恢复时先看 [Bridge 错误映射][py:map_exception]给出的原因和动作。未闭合工具要等待，来源变化要刷新，必留材料过大要调整输入或容量。[继续资格][py:continuation_target]只接受当前任务最近一次已中断或可恢复的失败，仍有未决工具时拒绝。[继续执行][py:Conversation.continue_after_tool_error]复用原始输入、附件、引用和技能选择，显式 `compact_then_resume` 要求产生新压缩。见[单目标八次动作各执行一次、取消与冷恢复][recovery-tests]及[恢复动作映射][failure-tests]。
 
@@ -70,6 +72,9 @@
 [py:safe_compaction_boundaries]: ../../../agent/src/agent/context/turns.py
 [py:task_anchor_message]: ../../../agent/src/agent/context/task_anchor.py
 [py:_summarize_prefix]: ../../../agent/src/agent/context/task_compaction.py
+[py:summary_input_rejected]: ../../../agent/src/agent/context/summary_retry.py
+[py:oldest_safe_turn]: ../../../agent/src/agent/context/summary_retry.py
+[py:test_only_accepted_shortened_summary_survives_restart_with_raw_history]: ../../../agent/tests/test_context_summary_retry.py
 [summary-budget]: ../../../agent/src/agent/context/summary_budget.py
 [py:generate_summary]: ../../../agent/src/agent/context/summary_generation.py
 [py:test_capacity_error_stops_after_one_call_without_fallback]: ../../../agent/tests/test_context_summary_budget.py
