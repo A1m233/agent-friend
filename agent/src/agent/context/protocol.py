@@ -28,6 +28,7 @@ from ..messages import Message
 if TYPE_CHECKING:
     from llm_providers import LanguageModel
 
+    from ..sessions import Event
     from .usage_anchor import InputEstimate
 
 MAX_SUMMARY_REQUESTS = 4
@@ -50,8 +51,13 @@ class CompactionControl:
     candidate_fingerprint: str = ""
     summarized_source: tuple[str, ...] = ()
     summary_text: str = ""
-    summary_goal_fingerprint: str = ""
+    summary_reuse_key: str = ""
     summary_output_retry_used: bool = False
+    summary_transient_retry_used: bool = False
+    omitted_turns: tuple[tuple[str, ...], ...] = ()
+    # Consult business evidence only after a verified summary input refusal.
+    read_active_events: Callable[[], list[Event]] | None = None
+    validate_source: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +83,24 @@ class BudgetSnapshot:
         """触发裁剪 / 压缩的 token 阈值（窗口 − 输出预留 − 缓冲，下限 0）。"""
         base = max(0, self.effective_window - self.output_reserve - self.buffer)
         return int(base * self.emergency_ratio)
+
+
+@dataclass(frozen=True)
+class SummaryCoverage:
+    """v5 separates replacement, transcript input and deliberately skipped turns.
+
+    Each checkpoint stores its own gaps. The referenced parent carries older
+    gaps without recopying them into every subsequent summary.
+    """
+
+    replaced_uuids: tuple[str, ...]
+    summary_source_uuids: tuple[str, ...]
+    omitted_turns: tuple[tuple[str, ...], ...]
+    parent_checkpoint_id: str
+    # One tuple per replaced model item, in the same order. A model-only
+    # item may have no corresponding event; a tool batch can have several.
+    source_event_uuids: tuple[tuple[str, ...], ...] = ()
+    business_source_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -109,6 +133,7 @@ class PriorSummary:
     task_anchor_sha256: str = ""
     task_anchor_version: int = 0
     task_anchor: Message | None = None
+    coverage: SummaryCoverage | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +178,7 @@ class CompactionRecord:
     source_user_sha256: str = ""
     task_anchor_sha256: str = ""
     task_anchor_version: int = 0
+    coverage: SummaryCoverage | None = None
 
 
 @dataclass(frozen=True)

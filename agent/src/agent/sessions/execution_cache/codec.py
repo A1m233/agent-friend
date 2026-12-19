@@ -6,14 +6,15 @@ import copy
 from typing import TYPE_CHECKING, Any, cast
 
 from ..events import ROLLOUT_EVENT_TYPES, Event
+from ..rollout_integrity import ROLLOUT_SCHEMA_VERSION
 from ..session import Session
 
 if TYPE_CHECKING:
     from ..rollout import RolloutCommitState
 
 # Bump when rollout recovery, model-history or context semantics change.
-RECOVERY_SEMANTICS_VERSION = 1
-SNAPSHOT_SCHEMA_VERSION = 1
+RECOVERY_SEMANTICS_VERSION = 2
+SNAPSHOT_SCHEMA_VERSION = 2
 
 
 def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]:
@@ -29,6 +30,8 @@ def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]
             if event.type not in ROLLOUT_EVENT_TYPES
         ],
         "commit": {
+            "schema_version": commit.schema_version,
+            "usage_reset_through_event_uuid": commit.usage_reset_through_event_uuid,
             "rollout_id": commit.rollout_id,
             "segment_id": commit.segment_id,
             "commit_id": commit.commit_id,
@@ -41,6 +44,7 @@ def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]
                 commit.cache_epoch,
                 history_generation=commit.history_generation,
                 compaction_id=compaction.uuid if compaction is not None else None,
+                schema_version=commit.schema_version,
             ),
             "boundary": commit.boundary,
             "turn_terminal": commit.turn_terminal,
@@ -78,6 +82,19 @@ def decode_state(value: object, session_id: str) -> Session:
         raise ValueError("invalid snapshot messages")
     if not isinstance(active, list) or any(not isinstance(item, str) for item in active):
         raise ValueError("invalid active event identities")
+    version = raw.get("schema_version")
+    manifest = raw.get("epoch_manifest")
+    if (
+        type(version) is not int
+        or version not in (1, ROLLOUT_SCHEMA_VERSION)
+        or not isinstance(manifest, dict)
+        or manifest.get("version") != version
+        or manifest.get("transcript_schema_version") != version
+    ):
+        raise ValueError("invalid snapshot rollout version")
+    reset = raw["usage_reset_through_event_uuid"]
+    if reset is not None and (not isinstance(reset, str) or not reset):
+        raise ValueError("invalid snapshot usage reset")
     for key in ("rollout_id", "segment_id", "commit_id", "boundary"):
         if not isinstance(raw.get(key), str) or not raw[key]:
             raise ValueError("invalid snapshot commit identity")
@@ -95,6 +112,8 @@ def decode_state(value: object, session_id: str) -> Session:
     if diagnostics is not None and not isinstance(diagnostics, dict):
         raise ValueError("invalid cache diagnostics")
     commit = RolloutCommitState(
+        schema_version=version,
+        usage_reset_through_event_uuid=reset,
         rollout_id=raw["rollout_id"],
         segment_id=raw["segment_id"],
         commit_id=raw["commit_id"],
@@ -104,7 +123,7 @@ def decode_state(value: object, session_id: str) -> Session:
         history_generation=raw["history_generation"],
         provider_request_count=raw["provider_request_count"],
         model_context=deserialize_model_context(raw["model_context"]),
-        cache_epoch=deserialize_epoch(raw.get("epoch_manifest")),
+        cache_epoch=deserialize_epoch(manifest),
         boundary=raw["boundary"],
         turn_terminal=True,
         final_wire_witness=deserialize_witness(raw.get("final_wire_witness")),

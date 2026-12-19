@@ -5,9 +5,9 @@ from collections.abc import Callable
 from time import perf_counter
 
 from ..messages import Message
-from .events import Event
+from .events import ROLLOUT_EVENT_TYPES, Event
 from .execution_loading import restore_prefix
-from .model_history import SessionModelHistory, model_relevant_event_uuids
+from .model_history import HistoryRecoveryError, SessionModelHistory, model_relevant_event_uuids
 from .rollout import restore_rollout
 from .session import Session
 
@@ -15,8 +15,8 @@ from .session import Session
 def recover_surviving_prefix(session: Session) -> SessionModelHistory | None:
     """Recover legacy failed edits from a verified, still-active rollout prefix.
 
-    Only plain suffix additions are replayed here. Tool/summary mutations require
-    their own committed model state; never graft them onto an unrelated prefix.
+    The common history writer verifies the applied suffix after a branch change.
+    Never select the unverified state which caused the branch change.
     """
     current = model_relevant_event_uuids(session)
     cutoff: int | None = None
@@ -38,27 +38,16 @@ def recover_surviving_prefix(session: Session) -> SessionModelHistory | None:
             prefix_size = len(identities)
     if cutoff is None:
         return None
-    suffix_ids = set(current[prefix_size:])
-    safe_types = {
-        "user_message",
-        "user_input_received",
-        "assistant_message",
-        "run_error",
-        "model_config_change",
-        "model_change",
-        "persona_change",
-        "channel_change",
-        "skill_catalog_state",
-        "skill_context",
-    }
-    if any(e.uuid in suffix_ids and e.type not in safe_types for e in session.active_events):
-        return None
     restored = (
         restore_prefix(session, commit_uuid)
         if session.journal_reader is not None
-        else restore_rollout(Session.from_events(session.events[: cutoff + 1]))
+        else restore_rollout(Session.from_events(session.events[: cutoff + 1]), reconcile=False)
     )
-    if restored.runtime_blocked or restored.commit is None:
+    if (
+        restored.runtime_blocked
+        or restored.commit is None
+        or restored.commit.commit_id != commit_uuid
+    ):
         return None
     # This must take the verified unchanged/append branch, not recurse into recovery.
     if restored.history.active_event_uuids != current[:prefix_size]:
@@ -99,11 +88,14 @@ def history_before_rewrite(
     cutoff: int | None = None
     commit_uuid = ""
     reached_target = False
+    has_rollout = False
     for index, event in enumerate(
         session.journal_reader() if session.journal_reader else session.events
     ):
         if cancel_check is not None:
             cancel_check()
+        if event.type in ROLLOUT_EVENT_TYPES:
+            has_rollout = True
         if event.uuid == target_user_uuid:
             reached_target = True
         if reached_target:
@@ -116,7 +108,7 @@ def history_before_rewrite(
         ):
             continue
         relevant = tuple(item for item in identities if item not in marker_ids)
-        if relevant == allowed[: len(relevant)]:
+        if relevant and relevant == allowed[: len(relevant)]:
             cutoff = index
             commit_uuid = event.uuid
     selected = perf_counter()
@@ -127,12 +119,20 @@ def history_before_rewrite(
         cutoff is not None,
     )
     if cutoff is None:
-        return prefix.llm_messages
+        if not has_rollout:
+            return SessionModelHistory.from_session(prefix).snapshot()
+        # The first ever turn has no parent commit. This empty model prefix
+        # is independently provable even when the edited turn was committed.
+        if len(allowed) == 1 and allowed[0] == session.session_id:
+            return []
+        raise HistoryRecoveryError("unverified_edit_prefix")
     restored = (
         restore_prefix(session, commit_uuid, cancel_check=cancel_check)
         if session.journal_reader is not None
         else restore_rollout(
-            Session.from_events(session.events[: cutoff + 1]), cancel_check=cancel_check
+            Session.from_events(session.events[: cutoff + 1]),
+            cancel_check=cancel_check,
+            reconcile=False,
         )
     )
     logging.getLogger(__name__).debug(
@@ -140,8 +140,12 @@ def history_before_rewrite(
         (perf_counter() - selected) * 1000,
         restored.disposition,
     )
-    if restored.runtime_blocked:
-        return prefix.llm_messages
+    if (
+        restored.runtime_blocked
+        or restored.commit is None
+        or restored.commit.commit_id != commit_uuid
+    ):
+        raise HistoryRecoveryError("unverified_edit_prefix")
     restored.history.active_event_uuids = tuple(
         item for item in restored.history.active_event_uuids if item not in marker_ids
     )

@@ -80,6 +80,25 @@ def test_litellm_context_window_error_maps_to_specific_error() -> None:
     assert isinstance(_map_exception(provider_error), LLMContextWindowError)
 
 
+@pytest.mark.parametrize(
+    "error_type,explicit",
+    [("invalid_request_error", False), ("input_too_long", True)],
+)
+def test_sdk_window_error_requires_explicit_input_rejection(
+    error_type: str, explicit: bool
+) -> None:
+    provider_error = LiteLLMContextWindowExceededError(
+        message="request is too large",
+        model="test-model",
+        llm_provider="test-provider",
+    )
+    provider_error.body = {"error": {"type": error_type}}
+    error = _map_exception(provider_error)
+    assert isinstance(error, LLMContextWindowError)
+    assert error.error_evidence and error.error_evidence.source == "http"
+    assert error.is_provider_input_rejection is explicit
+
+
 def test_wrapped_context_window_code_maps_to_specific_error() -> None:
     class ProviderBadRequest(Exception):
         code = "context_length_exceeded"

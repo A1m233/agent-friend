@@ -4,12 +4,13 @@ import logging
 from time import perf_counter
 
 from llm_providers.errors import (
+    LLMContextWindowError,
     LLMEmptyResponseError,
     LLMIncompleteResponseError,
 )
 from llm_providers.final_result import final_response_text
 
-from llm_providers import LanguageModel, LLMTurnDone, ModelRequest, ModelResponse
+from llm_providers import LanguageModel, LLMTextDelta, LLMTurnDone, ModelRequest, ModelResponse
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 def generate_summary(model: LanguageModel, request: ModelRequest) -> ModelResponse:
     started = perf_counter()
     outcome = "failed"
+    output_started = False
     # Only the validated terminal response becomes a summary. Reasoning,
     # commentary and partial text remain private, but streaming lets the
     # transport refresh its idle timeout while the provider is making progress.
@@ -35,6 +37,8 @@ def generate_summary(model: LanguageModel, request: ModelRequest) -> ModelRespon
         for event in events:
             if request.control.cancel_check is not None:
                 request.control.cancel_check()
+            if isinstance(event, LLMTextDelta) and event.text:
+                output_started = True
             if isinstance(event, LLMTurnDone):
                 response = ModelResponse(
                     text=final_response_text(event),
@@ -44,6 +48,12 @@ def generate_summary(model: LanguageModel, request: ModelRequest) -> ModelRespon
                 outcome = "completed"
                 return response
         raise LLMIncompleteResponseError("missing_terminal")
+    except LLMContextWindowError as exc:
+        # Once generation has started, a capacity failure cannot prove the
+        # provider rejected the input. Never authorize a shorter transcript.
+        if output_started:
+            raise LLMIncompleteResponseError("interrupted_after_output") from exc
+        raise
     except (LLMIncompleteResponseError, LLMEmptyResponseError) as exc:
         logger.warning(
             "summary_generation_failed session=%s run=%s max_tokens=%s reason=%s",

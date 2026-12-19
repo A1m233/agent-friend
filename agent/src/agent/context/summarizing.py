@@ -5,8 +5,8 @@
 - **平时折叠**：用 ``runtime.prior_summary``（由 ``Conversation`` 从
   :meth:`Session.latest_compaction` 派生）把已覆盖的旧消息替换为一条 summary
   system 消息，省 token；估算仍在阈值内则直接返回。
-- **超阈值触发摘要**：按主请求预算选择 recent tail，不拆 user/tool turn；选中的
-  完整前缀一次提交摘要，不按输入估算分段或丢弃更旧来源。
+- **超阈值触发摘要**：在已折叠窗口内选择 recent tail，完整前缀一次提交摘要。
+  仅任务压缩收到明确的摘要输入超窗拒绝且有结束证据时，才可省略最早整轮重试。
 - **摘要后二次验算**：只有 summary + recent tail 仍满足主请求预算，才生成
   :class:`CompactionRecord` 候选。
 - **circuit breaker**：同一 run 内限制连续失败；新 run / 模型可重新尝试。
@@ -23,7 +23,7 @@ import logging
 from collections.abc import Generator
 from dataclasses import dataclass
 from typing import cast
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from llm_providers.errors import LLMIncompleteResponseError, LLMOutputBudgetExhaustedError
 
@@ -41,7 +41,7 @@ from llm_providers import (
 from ..attachments import AttachmentError, AttachmentRef
 from ..messages import Message
 from .budget import assess_request_budget, estimate_request_tokens
-from .checkpoints import checkpoint_prefix_digest, summary_message
+from .checkpoints import checkpoint_prefix_digest, summary_message, with_summary_coverage
 from .errors import (
     ContextBaseOverBudgetError,
     ContextCompactionUnavailableError,
@@ -85,6 +85,34 @@ POST_COMPACTION_TARGET_RATIO = 0.7
 SUMMARY_PROMPT_VERSION = 7
 SUMMARY_NETWORK_RETRIES = 0
 logger = logging.getLogger(__name__)
+
+
+def fold_with_prior(history: list[Message], prior: PriorSummary | None) -> list[Message]:
+    """Materialize a verified checkpoint once, including for legacy migration."""
+    if prior is None or getattr(prior, "materialized", False):
+        return list(history)
+    idx = next(
+        (i for i, message in enumerate(history) if message.uuid == prior.covered_through_uuid),
+        None,
+    )
+    if idx is None:
+        raise ContextCompactionUnavailableError(
+            "会话与已验证的摘要范围不匹配，请重新打开会话。", reason="source_changed"
+        )
+    checkpoint_id = getattr(prior, "checkpoint_id", "")
+    # Old checkpoints predate the dedicated summary item. Use a stable
+    # identity so retrying the same material does not create a new source.
+    message_uuid = getattr(prior, "summary_message_uuid", "") or str(
+        uuid5(NAMESPACE_URL, f"agent-friend/summary/{checkpoint_id}/{prior.covered_through_uuid}")
+    )
+    summary = summary_message(prior.summary, message_uuid, checkpoint_id)
+    summary.timestamp = history[idx].timestamp
+    anchor: Message | None = getattr(prior, "task_anchor", None)
+    return [
+        summary,
+        *([anchor] if anchor is not None else []),
+        *preserve_latest_skill_catalog(history, history[idx + 1 :]),
+    ]
 
 
 @dataclass(frozen=True)
@@ -205,12 +233,13 @@ class SummarizingContextManager:
             self._consecutive_failures = 0
             self._tripped = False
 
-        # 已跳闸：只允许无历史丢失的兜底
+        # All paths, including emergency admission, use the same effective window.
+        prior = runtime.prior_summary
+        active_history = fold_with_prior(history, prior)
         if self._tripped:
-            return self._fallback_result(history, parts, runtime, reason="circuit_tripped")
+            return self._fallback_result(active_history, parts, runtime, reason="circuit_tripped")
 
         threshold = runtime.budget.trigger_threshold
-        prior = runtime.prior_summary
 
         if parts.new_user_attachments:
             attachment_only = Message(
@@ -226,19 +255,17 @@ class SummarizingContextManager:
 
         # 先折叠已摘要的旧段，再对仍活跃的 tool result 做低水位投影；避免重复处理
         # 已经被 summary 覆盖的巨大结果。
-        active_history = self._fold_with_prior(history, prior)
         projected_history, projection = project_tool_results(
             active_history,
             runtime,
             protect_last_history_turn=new_user_input is None,
         )
         folded_msgs = parts.assemble(projected_history)
-        est = estimate_request_tokens(folded_msgs, runtime)
+        assessment = assess_request_budget(folded_msgs, runtime)
+        est = assessment.tokens
         control = runtime.compaction_control
         force = control is not None and control.mode == "compact_then_resume"
-        admitted = est <= threshold and (
-            control is None or not assess_request_budget(folded_msgs, runtime).unknown_components
-        )
+        admitted = est <= threshold and not assessment.unknown_components
         if admitted and not force:
             return BuildResult(
                 messages=folded_msgs,
@@ -260,17 +287,9 @@ class SummarizingContextManager:
         )
         if blocked_scope is not None and blocked_scope == self._unsupported_scope:
             return self._fallback_result(
-                history, parts, runtime, reason="unsupported_model_parameter"
+                active_history, parts, runtime, reason="unsupported_model_parameter"
             )
 
-        # 超阈值：重新蒸馏较旧部分
-        full_projected_history, full_projection = project_tool_results(
-            history,
-            runtime,
-            protect_last_history_turn=new_user_input is None,
-            allow_new_edit=False,
-            additional_cleared_result_uuids=projection.effective_cleared_result_uuids,
-        )
         activity_id = str(uuid4())
         logger.info(
             "context_compaction_started session=%s run=%s model=%s "
@@ -286,11 +305,11 @@ class SummarizingContextManager:
         yield ContextCompactionProgress(activity_id=activity_id, phase="started")
         try:
             result = self._compact(
-                full_projected_history,
+                projected_history,
                 parts,
                 runtime,
                 threshold,
-                full_projection,
+                projection,
                 projection.new_edit,
                 activity_id,
             )
@@ -344,16 +363,20 @@ class SummarizingContextManager:
                 runtime,
                 reason="retained_context_over_budget",
             )
-        summarizable_older = [
-            message for message in older if not message.meta.get("model_only", False)
+        rendered = [
+            (message, render_transcript([message]))
+            for message in older
+            if not message.meta.get("model_only")
         ]
+        summary_source = [message for message, text in rendered if text]
+        if not summary_source:
+            return self._on_failure(history, parts, runtime, reason="nothing_to_compact")
         raw = ""
-        summary_source = summarizable_older
         attempts = 0
         output_retry_used = False
         input_kind = "full_prefix"
         request_messages = build_summary_messages(
-            render_transcript(summary_source), target_tokens=target_tokens
+            "\n".join(text for _, text in rendered if text), target_tokens=target_tokens
         )
         # Only output exhaustion can retry here, with identical source coverage.
         for attempt in range(2):
@@ -470,7 +493,12 @@ class SummarizingContextManager:
         summary_msg = summary_message(summary, summary_uuid, activity_id)
         retained_tail = preserve_latest_skill_catalog(history, tail)
         msgs = parts.assemble([summary_msg, *retained_tail])
-        tokens_after = estimate_request_tokens(msgs, runtime)
+        assessment = assess_request_budget(msgs, runtime)
+        if assessment.unknown_components:
+            raise ContextCompactionUnavailableError(
+                "部分上下文缺少可靠的用量证据，已保留原历史。", reason="input_cost_unknown"
+            )
+        tokens_after = assessment.tokens
         if tokens_after > threshold:
             return self._fallback_result(
                 history, parts, runtime, reason="summary_result_over_budget"
@@ -486,12 +514,6 @@ class SummarizingContextManager:
             summary_prompt_version=SUMMARY_PROMPT_VERSION,
             summary_source_from_uuid=summary_source[0].uuid,
             retained_from_uuid=tail[0].uuid if tail else "",
-            omitted_before_count=sum(
-                1
-                for message in older
-                if message.role == "user"
-                and message.uuid not in {item.uuid for item in summary_source}
-            ),
             effective_window=runtime.budget.effective_window,
             calibration_factor=runtime.calibration_factor,
             trigger_reason=runtime.trigger_reason,
@@ -503,7 +525,9 @@ class SummarizingContextManager:
         )
         return BuildResult(
             messages=msgs,
-            new_compaction=record,
+            new_compaction=with_summary_coverage(
+                record, older, (), runtime.prior_summary, summary_source
+            ),
             new_tool_context_edit=new_tool_context_edit,
             notes={
                 "context_strategy": "summarizing",
@@ -589,31 +613,6 @@ class SummarizingContextManager:
         result.notes["circuit_tripped"] = self._tripped
         return result
 
-    # ----- 折叠 / 切分 / 摘要输入 -----
-
-    def _fold_with_prior(self, history: list[Message], prior: PriorSummary | None) -> list[Message]:
-        """用 prior_summary 把已覆盖的旧消息替换为一条 summary system 消息。
-
-        ``covered_through_uuid`` 不在当前 history 中时（异常）→ 不折叠、返回原样。
-        """
-        if prior is None:
-            return list(history)
-        if getattr(prior, "materialized", False):
-            return list(history)
-        idx = self._index_of_uuid(history, prior.covered_through_uuid)
-        if idx is None:
-            return list(history)
-        message_uuid = getattr(prior, "summary_message_uuid", "") or str(uuid4())
-        summary_msg = summary_message(
-            prior.summary, message_uuid, getattr(prior, "checkpoint_id", "")
-        )
-        anchor: Message | None = getattr(prior, "task_anchor", None)
-        return [
-            summary_msg,
-            *([anchor] if anchor is not None else []),
-            *preserve_latest_skill_catalog(history, history[idx + 1 :]),
-        ]
-
     def _recent_tail_cut(
         self,
         history: list[Message],
@@ -636,10 +635,3 @@ class SummarizingContextManager:
             if estimate_request_tokens(candidate, runtime) <= target:
                 return cut
         return user_indices[-1]
-
-    @staticmethod
-    def _index_of_uuid(messages: list[Message], uuid: str) -> int | None:
-        for i, m in enumerate(messages):
-            if m.uuid == uuid:
-                return i
-        return None

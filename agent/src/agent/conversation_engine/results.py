@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -13,6 +14,8 @@ from ..sessions import (
     Event,
     ToolExecutionEvidenceError,
 )
+from ..sessions.errors import HistoryRecoveryError
+from ..sessions.interruption import scope_interruption
 from ..sessions.mutations import append_to_session, serialized_session
 from ..sessions.tool_transactions import interrupted_evidence, tool_call_ids, tool_transaction_key
 from ..tool_runtime import (
@@ -21,9 +24,11 @@ from ..tool_runtime import (
 )
 from ..tools import ToolResult
 from .context import _RECOVER_TOOL_RESULT_TOOL_NAME
+from .output_commit import OutputCommit
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
+    from ..sessions import SessionModelHistory
     from .run import RunScope
     from .usage import Usage
 
@@ -34,11 +39,9 @@ class ToolResults:
     def __init__(self, owner: Conversation, run: RunScope, usage: Usage) -> None:
         self.run = run
         self.usage = usage
-        self._cache_epoch = owner._cache_epoch
-        self._rollout_recorder = owner._rollout_recorder
+        self._commit = OutputCommit(owner)
         self._runtime_instance_id = owner._runtime_instance_id
         self._session = owner._session
-        self._session_model_context = owner._session_model_context
         self._session_model_history = owner._session_model_history
         self._store = owner._store
         self._tool_execution_evidence_store = owner._tool_execution_evidence_store
@@ -88,8 +91,6 @@ class ToolResults:
             meta=meta,
         )
         append_to_session(self._store, self._session, event)
-
-        self._session_model_history.note_active_events(self._session)
         return event
 
     def append_tool_execution_checkpoint_event(
@@ -103,14 +104,7 @@ class ToolResults:
     ) -> Event:
         """Persist one content-free write-ahead execution owner fact."""
 
-        run_id = self.run.run_id or ""
-        for existing in self._session.events:
-            if (
-                existing.type == "tool_execution_checkpoint"
-                and existing.meta.get("run_id") == run_id
-                and existing.payload.get("tool_call_id") == tool_call_id
-            ):
-                return existing
+        run_id = self.run.event_meta().get("run_id") or ""
         payload: dict[str, object] = {
             "tool_call_id": tool_call_id,
             "tool_name": tool_name,
@@ -137,6 +131,9 @@ class ToolResults:
             control = ToolInvocationControl.current()
             if control is not None:
                 control.check_cancelled()
+            existing = self._session.original_tool_checkpoint(run_id, tool_call_id)
+            if existing is not None:
+                return existing
             append_to_session(self._store, self._session, event)
         return event
 
@@ -265,7 +262,7 @@ class ToolResults:
     ) -> None:
         confirmed_by_id = {item.call["event_id"]: item for item in confirmed}
         allowed_ids = {str(call.get("event_id") or call.get("id") or "") for call in allowed}
-        run_id = self.run.run_id or ""
+        run_id = self.run.event_meta().get("run_id") or ""
         requests_by_id = {
             str(
                 event.payload.get("event_tool_call_id") or event.payload.get("tool_call_id") or ""
@@ -303,7 +300,7 @@ class ToolResults:
             )
 
     def repair_incomplete_model_tool_transactions(self) -> None:
-        missing_calls = list(self._session_model_history.unmatched_tool_calls())
+        missing_calls = self._session_model_history.unmatched_tool_sources()
         results_by_key = (
             {
                 key: event
@@ -323,19 +320,20 @@ class ToolResults:
             else []
         )
         repaired_runs: set[str] = set()
-        for tool_call_id, tool_name, history_run_id in missing_calls:
-            request = next(
-                (
-                    event
-                    for event in candidate_requests
-                    if event.payload.get("tool_call_id") == tool_call_id
-                    and (not tool_name or event.payload.get("tool_name") == tool_name)
-                    and (history_run_id is None or event.meta.get("run_id") == history_run_id)
-                ),
-                None,
-            )
-            if request is None:
+        for tool_call_id, tool_name, history_run_id, source_id in missing_calls:
+            matches = [
+                event
+                for event in candidate_requests
+                if (not source_id or event.uuid == source_id)
+                and event.payload.get("tool_call_id") == tool_call_id
+                and (not tool_name or event.payload.get("tool_name") == tool_name)
+                and (history_run_id is None or event.meta.get("run_id") == history_run_id)
+            ]
+            if len(matches) > 1 or (source_id and not matches):
+                raise HistoryRecoveryError("unverified_response")
+            if not matches:
                 continue
+            request = matches[0]
             candidate_requests.remove(request)
             request_key = tool_transaction_key(request)
             existing_result = results_by_key.get(request_key) if request_key is not None else None
@@ -347,24 +345,17 @@ class ToolResults:
             run_id = request.meta.get("run_id")
             stable_run_id = run_id if isinstance(run_id, str) else ""
             if existing_result is not None:
-                self._session_model_history.insert_tool_result_after_call(
-                    content=str(existing_result.payload.get("content") or ""),
-                    images=parse_image_refs(existing_result.payload.get("images", [])),
-                    tool_call_id=tool_call_id,
-                    tool_name=str(request.payload.get("tool_name") or tool_name),
-                    timestamp=existing_result.ts,
-                    event_uuid=existing_result.uuid,
-                    is_error=existing_result.payload.get("is_error") is True,
-                    run_id=stable_run_id,
-                )
-                self._session_model_history.note_active_events(self._session)
-                if self._rollout_recorder is not None:
-                    self._rollout_recorder.commit(
-                        history=self._session_model_history,
-                        model_context=self._session_model_context,
-                        cache_epoch=self._cache_epoch,
-                        boundary="tool_result_completed",
-                        turn_terminal=False,
+                with self._commit.stage("tool_result_completed") as history:
+                    history.insert_tool_result_after_call(
+                        content=str(existing_result.payload.get("content") or ""),
+                        images=parse_image_refs(existing_result.payload.get("images", [])),
+                        tool_call_id=tool_call_id,
+                        tool_name=str(request.payload.get("tool_name") or tool_name),
+                        timestamp=existing_result.ts,
+                        event_uuid=existing_result.uuid,
+                        is_error=existing_result.payload.get("is_error") is True,
+                        run_id=stable_run_id,
+                        source_event_uuid=source_id,
                     )
             else:
                 result = self.interrupted_tool_result(
@@ -380,6 +371,7 @@ class ToolResults:
                     0.0,
                     run_id=stable_run_id,
                     history_insert_after_call=True,
+                    source_event_uuid=source_id,
                 )
             if stable_run_id:
                 repaired_runs.add(stable_run_id)
@@ -391,34 +383,20 @@ class ToolResults:
             and message.meta["run_id"]
         }
         interrupted_run_reasons.update(
-            {
-                run_id: str(event.payload.get("reason_code") or "interrupted")
-                for event in self._session.active_events_of_type("run_terminal")
-                if event.payload.get("status") == "interrupted"
-                and isinstance((run_id := event.payload.get("run_id")), str)
-                and run_id
-            }
+            self._session.interrupted_runs_for(self._session_model_history.items)
         )
-        interruption_changed = False
-        for repaired_run_id in sorted(repaired_runs | interrupted_run_reasons.keys()):
-            changed = self.append_turn_aborted_history_fact(
-                run_id=repaired_run_id,
-                reason_code=interrupted_run_reasons.get(
-                    repaired_run_id, "history_preflight_repair"
-                ),
-                result_origin="history_preflight_repair",
-                persist=False,
-            )
-            interruption_changed = interruption_changed or changed
-        if interruption_changed and self._rollout_recorder is not None:
-            # One preflight boundary, rather than a full transcript per old run.
-            self._rollout_recorder.commit(
-                history=self._session_model_history,
-                model_context=self._session_model_context,
-                cache_epoch=self._cache_epoch,
-                boundary="tool_result_completed",
-                turn_terminal=True,
-            )
+        if repaired_runs or interrupted_run_reasons:
+            # One staged change and one commit for all corrected markers.
+            with self._commit.stage("tool_result_completed", terminal=True) as history:
+                for repaired_run_id in sorted(repaired_runs | interrupted_run_reasons.keys()):
+                    self._scope_interruption(
+                        history,
+                        run_id=repaired_run_id,
+                        reason_code=interrupted_run_reasons.get(
+                            repaired_run_id, "history_preflight_repair"
+                        ),
+                        result_origin="history_preflight_repair",
+                    )
 
     def append_turn_aborted_history_fact(
         self,
@@ -426,51 +404,44 @@ class ToolResults:
         run_id: str,
         reason_code: str,
         result_origin: str,
-        persist: bool = True,
     ) -> bool:
-        active_events = self._session.active_events
+        with self._commit.stage("tool_result_completed", terminal=True) as history:
+            return self._scope_interruption(
+                history, run_id=run_id, reason_code=reason_code, result_origin=result_origin
+            )
+
+    def _scope_interruption(
+        self,
+        history: SessionModelHistory,
+        *,
+        run_id: str,
+        reason_code: str,
+        result_origin: str,
+    ) -> bool:
         requests = [
             event
-            for event in active_events
-            if event.type == "tool_call_request" and event.meta.get("run_id") == run_id
+            for event in self._session.active_events_of_type("tool_call_request")
+            if event.meta.get("run_id") == run_id
         ]
-        results_by_key = {
-            tool_transaction_key(event): event
-            for event in active_events
-            if event.type == "tool_call_result" and tool_transaction_key(event) is not None
-        }
-        if any(tool_transaction_key(item) not in results_by_key for item in requests):
-            return False
-        from ..sessions.interruption import scope_interruption
-
         keys = {tool_transaction_key(item) for item in requests}
         results = [
             event
-            for event in active_events
-            if event.type == "tool_call_result" and tool_transaction_key(event) in keys
+            for event in self._session.active_events_of_type("tool_call_result")
+            if tool_transaction_key(event) in keys
         ]
+        if None in keys or keys != {tool_transaction_key(item) for item in results}:
+            return False
         scoped = scope_interruption(
-            self._session_model_history.items,
+            history.items,
             requests,
             results,
             run_id=run_id,
             reason_code=reason_code,
             result_origin=result_origin,
         )
-        if scoped == self._session_model_history.items:
+        if scoped == history.items:
             return False
-        self._session_model_history.adopt_prepared(
-            scoped, stable_system_prompt="", reason="interruption_scope_repair"
-        )
-        self._session_model_history.note_active_events(self._session)
-        if persist and self._rollout_recorder is not None:
-            self._rollout_recorder.commit(
-                history=self._session_model_history,
-                model_context=self._session_model_context,
-                cache_epoch=self._cache_epoch,
-                boundary="tool_result_completed",
-                turn_terminal=True,
-            )
+        history.adopt_prepared(scoped, stable_system_prompt="", reason="interruption_scope_repair")
         return True
 
     def append_tool_call_result_event(
@@ -481,6 +452,7 @@ class ToolResults:
         *,
         run_id: str | None = None,
         history_insert_after_call: bool = False,
+        source_event_uuid: str | None = None,
         image_event: Event | None = None,
     ) -> Event:
         """落 ``tool_call_result`` 事件。"""
@@ -544,33 +516,24 @@ class ToolResults:
             payload=payload,
             meta=meta,
         )
-        if image_event is None:
-            append_to_session(self._store, self._session, event)
-        else:
-            append_to_session(self._store, self._session, [event, image_event])
-        append_history_result = (
-            self._session_model_history.insert_tool_result_after_call
-            if history_insert_after_call
-            else self._session_model_history.append_tool_result
-        )
-        append_history_result(
-            content=result.text,
-            images=result.images,
-            tool_call_id=str(tc["id"]),
-            tool_name=str(tc["name"]),
-            timestamp=event.ts,
-            event_uuid=event.uuid,
-            is_error=result.is_error,
-            run_id=run_id if run_id is not None else self.run.run_id,
-        )
-        self._session_model_history.note_active_events(self._session)
-        if self._rollout_recorder is not None:
-            self._rollout_recorder.commit(
-                history=self._session_model_history,
-                model_context=self._session_model_context,
-                cache_epoch=self._cache_epoch,
-                boundary="tool_result_completed",
-                turn_terminal=False,
+        with self._commit.stage("tool_result_completed") as history:
+            append_to_session(
+                self._store, self._session, event if image_event is None else [event, image_event]
+            )
+            append_history_result = (
+                partial(history.insert_tool_result_after_call, source_event_uuid=source_event_uuid)
+                if history_insert_after_call
+                else history.append_tool_result
+            )
+            append_history_result(
+                content=result.text,
+                images=result.images,
+                tool_call_id=str(tc["id"]),
+                tool_name=str(tc["name"]),
+                timestamp=event.ts,
+                event_uuid=event.uuid,
+                is_error=result.is_error,
+                run_id=meta.get("run_id"),
             )
         execution_evidence_ref = result.meta.get("_execution_evidence_ref")
         if (
@@ -627,31 +590,20 @@ class ToolResults:
             },
             meta=meta,
         )
-        append_to_session(self._store, self._session, event)
-        self._session_model_history.append(
-            [
-                Message(
-                    role="system",
-                    content=(
-                        "<model_output_rejection>\n"
-                        f"error_code={event.payload['error_code']}\n"
-                        f"{event.payload['model_message']}\n"
-                        "宿主没有执行工具，也没有请求授权。请根据当前工具 schema "
-                        "重新生成合法调用，或选择其它安全路线。\n"
-                        "</model_output_rejection>"
-                    ),
-                    timestamp=event.ts,
-                    meta={**event.meta, "synthetic": "model_output_rejection"},
-                    uuid=event.uuid,
-                )
-            ]
+        message = Message(
+            role="system",
+            content=(
+                "<model_output_rejection>\n"
+                f"error_code={event.payload['error_code']}\n"
+                f"{event.payload['model_message']}\n"
+                "宿主没有执行工具，也没有请求授权。请根据当前工具 schema "
+                "重新生成合法调用，或选择其它安全路线。\n"
+                "</model_output_rejection>"
+            ),
+            timestamp=event.ts,
+            meta={**event.meta, "synthetic": "model_output_rejection"},
+            uuid=event.uuid,
         )
-        self._session_model_history.note_active_events(self._session)
-        if self._rollout_recorder is not None:
-            self._rollout_recorder.commit(
-                history=self._session_model_history,
-                model_context=self._session_model_context,
-                cache_epoch=self._cache_epoch,
-                boundary="model_output_rejected",
-                turn_terminal=False,
-            )
+        with self._commit.stage("model_output_rejected") as history:
+            append_to_session(self._store, self._session, event)
+            history.append([message])

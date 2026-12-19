@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -18,9 +18,6 @@ from llm_providers import (
     ModelCallTraceContext,
 )
 
-from ..conversation_events import (
-    ConversationEvent,
-)
 from ..latency import (
     log_run_latency,
     monotonic_ms,
@@ -34,7 +31,7 @@ from .run import _interruption_reason_code
 if TYPE_CHECKING:
     from ..conversation import Conversation
     from ..latency import RunLatencyContext
-    from .context import ContextBuilder
+    from .context import AssembledRequest, ContextBuilder
     from .pending import RequestCommit
     from .run import RunScope
     from .sampling import ModelStream
@@ -309,21 +306,15 @@ class ModelTrace:
 
     def observe(
         self,
-        messages: list[dict[str, Any]],
+        request: AssembledRequest,
         *,
-        tools: list[dict[str, Any]] | None,
         call_kind: str,
         turn_idx: int,
-        overrides: dict[str, Any] | None = None,
-        recovery_builder: Callable[
-            [],
-            list[dict[str, Any]] | Generator[ConversationEvent, None, list[dict[str, Any]]],
-        ]
-        | None = None,
         user_turn: bool = True,
         cancel_check: Callable[[], None] | None = None,
     ) -> Iterator[Any]:
         """Wrap every provider stream with run-correlated, content-free timings."""
+        tools = request.source.tool_specs
         context = self._run_latency_context
         if context is not None:
             call_index = context.next_llm_call_index()
@@ -348,16 +339,14 @@ class ModelTrace:
             "llm_stream_start",
             call_kind=call_kind,
             turn_idx=turn_idx,
-            messages=len(messages),
+            messages=len(request.messages),
             tools=len(tools or []),
             model=self.run.model_id(),
         )
         try:
             for event in self.sampling.stream(
-                messages,
-                tools=tools,
-                overrides=overrides,
-                recovery_builder=recovery_builder,
+                request.messages,
+                source=request.source,
                 diagnostic_callback=call.transport,
                 request_observer=lambda current, attempt, settings: self._observe_request(
                     call, tools, current, attempt, settings

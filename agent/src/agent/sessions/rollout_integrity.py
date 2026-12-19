@@ -1,0 +1,181 @@
+"""Bindings added by rollout v2, independent of the physical journal encoding."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from .events import Event
+from .rollout_encoding import IdentityPrefix, fingerprint
+
+if TYPE_CHECKING:
+    from .rollout import RolloutCommitState
+    from .session import Session
+
+ROLLOUT_SCHEMA_VERSION = 2
+
+
+def session_identity(session: Session) -> str:
+    return fingerprint([session.session_id, session.events[0].to_json_object()["ts"]])
+
+
+def context_digest(events: list[Event]) -> str:
+    return fingerprint([event.to_json_object() for event in events])
+
+
+def valid_context_binding(commit: Event, context: list[Event]) -> bool:
+    """An uncommitted context row may be intact and still not be in effect."""
+    data = commit.payload
+    return (
+        commit.type == "rollout_commit"
+        and data.get("schema_version") == ROLLOUT_SCHEMA_VERSION
+        and data.get("commit_id") == commit.uuid
+        and data.get("context_event_uuids") == [event.uuid for event in context]
+        and all(
+            event.type in {"compaction", "tool_context_edit"}
+            and event.meta.get("rollout_commit_id") == commit.uuid
+            and "rollout_parent_commit_id" in event.meta
+            and event.meta["rollout_parent_commit_id"] == data.get("base_commit_id")
+            for event in context
+        )
+        and data.get("context_events_sha256") == context_digest(context)
+    )
+
+
+def item_binding(event: Event) -> str:
+    # Message bytes already have a separate, verified v1 hash.
+    metadata = event.payload.copy()
+    metadata.pop("message", None)
+    return fingerprint([event.uuid, metadata])
+
+
+def commit_binding(payload: dict[str, Any]) -> str:
+    # Bind the *logical* commit. Re-encoding, such as storage maintenance,
+    # must not break it. Both excluded values have independently checked hashes.
+    fields = payload.copy()
+    fields.pop("commit_sha256", None)
+    fields.pop("active_event_uuids", None)
+    fields["epoch_manifest"] = payload["epoch_manifest"]["fingerprint"]
+    return fingerprint(fields)
+
+
+@dataclass
+class CommitBindings:
+    """Track only pending item proofs and the last committed segment during replay."""
+
+    session_key: str
+    segments: dict[str, str] = field(default_factory=dict)
+    items: dict[str, tuple[str, int, str, tuple[str, ...]]] = field(default_factory=dict)
+    contexts: dict[str, list[Event]] = field(default_factory=dict)
+    seen_commits: set[str] = field(default_factory=set)
+    active: IdentityPrefix | None = None
+    active_sources: set[str] = field(default_factory=set)
+    schema_version: int = 1
+    first_reason: str | None = None
+
+    def committed(self, state: RolloutCommitState) -> None:
+        self.seen_commits.add(state.commit_id)
+        self.segments.clear()
+        self.items.clear()
+        self.contexts.clear()
+        self.schema_version = state.schema_version
+        if state.schema_version == ROLLOUT_SCHEMA_VERSION:
+            self.segments[state.segment_id] = state.rollout_id
+
+    def segment(self, event: Event, previous: RolloutCommitState | None) -> bool:
+        payload = event.payload
+        rollout_id = payload.get("rollout_id")
+        if (
+            not isinstance(rollout_id, str)
+            or not rollout_id
+            or payload.get("segment_id") != event.uuid
+            or event.uuid in self.segments
+            or payload.get("session_identity") != self.session_key
+            or payload.get("parent_commit_id") != (previous.commit_id if previous else None)
+            or (previous is not None and rollout_id != previous.rollout_id)
+        ):
+            return False
+        self.segments[event.uuid] = rollout_id
+        self.schema_version = ROLLOUT_SCHEMA_VERSION
+        if previous is None:
+            self.first_reason = payload.get("reason")
+        return True
+
+    def in_segment(self, payload: dict[str, Any]) -> bool:
+        segment = payload.get("segment_id")
+        return (
+            isinstance(segment, str)
+            and segment in self.segments
+            and self.segments[segment] == payload.get("rollout_id")
+        )
+
+    def remember_item(self, event: Event) -> bool:
+        payload = event.payload
+        ordinal = payload.get("ordinal")
+        sources = payload.get("source_event_uuids")
+        if (
+            not self.in_segment(payload)
+            or type(ordinal) is not int
+            or ordinal < 0
+            or not isinstance(sources, list)
+            or any(not isinstance(source, str) or not source for source in sources)
+            or len(sources) != len(set(sources))
+            or payload.get("source_kind") not in ("model", "host", "business")
+            or bool(sources) != (payload["source_kind"] == "business")
+        ):
+            return False
+        self.items[event.uuid] = (
+            payload["segment_id"],
+            ordinal,
+            item_binding(event),
+            tuple(sources),
+        )
+        return True
+
+    def valid_commit(self, event: Event, first_ordinal: int, active: list[str]) -> bool:
+        payload = event.payload
+        manifest = payload.get("epoch_manifest")
+        recovery_source = payload.get("recovery_source_commit_id")
+        reset = payload.get("usage_reset_through_event_uuid")
+        if (
+            not self.in_segment(payload)
+            or not event.uuid
+            or payload.get("commit_id") != event.uuid
+            or event.uuid in self.seen_commits
+            or payload.get("session_identity") != self.session_key
+            or not isinstance(manifest, dict)
+            or manifest.get("version") != ROLLOUT_SCHEMA_VERSION
+            or manifest.get("transcript_schema_version") != ROLLOUT_SCHEMA_VERSION
+            or manifest.get("history_generation") != payload.get("history_generation")
+            or not isinstance(manifest.get("fingerprint"), str)
+            or not isinstance(payload.get("model_context"), dict)
+            or (reset is not None and (not isinstance(reset, str) or not reset))
+            or not valid_context_binding(event, self.contexts.get(event.uuid, []))
+            or (
+                recovery_source is not None
+                and (
+                    payload.get("boundary") != "manual_checkpoint"
+                    or not isinstance(recovery_source, str)
+                    or recovery_source not in self.seen_commits
+                )
+            )
+            or payload.get("commit_sha256") != commit_binding(payload)
+        ):
+            return False
+        self.active = IdentityPrefix(active, previous=self.active)
+        if self.active.keep == 0:
+            self.active_sources.clear()
+        self.active_sources.update(active[self.active.keep :])
+        bindings = []
+        for ordinal, ref in enumerate(payload["item_event_uuids"], first_ordinal):
+            stored = self.items.get(ref)
+            if (
+                stored is None
+                or stored[:2] != (payload["segment_id"], ordinal)
+                or any(source not in self.active_sources for source in stored[3])
+            ):
+                return False
+            bindings.append(stored[2])
+        return payload.get("active_event_sha256") == self.active.digest and payload.get(
+            "item_bindings_sha256"
+        ) == fingerprint(bindings)

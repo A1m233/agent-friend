@@ -44,10 +44,21 @@ def render_request_source(content: str, value: object) -> str:
     )
 
 
-def restore_request_sources(messages: list[Message], events: Iterable[Event]) -> list[Message]:
-    """Enrich old model snapshots from their immutable business message, not a live task."""
+def matches_indirect_source(message: Message, event: Event) -> bool:
+    """Old snapshots may have rebound historical current_input references."""
     from ..message_references import parse_quoted_text_references, render_user_content_for_model
     from ..messages import escape_internal_prompt_markers
+
+    expected = render_user_content_for_model(
+        event.payload.get("content", ""),
+        parse_quoted_text_references(event.payload.get("references", [])),
+        escape=escape_internal_prompt_markers,
+    )
+    return message.content in (event.payload.get("content", ""), expected)
+
+
+def restore_request_sources(messages: list[Message], events: Iterable[Event]) -> list[Message]:
+    """Enrich old model snapshots from their immutable business message, not a live task."""
     from ..sessions.events import USER_INPUT_EVENT_TYPES
 
     sources = {event.uuid: event for event in events if event.type in USER_INPUT_EVENT_TYPES}
@@ -61,16 +72,8 @@ def restore_request_sources(messages: list[Message], events: Iterable[Event]) ->
         if event is None:
             source_id = message.meta.get("source_user_event_uuid")
             event = sources.get(source_id) if isinstance(source_id, str) else None
-            if event is not None and message.meta.get("synthetic") != "task_anchor":
-                # Some old snapshots rebound all historical current_input flags.
-                # A reference alone cannot authorize attaching another message's source.
-                expected = render_user_content_for_model(
-                    event.payload.get("content", ""),
-                    parse_quoted_text_references(event.payload.get("references", [])),
-                    escape=escape_internal_prompt_markers,
-                )
-                if message.content not in (event.payload.get("content", ""), expected):
-                    event = None
+            if event is not None and indirect and not matches_indirect_source(message, event):
+                event = None
         candidates.append((message, event, indirect))
     referenced = Counter(event.uuid for _, event, indirect in candidates if event and indirect)
     result = []

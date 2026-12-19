@@ -6,7 +6,7 @@ import html
 import json
 import logging
 from collections.abc import Callable, Generator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, cast
 
@@ -57,7 +57,7 @@ from ..sessions import (
     SessionModelContext,
     SessionModelHistory,
 )
-from ..sessions.model_context import ModelContextProjection
+from ..sessions.model_context import ModelContextPlan, ModelContextProjection
 from ..skills import (
     render_runtime_capability_notice,
 )
@@ -70,6 +70,7 @@ from ..time_provider import read_host_time
 from .run import _CancellationArguments
 
 if TYPE_CHECKING:
+    from ..approvals.models import SessionApprovalModeState
     from ..conversation import Conversation
     from ..runtime.inbox import SystemTriggerEvent
     from .pending import RequestCommit
@@ -113,6 +114,33 @@ def _prompt_item_identity(message: dict[str, Any]) -> str:
 _UNSET = object()
 
 
+@dataclass(frozen=True)
+class RequestSource:
+    """Inputs selected once per logical model call, before budget or media projection."""
+
+    history: tuple[Message, ...]
+    runtime: RuntimeContext
+    system_prompt: str
+    plan: ModelContextPlan
+    tool_specs: list[dict[str, Any]] | None
+    settings: dict[str, Any]
+    new_user_input: str | None
+    attachments: tuple[AttachmentRef, ...]
+    extra_context: tuple[Message, ...]
+    pre_user_context: tuple[Message, ...]
+    turn_context: tuple[Message, ...]
+    trailing_user: str | None
+    trailing_system: str | None
+
+
+@dataclass(frozen=True)
+class AssembledRequest:
+    """The first rendering and the source for its semantic retries travel together."""
+
+    source: RequestSource
+    messages: list[dict[str, Any]]
+
+
 class ContextBuilder:
     def __init__(
         self,
@@ -139,6 +167,7 @@ class ContextBuilder:
         self._tool_registry = owner._tool_registry
         self._voice_latency_context = owner._voice_latency_context
         self._voice_latency_disable_tools = owner._voice_latency_disable_tools
+        self._voice_latency_llm_overrides = owner._voice_latency_llm_overrides
         self._voice_latency_short_reply_hint = owner._voice_latency_short_reply_hint
         self.prompt_item_domain_by_identity: dict[str, str] = {}
         self.context_trigger_reason = "budget"
@@ -148,14 +177,14 @@ class ContextBuilder:
         self.tool_context_checkpoint_invalid_reason = ""
 
     @staticmethod
-    def drain_assembled_messages(
-        stream: Generator[ConversationEvent, None, list[dict[str, Any]]],
-    ) -> list[dict[str, Any]]:
+    def drain(
+        stream: Generator[ConversationEvent, None, AssembledRequest],
+    ) -> AssembledRequest:
         while True:
             try:
                 next(stream)
             except StopIteration as stopped:
-                return cast(list[dict[str, Any]], stopped.value)
+                return cast(AssembledRequest, stopped.value)
 
     def build_openai_messages_first_turn(
         self,
@@ -170,7 +199,7 @@ class ContextBuilder:
         catalog_message_override: Message | None | object = _UNSET,
         cancel_check: Callable[[], None] | None = None,
     ) -> list[dict[str, Any]]:
-        return self.drain_assembled_messages(
+        return self.drain(
             self.build_openai_messages_first_turn_stream(
                 user_input,
                 attachments=attachments,
@@ -182,7 +211,7 @@ class ContextBuilder:
                 catalog_message_override=catalog_message_override,
                 cancel_check=cancel_check,
             )
-        )
+        ).messages
 
     def build_openai_messages_first_turn_stream(
         self,
@@ -197,12 +226,11 @@ class ContextBuilder:
         recall_boundary_override: str | None | object = _UNSET,
         catalog_message_override: Message | None | object = _UNSET,
         cancel_check: Callable[[], None] | None = None,
-    ) -> Generator[ConversationEvent, None, list[dict[str, Any]]]:
-        """工具调用循环第 0 轮：通过统一入口 :meth:`_assemble` 把 ``user_input``
-        作为最新一条 user 消息组装。
+    ) -> Generator[ConversationEvent, None, AssembledRequest]:
+        """首轮按采纳前的历史与本次输入组装，召回和技能选择只做一次。
 
-        若注入了 memory，先 ``retrieve`` 召回相关记忆，渲染成单条临时 system
-        消息走 ``turn_context`` 尾部注入。空召回不注入任何记忆段；召回结果不落盘。
+        召回非空时以 system 消息放入 turn_context。已接受的模型历史可以保留
+        这份来源材料，重试沿用同一份材料。
         """
         self.run.check_cancel(cancel_check)
         effective_history = (
@@ -230,6 +258,8 @@ class ContextBuilder:
             else render_retrieval_query(user_input, references or [])
         )
         if self._memory is not None and (trigger is None or query):
+            # A slow recall must not pair an old prefix with a newer accepted input.
+            recall_source = self.pending.current_compaction_control()
             recall_boundary = (
                 self.derive_business_recall_boundary(None)
                 if recall_boundary_override is _UNSET
@@ -257,6 +287,10 @@ class ContextBuilder:
                     **cancellation_arguments,
                 )
             self.run.check_cancel(cancel_check)
+            if recall_source.validate_source and not recall_source.validate_source():
+                raise ContextCompactionUnavailableError(
+                    "会话已变化，请按最新内容重新恢复。", reason="source_changed"
+                )
             log_voice_latency(
                 logger,
                 self._voice_latency_context,
@@ -325,7 +359,7 @@ class ContextBuilder:
             ]
             or None,
             turn_context=turn_context or None,
-            history_override=history_override,
+            history_override=effective_history,
             prior_summary_override=prior_summary_override,
             cancel_check=cancel_check,
         )
@@ -335,12 +369,12 @@ class ContextBuilder:
             "agent_context_assemble_done",
             session_id=self._session.session_id,
             elapsed_ms=monotonic_ms() - assemble_start_ms,
-            messages=len(result),
+            messages=len(result.messages),
         )
         return result
 
     def assemble(self, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.drain_assembled_messages(self.assemble_stream(**kwargs))
+        return self.drain(self.assemble_stream(**kwargs)).messages
 
     def remember_prompt_item_domain(
         self,
@@ -405,6 +439,25 @@ class ContextBuilder:
         )
         return current_input_position, memory_positions
 
+    def _approval_state(self) -> SessionApprovalModeState | None:
+        if self._session.origin_kind != "inner_world" and self.run.approval is not None:
+            return self.run.approval
+        return self._approval_mode_provider() if self._approval_mode_provider is not None else None
+
+    def validate_source(self, source: RequestSource) -> None:
+        """Never retry or publish a candidate prepared under superseded permissions."""
+        approval = self._approval_state()
+        snapshot = source.plan.next_snapshot
+        if (
+            snapshot.approval_mode != (approval.mode if approval else None)
+            or snapshot.approval_version != (approval.version if approval else None)
+            or source.runtime.llm_client is not self.run.client()
+            or source.runtime.model_id != self.run.model_id()
+        ):
+            raise ContextCompactionUnavailableError(
+                "模型或权限已变化，请按最新配置重试。", reason="source_changed"
+            )
+
     def assemble_stream(
         self,
         *,
@@ -415,11 +468,12 @@ class ContextBuilder:
         turn_context: list[Message] | None = None,
         trailing_user: str | None = None,
         trailing_system: str | None = None,
+        settings: dict[str, Any] | None = None,
         history_override: list[Message] | None = None,
         prior_summary_override: PriorSummary | None | object = _UNSET,
         tool_specs: list[dict[str, Any]] | None | object = _UNSET,
         cancel_check: Callable[[], None] | None = None,
-    ) -> Generator[ConversationEvent, None, list[dict[str, Any]]]:
+    ) -> Generator[ConversationEvent, None, AssembledRequest]:
         """统一所有发往 LLM 的上下文组装入口（009 R-0.3）。
 
         首轮 / 工具续轮 / 触上限兜底收尾都经此处，确保上下文管理（度量 /
@@ -433,7 +487,7 @@ class ContextBuilder:
         收尾指令。详见 021 design §5。
 
         Returns:
-            可直接放入 :class:`llm_providers.ModelRequest` 的 OpenAI 风格 dict 列表。
+            本次调用的固定来源和首次渲染的请求消息。
         """
         self.run.check_cancel(cancel_check)
         build_started_ms = monotonic_ms()
@@ -458,7 +512,6 @@ class ContextBuilder:
             cancel_check=cancel_check,
             history=raw_history,
         )
-        history_for_llm = escape_user_messages_for_llm(raw_history)
         user_input_for_llm = (
             escape_internal_prompt_markers(new_user_input) if new_user_input is not None else None
         )
@@ -477,11 +530,7 @@ class ContextBuilder:
         current_time, timezone = read_host_time(self._time_provider)
         current_surface = str(self.run.surface) if self.run.surface is not None else None
         current_channel = str(self.run.channel or self._session.current_channel)
-        approval_state = (
-            self._approval_mode_provider() if self._approval_mode_provider is not None else None
-        )
-        if self._session.origin_kind != "inner_world":
-            approval_state = self.run.approval or approval_state
+        approval_state = self._approval_state()
         model_context_plan = SessionModelContext().plan(
             current_time=current_time,
             timezone=timezone,
@@ -528,13 +577,56 @@ class ContextBuilder:
                 )
             ),
         )
-        projection = ModelContextProjection(model_context_plan)
+        scope_delta = self.pending.filesystem_scope_delta_message()
+        source = RequestSource(
+            history=tuple(raw_history),
+            runtime=runtime,
+            system_prompt=system_prompt,
+            plan=model_context_plan,
+            tool_specs=typed_tool_specs,
+            settings=dict(self._voice_latency_llm_overrides if settings is None else settings),
+            new_user_input=user_input_for_llm,
+            attachments=tuple(new_user_attachments or ()),
+            extra_context=tuple(extra_context or ()),
+            pre_user_context=tuple(pre_user_context or ()),
+            turn_context=tuple(turn_context or ()) + ((scope_delta,) if scope_delta else ()),
+            trailing_user=trailing_user,
+            trailing_system=trailing_system,
+        )
+        messages = yield from self.render_source(source, build_started_ms=build_started_ms)
+        return AssembledRequest(source, messages)
+
+    def render_source(
+        self,
+        source: RequestSource,
+        *,
+        build_started_ms: int | None = None,
+    ) -> Generator[ConversationEvent, None, list[dict[str, Any]]]:
+        """Replay selection-free assembly, sharing the original compaction allowance."""
+        if build_started_ms is None:
+            build_started_ms = monotonic_ms()
+            self.validate_source(source)
+            control = source.runtime.compaction_control
+            if control and control.validate_source and not control.validate_source():
+                raise ContextCompactionUnavailableError(
+                    "会话已变化，请按最新内容重新恢复。", reason="source_changed"
+                )
+        runtime = replace(
+            source.runtime,
+            budget=replace(source.runtime.budget, emergency_ratio=self.usage.emergency_ratio),
+            trigger_reason=self.context_trigger_reason,
+        )
+        cancel_check = runtime.cancel_check
+        self.run.check_cancel(cancel_check)
+        raw_history = list(source.history)
+        history_for_llm = escape_user_messages_for_llm(raw_history)
+        projection = ModelContextProjection(source.plan)
         completed_history = projection.apply(history_for_llm, at_end=True)
         context_additions = completed_history[len(history_for_llm) :]
         budget_runtime = runtime
         source_user = (
             runtime.compaction_control.current_user
-            if new_user_input is not None and runtime.compaction_control is not None
+            if source.new_user_input is not None and runtime.compaction_control is not None
             else None
         )
 
@@ -571,12 +663,9 @@ class ContextBuilder:
                 for m in context_additions
                 if m.meta.get("model_context_contributor") != "skill_bindings"
             ),
-            *(pre_user_context or []),
+            *source.pre_user_context,
         ]
-        active_turn_context = [*skill_additions, *(turn_context or [])]
-        filesystem_scope_delta = self.pending.filesystem_scope_delta_message()
-        if filesystem_scope_delta is not None:
-            active_turn_context.append(filesystem_scope_delta)
+        active_turn_context = [*skill_additions, *source.turn_context]
         logger.info(
             "[SurfaceContextDbg] prompt_build session_id=%s run_id=%s surface=%s "
             "model_context_deltas=%d trusted_calendar=%s system_prompt_chars=%d",
@@ -585,19 +674,19 @@ class ContextBuilder:
             self.run.surface or "none",
             len(context_additions),
             "present",
-            len(system_prompt),
+            len(source.system_prompt),
         )
         context_stream = stream_build_messages(
             self._context_manager,
             history=history_for_llm,
-            system_prompt=system_prompt,
-            new_user_input=user_input_for_llm,
-            new_user_attachments=new_user_attachments,
-            extra_context=extra_context,
+            system_prompt=source.system_prompt,
+            new_user_input=source.new_user_input,
+            new_user_attachments=list(source.attachments) or None,
+            extra_context=list(source.extra_context) or None,
             pre_user_context=boundary_context or None,
             turn_context=active_turn_context or None,
-            trailing_user=trailing_user,
-            trailing_system=trailing_system,
+            trailing_user=source.trailing_user,
+            trailing_system=source.trailing_system,
             runtime=runtime,
         )
         while True:
@@ -627,13 +716,17 @@ class ContextBuilder:
             raise ContextCompactionUnavailableError(
                 "当前上下文策略无法执行显式压缩。", reason="checkpoint_unsupported"
             )
-        if new_user_input is not None and current_user is not None:
+        if source.new_user_input is not None and current_user is not None:
             build.messages[:] = bind_current_request(build.messages, current_user)
         build.messages[:] = projection.apply(build.messages)
         self.pending.prepare_context(
-            build, projection.accepted_plan(build.messages), runtime, raw_history, system_prompt
+            build,
+            projection.accepted_plan(build.messages),
+            runtime,
+            raw_history,
+            source.system_prompt,
         )
-        self.record_context_notes(build, runtime, typed_tool_specs)
+        self.record_context_notes(build, runtime, source.tool_specs)
         rendered_messages: list[dict[str, Any]] = []
         for message in build.messages:
             self.run.check_cancel(cancel_check)
@@ -658,7 +751,7 @@ class ContextBuilder:
             messages=len(rendered_messages),
             token_estimate=self.measurements.last_context_notes.get("token_estimate"),
             compacted=bool(build.new_compaction),
-            new_user=bool(new_user_input is not None),
+            new_user=bool(source.new_user_input is not None),
         )
         return rendered_messages
 
@@ -735,12 +828,10 @@ class ContextBuilder:
 
     def derive_business_recall_boundary(self, events: list[Event] | None) -> str | None:
         """Freeze memory's event boundary independently of model history recovery."""
-        if events is None:
-            if self._session.latest_compaction() is None:
-                return None
-            events = self._session.active_events
-        resolution = resolve_prior_summary(
-            events, self._messages_from_events(events), scope="business"
+        resolution = (
+            self._session.business_summary()
+            if events is None
+            else resolve_prior_summary(events, self._messages_from_events(events), scope="business")
         )
         return (
             resolution.prior_summary.covered_through_uuid
@@ -877,7 +968,7 @@ class ContextBuilder:
 
     def current_tool_specs(self) -> list[dict[str, Any]] | None:
         """返回本轮真正会发送的工具定义，供预算和 provider 请求共用。"""
-        if self._voice_latency_disable_tools or self._tool_registry is None:
+        if self._voice_latency_disable_tools or not self._tool_registry:
             return None
         specs = self._tool_registry.to_openai_tools()
         if self.current_images_spec() is None:
@@ -889,33 +980,6 @@ class ContextBuilder:
     def current_images_spec(self) -> ProviderSpec | None:
         spec = getattr(self.run.client(), "spec", None)
         return spec if isinstance(spec, ProviderSpec) and spec.images is not None else None
-
-    def build_openai_messages_continuation(
-        self,
-        *,
-        tool_specs: list[dict[str, Any]] | None | object = _UNSET,
-        cancel_check: Callable[[], None] | None = None,
-    ) -> list[dict[str, Any]]:
-        """工具调用循环第 N>0 轮：经统一入口 :meth:`_assemble` 组装（009 R-0.3）。
-
-        续轮没有新用户输入（用户输入早进了 :attr:`Session.messages`），故
-        ``new_user_input=None``。009 起续轮也经过上下文管理——确保带工具的长会话
-        续轮同样受度量 / 兜底 / 压缩保护，不再绕过 :class:`ContextManager`。
-        """
-        return self.assemble(tool_specs=tool_specs, cancel_check=cancel_check)
-
-    def build_openai_messages_continuation_stream(
-        self,
-        *,
-        tool_specs: list[dict[str, Any]] | None | object = _UNSET,
-        cancel_check: Callable[[], None] | None = None,
-    ) -> Generator[ConversationEvent, None, list[dict[str, Any]]]:
-        return (
-            yield from self.assemble_stream(
-                tool_specs=tool_specs,
-                cancel_check=cancel_check,
-            )
-        )
 
     @staticmethod
     def host_advisory_packet(content: str, *, kind: str) -> str:

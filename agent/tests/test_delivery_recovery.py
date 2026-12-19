@@ -87,6 +87,27 @@ def test_refuses_unsafe_suffix_without_touching_source(
     assert not list(store.base_dir.glob("*.backup"))
 
 
+def test_fork_repair_cannot_drop_an_unpublished_tool_edit(tmp_path: Path) -> None:
+    store, sid, _ = _broken_delivery(tmp_path)
+    store.append_event(
+        sid,
+        Event(
+            "tool_context_edit",
+            "unpublished",
+            datetime.now(UTC),
+            {"cleared_result_uuids": []},
+            {"rollout_commit_id": "missing"},
+        ),
+    )
+    assert store.load_business(sid).latest_tool_context_edit() is None
+    path = store.base_dir / f"{sid}.jsonl"
+    before = path.read_bytes()
+    with pytest.raises(SessionCorruptError, match="未确认的上下文记录"):
+        recover_delivery_history(store, sid, apply=True)
+    assert path.read_bytes() == before
+    assert not list(store.base_dir.glob("*.backup"))
+
+
 def test_corrupt_history_blocks_new_turn_and_delivery(tmp_path: Path) -> None:
     store, sid, _ = _broken_delivery(tmp_path)
     original = (store.base_dir / f"{sid}.jsonl").read_bytes()

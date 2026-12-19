@@ -118,6 +118,22 @@ class LLMUnsupportedParameterError(LLMBadRequestError):
 class LLMContextWindowError(LLMBadRequestError):
     """请求输入超过当前 Provider / Model 的上下文窗口。"""
 
+    provider_codes = frozenset(
+        {"context_length_exceeded", "context_window_exceeded", "input_too_long", "prompt_too_long"}
+    )
+
+    @property
+    def is_provider_input_rejection(self) -> bool:
+        """Require a specific wire code even when the SDK chose this exception."""
+        evidence = self.error_evidence
+        return (
+            evidence is not None
+            and evidence.category == "context_window"
+            and evidence.source in {"http", "stream_error", "failed_terminal"}
+            and evidence.status_code in {None, 400, 413, 422}
+            and (evidence.code in self.provider_codes or evidence.error_type in self.provider_codes)
+        )
+
 
 class LLMModelMetadataError(LLMError):
     """无法可靠解析当前模型的运行限制，禁止带着猜测值继续请求。"""

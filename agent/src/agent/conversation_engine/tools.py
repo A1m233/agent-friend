@@ -25,6 +25,7 @@ from ..latency import (
 from ..sessions import (
     Event,
 )
+from ..sessions.errors import SessionError
 from ..tool_runtime import (
     ExecutedToolCall,
     ToolProgressTracker,
@@ -57,12 +58,8 @@ class ToolBatch:
         self.skills = skills
         self.results = results
         self.calls = calls
-        self._cache_epoch = owner._cache_epoch
-        self._rollout_recorder = owner._rollout_recorder
         self._run_latency_context = owner._run_latency_context
         self._session = owner._session
-        self._session_model_context = owner._session_model_context
-        self._session_model_history = owner._session_model_history
         self._tool_batch_executor = owner._tool_batch_executor
         self._tool_hook_invoker = owner._tool_hook_invoker
         self._tool_post_hook = owner._tool_post_hook
@@ -73,6 +70,7 @@ class ToolBatch:
         self,
         tool_calls: list[dict[str, Any]],
         *,
+        publish_proposals: Callable[[tuple[str, ...]], None],
         runtime: ToolRunState,
         context: ToolRunContext,
         progress: ToolProgressTracker,
@@ -83,12 +81,13 @@ class ToolBatch:
         """Execute a model- or deterministic-router-emitted call list in stable order."""
         runtime.tool_call_items += len(tool_calls)
         recorded = 0
+        request_ids: list[str] = []
         try:
             for index, tc in enumerate(tool_calls):
                 if not tc.get("bindable", True):
                     continue
                 self.run.check_cancel(cancel_check)
-                self.results.append_tool_call_request_event(tc)
+                request_ids.append(self.results.append_tool_call_request_event(tc).uuid)
                 recorded = index + 1
                 yield ToolCallRequest(
                     tool_call_id=tc["id"],
@@ -103,11 +102,12 @@ class ToolBatch:
         except BaseException as exc:
             if not isinstance(exc, GeneratorExit) and not getattr(exc, "cancellation", None):
                 raise
-            # The complete assistant item already owns this batch. A stop during
-            # publication still needs a pair for every call, without dispatching any.
+            # Finish recording the entire batch before pairing cancelled
+            # calls. No tool has been dispatched at this point.
             for tc in tool_calls[recorded:]:
                 if tc.get("bindable", True):
-                    self.results.append_tool_call_request_event(tc)
+                    request_ids.append(self.results.append_tool_call_request_event(tc).uuid)
+            publish_proposals(tuple(request_ids))
             self.results.finalize_interrupted_tool_calls(
                 tool_calls,
                 allowed=[],
@@ -117,15 +117,7 @@ class ToolBatch:
             )
             raise
 
-        if self._rollout_recorder is not None:
-            self._session_model_history.note_active_events(self._session)
-            self._rollout_recorder.commit(
-                history=self._session_model_history,
-                model_context=self._session_model_context,
-                cache_epoch=self._cache_epoch,
-                boundary="tool_call_received",
-                turn_terminal=False,
-            )
+        publish_proposals(tuple(request_ids))
 
         executable = [
             tc for tc in tool_calls if tc.get("execution_disposition", "execute") == "execute"
@@ -234,6 +226,10 @@ class ToolBatch:
                 allowed_count=len(allowed),
                 cancel_check=cancel_check,
             )
+        except SessionError:
+            # Never advance a later result's cursor across an unconfirmed
+            # write. Let recovery verify the recorded outputs and evidence.
+            raise
         except BaseException as exc:
             self.results.finalize_interrupted_tool_calls(
                 tool_calls,

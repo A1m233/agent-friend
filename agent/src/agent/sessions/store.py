@@ -15,7 +15,7 @@ import os
 import sqlite3
 import stat
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -44,6 +44,7 @@ from .business_index.builds import BuildTail, BusinessBuilds
 from .business_index.cancellation import sticky_cancellation
 from .business_index.reads import is_index_busy, is_index_corrupt, retry_index_read
 from .changes import SessionChangeBroker
+from .context_publication import committed_context_events
 from .deletion_journal import DeletionJournal, creation_identity, file_identity
 from .errors import (
     SessionCorruptError,
@@ -85,6 +86,7 @@ from .recall import RecallBuilder, SessionRecallSnapshot, query_session_recall
 from .recall.index import RecallIndex
 from .recovery_scan import RecoveryChecks, RecoverySource
 from .rollout_encoding import RolloutDecoder
+from .rollout_integrity import valid_context_binding
 from .session import Session
 from .store_types import SessionLoadDiagnostics, SessionReadState
 
@@ -432,7 +434,9 @@ class JsonlSessionStore:
                 observation.locked(self._create_lock(path, session.session_id)) as f,
             ):
                 binary = cast(BinaryIO, f)
+                has_context = False
                 for ev in session.events:
+                    has_context |= ev.type in {"compaction", "tool_context_edit"}
                     data = ev.to_jsonl().encode("utf-8") + b"\n"
                     observation.byte_count += binary.write(data)
                     digest.update(data)
@@ -448,12 +452,15 @@ class JsonlSessionStore:
                 )
                 try:
                     self._configuration.publish(session, created_version)
-                    state = SessionReadState(
-                        source_version=created_version, event_count=len(session.events)
-                    )
-                    self._business_index.rebuild_stream(
-                        session.session_id, created_version, session.events, state, lambda: True
-                    )
+                    # An imported journal can end mid-candidate. Bootstrap those
+                    # indexes through the ordinary verified stream on first read.
+                    if not has_context:
+                        state = SessionReadState(
+                            source_version=created_version, event_count=len(session.events)
+                        )
+                        self._business_index.rebuild_stream(
+                            session.session_id, created_version, session.events, state, lambda: True
+                        )
 
                 except Exception as exc:
                     observe_query_maintenance_failure(session.session_id, exc)
@@ -596,6 +603,11 @@ class JsonlSessionStore:
         try:
             # Encode before the OS lock; preserve missing-session/error semantics.
             encoded = [(item.to_jsonl().encode("utf-8") + b"\n") for item in events]
+            context_rows = [e for e in events if e.type in {"compaction", "tool_context_edit"}]
+            # A valid newline is a storage boundary, not proof of publication.
+            # On an isolated row or a legacy batch, let the reader verify its
+            # segment instead of advancing any cached business view directly.
+            can_project = not context_rows or valid_context_binding(events[-1], context_rows)
             replacement = events[0].payload.get("replacement_user_uuid")
             is_edit = events[0].type == "turn_rewrite" and replacement is not None
             if is_edit and not any(
@@ -680,7 +692,12 @@ class JsonlSessionStore:
                             else None,
                         )
                         self._business_builds.appended(
-                            session_id, before, after, events, encoded, clean_boundary
+                            session_id,
+                            before,
+                            after,
+                            events,
+                            encoded,
+                            clean_boundary and can_project,
                         )
                     except Exception as exc:
                         self._source_digests.discard(session_id)
@@ -694,7 +711,9 @@ class JsonlSessionStore:
             self._source_digests.discard(session_id)
             raise SessionPersistError(f"追加事件失败: {path}: {e}") from e
         try:
-            self._advance_read_caches(path, session_id, before, after, events, clean_boundary)
+            self._advance_read_caches(
+                path, session_id, before, after, events, clean_boundary and can_project
+            )
         except Exception as exc:
             # Persistence already succeeded. A disposable projection must never
             # report a failed append (which could make its caller append twice).
@@ -703,7 +722,7 @@ class JsonlSessionStore:
                 self._summary_cache.pop(path, None)
                 self._activity_cache.pop(path, None)
             observe_query_maintenance_failure(session_id, exc)
-        if clean_boundary:
+        if clean_boundary and can_project:
             try:
                 self._business_index.advance(
                     session_id,
@@ -1278,7 +1297,38 @@ class JsonlSessionStore:
         materialize_rollout: bool = True,
         receipt_tail: BuildTail | None = None,
     ) -> Iterator[Event]:
-        """Read a pinned prefix; consumers must exhaust it to validate corruption."""
+        """Expose the committed projection, retaining raw offsets for receipt indexing."""
+        source = self._iter_journal(
+            session_id,
+            state,
+            cancel_check=cancel_check,
+            materialize_rollout=materialize_rollout,
+            receipt_tail=receipt_tail,
+        )
+        if receipt_tail is not None:
+            # This index records physical offsets and identities only. It must
+            # include abandoned rows too and never serves context to execution.
+            yield from source
+            return
+        count = 0
+        try:
+            for event in committed_context_events(source):
+                count += 1
+                yield event
+        finally:
+            source.close()
+        state.event_count = count
+
+    def _iter_journal(
+        self,
+        session_id: str,
+        state: SessionReadState,
+        *,
+        cancel_check: CancelCheck = None,
+        materialize_rollout: bool = True,
+        receipt_tail: BuildTail | None = None,
+    ) -> Generator[Event]:
+        """Read all physical rows, including unpublished data needed for maintenance."""
         cancel_check = sticky_cancellation(cancel_check)
         path = self._existing_path(session_id)
         if path is None:

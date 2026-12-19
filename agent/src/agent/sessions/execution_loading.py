@@ -72,7 +72,9 @@ def restore_prefix(
                 reached = event.uuid == commit_uuid
 
         with close_iterator(events()) as stream:
-            result = restore_rollout(prefix, events=stream, cancel_check=cancel_check)
+            result = restore_rollout(
+                prefix, events=stream, cancel_check=cancel_check, reconcile=False
+            )
             for _ in stream:
                 pass
     return result

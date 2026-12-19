@@ -29,7 +29,7 @@ from llm_providers import (
 
 from ..messages import Message
 from .budget import assess_request_budget, estimate_request_tokens
-from .checkpoints import checkpoint_prefix_digest, summary_message
+from .checkpoints import checkpoint_prefix_digest, summary_message, with_summary_coverage
 from .errors import ContextCompactionUnavailableError
 from .protocol import (
     MAX_SUMMARY_REQUESTS,
@@ -46,10 +46,10 @@ from .summary_budget import (
 )
 from .summary_generation import generate_summary
 from .summary_prompt import build_summary_messages, render_transcript, strip_analysis
+from .summary_retry import oldest_safe_turn, summary_input_rejected
 from .task_anchor import (
     TASK_ANCHOR_VERSION,
     anchor_content_digest,
-    message_user_source_digest,
     task_anchor_message,
 )
 from .tool_projection import ToolProjectionStats
@@ -86,17 +86,16 @@ def _fingerprint(messages: list[Message]) -> str:
     ).hexdigest()
 
 
-def _anchor_for_prefix(prefix: list[Message], control: CompactionControl) -> Message | None:
+def _goal_index(history: list[Message], control: CompactionControl) -> int:
     user = control.current_user
     if user is None:
-        return None
-    if any(
-        message.uuid == user.uuid
-        or (message.role == "user" and message.meta.get("source_user_event_uuid") == user.uuid)
-        for message in prefix
-    ):
-        return task_anchor_message(user)
-    return None
+        return len(history)
+    for index, message in enumerate(history):
+        if message.uuid == user.uuid or (
+            message.role == "user" and message.meta.get("source_user_event_uuid") == user.uuid
+        ):
+            return index
+    return len(history)
 
 
 def _select_prefix(
@@ -167,13 +166,28 @@ def _select_prefix_candidate(
         boundaries = safe_compaction_boundaries(history)
     except ValueError as exc:
         raise _failure("tool_transaction_pending") from exc
+    # Re-summarizing the previous summary alone cannot advance the window. A
+    # newly folded summary/anchor also lacks a raw event at that synthetic cut.
+    first_source = next(
+        (
+            i
+            for i, item in enumerate(history)
+            if not item.meta.get("model_only")
+            and item.meta.get("synthetic")
+            not in {"context_summary", "skill_catalog_state", "model_context"}
+        ),
+        len(history),
+    )
+    valid = {cut for cut in boundaries if cut > first_source}
+    if not valid:
+        raise _failure("nothing_to_compact")
     ordinary = [
-        cut
-        for cut in recent_turn_start_candidates(history)
-        if 0 < cut < len(history) and cut in boundaries
+        cut for cut in recent_turn_start_candidates(history) if cut < len(history) and cut in valid
     ]
-    if has_new_user_input and history:
+    if has_new_user_input and len(history) in valid:
         ordinary.append(len(history))
+    goal_index = _goal_index(history, control)
+    pinned = task_anchor_message(control.current_user) if control.current_user else None
     placeholder = Message(role="system", content="S" * max(1, math.ceil(target_tokens / 0.75)))
     threshold = runtime.budget.trigger_threshold
     target = int(threshold * 0.7)
@@ -183,11 +197,11 @@ def _select_prefix_candidate(
         short_summary_possible: tuple[int, Message | None, bool] | None = None
         for cut in cuts:
             runtime.check_cancelled()
-            anchor = _anchor_for_prefix(history[:cut], control)
+            anchor = pinned if cut > goal_index else None
             if task_internal and not has_new_user_input and control.current_user is not None:
                 # Older rollouts did not bind rendered user UUIDs to business
                 # UUIDs. Pin the known business goal without guessing that map.
-                anchor = task_anchor_message(control.current_user)
+                anchor = pinned
             retained = preserve_latest_skill_catalog(history, history[cut:])
             candidate = assemble([placeholder, *([anchor] if anchor else []), *retained])
             assessment = assess_request_budget(candidate, runtime)
@@ -219,11 +233,10 @@ def _select_prefix_candidate(
     # completed-response/tool boundaries above still govern every checkpoint.
     if control.current_user is None and not has_new_user_input and not runtime.autonomous_inner:
         raise _failure("task_source_unavailable")
-    choice = choose([cut for cut in boundaries if cut not in ordinary], True)
+    choice = choose(sorted(valid.difference(ordinary)), True)
     if choice is not None:
         return choice
-    anchor = task_anchor_message(control.current_user) if control.current_user else None
-    minimum = assess_request_budget(assemble([anchor] if anchor else []), runtime)
+    minimum = assess_request_budget(assemble([pinned] if pinned else []), runtime)
     if not minimum.input_cost_known or minimum.is_upper_bound:
         raise _failure("input_cost_unknown")
     raise _failure("retained_context_over_budget")
@@ -246,47 +259,74 @@ def _summarize_prefix(
     target_tokens: int,
     prompt_version: int,
     lineage_tracker: OperationRequestLineageTracker,
-) -> str:
+    *,
+    tail: list[Message] | None = None,
+) -> tuple[str, list[Message]]:
     preparation_started = perf_counter()
     # Boundaries are computed before excluding model-only projection items. No
     # omitted task transaction may be silently claimed as summarized coverage.
-    safe_compaction_boundaries(prefix)
+    boundaries = set(safe_compaction_boundaries(prefix))
+    if len({m.uuid for m in prefix}) != len(prefix):
+        raise _failure("source_changed")
     source_keys = tuple(
         sha256(
             json.dumps(message.to_dict(), ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
         for message in prefix
     )
-    goal_fingerprint = (
-        f"{control.current_user.uuid}:{message_user_source_digest(control.current_user)}"
-        if control.current_user
-        else ""
-    )
-    if (
-        control.summary_text
-        and source_keys == control.summarized_source
-        and control.summary_goal_fingerprint == goal_fingerprint
-    ):
-        # Reuse only a summary of this exact complete source, never an earlier
-        # partial prefix. Candidate admission/commit still runs below.
-        return control.summary_text
-    transient_retry_used = False
+
+    def reuse_key(skipped: tuple[tuple[str, ...], ...]) -> str:
+        return sha256(
+            json.dumps(
+                (
+                    control.source_fingerprint,
+                    runtime.model_id,
+                    id(runtime.llm_client),
+                    prompt_version,
+                    target_tokens,
+                    runtime.budget.effective_window,
+                    summary_generation_tokens(runtime, expanded=control.summary_output_retry_used),
+                    control.current_user.to_dict() if control.current_user else None,
+                    skipped,
+                ),
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode()
+        ).hexdigest()
+
     retry_fingerprint: str | None = None
     # Render each record once. Re-rendering every growing candidate made a long
     # history quadratic before the first summary request even started.
-    rendered: list[str] = []
+    rendered: dict[str, str] = {}
     for message in prefix:
         runtime.check_cancelled()
         text = "" if message.meta.get("model_only") else render_transcript([message])
-        rendered.append(text)
-    request_messages = _summary_request(
-        "\n".join(text for text in rendered if text), control.current_user, target_tokens
-    )
-    fingerprint = sha256(
-        json.dumps(request_messages, ensure_ascii=False, sort_keys=True).encode()
-    ).hexdigest()
+        if text:
+            rendered[message.uuid] = text
+    source = [message for message in prefix if message.uuid in rendered]
+    if not source:
+        raise _failure("nothing_to_compact")
+    if (
+        control.summary_text
+        and source_keys == control.summarized_source
+        and control.summary_reuse_key == reuse_key(control.omitted_turns)
+    ):
+        if control.validate_source is not None and not control.validate_source():
+            raise _failure("source_changed")
+        omitted = {uid for turn in control.omitted_turns for uid in turn}
+        return control.summary_text, [item for item in source if item.uuid not in omitted]
+
+    def request_for(items: list[Message]) -> list[dict[str, str]]:
+        return _summary_request(
+            "\n".join(rendered[item.uuid] for item in items), control.current_user, target_tokens
+        )
+
+    skipped: tuple[tuple[str, ...], ...] = ()
+    request_messages = request_for(source)
     while True:
         runtime.check_cancelled()
+        if skipped and control.validate_source is not None and not control.validate_source():
+            raise _failure("source_changed")
         if control.summary_requests >= MAX_SUMMARY_REQUESTS:
             raise _failure("summary_attempt_limit")
         generation_tokens = summary_generation_tokens(
@@ -294,6 +334,9 @@ def _summarize_prefix(
         )
         if generation_tokens <= 0:
             raise _failure("summary_output_budget_exhausted")
+        fingerprint = sha256(
+            json.dumps(request_messages, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
         if fingerprint in control.attempted_inputs and fingerprint != retry_fingerprint:
             raise _failure("compaction_no_progress")
         retry_fingerprint = None
@@ -307,50 +350,72 @@ def _summarize_prefix(
         )
         logger.info(
             "context_compaction_summary_prepared session=%s run=%s attempt=%s "
-            "duration_ms=%.3f source_start=%s source_end=%s input_chars=%s",
+            "duration_ms=%.3f source_count=%s omitted_turns=%s input_chars=%s",
             runtime.session_id,
             runtime.run_id,
             control.summary_requests,
             (perf_counter() - preparation_started) * 1000,
-            0,
-            len(prefix),
+            len(source),
+            len(skipped),
             sum(len(message["content"]) for message in request_messages),
         )
-        try:
-            response = generate_summary(
-                runtime.llm_client,
-                ModelRequest(
-                    messages=list(request_messages),
-                    settings={"max_tokens": generation_tokens},
-                    control=ModelCallControl(
-                        cancel_check=runtime.cancel_check,
-                        retry_limit=0,
-                        previous_request_witness=lineage.previous_witness,
-                        trace_context=ModelCallTraceContext(
-                            operation="context_compaction",
-                            surface=runtime.surface,
-                            run_id=runtime.run_id,
-                            session_id=runtime.session_id,
-                            call_kind="summary_generation",
-                            call_index=control.summary_requests,
-                            recovery_attempt=control.summary_requests - 1,
-                            comparison_scope=lineage.scope,
-                            comparison_precision=lineage.precision,
-                            comparison=lineage.comparison_fields(),
-                        ),
-                    ),
+        request = ModelRequest(
+            messages=list(request_messages),
+            settings={"max_tokens": generation_tokens},
+            control=ModelCallControl(
+                cancel_check=runtime.cancel_check,
+                retry_limit=0,
+                previous_request_witness=lineage.previous_witness,
+                trace_context=ModelCallTraceContext(
+                    operation="context_compaction",
+                    surface=runtime.surface,
+                    run_id=runtime.run_id,
+                    session_id=runtime.session_id,
+                    call_kind="summary_generation",
+                    call_index=control.summary_requests,
+                    recovery_attempt=control.summary_requests - 1,
+                    comparison_scope=lineage.scope,
+                    comparison_precision=lineage.precision,
+                    comparison=lineage.comparison_fields(),
                 ),
-            )
-            runtime.check_cancelled()
-            lineage_tracker.complete(lineage, response)
+            ),
+        )
+        try:
+            response = generate_summary(runtime.llm_client, request)
         except LLMContextWindowError as exc:
             runtime.check_cancelled()
-            raise _failure("summary_context_window_exceeded") from exc
+            if not summary_input_rejected(request, exc):
+                raise _failure("summary_context_window_exceeded") from exc
+            if control.summary_requests >= MAX_SUMMARY_REQUESTS:
+                raise _failure("summary_attempt_limit") from exc
+            turn = oldest_safe_turn(prefix, tail or [], boundaries, control, len(skipped))
+            if turn is None:
+                raise _failure("summary_input_too_large") from exc
+            source = [item for item in source if item.uuid not in turn]
+            if not any(item.meta.get("synthetic") != "context_summary" for item in source):
+                raise _failure("summary_input_too_large") from exc
+            shorter = request_for(source)
+            before = sum(len(item["content"]) for item in request_messages)
+            after = sum(len(item["content"]) for item in shorter)
+            if after >= before:
+                raise _failure("compaction_no_progress") from exc
+            skipped += (turn,)
+            request_messages = shorter
+            logger.info(
+                "summary_input_retry session=%s run=%s attempt=%s input_chars=%s next_chars=%s omitted_turns=%s",
+                runtime.session_id,
+                runtime.run_id,
+                control.summary_requests,
+                before,
+                after,
+                len(skipped),
+            )
+            continue
         except (LLMNetworkError, LLMTransientProviderError) as exc:
             runtime.check_cancelled()
-            if transient_retry_used:
+            if control.summary_transient_retry_used:
                 raise _failure("llm_error") from exc
-            transient_retry_used = True
+            control.summary_transient_retry_used = True
             retry_fingerprint = fingerprint
             continue
         except LLMUnsupportedParameterError as exc:
@@ -386,13 +451,18 @@ def _summarize_prefix(
         finally:
             # Subsequent preparation timings exclude provider wait and retries.
             preparation_started = perf_counter()
+        runtime.check_cancelled()
+        lineage_tracker.complete(lineage, response)
+        if skipped and control.validate_source is not None and not control.validate_source():
+            raise _failure("source_changed")
         summary = strip_analysis(response.text).strip()
         if not summary:
             raise _failure("empty_summary")
         control.summarized_source = source_keys
         control.summary_text = summary
-        control.summary_goal_fingerprint = goal_fingerprint
-        return summary
+        control.omitted_turns = skipped
+        control.summary_reuse_key = reuse_key(skipped)
+        return summary, source
 
 
 def compact_task_history(
@@ -418,8 +488,8 @@ def compact_task_history(
         history, assemble, runtime, control, target_tokens, has_new_user_input
     )
     prefix, tail = history[:cut], history[cut:]
-    summary = _summarize_prefix(
-        prefix, runtime, control, target_tokens, prompt_version, lineage_tracker
+    summary, summary_source = _summarize_prefix(
+        prefix, runtime, control, target_tokens, prompt_version, lineage_tracker, tail=tail
     )
     summary_uuid = str(uuid4())
     retained = preserve_latest_skill_catalog(history, tail)
@@ -470,12 +540,15 @@ def compact_task_history(
     )
     return BuildResult(
         messages=messages,
-        new_compaction=record,
+        new_compaction=with_summary_coverage(
+            record, prefix, control.omitted_turns, runtime.prior_summary, summary_source
+        ),
         new_tool_context_edit=new_tool_context_edit,
         notes={
             "context_strategy": "summarizing",
             "compacted": True,
-            "summary_input": "full_prefix",
+            "summary_input": "trimmed_prefix" if control.omitted_turns else "full_prefix",
+            "summary_omitted_turns": len(control.omitted_turns),
             "token_estimate": assessment.tokens,
             "summary_attempts": control.summary_requests,
             "summary_segments": 1,

@@ -62,8 +62,8 @@ flowchart TD
 
 | 发生了什么 | 继续时核对什么 |
 | --- | --- |
-| 同一次模型调用重试 | [传输重试与响应恢复][providers]共用预算。请求被接受之前，上下文超限可收紧预算重建，空响应可补充指引，各限一次。支持输出后重试的入口，循环清空当次工具参数，并[撤回本次尝试中尚未提交的文本项][display]。发出撤回事件前即清除对应正文，[此时断开或停止][reset-tests]也不能再把它保存为部分答复。 |
-| 图片相关回退 | 提供方[明确拒绝图片输入][py:record_image_rejection]时，可在本次绑定上关闭可选的工具图片传输，重新组装请求。若整批工具都已产出图片，[紧随其后的普通空响应][py:test_image_only_continuation_and_replay]可直接结束。 |
+| 同一次模型调用重试 | [传输重试与响应恢复][providers]共用预算。请求被接受之前，上下文超限可收紧预算，空响应可补充指引，各限一次。[重新装配][py:ContextBuilder.render_source]保留原目标、触发说明、引用、技能和召回材料，每次尝试都核对历史来源、模型和权限。支持输出后重试的入口，循环清空当次工具参数，并[撤回尚未提交的文本项][display]。发出撤回事件前即清除对应正文，[此时断开或停止][reset-tests]也不能再把它保存为部分答复。 |
+| 图片相关回退 | 提供方[明确拒绝图片输入][py:record_image_rejection]时，可在本次绑定上关闭可选的工具图片传输。用原始来源重新准备候选和核对预算，保留原附件。若整批工具都已产出图片，[紧随其后的普通空响应][py:test_image_only_continuation_and_replay]可直接结束。 |
 | 异常或明确停止 | [中断处理][py:Execution.on_interrupt]保留已提交操作，未完成的可见文本按部分答复保存。明确取消时，已接受输入即使没有生成文字也可记录空的停止标记。异常向外传播，由[运行时][py:AgentRuntime._execute_request_guarded]处理失败回调、轮后观察和终态交接，详见[执行生命周期][lifecycle]。 |
 | 模型历史缺工具结果 | [执行前校准][py:ToolResults.repair_incomplete_model_tool_transactions]查找对应的业务请求，已有结果就补回原调用之后。缺结果时按启动证据区分未执行和可能已执行，保留未知状态，避免自动重放操作。 |
 | 用户显式继续 | 通过[运行时的继续资格检查][lifecycle]后，[继续入口][py:Conversation.continue_after_tool_error]沿用已提交历史，采纳来源执行留下的未采纳收件。按同一份活动历史复核原目标并恢复工具依据，[编辑已移除的输入和结果][continue-tests]不能重新授权。模型仍能提出新操作，已保存的结果只用于恢复上下文。 |
@@ -119,3 +119,4 @@ flowchart TD
 [py:test_desktop_disconnect_retracts_uncommitted_text_and_does_not_repeat_tools]: ../../../agent/tests/test_tool_calling_integration.py
 [py:test_explicit_continuation_budget_triggers_finalization]: ../../../agent/tests/test_tool_calling_integration.py
 [py:test_tool_transaction_restores_in_order_without_reinvoking_tool]: ../../../agent/tests/test_session_rollout.py
+[py:ContextBuilder.render_source]: ../../../agent/src/agent/conversation_engine/context.py

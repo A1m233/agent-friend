@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Generator, Iterator
-from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from llm_providers import (
@@ -48,10 +48,9 @@ from ..tool_runtime import (
 if TYPE_CHECKING:
     from ..conversation import Conversation
     from .calls import ToolProposals
-    from .context import ContextBuilder
+    from .context import AssembledRequest, ContextBuilder
     from .inputs import TurnInputs
     from .output import AssistantOutput
-    from .pending import RequestCommit
     from .run import RunScope
     from .tools import ToolBatch
     from .trace import ModelTrace
@@ -66,7 +65,6 @@ class TurnLoop:
         owner: Conversation,
         run: RunScope,
         usage: Usage,
-        pending: RequestCommit,
         inputs: TurnInputs,
         output: AssistantOutput,
         context: ContextBuilder,
@@ -76,23 +74,15 @@ class TurnLoop:
     ) -> None:
         self.run = run
         self.usage = usage
-        self.pending = pending
         self.inputs = inputs
         self.output = output
         self.context = context
         self.trace = trace
         self.calls = calls
         self.tools = tools
-        self._cache_epoch = owner._cache_epoch
         self._memory = owner._memory
-        self._rollout_recorder = owner._rollout_recorder
         self._session = owner._session
-        self._session_model_context = owner._session_model_context
-        self._session_model_history = owner._session_model_history
-        self._tool_registry = owner._tool_registry
         self._voice_latency_context = owner._voice_latency_context
-        self._voice_latency_disable_tools = owner._voice_latency_disable_tools
-        self._voice_latency_llm_overrides = owner._voice_latency_llm_overrides
 
     def _adopt_pending(
         self, context: ToolRunContext, cancel_check: Callable[[], None] | None
@@ -110,7 +100,7 @@ class TurnLoop:
     def drive(
         self,
         *,
-        prepare_first_turn: Callable[[], Generator[ConversationEvent, None, list[dict[str, Any]]]],
+        prepare_first_turn: Callable[[], Generator[ConversationEvent, None, AssembledRequest]],
         first_turn_prelude: Callable[[], Iterator[ConversationEvent]] | None = None,
         persona_name: str,
         persona_id: str | None,
@@ -155,22 +145,8 @@ class TurnLoop:
 
             self.output.prepare_response()
             current_tc_acc: dict[int, dict[str, Any]] = {}
-            tool_specs = (
-                None
-                if self._voice_latency_disable_tools
-                else self.context.current_tool_specs()
-                if self._tool_registry
-                else None
-            )
             if turn_idx == 0:
-                canonical_messages = yield from prepare_first_turn()
-                openai_messages = self.pending.prepare_history(
-                    canonical_messages,
-                    tools=tool_specs,
-                    settings=self._voice_latency_llm_overrides,
-                )
-                if first_turn_prelude is not None:
-                    yield from first_turn_prelude()
+                request = yield from prepare_first_turn()
             else:
                 reminder = runtime.soft_reminder()
                 progress_advisory = progress.take_advisory()
@@ -182,27 +158,12 @@ class TurnLoop:
                     if advisory_content is not None
                     else None
                 )
-                canonical_messages = (
-                    (
-                        yield from self.context.assemble_stream(
-                            trailing_user=host_advisory,
-                            tool_specs=tool_specs,
-                            cancel_check=cancel_check,
-                        )
-                    )
-                    if host_advisory
-                    else (
-                        yield from self.context.build_openai_messages_continuation_stream(
-                            cancel_check=cancel_check
-                        )
-                    )
+                request = yield from self.context.assemble_stream(
+                    trailing_user=host_advisory,
+                    cancel_check=cancel_check,
                 )
-                openai_messages = self.pending.prepare_history(
-                    canonical_messages,
-                    tools=tool_specs,
-                    settings=self._voice_latency_llm_overrides,
-                    host_advisory=host_advisory,
-                )
+            if turn_idx == 0 and first_turn_prelude is not None:
+                yield from first_turn_prelude()
 
             llm_start_ms = monotonic_ms()
             log_voice_latency(
@@ -211,7 +172,7 @@ class TurnLoop:
                 "agent_llm_stream_start",
                 session_id=self._session.session_id,
                 turn_idx=turn_idx,
-                tools=bool(tool_specs),
+                tools=bool(request.source.tool_specs),
             )
             first_text_seen = False
             yield ModelResponseStatus(
@@ -222,11 +183,9 @@ class TurnLoop:
             )
             turn_done: LLMTurnDone | None = None
             sample_events = self.trace.observe(
-                openai_messages,
-                tools=tool_specs,
+                request,
                 call_kind="initial" if turn_idx == 0 else "tool_continuation",
                 turn_idx=turn_idx,
-                overrides=self._voice_latency_llm_overrides,
                 user_turn=user_turn,
                 cancel_check=cancel_check,
             )
@@ -320,17 +279,6 @@ class TurnLoop:
             if turn_done is not None and turn_done.reasoning_state is not None:
                 self.output.append_provider_reasoning_event(turn_done.reasoning_state)
 
-            self._session_model_history.append_provider_assistant(
-                completed_assistant_turn,
-                timestamp=(
-                    assistant_event.ts if assistant_event is not None else datetime.now(UTC)
-                ),
-                event_uuid=(assistant_event.uuid if assistant_event is not None else None),
-                item_event_uuids=self.output.assistant_event_ids(),
-                run_id=self.run.run_id,
-            )
-            self._session_model_history.note_active_events(self._session)
-
             rejected_calls = [
                 item
                 for item in tool_calls
@@ -353,18 +301,20 @@ class TurnLoop:
                 )
 
             if not tool_calls:
-                if not self._seal():
+                sealed = self._seal()
+                self.output.publish_assistant(
+                    completed_assistant_turn,
+                    event=assistant_event,
+                    turn_terminal=sealed,
+                    delivery_checkpoint=(
+                        self.inputs.received_delivery_checkpoint(run_id=self.run.run_id)
+                        if sealed
+                        else None
+                    ),
+                )
+                if not sealed:
                     turn_idx += 1
                     continue
-                self.inputs.apply_received_deliveries()
-                if self._rollout_recorder is not None:
-                    self._rollout_recorder.commit(
-                        history=self._session_model_history,
-                        model_context=self._session_model_context,
-                        cache_epoch=self._cache_epoch,
-                        boundary="assistant_completed",
-                        turn_terminal=True,
-                    )
                 if not current_text:
                     # A tool-free empty turn is handled by provider recovery before this
                     # point. Keep the session free of zero-content assistant messages.
@@ -378,6 +328,12 @@ class TurnLoop:
                 return
             yield from self.tools.execute(
                 tool_calls,
+                publish_proposals=partial(
+                    self.output.publish_assistant,
+                    completed_assistant_turn,
+                    event=assistant_event,
+                    turn_terminal=False,
+                ),
                 read_action_input=action_inputs.for_request() if action_inputs else None,
                 runtime=runtime,
                 context=context,
@@ -452,30 +408,19 @@ class TurnLoop:
             "不要再调用任何工具；证据不足或尚未完成的部分必须明确说明。"
         )
         host_advisory = self.context.host_advisory_packet(extra_system, kind="tool_finalization")
-        canonical_messages = yield from self.context.assemble_stream(
+        request = yield from self.context.assemble_stream(
             trailing_user=host_advisory,
             tool_specs=None,
+            settings={},
             cancel_check=cancel_check,
-        )
-        openai_messages = self.pending.prepare_history(
-            canonical_messages,
-            tools=None,
-            settings=self._voice_latency_llm_overrides,
-            host_advisory=host_advisory,
         )
 
         turn_done: LLMTurnDone | None = None
         sample_events = self.trace.observe(
-            openai_messages,
-            tools=None,
+            request,
             call_kind="tool_finalization",
             turn_idx=runtime.model_continuations + 1,
             user_turn=user_turn,
-            recovery_builder=lambda: self.context.assemble_stream(
-                trailing_user=host_advisory,
-                tool_specs=None,
-                cancel_check=cancel_check,
-            ),
             cancel_check=cancel_check,
         )
         inputs = self.run.inputs

@@ -46,14 +46,7 @@ from .errors import (
 )
 from .image_input import is_image_input_rejection
 
-_CONTEXT_WINDOW_ERROR_CODES = frozenset(
-    {
-        "context_length_exceeded",
-        "context_window_exceeded",
-        "input_too_long",
-        "prompt_too_long",
-    }
-)
+_CONTEXT_WINDOW_ERROR_CODES = LLMContextWindowError.provider_codes
 
 
 @dataclass(frozen=True)

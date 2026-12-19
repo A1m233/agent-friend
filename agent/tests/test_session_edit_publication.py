@@ -11,8 +11,9 @@ from typing import Any
 
 import pytest
 from agent.sessions import edit_journal
-from agent.sessions.errors import SessionCorruptError, SessionPersistError
+from agent.sessions.errors import HistoryRecoveryError, SessionCorruptError, SessionPersistError
 from agent.sessions.manager import SessionManager
+from agent.sessions.turn_origin import history_before_rewrite
 
 from agent import Event, JsonlSessionStore, Session
 
@@ -43,6 +44,34 @@ def _setup(root: Path, padding: int = 10) -> tuple[JsonlSessionStore, Path, list
         Event("user_message", "new", now, {"content": "after 中文"}),
     ]
     return store, root / "one.jsonl", edit
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_edit_never_substitutes_business_messages_for_an_unverified_prefix(
+    tmp_path: Path, matched: bool
+) -> None:
+    store, _, _ = _setup(tmp_path)
+    session = store.load("one")
+    prefix = session.active_events[:2]
+    # A truly old session has no model journal and can still be edited.
+    assert [m.uuid for m in history_before_rewrite(session, "old", prefix)] == ["prefix"]
+    session.events.insert(
+        2,
+        Event(
+            "rollout_commit",
+            "broken",
+            session.created_at,
+            {
+                "active_event_uuids": ["one", "prefix" if matched else "other"],
+                "schema_version": 1,
+                "commit_id": "broken",
+                "transcript_sha256": "invalid",
+            },
+        ),
+    )
+    with pytest.raises(HistoryRecoveryError) as exc:
+        history_before_rewrite(session, "old", prefix)
+    assert exc.value.reason == "unverified_edit_prefix"
 
 
 def _interrupt(
