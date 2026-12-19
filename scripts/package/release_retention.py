@@ -4,21 +4,113 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from build_storage.config import control_root
 from build_storage.files import identity, no_links, read_json, safe_directory, volume, write_json
 from build_storage.locks import Busy, lock
 from build_storage.store import Storage
+from install_contract import BUILD_ID_PATTERN, SHA256_PATTERN, InstallerVerificationInputs
+from paths import PackageRoots
 from releases import local_test_release_dir, sha256, validate_release_directory
+
+
+def _retention_directory(control: Path, root: Path) -> Path:
+    return control / "release-retention" / identity(root)
+
+
+def protect_smoke_use(
+    roots: PackageRoots, *, candidate_build_id: str, baseline_build_id: str | None = None
+) -> None:
+    """Called under the release-root lock whenever a candidate/fixture is used again."""
+    if not (_retention_directory(control_root(), roots.releases_root) / "state.json").exists():
+        return
+    retention = Retention(Storage(roots.repo_root), roots.releases_root)
+    state = retention.state()
+    changed = False
+    for relative, entry in state["artifacts"].items():
+        build_id = Path(relative).name
+        if build_id not in {candidate_build_id, baseline_build_id}:
+            continue
+        if retention.journal_path(relative).exists():
+            raise Busy("cannot use a validation artifact pending deletion")
+        if entry.pop("validationClosed", None) is not None:
+            changed = True
+        if build_id == baseline_build_id and build_id != candidate_build_id:
+            users = entry.setdefault("baselineFor", [])
+            if candidate_build_id not in users:
+                users.append(candidate_build_id)
+                changed = True
+    if changed:
+        state["generation"] += 1
+        write_json(retention.state_path, state)
+
+
+def _verified_reports(
+    row: dict[str, Any], build_report: Path, smoke_report: Path
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check historical evidence without requiring already reclaimed payload directories."""
+    from installer_smoke import SMOKE_REPORT_SCHEMA, verify_smoke_report
+
+    manifest = row["manifest"]
+    build = json.loads(no_links(build_report).read_text(encoding="utf-8"))
+    smoke_path = no_links(smoke_report)
+    recorded = json.loads(smoke_path.read_text(encoding="utf-8"))
+    if not isinstance(build, dict) or not isinstance(recorded, dict):
+        raise ValueError("expected build and smoke report objects")
+    expected = InstallerVerificationInputs.from_json_dict(recorded.get("verificationInputs"))
+    installer = manifest["installer"]
+    build_id = manifest["build_id"]
+    smoke = verify_smoke_report(
+        smoke_path,
+        candidate_build_id=build_id,
+        candidate_installer=Path(row["path"]) / installer["name"],
+        expected_verification_inputs=expected,
+    )
+    candidate = {
+        "buildId": build_id,
+        "installerRelative": row["relative"] + "/" + installer["name"],
+        "installerName": installer["name"],
+        "installerSha256": installer["sha256"],
+    }
+    if (
+        build.get("schemaVersion") != SMOKE_REPORT_SCHEMA
+        or build.get("kind") != "installer-smoke-build"
+        or build.get("profileId") != "installer-smoke"
+        or build.get("projectVersion") != manifest["version"]
+        or build.get("verificationInputs") != manifest["installer_verification"]
+        or not isinstance(build.get("candidate"), dict)
+        or any(
+            report["candidate"].get(key) != value
+            for report in (build, smoke)
+            for key, value in candidate.items()
+        )
+    ):
+        raise ValueError("validation candidate does not match the registered artifact")
+    baseline = build.get("baseline")
+    if (
+        not isinstance(baseline, dict)
+        or not isinstance(smoke.get("baseline"), dict)
+        or not isinstance(baseline.get("buildId"), str)
+        or not BUILD_ID_PATTERN.fullmatch(baseline["buildId"])
+        or any(
+            not isinstance(baseline.get(key), str) or not SHA256_PATTERN.fullmatch(baseline[key])
+            for key in ("shellSha256", "payloadManifestSha256")
+        )
+        or any(smoke["baseline"].get(key) != baseline[key] for key in ("buildId", "shellSha256"))
+    ):
+        raise ValueError("validation baseline missing or mismatched")
+    return build, smoke
 
 
 class Retention:
     def __init__(self, storage: Storage, root: Path):
         self.storage = storage
         self.root = safe_directory(root, storage.repo, storage.control)
-        self.directory = storage.control / "release-retention" / identity(self.root)
+        self.directory = _retention_directory(storage.control, self.root)
         self.state_path = self.directory / "state.json"
         self.lock_path = storage.lock_path("release", identity(self.root))
 
@@ -43,6 +135,102 @@ class Retention:
 
     def journal_path(self, relative: str) -> Path:
         return self.directory / "deletions" / f"{identity(self.root / relative)}.json"
+
+    def _closure_path(self, relative: str, generation: int) -> Path:
+        if type(generation) is not int or generation <= 0:
+            raise ValueError("invalid validation closure generation")
+        name = f"{identity(self.root / relative)}-{generation}.json"
+        return no_links(self.directory / "validation" / name)
+
+    def _validation_protection(self, relative: str, entry: dict[str, Any]) -> str | None:
+        if entry.get("baselineFor", []) != []:
+            return "shared-baseline"
+        proof = entry.get("validationClosed")
+        if not proof:
+            return "verification-profile"
+        try:
+            path = self._closure_path(relative, proof["generation"])
+            if sha256(path) == proof["sha256"]:
+                receipt = read_json(path)
+                if (
+                    receipt["relative"] == relative
+                    and receipt["root"] == str(self.root)
+                    and receipt["manifestSha256"] == entry["manifestSha256"]
+                    and receipt["noDependenciesConfirmed"] is True
+                ):
+                    return None
+        except (KeyError, OSError, TypeError, ValueError):
+            pass
+        return "validation-evidence-unavailable"
+
+    def close_validation(
+        self,
+        directory: Path,
+        *,
+        build_report: Path,
+        smoke_report: Path,
+        reason: str,
+        confirm_no_dependencies: bool,
+        apply: bool = False,
+    ) -> dict[str, Any]:
+        """Close the exact accepted candidate. This operation never removes a file or pin."""
+        if apply and (not reason.strip() or not confirm_no_dependencies):
+            raise ValueError("closing validation requires --reason and --confirm-no-dependencies")
+        with lock(self.lock_path) if apply else nullcontext():
+            row = self.inspect(directory, verify=True)
+            state = self.state()
+            relative = row["relative"]
+            entry = state["artifacts"].get(relative)
+            if (
+                row["group"][2] != "installer-smoke"
+                or not entry
+                or entry["manifestSha256"] != row["manifestSha256"]
+                or self.journal_path(relative).exists()
+            ):
+                raise ValueError("expected a registered, intact installer-smoke artifact")
+            if entry.get("pin") or entry.get("baselineFor", []) != []:
+                raise Busy("artifact has an explicit pin or outstanding baseline dependencies")
+            build, smoke = _verified_reports(row, build_report, smoke_report)
+            candidate_id = build["candidate"]["buildId"]
+            baseline_id = build["baseline"]["buildId"]
+            for build_id in {candidate_id, baseline_id}:
+                matches = [p for p in state["artifacts"] if Path(p).name == build_id]
+                if len(matches) > 1:
+                    raise ValueError("ambiguous validation build identity")
+            result = {
+                "root": str(self.root),
+                "relative": relative,
+                "manifestSha256": row["manifestSha256"],
+                "candidateBuildId": candidate_id,
+                "baselineBuildId": baseline_id,
+                "reason": reason.strip(),
+                "noDependenciesConfirmed": confirm_no_dependencies,
+                "applied": apply,
+            }
+            if apply:
+                state["generation"] += 1
+                archive = self._closure_path(relative, state["generation"])
+                write_json(
+                    archive,
+                    {
+                        "schemaVersion": 1,
+                        **result,
+                        "closedAt": time.time(),
+                        "buildReport": build,
+                        "smokeReport": smoke,
+                    },
+                )
+                entry["validationClosed"] = {
+                    "generation": state["generation"],
+                    "sha256": sha256(archive),
+                }
+                for path, baseline in state["artifacts"].items():
+                    users = baseline.get("baselineFor", [])
+                    if Path(path).name == baseline_id and candidate_id in users:
+                        users.remove(candidate_id)
+                write_json(self.state_path, state)
+                result["receipt"] = str(archive)
+            return result
 
     def inspect(self, directory: Path, *, verify: bool = False) -> dict[str, Any]:
         directory = no_links(directory)
@@ -141,6 +329,11 @@ class Retention:
             for rank, row in enumerate(group):
                 entry = state["artifacts"].get(row["relative"])
                 row["registered"] = entry is not None
+                protection = (
+                    self._validation_protection(row["relative"], entry)
+                    if entry and row["group"][2] == "installer-smoke"
+                    else None
+                )
                 row["reason"] = (
                     "unmanaged"
                     if entry is None
@@ -148,8 +341,8 @@ class Retention:
                     if entry["manifestSha256"] != row["manifestSha256"]
                     else "pinned"
                     if entry.get("pin")
-                    else "verification-profile"
-                    if row["group"][2] == "installer-smoke"
+                    else protection
+                    if protection
                     else "recent-count"
                     if rank < state["keepCount"]
                     else "recent-age"
@@ -202,7 +395,7 @@ class Retention:
     def register(
         self, directory: Path, *, apply: bool = False, locked: bool = False
     ) -> dict[str, Any]:
-        if not locked:
+        if apply and not locked:
             with lock(self.lock_path):
                 return self.register(directory, apply=apply, locked=True)
         row = self.inspect(directory, verify=True)
@@ -250,7 +443,9 @@ class Retention:
                 )
                 if current is None or current["manifestSha256"] != expected["manifestSha256"]:
                     raise Busy("artifact is no longer the planned candidate")
-                row = self.inspect(Path(expected["path"]), verify=True)
+                row = self.inspect(Path(current["path"]), verify=True)
+                if row["manifestSha256"] != current["manifestSha256"]:
+                    raise Busy("artifact identity changed during validation")
                 receipt = {
                     "schemaVersion": 1,
                     "root": str(self.root),
@@ -283,6 +478,16 @@ class Retention:
             or receipt["root"] != str(self.root)
         ):
             raise ValueError("deletion receipt escaped local-test root")
+        if manifest.get("profile_id") == "installer-smoke":
+            entry = self.state()["artifacts"].get(relative)
+            if (
+                not entry
+                or entry.get("pin")
+                or entry != receipt["policy"]["artifacts"].get(relative)
+                or entry["manifestSha256"] != receipt["files"].get("release.json")
+                or self._validation_protection(relative, entry)
+            ):
+                raise Busy("validation identity or protection changed; retry refused")
         if directory.exists():
             for p in directory.iterdir():
                 no_links(p)
@@ -315,4 +520,32 @@ class Retention:
             receipt = read_json(self.journal_path(relative))
             if receipt["relative"] != relative:
                 raise ValueError("deletion receipt identity mismatch")
+            if receipt["status"] not in {"pending", "failed"}:
+                raise ValueError("artifact deletion is not pending")
+            state = self.state()
+            entry = state["artifacts"].get(relative)
+            manifest = receipt["manifest"]
+            created = datetime.fromisoformat(manifest["created_at"].replace("Z", "+00:00"))
+            group = [
+                manifest["platform"],
+                manifest["distribution"],
+                manifest.get("profile_id", "production"),
+            ]
+            # A partial artifact no longer participates in inventory ranking. Reconstruct
+            # its place before retrying, since the retention floor may have changed.
+            newer = sum(
+                1
+                for row in self.inventory()["objects"]
+                if row.get("group") == group
+                and (-row["createdAt"], row["relative"]) < (-created.timestamp(), relative)
+            )
+            if (
+                not entry
+                or entry.get("pin")
+                or entry != receipt["policy"]["artifacts"].get(relative)
+                or entry["manifestSha256"] != receipt["files"].get("release.json")
+                or newer < state["keepCount"]
+                or time.time() - created.timestamp() < state["keepDays"] * 86400
+            ):
+                raise Busy("artifact identity or protection changed; retry refused")
             return self._finish_delete(receipt)

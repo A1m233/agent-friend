@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Build admission reclaims eligible caches before trying authorized fallback roots.
+# Exact build IDs bind resume. artifact-close-validation requires confirmed dependency release.
 # Runtime doctor includes offline PNG/JPEG/WebP decoding and snapshot verification.
 # Frozen doctor and build-identity emit UTF-8 on both output streams.
 # It also verifies bounded sandbox recovery and unknown-start no-replay behavior.

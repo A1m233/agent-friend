@@ -216,21 +216,14 @@ def _run_locked(installer: Path, build_id: str, artifacts: Path, duration: int, 
     if not 60 <= duration <= 3600:
         raise ValueError("duration must be between 60 and 3600 seconds")
     sys.path.insert(0, str(ROOT / "scripts/package"))
-    import psutil
     from install_contract import INSTALLER_SMOKE_PROFILE, validate_profile_isolation
     from installer_smoke import (
         _exact_smoke_processes,
         _read_registered_install,
-        _run_installer,
-        _smoke_disk_preflight,
-        _stop_exact_smoke_processes,
         _windows_paths,
-        cleanup_smoke_state,
     )
-    from paths import create_build_paths
     from releases import validate_release_directory
     from windows_shell_paths import verify_smoke_environment
-    from workspace_gc import PACKAGE_MIN_FREE_BYTES
 
     verify_smoke_environment()
     validate_profile_isolation()
@@ -238,21 +231,6 @@ def _run_locked(installer: Path, build_id: str, artifacts: Path, duration: int, 
     manifest = validate_release_directory(installer.parent, formal=False)
     candidate_guard(manifest, installer, build_id)
     paths = _windows_paths()
-    build_paths = create_build_paths(roots, build_id=build_id)
-    available = shutil.disk_usage(paths["local"]).free
-    if build_paths.payload_stage.is_dir() and build_paths.runtime_stage.is_dir():
-        disk = _smoke_disk_preflight(
-            baseline_runtime=build_paths.runtime_stage,
-            candidate_payload=build_paths.payload_stage,
-            installer=installer,
-            available_bytes=available,
-        )
-    elif available >= PACKAGE_MIN_FREE_BYTES:
-        disk = {"availableBytes": available, "requiredBytes": PACKAGE_MIN_FREE_BYTES}
-    else:
-        raise RuntimeError(
-            "candidate staging is absent and the standard package disk headroom is unavailable"
-        )
     for key in ("install", "data", "settings", "logs", "move_parent", "long_move_parent"):
         if paths[key].exists():
             raise ValueError(f"existing isolated state must not be taken over: {key}")
@@ -273,6 +251,62 @@ def _run_locked(installer: Path, build_id: str, artifacts: Path, duration: int, 
     artifacts = artifacts.resolve()
     if any(artifacts.is_relative_to(paths[key]) for key in ("install", "data", "settings", "logs")):
         raise ValueError("evidence output must be outside the owned cleanup paths")
+    if artifacts.exists():
+        raise FileExistsError(f"evidence output must be a new directory: {artifacts}")
+    return _admit_stress(roots, installer, manifest, paths, artifacts, duration)
+
+
+def _admit_stress(
+    roots: Any,
+    installer: Path,
+    manifest: dict[str, Any],
+    paths: dict[str, Path],
+    artifacts: Path,
+    duration: int,
+) -> bool:
+    """Reuse a verified installer even after its exact payload has been reclaimed."""
+    from installer_smoke import _smoke_disk_need
+    from release_retention import protect_smoke_use
+    from storage_governance import find_build, smoke_storage
+    from workspace_gc import PACKAGE_MIN_FREE_BYTES
+
+    build_id = manifest["build_id"]
+    build = find_build(roots, build_id, smoke=True, from_report=True)
+    if build and roots.state_pinned and roots.state_root != build.roots.state_root:
+        raise RuntimeError("desktop stress candidate conflicts with explicit state directory")
+    required = PACKAGE_MIN_FREE_BYTES
+    if build and build.payload_stage.is_dir() and build.runtime_stage.is_dir():
+        required = _smoke_disk_need(build.runtime_stage, build.payload_stage, installer)
+    with smoke_storage(
+        roots,
+        install_volume=paths["local"],
+        install_bytes=required,
+        fixtures={build.build_dir} if build else set(),
+        report_root=artifacts,
+    ):
+        available = shutil.disk_usage(paths["local"]).free
+        if available < required:
+            raise RuntimeError(
+                f"insufficient space for desktop stress: available={available}, required={required}"
+            )
+        protect_smoke_use(roots, candidate_build_id=build_id)
+        disk = {"availableBytes": available, "requiredBytes": required}
+        return _exercise_stress(installer, manifest, paths, artifacts, duration, disk)
+
+
+def _exercise_stress(
+    installer: Path,
+    manifest: dict[str, Any],
+    paths: dict[str, Path],
+    artifacts: Path,
+    duration: int,
+    disk: dict[str, int],
+) -> bool:
+    import psutil
+    from install_contract import INSTALLER_SMOKE_PROFILE
+    from installer_smoke import _run_installer, _stop_exact_smoke_processes, cleanup_smoke_state
+
+    build_id = manifest["build_id"]
     artifacts.mkdir(parents=True, exist_ok=False)
     report: dict[str, Any] = {
         "schemaVersion": 1,

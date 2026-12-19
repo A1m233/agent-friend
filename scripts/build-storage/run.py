@@ -39,8 +39,12 @@ def main() -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--category", action="append", choices=CATEGORIES)
     parser.add_argument("--build-root", type=Path)
+    alternatives = parser.add_mutually_exclusive_group()
+    alternatives.add_argument("--fallback-root", action="append", type=Path)
+    alternatives.add_argument("--clear-fallback-roots", action="store_true")
     parser.add_argument("--budget-gib", type=float)
     parser.add_argument("--low-water-gib", type=float)
+    parser.add_argument("--reclaim-target-gib", type=float)
     parser.add_argument(
         "--automatic",
         choices=("on", "off"),
@@ -85,10 +89,14 @@ def main() -> int:
         changes = {}
         if args.build_root is not None:
             changes["buildRoot"] = str(args.build_root)
+        if args.fallback_root or args.clear_fallback_roots:
+            changes["fallbackRoots"] = [str(p) for p in args.fallback_root or []]
         if args.budget_gib is not None:
             changes["budgetBytes"] = args.budget_gib * GIB
         if args.low_water_gib is not None:
             changes["lowWaterBytes"] = args.low_water_gib * GIB
+        if args.reclaim_target_gib is not None:
+            changes["reclaimTargetBytes"] = args.reclaim_target_gib * GIB
         if args.automatic == "on":
             if not args.category:
                 parser.error("--automatic on requires explicit --category scope")
@@ -112,13 +120,15 @@ def main() -> int:
             ]
         result = collect(storage, report) if args.apply else report
     else:
-        from build_storage.discovery import discover
+        from build_storage.discovery import attach_pin_review, discover
 
         result = (
             storage.inventory(scan=args.scan, categories=args.category)
             if args.category and not args.root
             else discover(storage, scan=args.scan, roots=args.root)
         )
+        if args.category and not args.root:
+            attach_pin_review(result)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 1 if result.get("failed") or result.get("complete") is False else 0
 

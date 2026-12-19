@@ -24,11 +24,12 @@ Windows 使用：
 .\scripts\package\run.ps1 artifact-status
 .\scripts\package\run.ps1 artifact-configure [--automatic on|off] [--keep-count N] [--keep-days N] [--apply]
 .\scripts\package\run.ps1 artifact-adopt --path <EXACT_DIRECTORY> [--apply]
+.\scripts\package\run.ps1 artifact-close-validation --path <EXACT_DIRECTORY> --smoke-build-report <BUILD_REPORT> --smoke-report <SMOKE_REPORT> [--reason <REASON> --confirm-no-dependencies --apply]
 .\scripts\package\run.ps1 artifact-pin --path <EXACT_DIRECTORY> --reason <REASON>
 .\scripts\package\run.ps1 artifact-unpin --path <EXACT_DIRECTORY>
 .\scripts\package\run.ps1 artifact-gc [--apply]
 .\scripts\package\run.ps1 artifact-retry --path <EXACT_DIRECTORY> [--apply]
-.\scripts\package\run.ps1 plan [--purpose <STEP>] [--state-dir <PATH>] [--releases-dir <PATH>]
+.\scripts\package\run.ps1 plan [--purpose <STEP>] [--state-dir <PATH>] [--releases-dir <PATH>] [--reuse-build-id <ID>] [--smoke-baseline-build-id <ID>]
 .\scripts\package\run.ps1 version-set <semver>
 .\scripts\package\run.ps1 trusted-beta-configure <next-stable-semver>
 .\scripts\package\run.ps1 installer-contract
@@ -113,17 +114,16 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 
 - 发布前必须成功生成私有 native symbols 归档（桌面 EXE、匹配 GUID/age 的 PDB、代码段身份及构建元数据），release manifest 绑定归档 SHA。入口自动校验；失败不可绕过。归档位于 releases 根的 `_symbols/windows-x64/<profile>/<build-id>/`，独立于 workspace GC，不能随缓存删除或公开。trusted-beta 归档含敏感 EXE；诊断包永不附带符号。离线定位使用 `scripts/crash-diagnostics/run.* symbolize --dump <PATH> --symbols <ARCHIVE_DIR> --output <NEW_JSON>`，不自动下载符号。
 
-- 先用 `package run.* plan` 查看实际目录与统一的 `allowed` 结果，同时核对卷空间、并发预留和缓存预算；不要只看 `space.allowed`。预览不执行回收，`allowed=false` 时先区分可回收缓存与受保护/未知对象；实际构建会自动尝试必要回收后重新核验。计划不代表 Guide、smoke 或正式发布门禁已经通过。
-- `workspace-status` 是轻量只读查询，不初始化项目虚拟环境；默认展示已有统计及历史未接管目录。需要精确体积时显式加 `--scan`，关注完整性和统计时间，不把 unknown 当作零。
-- `workspace-gc` 默认只展示 package 类别的独立维护计划；用户要求清理时可加 `--apply`。构建所需的回收直接交给标准构建入口，不必先让用户选择缓存目录或额外批准 GC。不会删除源码、安装包（含 local-test）、manifest、native symbols、下载缓存或用户资产。
-- 开发、Rust 检查和专项回归缓存使用 `scripts/build-storage/run.*` 的统一管理入口；具体参数与范围以该入口和 `scripts/README.md` 为准，不自行拼接删除路径。
-- 请求构建即覆盖本次必要的安全缓存回收：标准入口自动处理本仓库已登记、空闲且未受 pin/保留期/锁保护的可再生成构建对象，满足本次卷空间与预算要求即停止。Agent 调用标准入口并简短回报结果，不手工拼路径删除，也不为常规回收再次询问。
-- `automaticCategories` / `configure --automatic` 只控制构建结束后的可选维护，默认关闭；它按闲置期限与低水位回收，与构建前按需回收分开。构建请求不隐含修改这一持久配置。
+- 先用 `package run.* plan --purpose <STEP>` 核对 `paths`、`storage.locations`、预算、并发预留与顶层 `allowed`。续跑或复用基线时传入本次精确 ID。仅查询时到此为止，预览不释放空间，也不代替 Guide、smoke 或发布门禁。
+- 已授权构建且满足其它前置条件时，首选盘空间不足或预览因容量返回 `allowed=false`，仍交给标准构建入口处理。脚本会先安全回收并实测，再按本机授权的备选根顺序检查和回收，条件满足即继续。无须为常规回收或已授权的切换询问用户。不要为绕过预检手动改盘、放宽预算或解除保护。
+- 尊重用户限定的位置。只有所有允许的安排都无法满足本次空间需求时才因容量请用户介入，一次报告各卷缺口、固定写入、回收结果和保护原因。仅未达到维护目标时按脚本结果提示压力。权限、锁或身份冲突按原错误处理。
+- 通过 [`scripts/build-storage/run.*`](../../../scripts/README.md#构建存储管理) 管理开发、编译、回归和打包的构建存储。新增备选根或更改持久策略须有对应授权。`configure --automatic` 只控制额外的建后维护，不控制任务触发的容量回收与切换。
+- `workspace-status` 默认只读。`--scan` 会更新体积记录，需结合统计时间与完整性判断。验收结束时用 `build-storage run.* status` 的 `pinReview` 复核遗留固定项，按对象说明是否仍需保留。未经授权不解除人工固定。
+- `workspace-gc` 默认只预览打包缓存及中间目录，明确要求清理时才加 `--apply`。保留源码、安装包（含 local-test）、manifest、native symbols、下载缓存和用户资产。
 - 旧目录只能先盘点和识别；`workspace-adopt --path <精确目录>` 默认预览，显式 `--apply` 后登记并保护。缺少原工作区凭据的纯 Cargo 缓存，可显式加 `--cargo-evidence`：脚本核验编译记录与仓库/源码路径身份并归档证据，不补造原凭据；损坏或冲突的已有凭据不走此回退。确认旧消费者已停止后才按对象 ID 解除保护，不凭目录年龄推断空闲。
 - 仅清理明确选定对象时，使用 `build-storage run.* gc --only-object-id <ID>`（可重复）；默认预览，`--apply` 才执行。它只收窄候选，仍遵守既有保护与容量策略，不手写删除循环或临时修改预算强迫回收。
 - `runtime-verify` 用于纯冻结验证，成功后保留报告并回收本次中间目录；`runtime` 用于等待 `installer --reuse-build-id`，按脚本给出的期限保留。失败现场和显式 pin 也遵循同一可查询记录。
 - 构建与清理采用稳定控制目录中的互斥保护；更换 state root 不能绕过。锁冲突只报告，不删除 lock 或强杀未知进程。
-- 空间门槛、预算、保留期限及实际可回收量全部以脚本计划为准；运行中对象保持保护，有有效容量预留时以已有体积加预留增长量估算，不把暂时过期的统计直接当作零或全局故障。安全回收后仍不足或无法确认占用时报告具体缺口/保护原因，未经授权不换盘、接管未知目录或解除保护。
 - 中断操作按 `build-storage status` 的对象和 reservation 记录定位；只有核实整棵子进程树停止后，才使用显式 reconcile 入口解除保护。不得把 PID 消失当作所有后代已经退出。
 
 ## 本地测试制品保留
@@ -132,7 +132,8 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 
 - 先 `artifact-status` 查看登记、未管、固定保留、验证保护和删除残留；`artifact-configure` 默认预览变更后的影响，明确授权后才加 `--apply`。构建请求不隐含启用持久策略。
 - 旧测试包先 `artifact-adopt --path <精确制品目录>` 预览，授权后 `--apply` 纳入；启用策略不追溯接管旧包。新生成 local-test 自动登记，只有已启用策略才在成功构建后维护。
-- 正在人工验收、需要跨会话保留或用作验证依赖的 production-profile 测试包，先按精确目录 `artifact-pin`；不再依赖时显式 unpin。installer-smoke profile 始终受保护。
+- 正在人工验收、需要跨会话保留或用作验证依赖的 production-profile 测试包，先按精确目录 `artifact-pin`。不再依赖时按授权显式 unpin。
+- `installer-smoke` 通过后仍可能用于复验或发布。确认所有验收、基线、续跑和发布复用均已结束，才能对已登记且未固定的候选使用 `artifact-close-validation`。先以精确制品目录、构建报告和通过的矩阵报告预览，获准后带 `--reason`、`--confirm-no-dependencies` 和 `--apply` 收尾。收尾保存证据并让该包接受独立保留策略，不直接删除。依赖或身份不明时继续保护。
 - 用户要求清理测试包时查看 `artifact-gc`，核对具体候选后按授权执行 `--apply`；保留正式包、native symbols 和未登记/身份不明制品。读取失败或缺少可靠身份时停止，不手工删目录绕过。
 - 部分删除失败查看删除记录，`artifact-retry --path <精确目录> --apply` 仅重试记录中已授权且身份仍匹配的残留。必要证据先持久化，再删大文件；实际回收以卷空间变化为准。
 
@@ -143,7 +144,7 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 - `trusted-beta` 是可分发给明确可信对象的敏感预发布渠道，不是 local-test，也不是稳定 release；正式制品一旦生成不可覆盖。
 - stable release 版本来自同步的项目版本；trusted-beta 精确包版本由脚本从一次性配置的下一稳定版本派生。build ID 只负责构建追溯和完整性，不参与安装器新旧比较。
 - `version-status` 的“最新版本”只来自本机有效正式 manifest；local-test、损坏目录和远端 GitHub Release 不参与。真实安装兼容性只以 `production-install-plan` 为准。
-- 从保留的 runtime 继续生成 installer 时，用该次构建返回的 build ID 和 `--reuse-build-id`。隔离矩阵重试使用原构建报告，独立核验使用实际返回的矩阵报告。不得猜测“最近一次”产物。
+- 从保留的 runtime 继续生成 installer 时，用该次构建返回的 build ID 和 `--reuse-build-id`。隔离矩阵重试使用原构建报告，独立核验使用实际返回的矩阵报告。即使首选盘恢复，也按原身份定位候选与基线。定位缺失或冲突时报告原因，不猜测最近产物或自行重建。
 - `installer-smoke` 只允许受治理的 `installer-smoke` profile，并在同一账户使用完全隔离的安装、注册表、快捷方式、启动项、数据、设置、日志、keyring 和端口 namespace；它不授权修改 production。
 - 打包或 smoke 产生的旧 build 只能按精确 build ID 在受治理 work/release 根内清理或迁出；不得把低磁盘导致的文件截断当作安装器回归，也不得为了腾空间删除当前 baseline、candidate、源码或真实用户状态。
 - 真实 production 覆盖升级不是普通 build 的隐含步骤。只有匹配候选的隔离 smoke report 和项目检查通过后，展示脚本 preflight、当前安装与候选身份，并为该候选的一次升级取得用户明确授权；未授权时保持停止。

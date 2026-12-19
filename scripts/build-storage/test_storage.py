@@ -348,8 +348,8 @@ def test_admission_automatically_reclaims_only_enough_for_budget(storage, tmp_pa
     second = object_with_bytes(storage, tmp_path, "new", 100)
     first["lastUsedAt"] = time.time() - 60
     write_json(storage.record_path(first["id"]), first)
-    # A high maintenance low-water mark must not make admission delete both caches.
-    storage.configure({"budgetBytes": 150, "lowWaterBytes": 10**18})
+    # Isolate budget pressure from independent volume maintenance.
+    storage.configure({"budgetBytes": 150, "lowWaterBytes": 1})
     assert storage.config["automaticCategories"] == []
     result = admit(storage, [("build", tmp_path, 1)])
     assert result["allowed"]
@@ -362,7 +362,7 @@ def test_admission_does_not_clean_expired_cache_when_requirements_met(storage, t
     row = object_with_bytes(storage, tmp_path, "cache")
     row["lastUsedAt"] = 1
     write_json(storage.record_path(row["id"]), row)
-    storage.configure({"lowWaterBytes": 10**18})
+    storage.configure({"lowWaterBytes": 1})
     result = admit(storage, [("build", tmp_path, 1)])
     assert result["cleanup"] is None
     assert (tmp_path / "cache/data").exists()
@@ -371,6 +371,7 @@ def test_admission_does_not_clean_expired_cache_when_requirements_met(storage, t
 def test_admission_cleans_only_short_volume_and_stops_at_actual_need(
     storage, tmp_path, monkeypatch
 ):
+    storage.configure({"lowWaterBytes": 10, "reclaimTargetBytes": 180})
     other = object_with_bytes(storage, tmp_path, "other-volume", 100)
     old = object_with_bytes(storage, tmp_path, "old", 100)
     object_with_bytes(storage, tmp_path, "new", 100)
@@ -414,7 +415,7 @@ def test_parallel_running_objects_use_one_growth_reservation(storage, tmp_path, 
     monkeypatch.setattr("build_storage.policy.volume", lambda _: ("volume", 1000))
     monkeypatch.setattr("build_storage.store.volume", lambda _: ("volume", 1000))
     object_with_bytes(storage, tmp_path, "cache", 100)
-    storage.configure({"budgetBytes": 250})
+    storage.configure({"budgetBytes": 320})
     with (
         reserve(storage, [("operation", tmp_path, 120)]),
         storage.use(tmp_path / "cache", "package-cache"),
@@ -442,7 +443,7 @@ def test_running_without_reservation_remains_unknown_and_protected(storage, tmp_
 def test_reservation_growth_cannot_silently_exceed_budget(storage, tmp_path, monkeypatch):
     monkeypatch.setattr("build_storage.policy.volume", lambda _: ("volume", 1000))
     monkeypatch.setattr("build_storage.store.volume", lambda _: ("volume", 1000))
-    storage.configure({"budgetBytes": 100})
+    storage.configure({"budgetBytes": 120})
     with (
         reserve(storage, [("running", tmp_path, 120)]),
         storage.use(tmp_path / "cache", "dev"),
@@ -489,6 +490,7 @@ def test_delete_does_not_proceed_when_evidence_cannot_be_saved(storage, tmp_path
 def test_discovery_counts_nested_managed_and_unmanaged_once(storage, tmp_path, monkeypatch):
     from build_storage.discovery import discover
 
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
     root = tmp_path / "build"
     object_with_bytes(storage, root, "owned", 100)
     (root / "old").mkdir()
@@ -505,6 +507,7 @@ def test_discovery_counts_nested_managed_and_unmanaged_once(storage, tmp_path, m
 def test_discovery_unknown_size_and_cancel_are_explicit(storage, tmp_path, monkeypatch):
     from build_storage.discovery import discover
 
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
     root = tmp_path / "build"
     root.mkdir()
     (root / "file").write_bytes(b"data")

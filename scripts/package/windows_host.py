@@ -82,6 +82,7 @@ def _relay(args: list[str]) -> int:
             "token": token,
             "args": args or ["all"],
             "state": str(roots.state_root),
+            "statePinned": roots.state_pinned,
             "releases": str(roots.releases_root),
         },
     )
@@ -194,7 +195,10 @@ def worker(request: Path) -> int:
                 os.environ, **{MARKER: "1", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
             )
             # Carry only explicit package roots, not credentials or the packaged parent's environment.
-            env["AGENT_FRIEND_PACKAGE_STATE_DIR"] = value["state"]
+            if value.get("statePinned", True):
+                env["AGENT_FRIEND_PACKAGE_STATE_DIR"] = value["state"]
+            else:
+                env.pop("AGENT_FRIEND_PACKAGE_STATE_DIR", None)
             env["AGENT_FRIEND_RELEASES_DIR"] = value["releases"]
             code = subprocess.call(
                 [sys.executable, "-u", "-B", str(Path(__file__).with_name("dispatch.py")), *args],

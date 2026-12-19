@@ -11,6 +11,26 @@ from .files import volume
 from .locks import Busy
 from .store import Storage
 
+# These roles take volume space but are outside the disposable cache budget.
+# Treat unknown roles from earlier runners conservatively when reading reservations.
+FIXED_OUTPUTS = frozenset(
+    {
+        "release-and-symbols",
+        "temporary",
+        "installer-local",
+        "installer-report",
+        "command-runtime",
+        "managed-python",
+        "managed-python-probe",
+        "native-tools",
+        "dev-launcher",
+    }
+)
+
+
+def managed_growth(needs: list[tuple[str, Path, int]]) -> int:
+    return sum(size for role, _, size in needs if role not in FIXED_OUTPUTS)
+
 
 def plan(
     storage: Storage,
@@ -18,6 +38,8 @@ def plan(
     scan: bool = False,
     categories: list[str] | None = None,
     needs: list[tuple[str, Path, int]] | None = None,
+    protect: frozenset[Path] = frozenset(),
+    recovering: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     inventory = storage.inventory(scan=scan)
     config = inventory["policy"]
@@ -44,14 +66,30 @@ def plan(
         for r in rows
         if r["sizeStatus"] != "measured" and r.get("id") not in estimated
     ]
-    reserved = sum(v["requiredBytes"] for r in operations.values() for v in r["volumes"])
-    pressure = known + reserved > config["budgetBytes"]
-    space = space_plan(needs, reservations=reservations) if needs is not None else None
-    short_volumes = (
-        {v["volumeId"] for v in space["volumes"] if v["shortfallBytes"]}
-        if space is not None
-        else set()
+    reserved = sum(
+        r.get("managedGrowthBytes", sum(v["requiredBytes"] for v in r["volumes"]))
+        for r in operations.values()
     )
+    # Only managed outputs grow the cache budget. The release library, system temp
+    # and installed payloads need real space, but are not disposable build objects.
+    growth = managed_growth(needs or [])
+    pressure = known + reserved + growth > config["budgetBytes"]
+    space = space_plan(needs, reservations=reservations) if needs is not None else None
+    low = config["lowWaterBytes"]
+    target = max(low, config["reclaimTargetBytes"])
+    goals = {}
+    if space is not None:
+        for v in space["volumes"]:
+            key = v["volumeId"]
+            free = v["availableBytes"] - v["reservedBytes"]
+            v["projectedFreeBytes"] = free - v["requiredBytes"]
+            # Crossing the low watermark starts one bounded pass. After freeing
+            # enough for the job, stop at the recovery target, not at low water.
+            if v["shortfallBytes"] or (
+                free < target and (v["projectedFreeBytes"] < low or key in recovering)
+            ):
+                goals[key] = max(target, v["requiredBytes"]) - free
+            v["reclaimGoalBytes"] = goals.get(key, 0)
     now = time.time()
     candidates = []
     protected = []
@@ -61,6 +99,8 @@ def plan(
         reason = None
         if row["state"] in {"running", "unmanaged"}:
             reason = "active-or-unresolved"
+        elif Path(row["path"]) in protect:
+            reason = "current-operation"
         elif row.get("pin"):
             reason = "pinned"
         elif (row.get("retainUntil") or 0) > now:
@@ -73,7 +113,7 @@ def plan(
         expiry = row.get("retainUntil") or row["lastUsedAt"] + config["cacheDays"] * 86400
         expired = expiry <= now
         volume_pressure = (
-            row["volumeId"] in short_volumes
+            row["volumeId"] in goals
             if space is not None
             else row["availableBytes"] < config["lowWaterBytes"]
         )
@@ -83,7 +123,13 @@ def plan(
                 {
                     "object": row,
                     "reason": "expired" if expired else "capacity-pressure",
-                    "priority": [not orphan, not expired, row["lastUsedAt"], row["id"]],
+                    "priority": [
+                        not volume_pressure,
+                        not orphan,
+                        not expired,
+                        row["lastUsedAt"],
+                        row["id"],
+                    ],
                 }
             )
     candidates.sort(key=lambda r: r["priority"])
@@ -93,6 +139,9 @@ def plan(
         "observedAt": now,
         "knownLogicalBytes": known,
         "reservedGrowthBytes": reserved,
+        "plannedManagedGrowthBytes": growth,
+        "budgetShortfallBytes": max(0, known + reserved + growth - config["budgetBytes"]),
+        "recoveryVolumes": list(goals),
         "estimatedObjects": estimated,
         "unknownObjects": unknown,
         "complete": inventory["complete"],
@@ -113,16 +162,18 @@ def collect(
     report: dict[str, Any],
     *,
     needs: list[tuple[str, Path, int]] | None = None,
+    protect: frozenset[Path] = frozenset(),
 ) -> dict[str, Any]:
     deleted, skipped, failed = [], [], []
     remaining = report["knownLogicalBytes"]
+    recovering = frozenset(report["recoveryVolumes"])
     for candidate in report["candidates"]:
         record = candidate["object"]
         if storage.config != report["policy"]:
             raise Busy("cleanup policy changed; generate a new plan")
         if needs is not None:
-            current = plan(storage, needs=needs)
-            if current["allowed"]:
+            current = plan(storage, needs=needs, protect=protect, recovering=recovering)
+            if not current["complete"] or current["unknownObjects"] or not current["candidates"]:
                 break
             # Do not reclaim another volume just because the build volume is full,
             # or delete useful caches to try to resolve an unknown measurement.
@@ -131,7 +182,8 @@ def collect(
         elif (
             candidate["reason"] != "expired"
             and remaining + report["reservedGrowthBytes"] <= report["policy"]["budgetBytes"]
-            and volume(Path(record["path"]))[1] >= report["policy"]["lowWaterBytes"]
+            and volume(Path(record["path"]))[1]
+            >= max(report["policy"]["lowWaterBytes"], report["policy"]["reclaimTargetBytes"])
         ):
             continue
         try:
@@ -146,7 +198,7 @@ def collect(
         "deleted": deleted,
         "skipped": skipped,
         "failed": failed,
-        "postPlan": plan(storage, needs=needs),
+        "postPlan": plan(storage, needs=needs, protect=protect, recovering=recovering),
     }
 
 
@@ -178,9 +230,18 @@ def space_plan(
     }
 
 
-def maintain(storage: Storage) -> dict[str, Any] | None:
+def maintain(
+    storage: Storage, *, used: Path | None = None, protect: frozenset[Path] = frozenset()
+) -> dict[str, Any] | None:
+    """Maintain the task's volume. Explicit opt-in also expires idle categories."""
+    result = None
+    if used is not None:
+        needs = [("completed", used, 0)]
+        report = plan(storage, needs=needs, protect=protect)
+        if report["complete"] and not report["unknownObjects"] and report["candidates"]:
+            result = collect(storage, report, needs=needs, protect=protect)
     categories = storage.config["automaticCategories"]
     if not categories:
-        return None
-    report = plan(storage, scan=True, categories=categories)
+        return result
+    report = plan(storage, scan=True, categories=categories, protect=protect)
     return collect(storage, report)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -18,11 +19,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "_lib"))
+from build_storage.files import no_links
+
 LEASE_VERSION = 1
 DEFAULT_PORTS = [1420, 1421, 18800, 18900]
 LOCK_TIMEOUT_SECONDS = 10.0
 STOP_TIMEOUT_SECONDS = 5.0
 PRODUCTION_INSTANCE_DOMAIN = "agent-friend-production"
+LAUNCHER_NAME = "agent-friend-app-launcher.exe"
 
 
 @dataclass(frozen=True)
@@ -143,7 +148,7 @@ class RuntimeManager:
                         return CommandResult(1, lines)
                 else:
                     lines.append("  [WARN] dev runtime lease 已失效，已安全回收 stale lease。")
-                self._remove_lease()
+                self._remove_lease(lease if active else None)
 
             owner_status, desktop_owner, owner_reason = inspect_desktop_owner()
             if owner_status == "live" and desktop_owner:
@@ -248,7 +253,7 @@ class RuntimeManager:
                 current = self._load_lease()
                 if current and current.get("stopUnconfirmed"):
                     return CommandResult(1, lines)
-                self._remove_lease()
+                self._remove_lease(current)
             elif lease:
                 if lease.get("storageOperationId"):
                     return CommandResult(
@@ -282,7 +287,9 @@ class RuntimeManager:
             expected_start_id = str(lease.get("ownerStartId", ""))
             if expected_start_id and process_start_id(owner_pid) != expected_start_id:
                 return CommandResult(0, [])
-            self._remove_lease()
+            if lease.get("stopUnconfirmed"):
+                return CommandResult(1, ["  [WARN] child processes are still unconfirmed"])
+            self._remove_lease(lease)
         return CommandResult(0, ["===> dev runtime lease released"])
 
     def _load_lease(self) -> dict[str, Any] | None:
@@ -314,7 +321,15 @@ class RuntimeManager:
         tmp.write_text(json.dumps(lease, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.lease_path)
 
-    def _remove_lease(self) -> None:
+    def _remove_lease(self, confirmed: dict[str, Any] | None = None) -> None:
+        # A stale parent alone does not prove that its bridge has stopped.
+        if confirmed and (receipt := confirmed.get("launcher")):
+            try:
+                _retire_launcher(self.state_dir, receipt)
+            except (KeyError, TypeError, ValueError, OSError) as error:
+                print(
+                    f"  [WARN] retaining dev launcher after cleanup error: {error}", file=sys.stderr
+                )
         self.lease_path.unlink(missing_ok=True)
 
     def _lease_active(self, lease: dict[str, Any]) -> bool:
@@ -419,26 +434,86 @@ class RuntimeManager:
         return lines
 
 
+def _owned_lease(repo: Path, owner_pid: int, state: Path) -> dict[str, Any]:
+    lease = json.loads((state / "lease.json").read_text(encoding="utf-8"))
+    processes = {p.pid: p for p in list_processes()}
+    if (
+        not isinstance(lease, dict)
+        or Path(lease["worktree"]).resolve() != repo.resolve()
+        or lease["ownerPid"] != owner_pid
+        or not lease.get("ownerStartId")
+        or process_start_id(owner_pid) != lease["ownerStartId"]
+        or os.getpid() not in descendant_pids(owner_pid, processes)
+        or lease.get("stopUnconfirmed")
+    ):
+        raise RuntimeError("dev storage operation does not belong to the active runtime lease")
+    return lease
+
+
+def _save_lease(state: Path, lease: dict[str, Any]) -> None:
+    temporary = state / f"lease.{uuid.uuid4().hex}.tmp"
+    temporary.write_text(json.dumps(lease), encoding="utf-8")
+    os.replace(temporary, state / "lease.json")
+
+
 def bind_storage_operation(repo: Path, owner_pid: int, operation_id: str) -> None:
     """Called by the managed dev wrapper before launching any compiler children."""
     state = runtime_state_dir()
     with RuntimeLock(state / "lock"):
-        lease_path = state / "lease.json"
-        lease = json.loads(lease_path.read_text(encoding="utf-8"))
-        processes = {p.pid: p for p in list_processes()}
-        if (
-            Path(lease["worktree"]).resolve() != repo.resolve()
-            or lease["ownerPid"] != owner_pid
-            or not lease.get("ownerStartId")
-            or process_start_id(owner_pid) != lease["ownerStartId"]
-            or os.getpid() not in descendant_pids(owner_pid, processes)
-            or lease.get("stopUnconfirmed")
-        ):
-            raise RuntimeError("dev storage operation does not belong to the active runtime lease")
+        lease = _owned_lease(repo, owner_pid, state)
         lease["storageOperationId"] = operation_id
-        temporary = lease_path.with_name(f"lease.{uuid.uuid4().hex}.tmp")
-        temporary.write_text(json.dumps(lease), encoding="utf-8")
-        os.replace(temporary, lease_path)
+        _save_lease(state, lease)
+
+
+def stage_launcher(repo: Path, owner_pid: int, source: Path) -> Path:
+    """Give this bridge an immutable pair independent of the short-lived Cargo lock."""
+    state = no_links(runtime_state_dir())
+    with RuntimeLock(state / "lock"):
+        lease = _owned_lease(repo, owner_pid, state)
+        if lease.get("launcher"):
+            raise RuntimeError("dev runtime already has an application launcher")
+        token = uuid.uuid4().hex
+        directory = state / f"launcher-{token}"
+        directory.mkdir()
+        executable = directory / LAUNCHER_NAME
+        manifest = executable.with_suffix(".identity.json")
+        try:
+            shutil.copyfile(no_links(source), executable)
+            shutil.copyfile(no_links(source.with_suffix(".identity.json")), manifest)
+            contents = manifest.read_bytes()
+            digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+            if json.loads(contents)["sha256"] != digest:
+                raise ValueError("launcher identity changed while preparing the dev runtime")
+            lease["launcher"] = {
+                "id": token,
+                "sha256": digest,
+                "manifestSha256": hashlib.sha256(contents).hexdigest(),
+            }
+            _save_lease(state, lease)
+        except Exception:
+            manifest.unlink(missing_ok=True)
+            executable.unlink(missing_ok=True)
+            directory.rmdir()
+            raise
+        return executable
+
+
+def _retire_launcher(state: Path, receipt: dict[str, str]) -> None:
+    token = receipt["id"]
+    if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+        raise ValueError("invalid dev launcher identity")
+    directory = no_links(state / f"launcher-{token}")
+    executable = no_links(directory / LAUNCHER_NAME)
+    manifest = no_links(executable.with_suffix(".identity.json"))
+    if (
+        set(directory.iterdir()) != {executable, manifest}
+        or hashlib.sha256(executable.read_bytes()).hexdigest() != receipt["sha256"]
+        or hashlib.sha256(manifest.read_bytes()).hexdigest() != receipt["manifestSha256"]
+    ):
+        raise ValueError("dev launcher no longer matches its lease")
+    executable.unlink()
+    manifest.unlink()
+    directory.rmdir()
 
 
 class RuntimeLock:

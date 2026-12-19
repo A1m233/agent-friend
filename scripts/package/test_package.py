@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -245,6 +246,8 @@ def test_installer_smoke_build_reuses_only_a_complete_validated_baseline(
     tmp_path, monkeypatch
 ) -> None:
     package = _load("package_run_reused_smoke_baseline", PACKAGE_DIR / "run.py")
+    monkeypatch.setattr(package, "release_guard", lambda _: nullcontext())
+    monkeypatch.setattr(package, "protect_smoke_use", lambda *args, **kwargs: None)
     roots = package.PackageRoots(
         repo_root=tmp_path / "repo",
         state_root=tmp_path / "state",
@@ -325,6 +328,9 @@ def test_installer_smoke_build_uses_one_candidate_build_for_default_fixture(
     tmp_path, monkeypatch
 ) -> None:
     package = _load("package_run_single_smoke_candidate", PACKAGE_DIR / "run.py")
+    monkeypatch.setattr(package, "release_guard", lambda _: nullcontext())
+    protected = []
+    monkeypatch.setattr(package, "protect_smoke_use", lambda _, **kw: protected.append(kw))
     roots = package.PackageRoots(
         repo_root=tmp_path / "repo",
         state_root=tmp_path / "state",
@@ -377,6 +383,7 @@ def test_installer_smoke_build_uses_one_candidate_build_for_default_fixture(
     assert child_calls == 1
     assert captured["baseline_build_id"] == candidate_id
     assert captured["candidate_build_id"] == candidate_id
+    assert protected == [{"baseline_build_id": candidate_id, "candidate_build_id": candidate_id}]
     assert (
         candidate_paths.build_dir / "smoke-baseline-shell.exe"
     ).read_bytes() == package.DESKTOP_SHELL_ROLE_MARKER + b"-candidate-shell"

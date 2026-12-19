@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+from paths import resolve_package_roots
 from source_checkout import OWNER_ENV, fetch_release_main, package_checkout, release_checkout
+from storage_governance import preflight
 from windows_host import maybe_relay
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +22,7 @@ MANAGEMENT.update(
         "artifact-status",
         "artifact-configure",
         "artifact-adopt",
+        "artifact-close-validation",
         "artifact-pin",
         "artifact-unpin",
         "artifact-gc",
@@ -25,6 +30,38 @@ MANAGEMENT.update(
     }
 )
 BUILD = {"runtime", "runtime-verify", "installer", "all", "installer-smoke-build"}
+
+
+def _select_build_roots(args: list[str]) -> list[str]:
+    # Resolve storage in the real host before checkout, pnpm and uv create large files.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--releases-dir", type=Path)
+    parser.add_argument("--reuse-build-id")
+    parser.add_argument("--smoke-baseline-build-id")
+    options, forwarded = parser.parse_known_args(args)
+    roots = resolve_package_roots(
+        ROOT, state_dir=options.state_dir, releases_dir=options.releases_dir
+    )
+    report = preflight(
+        roots,
+        purpose=args[0] if args else "all",
+        reuse_build_id=options.reuse_build_id,
+        baseline_build_id=options.smoke_baseline_build_id,
+    )
+    print("package_storage: " + json.dumps(report["paths"], ensure_ascii=True), flush=True)
+    if options.reuse_build_id:
+        forwarded.extend(["--reuse-build-id", options.reuse_build_id])
+    if options.smoke_baseline_build_id:
+        forwarded.extend(["--smoke-baseline-build-id", options.smoke_baseline_build_id])
+    # A child receives absolute, fixed roots, even when running in a temporary checkout.
+    return [
+        *forwarded,
+        "--state-dir",
+        report["paths"]["state"],
+        "--releases-dir",
+        report["paths"]["releases"],
+    ]
 
 
 def main() -> int:
@@ -44,26 +81,7 @@ def main() -> int:
             if step == "installer-smoke-build" or {"--local-test", "--trusted-beta"} & set(args):
                 raise RuntimeError("invalid stable release build intent")
             pin = fetch_release_main(ROOT)
-        preflight_args = []
-        for i, arg in enumerate(args):
-            if arg in {"--state-dir", "--releases-dir"}:
-                if i + 1 >= len(args):
-                    raise ValueError(f"missing value for {arg}")
-                preflight_args.extend([arg, args[i + 1]])
-            elif arg.startswith(("--state-dir=", "--releases-dir=")):
-                preflight_args.append(arg)
-        result = subprocess.call(
-            [
-                sys.executable,
-                "-B",
-                str(Path(__file__).with_name("manage.py")),
-                "storage-preflight",
-                *preflight_args,
-            ],
-            cwd=ROOT,
-        )
-        if result:
-            return result
+        args = _select_build_roots(args)
     smoke = step in {"installer-smoke-build", "installer-smoke", "installer-smoke-verify"}
     if not help_only and (pin or smoke or (step in BUILD and "--local-test" in args)):
         with release_checkout(ROOT, pin) if pin else package_checkout(ROOT) as checkout:

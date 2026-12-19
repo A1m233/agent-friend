@@ -4,8 +4,16 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
+import installer_smoke
 import pytest
+import release_retention
+from install_contract import (
+    INSTALLER_VERIFICATION_SCHEMA_VERSION,
+    INSTALLER_VERIFICATION_SCOPE,
+    InstallerVerificationInputs,
+)
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "_lib"))
 
@@ -227,8 +235,6 @@ def test_artifact_junction_never_traversed_or_deleted(retention, tmp_path):
 
 
 def test_success_hook_registers_new_build_without_adopting_history(retention, monkeypatch):
-    from types import SimpleNamespace
-
     import storage_governance as governance
 
     old = artifact(retention, "old")
@@ -246,18 +252,268 @@ def test_success_hook_registers_new_build_without_adopting_history(retention, mo
 
 
 def test_finalize_uses_exact_published_build_identity(retention, monkeypatch):
-    from types import SimpleNamespace
-
     import storage_governance as governance
 
     new = artifact(retention, "current", days=0)
     monkeypatch.setattr(governance, "Storage", lambda _: retention.storage)
     monkeypatch.setattr(governance, "complete_build", lambda *a, **kw: None)
-    monkeypatch.setattr(governance, "maintain", lambda *a: None)
+    monkeypatch.setattr(governance, "maintain", lambda *a, **kw: None)
     paths = SimpleNamespace(
-        roots=SimpleNamespace(repo_root=retention.storage.repo, releases_root=retention.root),
+        roots=SimpleNamespace(
+            repo_root=retention.storage.repo,
+            releases_root=retention.root,
+            state_root=retention.root.parent / "state",
+        ),
         build_id="build-current",
         build_dir=retention.root.parent / "work",
+        cargo_target_dir=retention.root.parent / "build-cache/cargo-target",
     )
     governance.finalize(paths, remove=True)
     assert retention.state()["artifacts"][new.relative_to(retention.root).as_posix()]
+
+
+def smoke_artifact(retention, number, *, baseline_id=None, days=30, register=True):
+    folder = artifact(retention, number, days=days, profile="installer-smoke")
+    inputs = InstallerVerificationInputs(
+        schema_version=INSTALLER_VERIFICATION_SCHEMA_VERSION,
+        scope=INSTALLER_VERIFICATION_SCOPE,
+        package_input_sha256="a" * 64,
+        verification_protocol_sha256="b" * 64,
+        file_count=1,
+        build_environment=(("rustc", "test"),),
+    ).to_json_dict()
+    manifest_path = folder / "release.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["installer_verification"] = inputs
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    if register:
+        retention.register(folder, apply=True)
+    baseline = {"buildId": baseline_id or folder.name, "shellSha256": "c" * 64}
+    candidate = {
+        "buildId": folder.name,
+        "installerName": "setup.exe",
+        "installerRelative": (folder / "setup.exe").relative_to(retention.root).as_posix(),
+        "installerSha256": manifest["installer"]["sha256"],
+    }
+    common = {
+        "schemaVersion": installer_smoke.SMOKE_REPORT_SCHEMA,
+        "profileId": "installer-smoke",
+        "verificationInputs": inputs,
+    }
+    build = {
+        **common,
+        "kind": "installer-smoke-build",
+        "projectVersion": manifest["version"],
+        "candidate": {**candidate, "workRelative": folder.name},
+        "baseline": {
+            **baseline,
+            "workRelative": baseline["buildId"],
+            "payloadManifestSha256": "d" * 64,
+        },
+    }
+    matrix = {
+        **common,
+        "kind": "installer-smoke",
+        "baseline": baseline,
+        "candidate": {
+            **candidate,
+            "version": manifest["version"],
+            "buildVerificationProtocolSha256": inputs["verificationProtocolSha256"],
+        },
+        "productionCollisionPreflight": "passed",
+        "scenarios": [
+            {"name": name, "result": "passed"} for name in installer_smoke.REQUIRED_SCENARIOS
+        ],
+    }
+    report_dir = retention.root.parent / "reports"
+    report_dir.mkdir(exist_ok=True)
+    build_path = report_dir / f"build-{number}.json"
+    smoke_path = report_dir / f"smoke-{number}.json"
+    build_path.write_text(json.dumps(build), encoding="utf-8")
+    smoke_path.write_text(json.dumps(matrix), encoding="utf-8")
+    return folder, {
+        "build_report": build_path,
+        "smoke_report": smoke_path,
+        "reason": "acceptance and release reuse complete",
+        "confirm_no_dependencies": True,
+    }
+
+
+def test_validation_requires_explicit_close_and_separate_bounded_retention(retention):
+    retention.configure(count=1, days=14)
+    old, reports = smoke_artifact(retention, 1)
+    recent, recent_reports = smoke_artifact(retention, 2, days=2)
+    latest, latest_reports = smoke_artifact(retention, 3, days=1)
+    initial = retention.state()
+    assert not retention.close_validation(old, **reports)["applied"]
+    assert retention.state() == initial
+    assert not retention.inventory()["candidates"]
+    assert not (retention.directory / "validation").exists()
+    with pytest.raises(ValueError, match="confirm-no-dependencies"):
+        retention.close_validation(old, **{**reports, "confirm_no_dependencies": False}, apply=True)
+    retention.pin(old, "pending release")
+    with pytest.raises(Busy, match="pin"):
+        retention.close_validation(old, **reports, apply=True)
+    retention.pin(old, None)
+    receipt = retention.close_validation(old, **reports, apply=True)
+    retention.close_validation(recent, **recent_reports, apply=True)
+    retention.close_validation(latest, **latest_reports, apply=True)
+    assert old.exists() and not retention.state()["enabled"]
+    assert [r["path"] for r in retention.inventory()["candidates"]] == [str(old)]
+    deleted = retention.collect(retention.inventory())["deleted"]
+    assert len(deleted) == 1 and recent.exists() and latest.exists() and not old.exists()
+    evidence = read_json(Path(receipt["receipt"]))
+    assert evidence["buildReport"]["candidate"]["buildId"] == old.name
+    assert evidence["smokeReport"]["baseline"]["buildId"] == old.name
+    assert read_json(Path(deleted[0]["receipt"]))["manifest"]["build_id"] == old.name
+
+
+@pytest.mark.parametrize(
+    "conflict", ["unmanaged", "version", "baseline", "scenarios", "installer", "build", "path"]
+)
+def test_validation_close_rejects_missing_or_mismatched_evidence(retention, conflict):
+    folder, reports = smoke_artifact(retention, 1, register=conflict != "unmanaged")
+    build = json.loads(reports["build_report"].read_text(encoding="utf-8"))
+    smoke = json.loads(reports["smoke_report"].read_text(encoding="utf-8"))
+    if conflict == "version":
+        build["projectVersion"] = "1.0.0"
+    elif conflict == "baseline":
+        smoke["baseline"]["buildId"] = "unrelated"
+    elif conflict == "scenarios":
+        smoke["scenarios"][0]["result"] = "failed"
+    elif conflict == "installer":
+        (folder / "setup.exe").write_bytes(b"corrupt")
+    elif conflict == "build":
+        build["candidate"]["buildId"] = "different"
+    elif conflict == "path":
+        smoke["candidate"]["installerRelative"] = "../other/setup.exe"
+    reports["build_report"].write_text(json.dumps(build), encoding="utf-8")
+    reports["smoke_report"].write_text(json.dumps(smoke), encoding="utf-8")
+    with pytest.raises((ValueError, RuntimeError)):
+        retention.close_validation(folder, **reports, apply=True)
+    assert not retention.inventory()["candidates"]
+    assert not (retention.directory / "validation").exists()
+
+
+def test_verification_reuse_reprotects_candidate_and_shared_baseline(retention, monkeypatch):
+    retention.configure(count=1, days=1)
+    base, base_reports = smoke_artifact(retention, 1)
+    candidate, reports = smoke_artifact(retention, 2, baseline_id=base.name)
+    newest, _ = smoke_artifact(retention, 3, days=0)
+    retention.close_validation(base, **base_reports, apply=True)
+    retention.close_validation(candidate, **reports, apply=True)
+    original = retention.inventory()
+    assert len(original["candidates"]) == 2
+    monkeypatch.setattr(release_retention, "Storage", lambda _: retention.storage)
+    monkeypatch.setattr(release_retention, "control_root", lambda: retention.storage.control)
+    roots = SimpleNamespace(repo_root=retention.storage.repo, releases_root=retention.root)
+    for _ in range(2):
+        release_retention.protect_smoke_use(
+            roots, candidate_build_id=candidate.name, baseline_build_id=base.name
+        )
+    with pytest.raises(Busy, match="changed"):
+        retention.collect(original)
+    assert not retention.inventory()["candidates"]
+    with pytest.raises(Busy, match="baseline"):
+        retention.close_validation(base, **base_reports, apply=True)
+    retention.close_validation(candidate, **reports, apply=True)
+    assert [r["path"] for r in retention.inventory()["candidates"]] == [str(candidate)]
+    retention.close_validation(base, **base_reports, apply=True)
+    assert len(retention.inventory()["candidates"]) == 2
+    assert newest.exists()
+
+
+def test_lost_validation_evidence_blocks_automatic_collection_and_retry(retention, monkeypatch):
+    import storage_governance as governance
+
+    retention.configure(enabled=True, count=1, days=1)
+    old, reports = smoke_artifact(retention, 1)
+    new, _ = smoke_artifact(retention, 2, days=0)
+    result = retention.close_validation(old, **reports, apply=True)
+    archive = Path(result["receipt"])
+    original = archive.read_bytes()
+    archive.write_bytes(b"modified")
+    assert not retention.inventory()["candidates"]
+    archive.write_bytes(original)
+    roots = SimpleNamespace(repo_root=retention.storage.repo, releases_root=retention.root)
+    monkeypatch.setattr(governance, "Storage", lambda _: retention.storage)
+
+    def interrupted(*a):
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as m:
+        m.setattr(Retention, "_finish_delete", interrupted)
+        assert governance.maintain_releases(roots, new)["failed"]
+    archive.unlink()
+    with pytest.raises(Busy, match="retry refused"):
+        retention.retry(old)
+    assert old.exists() and new.exists()
+
+
+def test_partial_retirement_rechecks_pin_and_keep_floor(retention, monkeypatch):
+    retention.configure(count=1, days=1)
+    old, reports = smoke_artifact(retention, 1)
+    smoke_artifact(retention, 2, days=0)
+    retention.close_validation(old, **reports, apply=True)
+
+    def interrupted(*a):
+        raise OSError("locked by another process")
+
+    with monkeypatch.context() as m:
+        m.setattr(retention, "_finish_delete", interrupted)
+        assert retention.collect(retention.inventory())["failed"]
+    retention.pin(old, "resumed manual acceptance")
+    with pytest.raises(Busy, match="retry refused"):
+        retention.retry(old)
+    retention.pin(old, None)
+    retention.configure(count=2)
+    with pytest.raises(Busy, match="retry refused"):
+        retention.retry(old)
+    retention.configure(count=1)
+    retention.retry(old)
+    assert not old.exists()
+    with pytest.raises(ValueError, match="not pending"):
+        retention.retry(old)
+
+
+def test_automatic_retirement_only_releases_closed_validation_artifacts(retention, monkeypatch):
+    import storage_governance as governance
+
+    roots = SimpleNamespace(repo_root=retention.storage.repo, releases_root=retention.root)
+    monkeypatch.setattr(governance, "Storage", lambda _: retention.storage)
+    retention.configure(enabled=True, count=1, days=1)
+    old, reports = smoke_artifact(retention, 1)
+    protected, _ = smoke_artifact(retention, 2)
+    new, _ = smoke_artifact(retention, 3, days=0)
+    assert not governance.maintain_releases(roots, new)["deleted"]
+    retention.close_validation(old, **reports, apply=True)
+    assert len(governance.maintain_releases(roots, new)["deleted"]) == 1
+    assert not old.exists() and new.exists() and protected.exists()
+
+
+def test_artifact_close_validation_cli_requires_explicit_approval(retention, monkeypatch, capsys):
+    import dispatch
+    import manage
+
+    assert "artifact-close-validation" in dispatch.MANAGEMENT
+    folder, reports = smoke_artifact(retention, 1)
+    monkeypatch.setattr(manage, "Storage", lambda _: retention.storage)
+    args = [
+        "manage.py",
+        "artifact-close-validation",
+        "--releases-dir",
+        str(retention.root),
+        "--path",
+        str(folder),
+        "--smoke-build-report",
+        str(reports["build_report"]),
+        "--smoke-report",
+        str(reports["smoke_report"]),
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    assert manage.main() == 0
+    assert not json.loads(capsys.readouterr().out)["applied"]
+    args.extend(["--apply", "--confirm-no-dependencies", "--reason", reports["reason"]])
+    assert manage.main() == 0
+    assert json.loads(capsys.readouterr().out)["applied"]
+    assert folder.exists()

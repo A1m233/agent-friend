@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build admission reclaims only necessary safe caches; --automatic controls post-build maintenance.
+# --fallback-root authorizes ordered alternatives. --reclaim-target-gib sets the free-space goal.
 # inventory --root discovers history without adoption; reconcile --outcome records confirmed exit.
 # adopt --cargo-evidence verifies receipt-less Cargo caches; gc --only-object-id narrows policy targets.
 set -euo pipefail

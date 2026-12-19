@@ -9,12 +9,13 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "_lib"))
 from build_storage.config import control_root, load_config
+from build_storage.files import managed_target, no_links
 
 STATE_ENV = "AGENT_FRIEND_PACKAGE_STATE_DIR"
 RELEASES_ENV = "AGENT_FRIEND_RELEASES_DIR"
@@ -60,6 +61,25 @@ class PackageRoots:
     releases_root: Path
     repo_id: str
     worktree_id: str
+    state_pinned: bool = False
+
+    def at_state(self, state: Path, *, owner: Path | None = None) -> PackageRoots:
+        """Keep the release store and repository identity stable across volumes."""
+        state = no_links(state)
+        if (
+            state == self.releases_root
+            or _is_within(self.releases_root, state)
+            or _is_within(state, self.releases_root)
+        ):
+            raise RuntimeError("package state and releases directories must be separate")
+        worktree_id = path_identity(owner) if owner is not None else self.worktree_id
+        return replace(
+            self,
+            state_root=state,
+            cache_dir=state / "cache",
+            work_root=state / "work" / self.repo_id / worktree_id,
+            worktree_id=worktree_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -99,8 +119,8 @@ def resolve_package_roots(
     default_state = (
         Path(configured) / "package" if configured else local / "agent-friend" / "packaging"
     )
-    state = _resolved(state_dir or Path(env.get(STATE_ENV, default_state)))
-    releases = _resolved(
+    state = no_links(state_dir or Path(env.get(STATE_ENV, default_state)))
+    releases = no_links(
         releases_dir or Path(env.get(RELEASES_ENV, user_home / "agent-friend-releases"))
     )
 
@@ -128,6 +148,7 @@ def resolve_package_roots(
         releases_root=releases,
         repo_id=repo_id,
         worktree_id=worktree_id,
+        state_pinned=state_dir is not None or STATE_ENV in env,
     )
 
 
@@ -159,19 +180,20 @@ def native_symbols_dir(releases_root: Path, *, profile: str, build_id: str) -> P
 def create_build_paths(roots: PackageRoots, *, build_id: str) -> BuildPaths:
     if not build_id or any(character in build_id for character in "\\/:"):
         raise RuntimeError(f"invalid build id: {build_id!r}")
-    build_dir = _resolved(roots.work_root / build_id)
+    build_dir = no_links(roots.work_root / build_id)
     if not _is_within(build_dir, _resolved(roots.work_root)):
         raise RuntimeError(f"build directory escaped work root: {build_dir}")
+    cache = managed_target(roots.work_root / "build-cache")
     return BuildPaths(
         roots=roots,
         build_id=build_id,
         build_dir=build_dir,
         pyinstaller_dir=build_dir / "pyinstaller",
-        pyinstaller_cache_dir=roots.work_root / "build-cache" / "pyinstaller",
+        pyinstaller_cache_dir=cache / "pyinstaller",
         runtime_stage=build_dir / "runtime-stage",
         payload_stage=build_dir / "payload-stage",
         frontend_dist=build_dir / "frontend-dist",
-        cargo_target_dir=roots.work_root / "build-cache" / "cargo-target",
+        cargo_target_dir=cache / "cargo-target",
         generated_config_dir=build_dir / "config",
         publish_staging_dir=build_dir / "publish-staging",
     )
@@ -209,7 +231,12 @@ def safe_cache_rmtree(path: Path, *, build_paths: BuildPaths) -> None:
     """Delete one shared build-cache child without widening general cleanup scope."""
 
     target = _resolved(path)
-    cache_root = _resolved(build_paths.roots.work_root / "build-cache")
+    cache_root = no_links(build_paths.cargo_target_dir.parent)
+    if cache_root.parent != _resolved(build_paths.roots.work_root) or cache_root.name not in {
+        "build-cache",
+        "build-cache-managed",
+    }:
+        raise RuntimeError(f"unexpected package cache root: {cache_root}")
     protected = {
         cache_root,
         _resolved(build_paths.roots.work_root),

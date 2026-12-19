@@ -130,7 +130,7 @@ if [ "$DEV_COMMAND" = "stop" ]; then
     exit $?
 fi
 echo "===> 确保命令运行时"
-if ! CODEX_EXECUTABLE="$(uv run python scripts/command-runtime/run.py ensure)"; then
+if ! CODEX_EXECUTABLE="$(uv run python scripts/command-runtime/run.py ensure --dev-storage)"; then
     echo "  [ERROR] 命令运行时准备失败，dev 未启动：$CODEX_EXECUTABLE" >&2
     exit 1
 fi
@@ -142,9 +142,8 @@ export AGENT_FRIEND_CODEX_EXECUTABLE="$CODEX_EXECUTABLE"
 echo "  [OK] $CODEX_EXECUTABLE"
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
-        AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT="$(uv run python scripts/execution-environment/run.py prepare)"
+        AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT="$(uv run python scripts/execution-environment/run.py prepare --dev-storage)"
         export AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT
-        export AGENT_FRIEND_APP_LAUNCHER="$(uv run python scripts/desktop-application/run.py ensure)"
         ;;
 esac
 if [ "$DEV_COMMAND" = "takeover" ]; then
@@ -154,6 +153,12 @@ else
 fi
 RUNTIME_LEASE_ACQUIRED=1
 trap cleanup_lease_only INT TERM EXIT
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        AGENT_FRIEND_APP_LAUNCHER="$(uv run python scripts/desktop-application/run.py ensure --runtime-owner-pid "$$")"
+        export AGENT_FRIEND_APP_LAUNCHER
+        ;;
+esac
 
 # shellcheck source=/dev/null
 . "$ROOT/scripts/frontend/_ensure-node.sh"
