@@ -22,9 +22,11 @@
 
 | 要查什么 | 判断依据 |
 | --- | --- |
-| 一条文字是什么阶段 | `assistant_message.phase` 可为过程说明 `commentary`、最终答复 `final_answer` 或 `unknown`。[归一化][py:normalize_phase]把缺失和未识别值归到未知。 |
-| 这次执行的阶段信息是否自洽 | [运行快照][py:RunScope.capture_run_model_snapshot]记录模型能力模式 `native` 或 `legacy`。[阶段事件][py:AssistantOutput.publish_assistant_phase]记录模式和校验结果。初始为 `pending`，[响应完成校验][py:PhaseRun.finish]按源顺序判断。通常有明确最终答复为 `valid`，缺少时为 `missing_final`。没有文字和工具调用的纯图片响应也可有效。同一响应里工具调用和最终答复并存，即使工具排在前面，仍算 `conflict`。 |
+| 一条文字是什么阶段 | `assistant_message.phase` 可为过程说明 `commentary`、最终答复 `final_answer` 或 `unknown`。[归一化][py:normalize_phase]后仍为未知的新正文用 `phase_origin` 区分从未提供、陌生值与撤回。旧记录缺少依据时保留未知。 |
+| 这段回复的阶段信息是否自洽 | [运行快照][py:RunScope.capture_run_model_snapshot]固定 `native` 或 `legacy`。[阶段事件][py:AssistantOutput.publish_assistant_phase]记录模式和校验结果。初始为 `pending`，[响应完成校验][py:PhaseRun.finish]按源顺序判断。有明确最终答复或仅交付图片可为 `valid`，缺少最终答复通常为 `missing_final`。同一响应里工具调用和最终答复并存，即使工具排在前面，仍算 `conflict`。 |
 | 执行是否成功结束 | [前端归并][reducer]收到推送 `done` 时可以结束流式显示，单靠它还不能确认成功。成功的 AG-UI `RUN_FINISHED`、运行终态快照或历史 `run_terminal` 可提供完成依据。旧消息默认的 `complete` 状态不足以确认成功。 |
+
+同一回复段内，最终答复后继续发进展或调用工具会产生冲突。实际采纳用户补充后，[新段独立校验][py:PhaseRun.select_segment]，旧段的判断保留。收件、重试、工具续接不会单独开启新段。实时和重开按执行与段身份应用校验，旧的无段事件沿用运行级解释。
 
 [折叠策略][policy]按非空文本项首次出现的次序判断，迟到的增量不改变哪一项排在末尾。[整轮展示][turn]先看最后可见的回复段能否收起过程，再决定前段哪些文字仍留在原处。
 
@@ -35,8 +37,8 @@
 ### 复制、通知与定时投递各取哪些文字？
 
 - [复制消息][list]按该展示行的内容块取文，包含过程文字。
-- [普通完成通知][py:completed_reply]按[通知事件][notifications]对应的执行查最后一条助手消息。末条为残段或过程说明就返回空，有采纳记录时还要匹配最后采纳的输入。末条阶段未知仍可单独取文。连续的明确最终答复只在[同段、同一回复对象内拼接][py:test_one_notice_uses_the_applied_inputs_in_order_even_after_another_run]。
-- [定时任务 IM 结果][py:final_run_text]只在最后一次工具请求或结果之后取完整非空的最终答复。原生模式要求阶段校验有效，非原生模式无明确最终答复时仅接受[单条未知阶段文字作为回退][py:test_final_phase_and_tool_boundaries_exclude_private_and_partial_text]。无正文时怎样提示及是否重投见[定时投递][schedule]。
+- [普通完成通知][py:completed_reply]与[定时任务 IM 结果][py:final_run_text]共用[结果正文判断][py:select_result_text]。在本次执行最近采纳的输入和最后一次工具请求或结果之后，明确的最终答复只在[同段、同一回复对象内拼接][py:test_one_notice_uses_the_applied_inputs_in_order_even_after_another_run]。冲突、过程说明、残段和图片内部保存说明不能充当结果。
+- 正常结束且没有明确最终答复时，新记录只接受唯一一条完整、非空、从未提供阶段的正文。陌生值和撤回不满足条件。旧记录缺少来源时，[普通通知][notifications]保留末条未知正文的兼容，定时 IM 只在兼容模式接受[单条未知正文][py:test_final_phase_and_tool_boundaries_exclude_private_and_partial_text]。普通完成通知无正文时不生成，定时任务按[投递规则][schedule]提示。
 
 ## 重试、继续和重开，哪些文字会消失？
 
@@ -75,6 +77,8 @@
 [frontend]: frontend-state.md
 [py:AssistantOutput.track_assistant_stream]: ../../../agent/src/agent/conversation_engine/output.py
 [py:PhaseRun.begin_response]: ../../../agent/src/agent/assistant_phase/state.py
+[py:PhaseRun.select_segment]: ../../../agent/src/agent/assistant_phase/state.py
+[py:select_result_text]: ../../../agent/src/agent/sessions/reading/result_text.py
 [py:encode_stream]: ../../../agent_bridge/src/agent_bridge/protocols/ag_ui/encoders.py
 [py:AssistantOutput.append_assistant_event]: ../../../agent/src/agent/conversation_engine/output.py
 [py:ResponsesState._finish]: ../../../llm_providers/src/llm_providers/responses/stream.py

@@ -36,6 +36,7 @@ from ..stream_events import (
     LLMToolCallDelta,
     LLMTransportDiagnostic,
     LLMTurnDone,
+    PhaseOrigin,
     ProviderAssistantItem,
     ProviderAssistantTurn,
     ProviderToolCall,
@@ -108,6 +109,7 @@ class _Item:
     kind: str
     output_index: int
     phase: Phase = None
+    phase_origin: PhaseOrigin | None = "absent"
     tool_index: int = -1
     call_id: str = ""
     name: str = ""
@@ -121,6 +123,17 @@ class _Item:
     annotations: dict[int, dict[int, dict[str, Any]]] = field(default_factory=dict)
     content_parts: tuple[AssistantContentPart, ...] = ()
     image_digest: str | None = None
+
+    def observe_phase(self, value: object) -> None:
+        """A valid correction wins. Later omissions cannot erase earlier evidence."""
+        phase = _phase(value)
+        if phase is not None:
+            self.phase_origin = None
+        elif self.phase is not None:
+            self.phase_origin = "withdrawn"
+        elif value is not None and self.phase_origin == "absent":
+            self.phase_origin = "unrecognized"
+        self.phase = phase
 
 
 class ResponsesState:
@@ -188,7 +201,7 @@ class ResponsesState:
         elif kind == "message":
             if raw.get("role") != "assistant":
                 raise _protocol("output message must be assistant")
-            item.phase = _phase(raw.get("phase"))
+            item.observe_phase(raw.get("phase"))
             events.append(LLMAssistantItemStart(identity, index, item.phase))
         elif kind == "function_call":
             if (
@@ -290,6 +303,8 @@ class ResponsesState:
             return events
         if raw.get("status") not in (None, "completed"):
             raise _protocol("item did not complete")
+        if item.kind == "message":
+            item.observe_phase(raw.get("phase"))
         was_done = item.done
         if item.done:
             if response_complete and item.kind == "message" and item.snapshot is not None:
@@ -309,7 +324,6 @@ class ResponsesState:
         if item.kind == "message":
             if raw.get("role") != "assistant":
                 raise _protocol("output message must be assistant")
-            item.phase = _phase(raw.get("phase"))
             content = raw.get("content")
             if not isinstance(content, list):
                 raise _protocol("message completion lacks content")
@@ -526,6 +540,8 @@ class ResponsesState:
                 pending = self._item(
                     {"item_id": snapshot.get("id"), "output_index": event.get("output_index")}
                 )
+                if pending.kind == "message":
+                    pending.observe_phase(snapshot.get("phase"))
                 pending.snapshot, pending.done = snapshot, True
                 return []
             return self._finish(snapshot, event.get("output_index"))
@@ -773,6 +789,7 @@ class ResponsesState:
                         "".join(item.texts[index] for index in sorted(item.texts)),
                         item.phase,
                         item.content_parts,
+                        phase_origin=item.phase_origin,
                     )
                     for item in ordered
                     if item.kind == "message"

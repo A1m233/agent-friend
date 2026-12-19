@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING
 from agent.scheduled_tasks import ScheduledOccurrence, ScheduledTaskStore
 from agent.sessions.errors import SessionNotFoundError
 from agent.sessions.events import Event
-from agent.sessions.reading import EventFilter, session_reader
+from agent.sessions.reading import SessionRead, session_reader
+from agent.sessions.reading.result_text import result_events, select_result_text
 from agent.sessions.store import SessionStore
 
 if TYPE_CHECKING:
@@ -28,40 +29,26 @@ _STATUS = {
 }
 
 
-def final_run_text(events: Sequence[Event], run_id: str) -> str:
-    """Read persisted final phases, never combine tool commentary into a result."""
-    run = [event for event in events if event.meta.get("run_id") == run_id]
-    phases = [event for event in run if event.type == "assistant_phase"]
-    native = bool(phases and phases[-1].payload.get("mode") == "native")
-    if native and phases[-1].payload.get("validation") != "valid":
-        return ""
-    # Tool responses before the final model response cannot become final text.
-    boundary = max(
-        (
-            i
-            for i, event in enumerate(run)
-            if event.type in {"tool_call_request", "tool_call_result"}
-        ),
-        default=-1,
+def final_run_text(
+    events: SessionRead | Sequence[Event], run_id: str, *, completed: bool = True
+) -> str:
+    """Read one scheduled run from its snapshot or a chronological event sequence."""
+    if isinstance(events, SessionRead):
+        applied = next(events.run_events(run_id, "input_applied", reverse=True), None)
+        candidates = result_events(events, run_id)
+    else:
+        applied = next(
+            (
+                item
+                for item in reversed(events)
+                if item.type == "input_applied" and item.meta.get("run_id") == run_id
+            ),
+            None,
+        )
+        candidates = reversed(events)
+    return select_result_text(
+        candidates, run_id, completed=completed, channel="scheduled", applied=applied
     )
-    messages = [
-        event
-        for event in run[boundary + 1 :]
-        if event.type == "assistant_message"
-        and not event.payload.get("partial")
-        and isinstance(event.payload.get("content"), str)
-        and event.payload["content"].strip()
-    ]
-    finals = [event for event in messages if event.payload.get("phase") == "final_answer"]
-    if finals:
-        return "\n\n".join(str(event.payload["content"]) for event in finals)
-    if (
-        not native
-        and len(messages) == 1
-        and messages[0].payload.get("phase", "unknown") == "unknown"
-    ):
-        return str(messages[0].payload["content"])
-    return ""
 
 
 class ScheduledIMNotifications:
@@ -161,22 +148,9 @@ class ScheduledIMNotifications:
                     with session_reader(self._sessions).snapshot(
                         session_id, cancel_check=self._check_stop
                     ) as read:
-                        events = tuple(
-                            e
-                            for _, e in read.scan(
-                                EventFilter(
-                                    run_id=occurrence.run_id,
-                                    kinds=(
-                                        "assistant_message",
-                                        "assistant_phase",
-                                        "tool_call_request",
-                                        "tool_call_result",
-                                    ),
-                                ),
-                                purpose="scheduled final reply",
-                            )
+                        text = final_run_text(
+                            read, occurrence.run_id, completed=outcome == "completed"
                         )
-                        text = final_run_text(events, occurrence.run_id)
                 except Exception:
                     if self._stopping.is_set():
                         return

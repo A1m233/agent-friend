@@ -9,7 +9,7 @@ from agent_bridge.model_connections.runtime import ConnectionRuntime
 from llm_providers.connections import model_reference
 from llm_providers.errors import LLMModelUnavailableError
 
-from llm_providers import LLMClient, default_model_runtime_config
+from llm_providers import LLMClient, default_model_runtime_config, get_model_capabilities
 from runtime_config import DesktopSettingsReader, EnvSource
 
 
@@ -37,10 +37,13 @@ def fixture(tmp_path: Path) -> tuple[ConnectionRuntime, dict[str, Any], str]:
 def test_execution_keeps_old_endpoint_while_next_execution_reads_edit(tmp_path: Path) -> None:
     runtime, config, reference = fixture(tmp_path)
     selection = default_model_runtime_config(reference)
+    preview = runtime.model(lambda: selection)
+    assert get_model_capabilities(preview).assistant_message_phase == "unverified"
     with runtime.bind(selection) as old:
         assert isinstance(old, LLMClient)
         token = runtime.prepare([])
         config["connections"][0]["baseUrl"] = "https://two.example/v1"
+        config["connections"][0]["protocol"] = "chat_completions"
         runtime.reader.path.write_text(json.dumps({"modelConnections": config}), encoding="utf-8")
         with pytest.raises(LLMModelUnavailableError), runtime.bind(selection):
             pytest.fail("Admission must be blocked while publication is pending")
@@ -49,6 +52,9 @@ def test_execution_keeps_old_endpoint_while_next_execution_reads_edit(tmp_path: 
             assert isinstance(new, LLMClient)
             assert new.spec.api_base == "https://two.example/v1"
             assert old.spec.api_base == "https://one.example/v1"
+            assert old.capabilities.assistant_message_phase == "unverified"
+            assert new.capabilities.assistant_message_phase == "unavailable"
+            assert get_model_capabilities(preview).assistant_message_phase == "unavailable"
 
 
 def test_public_catalog_reads_latest_saved_connections(tmp_path: Path) -> None:
@@ -227,6 +233,7 @@ def test_draft_probe_without_context_runs_bounded_generation_and_tool_roundtrip(
     class Client:
         def __init__(self, spec: Any, **kwargs: Any) -> None:
             assert spec.responses.model == "unknown-model"
+            assert spec.responses.assistant_message_phase == "unverified"
             assert spec.api_key == "draft-secret"
             assert spec.defaults["timeout"] == 25
             assert spec.timeout_is_default is False

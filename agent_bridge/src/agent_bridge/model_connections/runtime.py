@@ -11,7 +11,13 @@ from llm_providers.connections.codec import decode_connections
 from llm_providers.errors import LLMModelUnavailableError
 from llm_providers.stream_events import LLMStreamEvent
 
-from llm_providers import LanguageModel, ModelRequest, ModelResponse, ModelRuntimeConfig
+from llm_providers import (
+    LanguageModel,
+    LanguageModelCapabilities,
+    ModelRequest,
+    ModelResponse,
+    ModelRuntimeConfig,
+)
 from runtime_config import CredentialSource, DesktopSettingsReader, require_secret
 
 
@@ -94,9 +100,7 @@ class ConfiguredLanguageModel:
         return self.runtime.directory().model(self.selection().model_id).context_window
 
     @property
-    def capabilities(self):  # type: ignore[no-untyped-def]
-        from llm_providers import LanguageModelCapabilities
-
+    def capabilities(self) -> LanguageModelCapabilities:
         model = self.runtime.directory().model(self.selection().model_id)
         return LanguageModelCapabilities(
             assistant_message_phase=model.responses.assistant_message_phase

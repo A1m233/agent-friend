@@ -91,15 +91,19 @@ class ModelResponse:
     diagnostics: LLMResponseDiagnostics | None = None
 
 
+AssistantPhaseCapability = Literal["native", "unverified", "unavailable"]
+
+
 @dataclass(frozen=True)
 class LanguageModelCapabilities:
     """Bound model semantics, independent of vendor, endpoint and SDK.
 
-    Native means there is positive evidence for item phases, not that every
-    message has one. Unavailable is a conservative product capability claim.
+    Native indicates positive evidence for phases, without guaranteeing a label
+    on every item. Unverified routes can carry phases but lack that assurance.
+    Unavailable covers transports without phases and undeclared model contracts.
     """
 
-    assistant_message_phase: Literal["native", "unavailable"] = "unavailable"
+    assistant_message_phase: AssistantPhaseCapability = "unavailable"
     # Whether normalized prompt usage measures the full client-owned request.
     # Opaque/server-owned continuation requires provider-specific accounting.
     input_usage_scope: Literal["request", "opaque"] = "opaque"

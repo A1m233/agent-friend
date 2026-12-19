@@ -58,7 +58,7 @@
 
 ### 会话里有结果，IM 会收到几条？
 
-启用 `notify_bound_im` 的触发记录同时登记通知计划。[定时任务 IM 投递][py:ScheduledIMNotifications.deliver_pending]等待终态，只处理完成、失败、中断和拒绝。准备时取目标会话当时的全部绑定，按目的地去重并[固定正文和收件人][py:ScheduledNotificationStore.prepare]。没有绑定就跳过。[结果正文][py:final_run_text]按[定时 IM 的取文规则][reply-display]选取，不能拿桌面当前可见的末条文字代替。缺少可用正文时可提示查看原会话。读取已完成执行的历史出错时，通知记为失败。
+启用 `notify_bound_im` 的触发记录同时登记通知计划。[定时任务 IM 投递][py:ScheduledIMNotifications.deliver_pending]等待终态，只处理完成、失败、中断和拒绝。准备时取目标会话当时的全部绑定，按目的地去重并[固定正文和收件人][py:ScheduledNotificationStore.prepare]。没有绑定就跳过。[结果正文][py:final_run_text]按[通知取文规则][reply-display]选取，不能拿桌面当前可见的末条文字代替。只有正常完成才允许无标签正文回退。缺少可靠正文时发送执行状态和查看原会话的提示。读取已完成执行的历史出错时，通知记为失败。
 
 执行时保留原会话创建身份。准备通知时才按目标冻结绑定，随后每个目的地[领取发送资格][py:ScheduledNotificationStore.claim]时先持久化 `unknown`，再[复核原目标并发送][py:IMRuntime.send_proactive]。准备前切回原会话可选中，准备后切走再切回则旧目标失效。永久删除、同 ID 重建或旧记录缺证时禁止新发。按[投递结果][py:ScheduledNotificationStore.settle]逐目标结算，回执保存出错只补记原事实。[IM 资格规则][im]也适用于重启后的待发项。
 

@@ -36,6 +36,9 @@ class ProviderToolCall:
     output_index: int | None = None
 
 
+PhaseOrigin = Literal["absent", "unrecognized", "withdrawn"]
+
+
 @dataclass(frozen=True, repr=False)
 class ProviderAssistantItem:
     """One completed assistant text item, distinct even when phases match."""
@@ -45,6 +48,8 @@ class ProviderAssistantItem:
     content: str
     phase: Literal["commentary", "final_answer"] | None = None
     content_parts: tuple[AssistantContentPart, ...] = ()
+    # Local evidence for an unlabeled item. Never included in model replay.
+    phase_origin: PhaseOrigin | None = None
 
 
 @dataclass(frozen=True, repr=False)

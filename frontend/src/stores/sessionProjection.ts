@@ -449,6 +449,16 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
   for (const ev of events) {
     const runId = asString(ev.meta?.run_id);
     if (!runId || (ev.type !== "run_started" && ev.type !== "assistant_phase" && ev.type !== "run_terminal")) continue;
+    // A segment can close while its own validation is still in flight.
+    // Only the older run-wide facts below are restricted to the open reply.
+    if (ev.type === "assistant_phase" && ev.meta?.assistant_segment_id) {
+      const row = segments.get(asString(ev.meta.assistant_segment_id));
+      const target = ev.meta.reply_to_user_message_id;
+      if (row?.runId === runId && (!target || target === row.replyToUserMessageId)) {
+        row.assistantPhase = parseAssistantPhaseState(ev.payload);
+      }
+      continue;
+    }
     const tail = lastRunRow.get(runId);
     if (ev.type === "run_terminal" && tail?.role === "user" && needsTerminalSegment(asString(ev.payload?.status))) {
       const added = terminalAfterInput(tail, runId);
@@ -462,8 +472,6 @@ export function projectSessionEvents(events: SessionEvent[]): ChatMessage[] {
         && message.inputStatus === "received") message.unprocessedAtEnd = true;
       if (message.role !== "assistant" || message.runId !== runId) continue;
       if (message.segmentClosed && (message !== lastAssistant.get(runId) || ev.type === "assistant_phase")) continue;
-      if (ev.type === "assistant_phase" && ev.meta?.assistant_segment_id
-        && ev.meta.assistant_segment_id !== message.assistantSegmentId) continue;
       if (ev.type === "assistant_phase") message.assistantPhase = parseAssistantPhaseState(ev.payload);
       if (ev.type === "run_started") {
         message.sourceRunId = asString(ev.payload?.source_run_id) || undefined;

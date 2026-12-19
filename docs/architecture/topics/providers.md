@@ -50,7 +50,9 @@ Responses 可在函数结果内传图。[Chat 转换][py:project_chat_tool_image
 
 [流式事件][events]用 `LLMTextDelta` 传递正文增量。`LLMActivity` 只说明上游有活动，不携带推理正文。`LLMToolCallDelta` 按索引累积，参数片段不能触发执行。Chat 在流末汇总可用的用量与停止原因，再发出 `LLMTurnDone`。一次模型响应结束后，[对话层][conversation]仍要校验工具、执行或拒绝调用，可能继续请求模型。
 
-[Responses 解析][py:stream_responses]按输出项身份与顺序核对增量和完成快照。上游缺少终态、返回未完成、失败或取消时，不发 `LLMTurnDone`。阶段随项更新，最终以完成响应中的 `text_items` 为准。[客户端能力][py:get_model_capabilities]中的 `native` 只声明可识别阶段，不能由模型名或文本位置补出缺失阶段。[非流式取文][py:final_response_text]要求唯一明确的最终文本，也接受单个无阶段文本项。拒绝内容、意外工具调用和歧义结果不能用于内部文本任务。
+[客户端能力][py:get_model_capabilities]中的 `native` 表示已有原生阶段的正面依据，单条消息仍可能缺少标签。自定义 Responses 等未经确认的路由为 `unverified`。不提供阶段的 Chat 路由使用 `unavailable`。后两者都沿用兼容运行模式，连接测试或上次回复不会自动改变声明。
+
+[Responses 解析][py:stream_responses]按输出项身份与顺序核对增量和完成快照。上游缺少终态、返回未完成、失败或取消时，不发 `LLMTurnDone`。阶段随项更新，最终以完成响应中的 `text_items` 为准。未知阶段的来源只用于产品判断，不能由模型名或文本位置补出原生阶段。[非流式取文][py:final_response_text]要求唯一明确的最终文本，也接受单个无阶段文本项。拒绝内容、意外工具调用和歧义结果不能用于内部文本任务。
 
 [推理续接][py:render_provider_reasoning_state]按模型身份、档位与保存时的作用域处理。`tool_turn` 还要求同一执行，`conversation` 允许跨执行复用。自定义默认档位未指定强度，仍可能需要续接。核对[阶段与协议冲突][protocol-tests]、[推理回放][reasoning-tests]和[历史接口对私有状态的过滤][switch-tests]。
 

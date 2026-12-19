@@ -254,15 +254,20 @@ def encode_stream(
                         )
                         open_items.remove(ev.message_id)
                 elif isinstance(ev, AssistantPhaseStatus):
+                    phase_status = {
+                        "runId": ev.run_id,
+                        "mode": ev.mode,
+                        "validation": ev.validation,
+                    }
+                    if ev.assistant_segment_id:
+                        phase_status["assistantSegmentId"] = ev.assistant_segment_id
+                    if ev.reply_to_user_message_id:
+                        phase_status["replyToUserMessageId"] = ev.reply_to_user_message_id
                     yield _encode(
                         CustomEvent(
                             type=EventType.CUSTOM,
                             name="agent_friend.assistant_phase",
-                            value={
-                                "runId": ev.run_id,
-                                "mode": ev.mode,
-                                "validation": ev.validation,
-                            },
+                            value=phase_status,
                         )
                     )
                 elif isinstance(ev, TextDelta) and ev.message_id is not None:

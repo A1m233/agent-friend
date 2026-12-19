@@ -14,6 +14,21 @@ const ev = (type: string, uuid: string, payload: Record<string, unknown>, run = 
 });
 
 describe("per-run assistant phases", () => {
+  it("accepts phase updates only for the addressed reply across pull and push", () => {
+    const first = { ...empty(), assistantSegmentId: "s1", replyToUserMessageId: "u1" };
+    const second = { ...empty(), assistantSegmentId: "s2", replyToUserMessageId: "u2" };
+    const phase = { mode: "native", validation: "valid" };
+    const pull = { type: EventType.CUSTOM, name: "agent_friend.assistant_phase",
+      value: { ...phase, runId: "r", assistantSegmentId: "s2", replyToUserMessageId: "u2" } } as BaseEvent;
+    const push = { type: "assistant_phase", ...phase, assistant_segment_id: "s2", reply_to_user_message_id: "u2" };
+    expect(applyAguiEvent(second, pull).assistantPhase).toEqual(phase);
+    expect(applyPushConversationEvent(second, push, "r").assistantPhase).toEqual(phase);
+    for (const row of [first, { ...second, replyToUserMessageId: "u1" }]) {
+      expect(applyAguiEvent(row, pull)).toBe(row);
+      expect(applyPushConversationEvent(row, push, "r")).toBe(row);
+    }
+  });
+
   it("updates completed metadata in place without moving text across tools or reviving the run", () => {
     const message: ChatMessage = { ...empty(), status: "complete", blocks: [
       { kind: "text", mid: "a", text: "before", phase: "final_answer", itemIndex: 0 },
