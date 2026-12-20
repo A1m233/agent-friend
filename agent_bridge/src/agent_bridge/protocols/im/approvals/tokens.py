@@ -13,7 +13,7 @@ from ..provider import IMProvider
 from ..state import IMSessionBinding
 
 TOKEN_PREFIX = "af:approval:v1:"
-ActionKind = Literal["page", "enable", "confirm", "cancel", "manual", "allow", "deny"]
+ActionKind = Literal["page", "enable", "confirm", "cancel", "manual", "allow", "allow_turn", "deny"]
 
 
 @dataclass(frozen=True)

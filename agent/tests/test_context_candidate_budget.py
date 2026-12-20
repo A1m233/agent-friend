@@ -102,10 +102,12 @@ def test_cost_cache_keeps_duplicate_occurrences_and_new_output_bounds(
     original = ua._estimate_delta
     calls = 0
 
-    def counted(messages: list[dict[str, Any]], anchor: UsageAnchor) -> int | None:
+    def counted(
+        messages: list[dict[str, Any]], anchor: UsageAnchor, *, measure_images: bool = False
+    ) -> int | None:
         nonlocal calls
         calls += 1
-        return original(messages, anchor)
+        return original(messages, anchor, measure_images=measure_images)
 
     monkeypatch.setattr(ua, "_estimate_delta", counted)
     empty = UsageAnchor("", "", 0, 0)

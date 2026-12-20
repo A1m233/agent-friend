@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from llm_providers.multimodal.tool_images import ImageHistoryLimits, image_history_limits
+
 from ..messages import Message
-from .budget import CHARS_TO_TOKENS, estimate_request_tokens, estimate_tokens
+from .budget import (
+    CHARS_TO_TOKENS,
+    assess_request_budget,
+    estimate_attachment_allowance,
+    estimate_request_tokens,
+    estimate_tokens,
+)
+from .image_history import image_cut
 from .protocol import RuntimeContext, ToolContextEditRecord
 
 MIN_TOOL_RESULT_TOKENS = 512
@@ -18,13 +28,6 @@ TOOL_EDIT_LOW_WATER_MAX_TOKENS = 32_000
 TOOL_EDIT_MIN_BATCH_TOKENS = 16_000
 TOOL_EDIT_RECENT_HISTORY_BATCH_COUNT = 3
 TOOL_CONTEXT_EDIT_POLICY_VERSION = 2
-
-# Retention is independent of the per-result ceiling. Replay in chronological
-# order makes evictions stable when new history is appended or a session reopens.
-TOOL_IMAGE_HISTORY_HIGH = 10
-TOOL_IMAGE_HISTORY_LOW = 4
-TOOL_IMAGE_HISTORY_HIGH_BYTES = 32 * 1024 * 1024
-TOOL_IMAGE_HISTORY_LOW_BYTES = 16 * 1024 * 1024
 
 # 040 上线前的事件没有 ``context_retention`` 元数据。只为已知只读、可重放工具
 # 提供兼容判定；新事件以工具实现声明并落盘的元数据为准。未知工具默认 pinned。
@@ -48,6 +51,7 @@ LEGACY_RECOVERABLE_TOOL_NAMES = frozenset(
 class ToolProjectionStats:
     truncated: int = 0
     omitted: int = 0
+    image_groups_omitted: int = 0
     cleared: int = 0
     cleared_tokens: int = 0
     new_edit: ToolContextEditRecord | None = None
@@ -261,6 +265,7 @@ def project_tool_results(
     protect_last_history_turn: bool = True,
     allow_new_edit: bool = True,
     additional_cleared_result_uuids: tuple[str, ...] = (),
+    assemble: Callable[[list[Message]], list[Message]] | None = None,
 ) -> tuple[list[Message], ToolProjectionStats]:
     """限制 tool result 视图，并对陈旧可恢复结果执行高/低水位清理。"""
     threshold = runtime.budget.trigger_threshold
@@ -298,6 +303,10 @@ def project_tool_results(
             if can_clear:
                 tokens = estimate_tokens([projected[index]])
         if can_clear:
+            # With a rendered estimator, the full request prices the images
+            # separately. Otherwise keep the conservative unrendered fallback.
+            if runtime.request_assessment is not None or runtime.request_estimator is not None:
+                tokens -= estimate_attachment_allowance([projected[index]])
             tool_costs[index] = tokens
 
     new_edit: ToolContextEditRecord | None = None
@@ -320,6 +329,9 @@ def project_tool_results(
             if message.role == "tool" and message.uuid in prior_ids
         )
 
+    projected, image_groups_omitted = bound_tool_images(
+        projected, runtime=runtime, assemble=assemble
+    )
     omitted = 0
     if emergency and estimate_request_tokens(projected, runtime) > threshold:
         candidates = sorted(
@@ -352,12 +364,10 @@ def project_tool_results(
             if estimate_request_tokens(projected, runtime) <= threshold:
                 break
 
-    projected, image_omissions = bound_tool_images(projected)
-    omitted += image_omissions
-
     return projected, ToolProjectionStats(
         truncated=truncated,
         omitted=omitted,
+        image_groups_omitted=image_groups_omitted,
         cleared=cleared,
         cleared_tokens=cleared_tokens,
         new_edit=new_edit,
@@ -365,34 +375,55 @@ def project_tool_results(
     )
 
 
-def bound_tool_images(messages: list[Message]) -> tuple[list[Message], int]:
-    """Append within a bounded segment, then evict an old prefix as one batch.
-
-    Preserve complete result groups, especially a newly returned dialogue batch.
-    This is image eviction, not a generated summary; raw assets remain recoverable.
-    """
+def bound_tool_images(
+    messages: list[Message],
+    *,
+    runtime: RuntimeContext | None = None,
+    assemble: Callable[[list[Message]], list[Message]] | None = None,
+) -> tuple[list[Message], int]:
+    """Only change model history. Keep the full tool result available for recovery."""
+    indices = [i for i, msg in enumerate(messages) if msg.images]
+    if not indices:
+        return messages, 0
+    limits = image_history_limits(runtime.llm_client) if runtime else ImageHistoryLimits()
+    request = assemble(messages) if assemble else messages
+    cut = image_cut(messages, indices, request, limits)
     projected = list(messages)
-    omitted = 0
-    retained: list[int] = []
-    count = size = 0
-    for index, message in enumerate(messages):
-        if not message.images:
-            continue
-        retained.append(index)
-        count += len(message.images)
-        size += sum(ref.size_bytes for ref in message.images)
-        if count <= TOOL_IMAGE_HISTORY_HIGH and size <= TOOL_IMAGE_HISTORY_HIGH_BYTES:
-            continue
-        while len(retained) > 1 and (
-            count > TOOL_IMAGE_HISTORY_LOW or size > TOOL_IMAGE_HISTORY_LOW_BYTES
-        ):
-            old_index = retained.pop(0)
-            old = messages[old_index]
-            count -= len(old.images)
-            size -= sum(ref.size_bytes for ref in old.images)
-            projected[old_index] = _project_message(
-                old, old.content, stage="image_budget", original_tokens=estimate_tokens([old])
-            )
-            omitted += 1
+    for index in indices[:cut]:
+        projected[index] = _without_images(messages[index])
+    return projected, cut
 
-    return projected, omitted
+
+def _without_images(old: Message) -> Message:
+    return _project_message(
+        old, old.content, stage="image_budget", original_tokens=estimate_tokens([old])
+    )
+
+
+def relieve_image_pressure(
+    projected: list[Message],
+    runtime: RuntimeContext,
+    assemble: Callable[[list[Message]], list[Message]],
+) -> int:
+    """On overflow only, shrink a private projection before whole-turn compaction."""
+    indices = [i for i, message in enumerate(projected) if message.images]
+    if len(indices) < 2:
+        return 0
+    # Reassess complete requests instead of subtracting guessed costs from usage.
+    assess = (
+        runtime.candidate_assessment_factory()
+        if runtime.candidate_assessment_factory is not None
+        else lambda items: assess_request_budget(items, runtime)
+    )
+    target = max(0, runtime.budget.trigger_threshold - runtime.budget.buffer)
+    cut = 0
+    while len(indices) - cut > 1:
+        runtime.check_cancelled()
+        end = cut + (len(indices) - cut) // 2
+        for index in indices[cut:end]:
+            projected[index] = _without_images(projected[index])
+        cut = end
+        estimate = assess(assemble(projected))
+        if estimate.tokens <= target and not estimate.unknown_components:
+            break
+    return cut

@@ -51,6 +51,7 @@ const CATEGORY_ICONS: Record<ToolActivityCategory, LucideIcon> = {
   companionship: Heart,
   schedule: AlarmClock,
   application: AppWindow,
+  computer: AppWindow,
   persona: UserRoundPen,
   auth: KeyRound,
   other: Wrench,

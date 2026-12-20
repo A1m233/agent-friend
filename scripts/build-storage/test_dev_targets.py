@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -168,12 +169,79 @@ def test_dev_execution_environment_accounts_for_fixed_cache_and_probe(
 
     monkeypatch.setattr(module.managed_python, "stage_for_package", stage)
     monkeypatch.setattr(module.native_tools, "stage_for_package", stage)
+    monkeypatch.setattr(module.cua_driver, "stage_for_package", stage)
     monkeypatch.setattr(module.managed_python, "verify_prepared", lambda *_: None)
     monkeypatch.setattr(module.native_tools, "verify", lambda *_: None)
+    monkeypatch.setattr(module.cua_driver, "verify", lambda *_: None)
     module.main()
     assert not storage.inventory()["reservations"]
     monkeypatch.setattr(dependency_storage, "Storage", lambda *_: pytest.fail("unexpected growth"))
     module.main()
+
+
+def test_pre_driver_cache_only_needs_the_driver(storage, tmp_path, monkeypatch, capsys):
+    module = runner("execution-environment")
+    monkeypatch.setattr(
+        module, "os", SimpleNamespace(name="nt", environ={"LOCALAPPDATA": str(tmp_path)})
+    )
+    identity = hashlib.sha256(
+        module.managed_python.LOCK_PATH.read_bytes() + module.native_tools.LOCK_PATH.read_bytes()
+    ).hexdigest()
+    root = tmp_path / "agent-friend" / "dev-cache" / "execution-environment" / identity
+    (root / "python").mkdir(parents=True)
+    (root / "native").mkdir()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected replacement of an existing Python/native cache")
+
+    def stage(destination, *, cache_base, offline):
+        (reservation,) = storage.inventory()["reservations"]
+        (entry,) = reservation["volumes"][0]["paths"]
+        assert entry["role"] == "native-tools" and entry["requiredBytes"] == GIB // 8
+        assert destination == module.source_payload(root)
+        destination.mkdir()
+
+    monkeypatch.setattr(module.managed_python, "stage_for_package", unexpected)
+    monkeypatch.setattr(module.native_tools, "stage_for_package", unexpected)
+    monkeypatch.setattr(module.managed_python, "verify_prepared", lambda *_: None)
+    monkeypatch.setattr(module.native_tools, "verify", lambda *_: None)
+    monkeypatch.setattr(module.cua_driver, "stage_for_package", stage)
+    monkeypatch.setattr(module.cua_driver, "verify", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["run.py", "prepare", "--dev-storage"])
+    module.main()
+    assert Path(capsys.readouterr().out.strip()) == root
+
+
+def test_optional_driver_download_does_not_abort_dev_or_pass_explicit_verification(
+    storage, tmp_path, monkeypatch, capsys
+):
+    module = runner("execution-environment")
+    monkeypatch.setattr(
+        module, "os", SimpleNamespace(name="nt", environ={"LOCALAPPDATA": str(tmp_path)})
+    )
+
+    def stage(*args, **kwargs):
+        args[-1].mkdir(parents=True, exist_ok=True)
+
+    def download(*args, **kwargs):
+        raise OSError("network unavailable")
+
+    monkeypatch.setattr(module.managed_python, "stage_for_package", stage)
+    monkeypatch.setattr(module.native_tools, "stage_for_package", stage)
+    monkeypatch.setattr(module.managed_python, "verify_prepared", lambda *_: None)
+    monkeypatch.setattr(module.native_tools, "verify", lambda *_: None)
+    monkeypatch.setattr(module.cua_driver, "stage_for_package", download)
+    monkeypatch.setattr(sys, "argv", ["run.py", "prepare", "--dev-storage"])
+    module.main()
+    output = capsys.readouterr()
+    assert "Computer use disabled" in output.err
+    assert Path(output.out.strip()).is_dir()
+    monkeypatch.setattr(sys, "argv", ["run.py", "prepare"])
+    with pytest.raises(OSError, match="network unavailable"):
+        module.main()
+    monkeypatch.setattr(sys, "argv", ["run.py", "verify"])
+    with pytest.raises(RuntimeError, match="missing or invalid"):
+        module.main()
 
 
 def test_rust_check_honors_override_for_both_stages(storage, tmp_path, monkeypatch):

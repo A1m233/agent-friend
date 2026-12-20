@@ -237,6 +237,16 @@ def make_default_registry(
             )
         )
 
+    if approval_broker is not None and tool_execution_evidence_store is not None:
+        from ..computer_use.vendor import driver_available
+
+        if driver_available():
+            from ..computer_use.runtime import ComputerRuntime
+            from .builtin.computer_use.tool import ComputerActTool, ComputerObserveTool
+
+            computer = ComputerRuntime(approval_broker, attachment_store)
+            tools.extend((ComputerObserveTool(computer), ComputerActTool(computer)))
+
     if skill_service is not None:
         from .builtin.skills import SkillReadTool
 

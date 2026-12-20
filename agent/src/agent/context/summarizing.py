@@ -70,7 +70,7 @@ from .summary_prompt import (
     strip_analysis,
 )
 from .task_compaction import compact_task_history
-from .tool_projection import ToolProjectionStats, project_tool_results
+from .tool_projection import ToolProjectionStats, project_tool_results, relieve_image_pressure
 from .turns import preserve_latest_skill_catalog, recent_turn_start_candidates
 
 MAX_CONSECUTIVE_FAILURES = 3
@@ -259,9 +259,16 @@ class SummarizingContextManager:
             active_history,
             runtime,
             protect_last_history_turn=new_user_input is None,
+            assemble=parts.assemble,
         )
         folded_msgs = parts.assemble(projected_history)
         assessment = assess_request_budget(folded_msgs, runtime)
+        removed = 0
+        if assessment.tokens > threshold:
+            removed = relieve_image_pressure(projected_history, runtime, parts.assemble)
+            if removed:
+                folded_msgs = parts.assemble(projected_history)
+                assessment = assess_request_budget(folded_msgs, runtime)
         est = assessment.tokens
         control = runtime.compaction_control
         force = control is not None and control.mode == "compact_then_resume"
@@ -275,7 +282,8 @@ class SummarizingContextManager:
                     "folded": prior is not None,
                     "token_estimate": est,
                     "tool_results_truncated": projection.truncated,
-                    "tool_results_omitted": 0,
+                    "tool_results_omitted": projection.omitted,
+                    "tool_image_groups_omitted": projection.image_groups_omitted + removed,
                     "tool_results_cleared": projection.cleared,
                     "tool_result_cleared_tokens": projection.cleared_tokens,
                     "final_strategy": "summary" if prior is not None else "full",

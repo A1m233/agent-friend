@@ -33,6 +33,16 @@ class CommandApprovalDecisionBody(BaseModel):
     lifetime: Literal["once", "turn", "session", "persistent"] = "once"
 
 
+class ComputerApprovalDecisionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    session_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
+    allow: bool
+    lifetime: Literal["once", "turn"] = "once"
+    expected_version: int = Field(ge=1)
+
+
 class SessionApprovalModeBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -95,7 +105,12 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         session_id: str | None = Query(default=None, min_length=1),
         run_id: str | None = Query(default=None, min_length=1),
         kind: Literal[
-            "filesystem", "command", "desktop_application", "social_comment", "memory_maintenance"
+            "filesystem",
+            "command",
+            "desktop_application",
+            "social_comment",
+            "memory_maintenance",
+            "computer_use",
         ]
         | None = Query(default=None),
     ) -> dict[str, object]:
@@ -263,6 +278,37 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         ):
             raise HTTPException(status_code=404, detail=stale_detail)
         return {"accepted": True, "approval": pending_request.to_dict()}
+
+    @router.post("/approvals/{request_id}/computer-decision")
+    def decide_computer_approval(
+        request_id: str, body: ComputerApprovalDecisionBody
+    ) -> dict[str, object]:
+        broker = runtime.approval_broker
+        if broker is None:
+            raise HTTPException(status_code=503, detail="approval unavailable")
+        if not body.allow and body.lifetime != "once":
+            raise HTTPException(status_code=422, detail={"error": "approval_lifetime_not_enabled"})
+        pending = next(
+            (
+                item
+                for item in broker.pending(
+                    session_id=body.session_id, run_id=body.run_id, kind="computer_use"
+                )
+                if item.request_id == request_id
+            ),
+            None,
+        )
+        if pending is None or not broker.decide(
+            request_id,
+            CommandApprovalDecision(allow=body.allow),
+            session_id=body.session_id,
+            run_id=body.run_id,
+            expected_kind="computer_use",
+            lifetime=body.lifetime,
+            expected_version=body.expected_version,
+        ):
+            raise HTTPException(status_code=409, detail={"error": "approval_request_stale"})
+        return {"accepted": True, "approval": pending.to_dict()}
 
     @router.post("/approvals/{request_id}/application-decision")
     @router.post("/approvals/{request_id}/social-decision")

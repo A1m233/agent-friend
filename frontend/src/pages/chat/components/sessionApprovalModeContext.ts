@@ -1,7 +1,8 @@
 import { createContext, useContext } from "react";
+import type { ExecutionApprovalRequest } from "@/services/api/commandRuntime";
 
 export interface SessionAutoApprovalTarget {
-  kind: "command" | "filesystem" | "desktop_application" | "social_comment" | "memory_maintenance";
+  kind: ExecutionApprovalRequest["kind"] | "filesystem";
   requestId: string;
   sessionId: string;
   runId: string;

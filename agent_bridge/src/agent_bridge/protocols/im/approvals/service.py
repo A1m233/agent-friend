@@ -309,7 +309,7 @@ class IMApprovalService:
             return _STALE
         decision = (
             pending.fully_approved_decision()
-            if action.kind == "allow"
+            if action.kind in {"allow", "allow_turn"}
             else pending.cancelled_decision()
         )
         self._local_decisions.add(action.request_id)
@@ -321,11 +321,14 @@ class IMApprovalService:
                 run_id=action.run_id,
                 expected_kind=action.request_kind,
                 expected_version=action.request_version,
+                lifetime="turn" if action.kind == "allow_turn" else "once",
             )
         finally:
             self._local_decisions.discard(action.request_id)
         if not accepted:
             return _STALE
+        if action.kind == "allow_turn":
+            return "已允许本次任务在该应用内执行同类操作，等待执行结果。"
         return (
             "已批准该请求，等待执行结果。"
             if action.kind == "allow"
@@ -540,6 +543,10 @@ class IMApprovalService:
                 event_id=route.reply_event_id,
             )
             return
+        options: list[tuple[ActionKind, str]] = [("allow", "仅本次允许"), ("deny", "拒绝")]
+        if snapshot.get("can_allow_turn") is True:
+            options.append(("allow_turn", "本次任务允许同类操作"))
+        options.append(("page", "授权设置"))
         content = OutboundContent(
             chat_id=binding.key.chat_id,
             chat_scope=binding.key.chat_scope,
@@ -547,9 +554,7 @@ class IMApprovalService:
             reply_to_event_id=route.reply_event_id,
             text=text,
             text_format="markdown",
-            controls=self._buttons(
-                action, [("allow", "仅本次允许"), ("deny", "拒绝"), ("page", "授权设置")]
-            ),
+            controls=self._buttons(action, options),
         )
         await self._send_controls(route.provider, binding, content, group, request_id)
         if not any(

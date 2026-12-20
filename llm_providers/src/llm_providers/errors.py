@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .image_input import ImageHistoryLimits
     from .stream_events import LLMResponseDiagnostics, LLMUsage
 
 
@@ -106,6 +107,14 @@ class LLMBadRequestError(LLMError):
 
 class LLMImageInputUnsupportedError(LLMBadRequestError):
     """Explicit provider rejection of image input, without retaining provider text."""
+
+
+class LLMImageHistoryLimitError(LLMBadRequestError):
+    """An aggregate image limit rejected the input. Vision is still supported."""
+
+    def __init__(self, message: str, *, limits: ImageHistoryLimits) -> None:
+        super().__init__(message)
+        self.limits = limits
 
 
 class LLMUnsupportedParameterError(LLMBadRequestError):

@@ -175,6 +175,9 @@ export function SessionApprovalModeController({ children }: { children: ReactNod
               这也包括 Agent 显式申请的宿主用户命令和桌面应用打开请求，它们不受文件系统和网络沙箱限制。正常打开的桌面应用在任务结束或取消后仍会保留。
             </p>
             <p>
+              电脑操作可用时，Agent 还可查看窗口内容、获取截图、点击和输入。前台操作会占用键盘和鼠标。
+            </p>
+            <p>
               系统仍可能拒绝可识别的灾难性动作，但无法保证识别任意脚本内部的危险行为。
             </p>
             {riskCode ? <p className="text-warning">当前请求风险类别：{riskCode}</p> : null}

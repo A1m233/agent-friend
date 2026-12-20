@@ -15,6 +15,7 @@ from .budget import (
     CHARS_TO_TOKENS,
     IMAGE_ATTACHMENT_TOKENS,
     TOOL_IMAGE_TOKENS,
+    estimate_inline_image_tokens,
     estimate_tool_schema_tokens,
 )
 from .usage_components import ComponentCache, components, valid_digest
@@ -46,12 +47,13 @@ def estimate_rendered_tokens(
     messages: list[dict[str, Any]],
     *,
     file_tokens: int | None = None,
+    measure_images: bool = False,
 ) -> int:
     """Retain the existing character heuristic, including replayed reasoning.
 
     Role/JSON framing does not change the established fallback policy. Tool-call
-    structures do count, as in budget.estimate_tokens. Images use the established
-    attachment allowance rather than their encoded payload length.
+    structures do count, as in budget.estimate_tokens. Image-capable routes use
+    dimensions where available, never encoded payload length.
     """
 
     def cost(value: Any, image_tokens: int = IMAGE_ATTACHMENT_TOKENS) -> float:
@@ -65,6 +67,8 @@ def estimate_rendered_tokens(
                     raise ValueError("unmeasured_document_input")
                 return float(file_tokens)
             if value.get("type") in {"image_url", "input_image", "file"}:
+                if measure_images:
+                    return float(estimate_inline_image_tokens(value, image_tokens))
                 return float(image_tokens)
             if "text" in value:
                 return cost(value["text"])
@@ -216,7 +220,9 @@ class UsageAnchor:
         )
 
 
-def _estimate_delta(messages: list[dict[str, Any]], anchor: UsageAnchor) -> int | None:
+def _estimate_delta(
+    messages: list[dict[str, Any]], anchor: UsageAnchor, *, measure_images: bool = False
+) -> int | None:
     """Count only replayed output; unknown opaque deltas cannot spend an anchor."""
     tokens = 0
     for message in messages:
@@ -225,7 +231,7 @@ def _estimate_delta(messages: list[dict[str, Any]], anchor: UsageAnchor) -> int 
             return None
         details = message.get("reasoning_details")
         if not details:
-            tokens += estimate_rendered_tokens([message])
+            tokens += estimate_rendered_tokens([message], measure_images=measure_images)
             continue
         if (
             anchor.output_reasoning_digest == digest(details)
@@ -234,7 +240,9 @@ def _estimate_delta(messages: list[dict[str, Any]], anchor: UsageAnchor) -> int 
             # The output bound includes all reasoning items from this response.
             # Visible text/tool calls are estimated separately (conservative).
             tokens += anchor.output_reasoning_tokens
-            tokens += estimate_rendered_tokens([{**message, "reasoning_details": None}])
+            tokens += estimate_rendered_tokens(
+                [{**message, "reasoning_details": None}], measure_images=measure_images
+            )
         else:
             # Text-only reasoning is countable. A summary, signature, encrypted
             # payload or reasoning ID is not evidence for its underlying cost.
@@ -252,7 +260,7 @@ def _estimate_delta(messages: list[dict[str, Any]], anchor: UsageAnchor) -> int 
                 for item in details
             ):
                 return None
-            tokens += estimate_rendered_tokens([message])
+            tokens += estimate_rendered_tokens([message], measure_images=measure_images)
     return tokens
 
 
@@ -302,21 +310,26 @@ class InputBudgetCache(ComponentCache):
     Matching occurrence counts and whole-request ceilings still run per candidate.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, measure_images: bool = False) -> None:
         super().__init__()
+        self.measure_images = measure_images
         self._costs: dict[tuple[str, str | None, int | None], int | None] = {}
 
     def cost(self, key: str, payload: dict[str, Any], anchor: UsageAnchor) -> int | None:
         identity = (key, anchor.output_reasoning_digest, anchor.output_reasoning_tokens)
         if identity not in self._costs:
-            self._costs[identity] = _component_cost(payload, anchor)
+            self._costs[identity] = _component_cost(
+                payload, anchor, measure_images=self.measure_images
+            )
         return self._costs[identity]
 
 
-def _component_cost(payload: dict[str, Any], anchor: UsageAnchor) -> int | None:
+def _component_cost(
+    payload: dict[str, Any], anchor: UsageAnchor, *, measure_images: bool = False
+) -> int | None:
     if "_tool_schema" in payload:
         return estimate_tool_schema_tokens([payload["_tool_schema"]])
-    return _estimate_delta([payload], anchor)
+    return _estimate_delta([payload], anchor, measure_images=measure_images)
 
 
 def estimate_input(
@@ -377,7 +390,11 @@ def estimate_input(
                 len(messages) >= anchor.message_count
                 and digest(messages[: anchor.message_count]) == anchor.prefix
             ):
-                delta = _estimate_delta(messages[anchor.message_count :], anchor)
+                delta = _estimate_delta(
+                    messages[anchor.message_count :],
+                    anchor,
+                    measure_images=cache is not None and cache.measure_images,
+                )
                 if delta is not None:
                     return InputEstimate(
                         anchor.input_tokens + delta,
@@ -404,12 +421,17 @@ def _estimate_components(
     added = reused = delta = unknown = 0
     retained_opaque = False
     for key, payload in cache.components(messages, tools) if cache else components(messages, tools):
-        cost = cache.cost(key, payload, anchor) if cache else _component_cost(payload, anchor)
-        if remaining[key] > 0:
+        matched = remaining[key] > 0
+        if matched:
             remaining[key] -= 1
             reused += 1
-            if cost is None:
-                retained_opaque = True
+            # Measured images need no header read. Only opaque components
+            # affect whether a later full estimate must retain the anchor.
+            if not payload.get("reasoning_details") and not _has_documents([payload]):
+                continue
+        cost = cache.cost(key, payload, anchor) if cache else _component_cost(payload, anchor)
+        if matched:
+            retained_opaque |= cost is None
             continue
         added += 1
         if cost is None:

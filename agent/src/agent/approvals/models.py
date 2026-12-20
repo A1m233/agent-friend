@@ -18,10 +18,13 @@ ApprovalStatus = Literal[
     "failed",
 ]
 ApprovalLifetime = Literal["once", "turn", "session", "persistent"]
+# A tool request is always one-shot. Only an explicit human decision can
+# extend it, and only for a capability that supplies a trusted turn scope.
 ENABLED_APPROVAL_LIFETIMES: frozenset[ApprovalLifetime] = frozenset({"once"})
 SessionApprovalMode = Literal["per_request", "session_auto", "auto_review", "full_access"]
 ApprovalDecisionSource = Literal[
     "user_once",
+    "user_turn",
     "user_enable_session_auto",
     "session_auto",
     "request_auto",
@@ -30,6 +33,24 @@ ApprovalDecisionSource = Literal[
     "full_access",
 ]
 RiskLevel = Literal["normal", "catastrophic"]
+
+
+@dataclass(frozen=True)
+class TurnApprovalScope:
+    """Host-defined resource and action classes covered by one manual decision."""
+
+    target: str
+    operation: str
+    flags: frozenset[str]
+    actions: frozenset[str]
+
+    def covers(self, other: TurnApprovalScope) -> bool:
+        return (
+            self.target == other.target
+            and self.operation == other.operation
+            and self.flags == other.flags
+            and other.actions <= self.actions
+        )
 
 
 @dataclass(frozen=True)

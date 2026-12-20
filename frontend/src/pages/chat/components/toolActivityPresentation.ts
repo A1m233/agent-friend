@@ -18,6 +18,7 @@ export type ToolActivityCategory =
   | "companionship"
   | "schedule"
   | "application"
+  | "computer"
   | "persona"
   | "auth"
   | "other";
@@ -66,6 +67,7 @@ const CATEGORY_LABELS: Record<ToolActivityCategory, string> = {
   companionship: "自主陪伴",
   schedule: "安排时间",
   application: "打开应用",
+  computer: "使用电脑",
   persona: "编辑人格",
   auth: "平台登录",
   other: "其它操作",
@@ -246,6 +248,30 @@ function summaryFor(block: ToolBlock, args: Record<string, unknown>): string {
       const reason = asString(args.reason);
       return reason ? normalizedText(reason) : "打开桌面应用";
     }
+    case "computer_observe": {
+      const operation = !args.window_ref ? "查找桌面窗口" : args.screenshot ? "查看窗口截图和控件" : "查看窗口控件";
+      return operation + quoted(asString(args.reason));
+    }
+    case "computer_act": {
+      const count = Array.isArray(args.actions) ? ` · 共 ${args.actions.length} 项` : "";
+      const operation = args.foreground === true ? "前台操作" : "后台操作";
+      const result = parseObject(block.result);
+      if (result.status === "failed") return `${operation}未执行${quoted(asString(args.reason))}`;
+      if (result.status === "interrupted") {
+        const progress = [
+          `${operation}中断`,
+          typeof result.sent_count === "number" && `已发出 ${result.sent_count} 项`,
+          typeof result.unknown_index === "number" && `第 ${result.unknown_index} 项待核实`,
+          typeof result.unattempted_count === "number" && `${result.unattempted_count} 项未执行`,
+        ];
+        return progress.filter(Boolean).join(" · ");
+      }
+      if (result.status === "dispatched" && typeof result.sent_count === "number") {
+        return `${operation}已发出 ${result.sent_count} 项${quoted(asString(result.application))}`;
+      }
+      const title = block.status === "running" && args.foreground === true ? "将占用前台键盘和鼠标" : operation;
+      return title + count + quoted(asString(args.reason));
+    }
     case "write_stdin":
       return "与本地进程交互";
     case "terminate_command":
@@ -280,6 +306,7 @@ function categoryFor(name: string): ToolActivityCategory {
   if (name === "manage_companionship") return "companionship";
   if (name === "schedule_next_wake" || name === "scheduled_task_manage") return "schedule";
   if (name === "launch_desktop_application") return "application";
+  if (name === "computer_observe" || name === "computer_act") return "computer";
   if (name === "propose_persona") return "persona";
   if (name === "request_social_auth") return "auth";
   if (FILESYSTEM_READ_TOOLS.has(name)) return "read";
@@ -357,6 +384,11 @@ export function toolActivityStatus(blocks: ToolBlock[]): ToolActivityStatus {
 export function toolActivitySummary(blocks: ToolBlock[], live = true): string {
   if (blocks.length === 0) return "工具活动";
   if (blocks.length === 1) return toolPresentation(blocks[0]).summary;
+  if (live) {
+    const foreground = blocks.find((block) => block.name === "computer_act"
+      && block.status === "running" && parseObject(block.args).foreground === true);
+    if (foreground) return toolPresentation(foreground).summary;
+  }
   const status = toolActivityStatus(blocks);
   const categories = [...new Set(blocks.map((block) => toolPresentation(block).category))];
   const visible = categories.slice(0, 3).map((category) => CATEGORY_LABELS[category]);

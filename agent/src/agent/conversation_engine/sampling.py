@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable, Generator, Iterator
 from typing import TYPE_CHECKING, Any
 
+from llm_providers.errors import LLMImageHistoryLimitError
 from llm_providers.image_output import LLMImageResult, LLMImageStart
 from llm_providers.multimodal.tool_images import record_image_rejection
 from llm_providers.protocol import DEFAULT_MODEL_RETRIES
@@ -301,7 +302,13 @@ class ModelStream:
                 discarded = self.pending.discard()
                 if discarded is not None:
                     yield discarded
-                current_messages = yield from rebuild()
+                rebuilt = yield from rebuild()
+                if isinstance(exc, LLMImageHistoryLimitError) and rebuilt == current_messages:
+                    discarded = self.pending.discard()
+                    if discarded is not None:
+                        yield discarded
+                    raise
+                current_messages = rebuilt
             except LLMEmptyResponseError as exc:
                 if (
                     image_only_completion

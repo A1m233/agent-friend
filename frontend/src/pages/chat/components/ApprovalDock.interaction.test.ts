@@ -3,7 +3,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CommandApprovalRequest, CommandRuntimeStatus } from "@/services/api/commandRuntime";
+import type { CommandApprovalRequest, CommandRuntimeStatus, ComputerApprovalRequest } from "@/services/api/commandRuntime";
 
 const mocks = vi.hoisted(() => ({
   decide: vi.fn(), pending: vi.fn(), processes: vi.fn(), status: vi.fn(),
@@ -78,6 +78,11 @@ describe("ApprovalDock command decision interaction", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    });
     useCommandRuntimeStore.getState().clear();
     request = approval();
     useCommandRuntimeStore.setState({
@@ -108,6 +113,55 @@ describe("ApprovalDock command decision interaction", () => {
     expect(found).toBeDefined();
     return found!;
   }
+
+  it.each([
+    ["本任务允许同类操作", true, "turn"], ["仅本次允许", true, "once"], ["拒绝", false, "once"],
+  ] as const)("shows the ordered input batch and submits %s without changing the session", async (label, allow, lifetime) => {
+    const computer: ComputerApprovalRequest = {
+      ...request, kind: "computer_use", can_allow_turn: true, version: 7,
+      details: {
+        operation: "act", application: "Notes", window_title: "Draft A", foreground: true, screenshot: true,
+        actions: [
+          { type: "click", element_id: "field-1", target_role: "Edit", target_label: "正文" },
+          { type: "type_text", text: "a\nb" },
+          { type: "hotkey", keys: ["ctrl", "s"] },
+        ],
+      },
+    };
+    useCommandRuntimeStore.setState({ approvals: { [request.request_id]: computer } });
+    await mount();
+    expect(container.textContent).toContain("将占用前台键盘和鼠标");
+    expect(container.textContent).toContain("Notes");
+    expect(container.textContent).toContain("Draft A");
+    expect(container.textContent).toContain("读取控件和窗口截图");
+    expect(container.textContent).toContain("此应用实例的其他窗口");
+    expect([...container.querySelectorAll("p")].map((p) => p.textContent).filter((s) => /^\d+\./.test(s ?? ""))).toEqual([
+      '1. 点击 · 控件 "field-1" · 控件类型 "Edit" · 控件名称 "正文"',
+      '2. 输入文字 · 内容 "a\\nb"',
+      '3. 快捷键 · 组合键 ["ctrl","s"]',
+    ]);
+    mocks.decide.mockResolvedValue({
+      ...computer, can_allow_turn: false, status: allow ? "approved" : "denied", version: 8,
+      decision_source: lifetime === "turn" ? "user_turn" : "user_once",
+    });
+    await act(async () => button(label).click());
+    expect(mocks.decide).toHaveBeenCalledExactlyOnceWith(computer, allow, lifetime);
+    expect(mocks.requestSessionAuto).not.toHaveBeenCalled();
+    expectApprovalRemoved();
+  });
+
+  it("keeps discovery once-only with no foreground claim", async () => {
+    const computer: ComputerApprovalRequest = {
+      ...request, kind: "computer_use", can_allow_turn: false,
+      details: { operation: "discover", application: "", window_title: "", foreground: false,
+        screenshot: false, actions: [] },
+    };
+    useCommandRuntimeStore.setState({ approvals: { [request.request_id]: computer } });
+    await mount();
+    expect(container.textContent).toContain("列出当前桌面的应用和窗口标题");
+    expect(container.textContent).not.toContain("本任务允许同类操作");
+    expect(container.textContent).not.toContain("占用前台");
+  });
 
   it("turns a silent automatic review into the existing manual card and uses its decision", async () => {
     const reviewing: CommandApprovalRequest = {

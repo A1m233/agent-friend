@@ -434,6 +434,7 @@ class RequestCommit:
                 self.measurements.last_context_notes.get("compacted")
                 or int(self.measurements.last_context_notes.get("dropped_count") or 0) > 0
                 or int(self.measurements.last_context_notes.get("tool_results_omitted") or 0) > 0
+                or self.measurements.last_context_notes.get("tool_image_groups_omitted")
             ):
                 rewrite_reason = "context_rewritten"
             prepared_history = self._session_model_history.prepare(

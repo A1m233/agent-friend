@@ -928,11 +928,7 @@ def _assemble_runtime(
 
     approval_broker.automatic.stop_run = stop_denied_run
     agent_runtime.add_terminal_observer(
-        lambda snapshot: (
-            approval_broker.automatic.finish_run(snapshot.session_id, snapshot.run_id)
-            if approval_broker.automatic is not None
-            else None
-        )
+        lambda snapshot: approval_broker.finish_run(snapshot.session_id, snapshot.run_id)
     )
 
     def release_execution_environment(context: PostTurnContext) -> None:

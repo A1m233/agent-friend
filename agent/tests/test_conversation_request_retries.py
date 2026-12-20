@@ -11,17 +11,23 @@ from typing import Any, cast
 import pytest
 from agent.approvals.models import SessionApprovalModeState
 from agent.attachments import AttachmentRef
-from agent.context.errors import ContextCompactionUnavailableError
+from agent.context.errors import ContextCompactionUnavailableError, ContextInputTooLargeError
 from agent.image_reading import ImageReadingService
 from agent.message_references import QuotedTextLocator, QuotedTextReference, QuotedTextSource
 from agent.sessions.mutations import append_to_session
 from agent.time_provider import CallableTimeProvider
 from agent.tools.protocol import ToolResult
 from llm_providers.connections.directory import custom_tool_image_capabilities
-from llm_providers.errors import LLMImageInputUnsupportedError
-from llm_providers.multimodal.tool_images import ToolImageSupport
+from llm_providers.errors import LLMImageHistoryLimitError, LLMImageInputUnsupportedError
+from llm_providers.multimodal.tool_images import (
+    ImageHistoryLimits,
+    ToolImageSupport,
+    image_history_limits,
+    supports_tool_images,
+)
+from llm_providers.spec import ResponsesRoute
 
-from agent import AttachmentStore, Event
+from agent import AttachmentStore, Conversation, Event
 from llm_providers import (
     LLMContextWindowError,
     LLMEmptyResponseError,
@@ -202,23 +208,31 @@ def test_retry_keeps_tool_groups_and_no_tool_finalization(tmp_path: Path) -> Non
     assert len(tool.seen_args) == 2
 
 
-def test_rejected_tool_image_keeps_original_and_reprojects_once(tmp_path: Path) -> None:
+def _image_conversation(
+    tmp_path: Path, model: _ImageModel, *group_sizes: int
+) -> tuple[Conversation, SpySocialAuthRequestTool]:
     assets = AttachmentStore(tmp_path / "assets")
     image = ImageReadingService(assets).snapshot(png(), display_name="sample.png").image
 
     class ImageFixture(SpySocialAuthRequestTool):
         def invoke(self, args: dict[str, Any]) -> ToolResult:
+            count = group_sizes[len(self.seen_args)]
             self.seen_args.append(args)
-            return ToolResult("sample image", images=(image,))
+            return ToolResult(f"snapshot {len(self.seen_args)}", images=(image,) * count)
 
-    model = _ImageModel(
-        _action("once"), LLMImageInputUnsupportedError("unsupported"), _reply("no image")
-    )
     tool = ImageFixture()
     conv = _conversation(tmp_path, model, model, tool)
     adapter = MultimodalInputAdapter(open_asset=assets.open)
     conv._message_renderer = adapter.render_message
     conv._message_budget_renderer = adapter.render_budget_message
+    return conv, tool
+
+
+def test_rejected_tool_image_keeps_original_and_reprojects_once(tmp_path: Path) -> None:
+    model = _ImageModel(
+        _action("once"), LLMImageInputUnsupportedError("unsupported"), _reply("no image")
+    )
+    conv, tool = _image_conversation(tmp_path, model, 1)
     list(conv.stream("inspect", user_event_id="input", run_id="run"))
     _, first, retry = model.requests
     assert "data:image/png;base64," in str(first.messages)
@@ -227,8 +241,84 @@ def test_rejected_tool_image_keeps_original_and_reprojects_once(tmp_path: Path) 
     assert len(tool.seen_args) == 1
     assert [m["tool_call_id"] for m in retry.messages if m["role"] == "tool"] == ["once"]
     history = conv._session_model_history.snapshot()
-    assert [m.images for m in history if m.role == "tool"] == [(image,)]
+    (source,) = [m for m in conv.session.business_llm_messages if m.role == "tool"]
+    assert len(source.images) == 1
+    assert [m.images for m in history if m.role == "tool"] == [source.images]
     assert "未提供" not in next(m.content for m in history if m.role == "tool")
+
+
+def _limit(count: int) -> LLMImageHistoryLimitError:
+    return LLMImageHistoryLimitError("image limit", limits=ImageHistoryLimits(max_count=count))
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_image_limit_rebuilds_history_without_rerunning_tools(tmp_path: Path, native: bool) -> None:
+    model = _ImageModel(
+        _action("a"),
+        _reply("one"),
+        _action("b"),
+        _reply("two"),
+        _action("c"),
+        _limit(4),
+        _reply("three"),
+        _reply("next"),
+    )
+    if native:
+        model.spec = replace(
+            model.spec, responses=ResponsesRoute(model="fixture", api_base="https://unused.invalid")
+        )
+    conv, tool = _image_conversation(tmp_path, model, 1, 1, 3)
+    for key in ("a", "b", "c"):
+        list(conv.stream(f"inspect {key}", user_event_id=f"user-{key}", run_id=key))
+    rejected, retry = model.requests[-2:]
+    assert rejected.control.retry_attempt_offset == 0
+    assert retry.control.retry_attempt_offset == 1
+    assert rejected.control.retry_limit is not None
+    assert retry.control.retry_limit == rejected.control.retry_limit - 1
+    assert retry.tools == rejected.tools and retry.settings == rejected.settings
+
+    # The Chat transport moves tool images into separate evidence messages.
+    def stable_inputs(request: ModelRequest) -> list[dict[str, Any]]:
+        return [
+            m
+            for m in request.messages
+            if m["role"] != "tool" and not isinstance(m["content"], list)
+        ]
+
+    assert stable_inputs(retry) == stable_inputs(rejected)
+    before = [m for m in rejected.messages if m["role"] == "tool"]
+    after = [m for m in retry.messages if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in after] == ["a", "b", "c"]
+    assert str(rejected.messages).count("data:image/") == 5
+    assert str(retry.messages).count("data:image/") == 3
+    assert after[-1] == before[-1]
+    source = [m for m in conv.session.business_llm_messages if m.role == "tool"]
+    assert [len(m.images) for m in source] == [1, 1, 3]
+    for original, projected in zip(source[:2], after[:2], strict=True):
+        assert original.content in projected["content"]
+        assert f"result_ref={original.uuid}" in projected["content"]
+        assert "data:image/" not in projected["content"]
+    assert image_history_limits(model).max_count == 4 and supports_tool_images(model)
+    list(conv.stream("check again", user_event_id="user-d", run_id="d"))
+    assert [m for m in model.requests[-1].messages if m["role"] == "tool"] == after
+    assert len(tool.seen_args) == 3
+
+
+@pytest.mark.parametrize(
+    ("size", "limit", "error"),
+    [(2, 1, ContextInputTooLargeError), (1, 2, LLMImageHistoryLimitError)],
+)
+def test_image_limit_never_resends_unchanged_or_split_group(
+    tmp_path: Path, size: int, limit: int, error: type[Exception]
+) -> None:
+    model = _ImageModel(_action("only"), _limit(limit), _reply("unexpected"))
+    conv, tool = _image_conversation(tmp_path, model, size)
+    with pytest.raises(error):
+        list(conv.stream("inspect", user_event_id="input", run_id="run"))
+    assert len(model.requests) == 2
+    assert len(tool.seen_args) == 1
+    assert supports_tool_images(model)
+    assert [len(m.images) for m in conv.session.business_llm_messages if m.role == "tool"] == [size]
 
 
 def test_rejected_retries_do_not_publish_host_advice(tmp_path: Path) -> None:
@@ -248,16 +338,17 @@ def test_rejected_retries_do_not_publish_host_advice(tmp_path: Path) -> None:
     assert "response_recovery" not in str(final)
 
 
-def test_permission_change_invalidates_retry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rejection", [LLMContextWindowError("capacity"), _limit(2)])
+def test_permission_change_invalidates_retry(tmp_path: Path, rejection: Exception) -> None:
     state = SessionApprovalModeState()
 
-    class RevokedModel(_BoundModel):
+    class RevokedModel(_ImageModel):
         def stream(self, request: ModelRequest) -> Iterator[LLMStreamEvent]:
             nonlocal state
             state = SessionApprovalModeState("auto_review", 1)
             yield from super().stream(request)
 
-    model = RevokedModel(LLMContextWindowError("capacity"), _reply("unexpected"))
+    model = RevokedModel(rejection, _reply("unexpected"))
     conv = _conversation(tmp_path, model, model, SpySocialAuthRequestTool())
     conv._approval_mode_provider = lambda: state
     with pytest.raises(ContextCompactionUnavailableError) as error:

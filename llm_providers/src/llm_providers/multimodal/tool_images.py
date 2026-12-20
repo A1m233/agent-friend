@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from threading import Lock
 
 from ..catalog import ModelRouteCapabilities, model_capabilities
+from ..errors import LLMImageHistoryLimitError, LLMImageInputUnsupportedError
+from ..image_input import ImageHistoryLimits as ImageHistoryLimits
 from ..protocol import LanguageModel
 from ..spec import ProviderSpec
 
@@ -18,6 +21,29 @@ class ToolImageSupport:
     """
 
     rejected: bool = False
+    limits: ImageHistoryLimits = field(default_factory=ImageHistoryLimits)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def tighten(self, cap: ImageHistoryLimits) -> bool:
+        def lower(old: int | None, new: int | None) -> int | None:
+            if new is None or new <= 0:
+                return old
+            return min(old, new) if old is not None else new
+
+        with self._lock:
+            merged = ImageHistoryLimits(
+                max_count=lower(self.limits.max_count, cap.max_count),
+                max_bytes=lower(self.limits.max_bytes, cap.max_bytes),
+            )
+            if merged == self.limits:
+                return False
+            self.limits = merged
+            return True
+
+
+def image_history_limits(client: LanguageModel) -> ImageHistoryLimits:
+    support = getattr(client, "tool_image_support", None)
+    return support.limits if isinstance(support, ToolImageSupport) else ImageHistoryLimits()
 
 
 def tool_image_spec(client: LanguageModel) -> ProviderSpec | None:
@@ -47,15 +73,15 @@ def supports_tool_images(client: LanguageModel) -> bool:
 
 
 def record_image_rejection(client: LanguageModel, error: Exception) -> bool:
-    """Only explicit modality rejections may disable optional image transport."""
+    """Return whether reprojection can help. Limit errors never disable vision."""
     if not supports_tool_images(client):
-        return False
-    from ..errors import LLMImageInputUnsupportedError
-
-    if not isinstance(error, LLMImageInputUnsupportedError):
         return False
     support = getattr(client, "tool_image_support", None)
     if not isinstance(support, ToolImageSupport):
+        return False
+    if isinstance(error, LLMImageHistoryLimitError):
+        return support.tighten(error.limits)
+    if not isinstance(error, LLMImageInputUnsupportedError):
         return False
     support.rejected = True
     return True

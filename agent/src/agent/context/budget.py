@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 from typing import TYPE_CHECKING, Any
@@ -43,6 +44,33 @@ IMAGE_ATTACHMENT_TOKENS = 1536
 
 TOOL_IMAGE_TOKENS = 16_384
 """Uncalibrated allowance for bounded tool snapshots; not a universal token upper bound."""
+
+
+def estimate_inline_image_tokens(block: dict[str, Any], fallback: int) -> int:
+    """Budget a rendered image without changing it or fetching a remote reference."""
+    image = block.get("image_url")
+    url = image.get("url") if isinstance(image, dict) else image
+    if not isinstance(url, str) or not url.startswith("data:image/"):
+        return fallback
+    start = url.find(",", 0, 64) + 1
+    if not start or not url[:start].endswith(";base64,"):
+        return fallback
+    # Avoid materializing a second copy of a multi-MiB snapshot. A large JPEG
+    # metadata segment can put the dimensions beyond this prefix.
+    try:
+        prefix = base64.b64decode(url[start : start + 65_536], validate=True)
+    except ValueError:
+        return fallback
+    from ..image_reading.service import image_header_size
+
+    size = image_header_size(prefix)
+    if size is None:
+        return fallback
+    width, height = size
+    # Local allowance, not a provider tariff. Budget two tokens per 32px patch
+    # with a minimum for small images until the provider reports actual usage.
+    patches = ((width + 31) // 32) * ((height + 31) // 32)
+    return max(IMAGE_ATTACHMENT_TOKENS, patches * 2)
 
 
 def estimate_tokens(messages: list[Message]) -> int:

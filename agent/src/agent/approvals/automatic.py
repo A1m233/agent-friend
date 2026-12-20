@@ -222,7 +222,10 @@ class AutomaticApprovals:
                 # Review context contains a live model binding and transient evidence;
                 # receipts retain the action/assessment only, not that capability.
                 request.review_context = None
-                self._receipts[request.request_id] = request
+                # A window observation expires at dispatch or run end. Its
+                # coordinates cannot describe an exact action in a later run.
+                if request.kind != "computer_use":
+                    self._receipts[request.request_id] = request
                 # Only keep recent receipts for user retry; durable audit is the existing event stream.
                 if len(self._receipts) > 500:
                     removed = next(iter(self._receipts))

@@ -137,25 +137,36 @@ class ToolBatchExecutor:
                     if post_hook is not None and legacy_hook_invoker is None:
                         post_hook(item.call["name"], item.public_args, result.result)
             except BaseException as exc:
-                if collected is not None and getattr(exc, "cancellation", None):
-                    # A later parallel read can already have a result when the first
-                    # one is stopped. Snapshot it before signalling any callbacks.
-                    for item in pending[len(results) - batch_start :]:
-                        future = item.future
-                        if (
-                            future is not None
-                            and future.done()
-                            and not future.cancelled()
-                            and future.exception() is None
-                        ):
-                            results.append(self._finish(item, None))
+                cancellation = getattr(exc, "cancellation", None)
+                first_uncollected = (
+                    len(results) - batch_start
+                    if collected is not None and cancellation
+                    else len(pending)
+                )
+                # Freeze the set of completed calls before cancellation callbacks
+                # can release a blocked worker and make a late success look timely.
+                ready = {
+                    index: self._finish(item, None)
+                    for index, item in enumerate(pending)
+                    if index >= first_uncollected
+                    and item.future is not None
+                    and item.future.done()
+                    and not item.future.cancelled()
+                    and item.future.exception() is None
+                }
                 # Cancel every in-flight sibling, including reads whose result
                 # has not yet reached the ordered result collector.
-                for item in pending:
-                    if item.control is not None:
-                        item.control.cancel("run_cancelled")
+                for index, item in enumerate(pending):
+                    progress = (
+                        item.control.cancel_and_snapshot("run_cancelled") if item.control else None
+                    )
                     if item.future is not None:
                         item.future.cancel()
+                    if index in ready:
+                        results.append(ready[index])
+                    elif index >= first_uncollected and progress is not None:
+                        reason = str(getattr(cancellation, "reason", type(exc).__name__))
+                        results.append(self._cancelled_result(item, progress, reason))
                 raise
         return results
 
@@ -275,15 +286,33 @@ class ToolBatchExecutor:
                 continue
 
     @staticmethod
+    def _cancelled_result(pending: _Pending, progress: ToolResult, reason: str) -> ExecutedToolCall:
+        result = replace(
+            progress,
+            meta={
+                "executed": "unknown",
+                "semantic_status": "unknown",
+                **progress.meta,
+                "error_kind": "run_cancelled",
+                "transaction_status": "interrupted",
+                "result_origin": "runtime_cancellation",
+                "reason_code": reason,
+            },
+        )
+        return ExecutedToolCall(pending.call, result, time.monotonic() - pending.started_at)
+
+    @staticmethod
     def _timeout_result(pending: _Pending) -> ExecutedToolCall:
         assert pending.future is not None
-        if pending.control is not None:
-            pending.control.cancel("tool_timeout")
+        progress = pending.control.cancel_and_snapshot("tool_timeout") if pending.control else None
         pending.future.cancel()
         result = ToolResult(
-            text="工具在限定时间内没有返回，未取得可用证据。",
+            text=progress.text
+            if progress is not None
+            else "工具在限定时间内没有返回，未取得可用证据。",
             is_error=True,
             meta={
+                **(progress.meta if progress is not None else {}),
                 "error_kind": "timeout",
                 "underlying_cancelled": pending.future.cancelled(),
             },

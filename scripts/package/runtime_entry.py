@@ -1599,6 +1599,23 @@ def _smoke_desktop_applications() -> dict[str, Any]:
     }
 
 
+def _smoke_computer_driver() -> dict[str, Any]:
+    """Start only the product driver and check stdio MCP discovery without desktop calls."""
+    from agent.computer_use.vendor import DRIVER_VERSION, driver_executable
+
+    if not getattr(sys, "frozen", False) and not os.environ.get(
+        "AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT"
+    ):
+        return {"status": "not-configured", "source_mode": True}
+    executable = driver_executable()
+    if executable is None:
+        raise RuntimeError("Cua Driver is missing or did not match the pinned Windows release")
+    from agent.computer_use.transport import check_driver
+
+    check_driver(executable)
+    return {"version": DRIVER_VERSION, "stdio_discovery": True}
+
+
 def _doctor() -> int:
     checks: dict[str, dict[str, Any]] = {}
     modules = (
@@ -1817,6 +1834,13 @@ def _doctor() -> int:
         checks["capability:desktop_application_launch"] = {"ok": False, "error": str(exc)}
     else:
         checks["capability:desktop_application_launch"] = {"ok": True, **application_details}
+
+    try:
+        driver_details = _smoke_computer_driver()
+    except Exception as exc:
+        checks["capability:computer_use_driver"] = {"ok": False, "error": str(exc)}
+    else:
+        checks["capability:computer_use_driver"] = {"ok": True, **driver_details}
 
     try:
         managed_environment_details = _smoke_managed_execution_environment()

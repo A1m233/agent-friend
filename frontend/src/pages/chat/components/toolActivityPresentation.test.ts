@@ -30,6 +30,36 @@ it("keeps image results in the ordinary grouped tool disclosure", () => {
 });
 
 describe("tool activity presentation", () => {
+  it("keeps foreground impact visible in a collapsed group without exposing input text", () => {
+    const observe = tool("observe", "computer_observe", {
+      args: JSON.stringify({ window_ref: "window1", screenshot: true }),
+    });
+    const act = tool("act", "computer_act", {
+      status: "running",
+      args: JSON.stringify({ foreground: true, reason: "编辑草稿", actions: [
+        { type: "click", element_id: "field" }, { type: "type_text", text: "private draft" },
+      ] }),
+    });
+    expect(toolPresentation(observe)).toMatchObject({ category: "computer", summary: "查看窗口截图和控件" });
+    expect(toolActivitySummary([observe, act])).toEqual("将占用前台键盘和鼠标 · 共 2 项「编辑草稿」");
+    expect(toolActivitySummary([observe, act], false)).not.toContain("将占用");
+    expect(toolPresentation({ ...act, status: "done", result: JSON.stringify({
+      status: "dispatched", sent_count: 2, application: "Notes",
+    }) }).summary).toBe("前台操作已发出 2 项「Notes」");
+    expect(toolPresentation({ ...act, status: "error", result: JSON.stringify({
+      status: "failed", sent_count: 0, code: "approval_denied",
+    }) }).summary).toBe("前台操作未执行「编辑草稿」");
+  });
+
+  it("distinguishes issued, uncertain and untouched actions when a batch is interrupted", () => {
+    const interrupted = tool("act", "computer_act", { status: "error", result: JSON.stringify({
+      status: "interrupted", sent_count: 1, unknown_index: 2, unattempted_count: 3,
+    }) });
+    expect(toolPresentation(interrupted)).toMatchObject({
+      summary: "后台操作中断 · 已发出 1 项 · 第 2 项待核实 · 3 项未执行", status: "error",
+    });
+  });
+
   it("groups adjacent ordinary tools and keeps a stable id as the group grows", () => {
     const first = tool("call-1", "web_search", { args: JSON.stringify({ query: "Codex" }) });
     const second = tool("call-2", "web_fetch");

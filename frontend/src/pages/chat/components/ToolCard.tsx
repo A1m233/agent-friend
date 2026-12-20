@@ -673,7 +673,9 @@ export function ToolCard({
       <div className="flex items-center gap-2">
         <StatusDot tone={meta.tone} pulse={isPrimaryActivity !== false && meta.pulse} />
         <span className="font-medium text-fg">{block.name}</span>
-        <span className={cn("ml-auto", meta.text)}>{meta.label}</span>
+        <span className={cn("ml-auto", meta.text)}>
+          {block.name === "computer_act" && block.status === "done" ? "已返回操作回执" : meta.label}
+        </span>
       </div>
       {hasDetails && embedded && (
         <ToolDetails block={block} args={args} />

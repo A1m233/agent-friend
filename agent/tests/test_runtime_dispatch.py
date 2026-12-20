@@ -1203,6 +1203,60 @@ def test_cancelled_tool_is_closed_before_same_process_followup(tmp_path: Path) -
     assert any("<turn_aborted>" in str(item.get("content")) for item in followup)
 
 
+@pytest.mark.parametrize("worker_stops", [False, True])
+def test_cancelled_tool_preserves_progress_and_does_not_replay_on_followup(
+    tmp_path: Path, worker_stops: bool
+) -> None:
+    from agent.runtime.cancellation import CancellationToken, CancelReason, RunCancelled
+
+    token = CancellationToken()
+
+    class PartialTool(_BlockingTool):
+        supports_invocation_control: ClassVar[bool] = True
+
+        def invoke(self, args: dict[str, Any]) -> ToolResult:
+            control = args[TOOL_INVOCATION_CONTROL_ARG]
+            control.set_interruption_result(
+                lambda reason: ToolResult(
+                    json.dumps({"code": reason, "sent_count": 1, "unknown_index": 2}),
+                    is_error=True,
+                )
+            )
+            control.add_cancel_callback(lambda _: self.release.set())
+            token.cancel(CancelReason.EXPLICIT_REQUEST)
+            if worker_stops:
+                self.invocations += 1
+                self.completed.set()
+                control.check_cancelled()
+            return super().invoke(args)
+
+    tool = PartialTool()
+    fake = _ScriptedLLMClient(
+        script=[
+            [LLMToolCallDelta(0, "batch", tool.name, "{}"), LLMTurnDone(stop_reason="tool_use")],
+            [LLMTextDelta(text="continued"), LLMTurnDone(stop_reason="end_turn")],
+        ]
+    )
+    conv = _make_conversation(tmp_path, fake_llm=fake, tool_registry=ToolRegistry([tool]))
+    with pytest.raises(RunCancelled):
+        list(conv.stream("start", run_id="run", cancel_check=token.raise_if_cancelled))
+    assert tool.completed.wait(2)
+    (result,) = [event.payload for event in conv.session.events if event.type == "tool_call_result"]
+    assert result["is_error"] and result["transaction_status"] == "interrupted"
+    assert result["error_code"] == "run_cancelled"
+    assert result["reason_code"] == "explicit_request"
+    assert result["executed"] == "unknown"
+    assert json.loads(result["content"]) == {
+        "code": "run_cancelled",
+        "sent_count": 1,
+        "unknown_index": 2,
+    }
+    list(conv.stream("follow up", run_id="follow-up"))
+    assert tool.invocations == 1
+    (message,) = [item for item in fake.received[1] if item.get("tool_call_id") == "batch"]
+    assert result["content"] in message["content"]
+
+
 def test_cancelled_command_restores_persisted_partial_output_before_followup(
     tmp_path: Path,
 ) -> None:

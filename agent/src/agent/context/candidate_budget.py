@@ -17,8 +17,8 @@ class CandidateBudgetCache:
     Final admission and later compactions use fresh reads and fresh evidence.
     """
 
-    def __init__(self) -> None:
-        self.budget = InputBudgetCache()
+    def __init__(self, *, measure_images: bool = False) -> None:
+        self.budget = InputBudgetCache(measure_images=measure_images)
         self._projected: dict[int, tuple[Message, Message]] = {}
         self._rendered: dict[int, tuple[Message, dict[str, Any]]] = {}
 
