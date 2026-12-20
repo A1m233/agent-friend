@@ -17,7 +17,7 @@
 
 ## 谁在等谁批准
 
-[审批中心][py:ApprovalBroker.request]保存当前实例的待处理请求。文件、命令、桌面应用、社交评论和记忆维护使用各自的操作明细。[有效模式][py:ApprovalBroker.mode_state]在普通会话优先取受信的本次运行设置，再读会话设置。自主陪伴单独读取全局策略。各模式决定每份请求怎样处理，当前启用的授权期限只有 `once`。
+[审批中心][py:ApprovalBroker.request]保存当前实例的待处理请求。文件、命令、桌面应用、社交评论和记忆维护使用各自的操作明细。[有效模式][py:ApprovalBroker.mode_state]在普通会话优先取受信的本次运行设置，再读会话设置。自主陪伴单独读取全局策略。请求默认只批准这一次。只有显示可复用范围的电脑操作请求才提供本次任务选项。
 
 | 模式 | 如何决定 |
 | --- | --- |
@@ -28,7 +28,13 @@
 
 [桌面审批区][dock]按当前会话、活动运行和待决状态选卡片。`reviewing` 表示正在审查，人工操作针对 `pending`。[QQ 交互][py:IMApprovalService.handle]还核对原绑定、请求版本并消费一次性操作。两端操作[同一个待决请求][py:ApprovalBroker.decide]，先完成的一方生效。过期按钮无法再次批准。[同时批准并切换模式][py:ApprovalBroker.decide_and_enable_session_auto]还校验请求和会话模式两个版本。
 
-重连时从[运行快照][runs]核对当前实例的审批和进程。[停止执行][lifecycle]会分别取消待决审批、请求终止受管命令，已经产生的外部变化仍需逐项核实。对符合条件的自动审查结果，[重新审查授权][py:AutomaticApprovals.reauthorize]只允许同一动作再审一次，原操作不会随之执行。
+重连时从[运行快照][runs]核对当前实例的审批和进程。[停止执行][lifecycle]会分别取消待决审批、请求终止受管命令，已经产生的外部变化仍需逐项核实。对符合条件的自动审查结果，[重新审查授权][py:AutomaticApprovals.reauthorize]只允许同一动作再审一次，原操作不会随之执行。电脑操作的观察不能跨运行复用，新运行先观察再申请，不提供按旧动作重新审查的入口。
+
+### 一次电脑操作可以包含多个输入
+
+[电脑工具][computer-tools]用本次运行内的窗口引用找到目标。查看控件或截图后，动作工具可以提交一个或多个已确定的输入。宿主校验整批，再把目标、前后台方式和动作明细交给审批中心。选择本次任务允许时，[授权范围][computer-approval]限于同一会话和运行、同一应用实例及已允许的操作类别和能力。前台占用和截图不能靠后台纯文本授权获得。列出窗口和自动审查转人工不提供任务内复用。
+
+获准后[执行器][computer-runtime]重新定位目标，逐项核对授权和停止状态。派发会消耗旧观察，批次末尾回读。中断记录区分已返回回执的前缀、可能已经发出的当前项和未尝试的后缀。回执不能证明目标达成，恢复时先核实界面。可用[批次回归][computer-tests]与[隔离桌面实测][computer-smoke]核对。
 
 [文件审批][file-route]可以只批准部分权限。[文件访问工具][py:RequestFilesystemAccessTool.invoke]将获准范围写入本次工具上下文，后续写入仍须匹配目标和权限。批量操作要逐项核对[授权动作与文件结果][workspace]，部分文件可能已成功。
 
@@ -69,6 +75,11 @@
 [py:ApprovalBroker.decide_and_enable_session_auto]: ../../../agent/src/agent/approvals/broker.py
 [runs]: ../../../agent_bridge/src/agent_bridge/routes/runs.py
 [lifecycle]: execution-lifecycle.md
+[computer-tools]: ../../../agent/src/agent/tools/builtin/computer_use/tool.py
+[computer-runtime]: ../../../agent/src/agent/computer_use/runtime.py
+[computer-approval]: ../../../agent/src/agent/computer_use/approval.py
+[computer-tests]: ../../../agent/tests/test_computer_runtime.py
+[computer-smoke]: ../../../agent/tests/test_computer_windows_smoke.py
 [py:AutomaticApprovals.reauthorize]: ../../../agent/src/agent/approvals/automatic.py
 [file-route]: ../../../agent_bridge/src/agent_bridge/routes/filesystem.py
 [py:RequestFilesystemAccessTool.invoke]: ../../../agent/src/agent/filesystem/tools.py

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "platform": "windows-x86_64",
+  "version": "0.77.1",
+  "source": "https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.77.1",
+  "archive": {
+    "filename": "cua-driver-rs-0.77.1-windows-x86_64-binary.zip",
+    "url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.77.1/cua-driver-rs-0.77.1-windows-x86_64-binary.zip",
+    "size": 33863322,
+    "sha256": "4c2aeeac1e755e955a9f361be066b3c731438ab617344736199e7e8bb6961f7b"
+  },
+  "notices": [
+    {
+      "filename": "LICENSE.md",
+      "url": "https://raw.githubusercontent.com/trycua/cua/d1e7dc7e4111cf2eaab6a021a9e7ea72574e6558/LICENSE.md",
+      "size": 1069,
+      "sha256": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9"
+    },
+    {
+      "filename": "THIRD_PARTY_NOTICES.md",
+      "url": "https://raw.githubusercontent.com/trycua/cua/d1e7dc7e4111cf2eaab6a021a9e7ea72574e6558/libs/cua-driver/rust/THIRD_PARTY_NOTICES.md",
+      "size": 20486,
+      "sha256": "86c61ad1c9e8067994e6df89e50497dd70b83e8a82fd6d43b2e197814f4bd6fc"
+    }
+  ]
+}

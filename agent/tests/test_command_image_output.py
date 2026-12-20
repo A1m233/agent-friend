@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,8 +73,10 @@ def test_skill_bound_image_command_passes_full_schema() -> None:
 def test_segmented_images_preserve_prefix_and_latest_batch(tmp_path: Path) -> None:
     output, context, scope = setup(tmp_path)
     image = output.collect({"stdout": '{"image_paths":["frame.png"]}'}, context, scope)[0]
+    # A 1.8 MiB asset takes just under 2.5 MiB as a data URI.
+    large = replace(image, size_bytes=1_900_000)
     history = [
-        Message(role="tool", content=f"observation {i}", images=(image,), uuid=str(i))
+        Message(role="tool", content=f"observation {i}", images=(large,), uuid=str(i))
         for i in range(18)
     ]
     for count in range(2, 11):
@@ -81,11 +84,11 @@ def test_segmented_images_preserve_prefix_and_latest_batch(tmp_path: Path) -> No
         current, _ = bound_tool_images(history[:count])
         assert current[:-1] == previous
     eleven, omitted = bound_tool_images(history[:11])
-    assert omitted == 7 and sum(len(m.images) for m in eleven) == 4
+    assert omitted == 5 and sum(len(m.images) for m in eleven) == 6
     assert "observation 0" in eleven[0].content  # image eviction preserves text
     twelve, _ = bound_tool_images(history[:12])
     assert twelve[:-1] == eleven
-    batch = Message(role="tool", content="dialogue pages", images=(image,) * 8)
+    batch = Message(role="tool", content="dialogue pages", images=(large,) * 8)
     projected, _ = bound_tool_images([*history[:10], batch])
     assert projected[-1].images == batch.images
-    assert sum(len(m.images) for m in projected) <= 10
+    assert sum(len(m.images) for m in projected) == 8

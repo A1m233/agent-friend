@@ -1,5 +1,6 @@
 import type {
   CommandApprovalRequest,
+  ComputerApprovalRequest,
   ExecutionApprovalRequest,
   CommandProcessSnapshot,
   CommandRuntimeStatus,
@@ -8,7 +9,7 @@ import { isActiveCommandProcess } from "@/services/api/commandRuntime";
 import type { FilesystemApprovalEntry } from "@/stores/filesystemApprovals";
 
 export type PendingApproval = {
-  kind: "command" | "filesystem" | "desktop_application" | "social_comment" | "memory_maintenance";
+  kind: ExecutionApprovalRequest["kind"] | "filesystem";
   requestId: string;
   requestVersion: number;
   modeSource?: "session" | "request" | "global";
@@ -18,6 +19,7 @@ export type PendingApproval = {
   reason: string;
   command: string | null;
   detailLines: string[];
+  computer?: { foreground: boolean; canAllowTurn: boolean };
   submitting: boolean;
   needsSandboxSetup: boolean;
   riskCode: string | null;
@@ -62,7 +64,48 @@ function commandNetworkLabel(request: CommandApprovalRequest): string {
   return request.details.network_access === "enabled" ? "允许" : "禁止";
 }
 
+const computerActionLabels = new Map([
+  ["click", "点击"], ["type_text", "输入文字"], ["press_key", "按键"],
+  ["hotkey", "快捷键"], ["scroll", "滚动"], ["drag", "拖动"],
+]);
+
+const computerFieldLabels = new Map([
+  ["target_role", "控件类型"], ["target_label", "控件名称"],
+  ["element_id", "控件"], ["text", "内容"], ["key", "键名"], ["keys", "组合键"],
+  ["direction", "方向"], ["amount", "步数"], ["from_x", "起点 X"], ["from_y", "起点 Y"],
+  ["to_x", "终点 X"], ["to_y", "终点 Y"],
+]);
+
+function computerDetailLines(details: ComputerApprovalRequest["details"]): string[] {
+  if (details.operation === "discover") return ["列出当前桌面的应用和窗口标题。"];
+  return [
+    `应用 · ${details.application}`,
+    `窗口 · ${details.window_title || "无标题"}`,
+    details.screenshot ? "读取控件和窗口截图" : "读取控件，不截图",
+    ...(details.operation === "act"
+      ? [`${details.foreground ? "前台" : "后台"}按顺序执行 ${details.actions.length} 项`] : []),
+    ...details.actions.map(({ type, ...params }, index) => {
+      const fields = Object.entries(params).map(([name, value]) =>
+        `${computerFieldLabels.get(name) ?? name} ${JSON.stringify(value)}`,
+      );
+      return [`${index + 1}. ${computerActionLabels.get(type) ?? type}`, ...fields].join(" · ");
+    }),
+  ];
+}
+
+function commandPreview(request: ExecutionApprovalRequest): string | null {
+  switch (request.kind) {
+    case "command": return request.details.cmd;
+    case "social_comment": return request.details.text;
+    case "desktop_application":
+      return [request.details.executable_path, ...request.details.arguments].map((v) => JSON.stringify(v)).join(" ");
+    case "memory_maintenance":
+    case "computer_use": return null;
+  }
+}
+
 function commandDetailLines(request: ExecutionApprovalRequest): string[] {
+  if (request.kind === "computer_use") return computerDetailLines(request.details);
   if (request.kind === "memory_maintenance") {
     const labels = { retire: "结束有效期", revoke: "撤销错误记录", rewrite: "改写", merge: "合并" };
     return request.details.operations.flatMap((operation) => [
@@ -177,9 +220,11 @@ export function buildPendingApprovalQueue(input: {
       sessionId: request.session_id,
       runId: request.run_id,
       reason: request.reason,
-      command: request.kind === "memory_maintenance" ? null : request.kind === "social_comment" ? request.details.text : request.kind === "desktop_application"
-        ? [request.details.executable_path, ...request.details.arguments].map((v) => JSON.stringify(v)).join(" ")
-        : request.details.cmd,
+      command: commandPreview(request),
+      computer: request.kind === "computer_use" ? {
+        foreground: request.details.foreground,
+        canAllowTurn: request.can_allow_turn,
+      } : undefined,
       detailLines: commandDetailLines(request),
       submitting: commandSubmitting.has(request.request_id),
       needsSandboxSetup: false,

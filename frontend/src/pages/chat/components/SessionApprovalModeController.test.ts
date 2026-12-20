@@ -107,6 +107,7 @@ describe("SessionApprovalModeController", () => {
 
     await act(async () => capturedActions?.requestSessionAutoFromComposer());
     expect(document.body.textContent).toContain("确认在本会话中免除后续授权？");
+    expect(document.body.textContent).toContain("前台操作会占用键盘和鼠标");
 
     await act(async () => buttonWithText("继续每次授权").click());
     expect(setApprovalMode).not.toHaveBeenCalled();

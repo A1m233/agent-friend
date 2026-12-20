@@ -92,4 +92,17 @@ describe("automatic approval presentation", () => {
     expect(container.textContent).toContain("审批出错");
     expect(container.textContent).not.toContain("重新审批");
   });
+
+  it("does not offer to replay a computer action from a previous observation", async () => {
+    useCommandRuntimeStore.setState({ approvals: { computer: {
+      ...review, kind: "computer_use", version: 3, status: "denied", requested_lifetime: "once",
+      decision_source: "auto_review", can_allow_turn: false,
+      details: { operation: "act", application: "Notes", window_title: "Draft", screenshot: false,
+        foreground: true, actions: [{ type: "click", x: 1, y: 1 }] },
+    } } });
+    useConversationStore.setState({ runSnapshots: {} });
+    await render();
+    expect(container.textContent).toContain("未获放行");
+    expect(container.textContent).not.toContain("重新审批");
+  });
 });

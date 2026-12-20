@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from llm_providers.multimodal.chat_images import project_tool_image_transport
+from llm_providers.multimodal.tool_images import supports_tool_images
 
 from llm_providers import (
     LLMTurnDone,
@@ -28,6 +29,7 @@ from ..context import (
 )
 from ..context.candidate_budget import CandidateBudgetCache
 from ..context.usage_anchor import (
+    InputBudgetCache,
     InputEstimate,
     RequestMeasurement,
     UsageAnchor,
@@ -220,7 +222,9 @@ class Usage:
             if current != identity:
                 identity = current
                 cache = (
-                    CandidateBudgetCache() if self._message_budget_renderer is not None else None
+                    CandidateBudgetCache(measure_images=supports_tool_images(client))
+                    if self._message_budget_renderer is not None
+                    else None
                 )
             return self.estimate_context_input(messages, tools, preparation=cache)
 
@@ -307,6 +311,11 @@ class Usage:
         preparation: CandidateBudgetCache | None = None,
     ) -> InputEstimate:
         messages = self.project_image_transport(messages)
+        cache = (
+            preparation.budget
+            if preparation
+            else InputBudgetCache(measure_images=supports_tool_images(self.run.client()))
+        )
         key = calibration_key or self.input_calibration_key(self.built_messages or [])
         factor = self.measurements.calibration_by_input.get(key, 1.0)
 
@@ -326,7 +335,7 @@ class Usage:
                         tools,
                         unknown_token_reserve=max(1, self.run.client().context_window),
                         anchor=self.measurements.usage_anchor if compatible else None,
-                        cache=preparation.budget if preparation else None,
+                        cache=cache,
                     )
                     * factor
                 ),
@@ -350,7 +359,7 @@ class Usage:
                 self.measurements.last_input_tokens,
                 emergency_ratio=self.emergency_ratio,
             ).trigger_threshold,
-            cache=preparation.budget if preparation else None,
+            cache=cache,
         )
         return (
             replace(result, reason="opaque_provider_continuation")

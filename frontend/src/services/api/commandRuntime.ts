@@ -8,6 +8,7 @@ export function isActiveCommandProcess(process: { status: CommandProcessStatus }
 }
 export type ApprovalDecisionSource =
   | "user_once"
+  | "user_turn"
   | "user_enable_session_auto"
   | "session_auto"
   | "request_auto"
@@ -114,6 +115,19 @@ export interface ApplicationApprovalRequest extends Omit<CommandApprovalRequest,
   };
 }
 
+export interface ComputerApprovalRequest extends Omit<CommandApprovalRequest, "kind" | "details"> {
+  kind: "computer_use";
+  can_allow_turn: boolean;
+  details: {
+    application: string;
+    window_title: string;
+    operation: "discover" | "observe" | "act";
+    foreground: boolean;
+    screenshot: boolean;
+    actions: Array<{ type: string } & Record<string, unknown>>;
+  };
+}
+
 export interface SocialApprovalRequest extends Omit<CommandApprovalRequest, "kind" | "details"> {
   kind: "social_comment";
   details: { account_uid: string; bvid: string; text: string; parent_id: string | null; mentions: { uid: string; name: string }[] };
@@ -134,7 +148,20 @@ export interface MemoryApprovalRequest extends Omit<CommandApprovalRequest, "kin
     }[];
   };
 }
-export type ExecutionApprovalRequest = CommandApprovalRequest | ApplicationApprovalRequest | SocialApprovalRequest | MemoryApprovalRequest;
+export type ExecutionApprovalRequest =
+  | CommandApprovalRequest
+  | ApplicationApprovalRequest
+  | ComputerApprovalRequest
+  | SocialApprovalRequest
+  | MemoryApprovalRequest;
+
+const decisionRoutes: Record<ExecutionApprovalRequest["kind"], string> = {
+  command: "command",
+  desktop_application: "application",
+  computer_use: "computer",
+  social_comment: "social",
+  memory_maintenance: "memory",
+};
 
 export interface CommandRuntimeStatus {
   runtime_instance_id?: string;
@@ -190,13 +217,10 @@ export interface SandboxCapabilitySnapshot {
 
 export const commandRuntimeApi = {
   async pending(): Promise<ExecutionApprovalRequest[]> {
-    const [commands, applications, social, memory] = await Promise.all([
-      http.get("/v1/approvals?kind=command"),
-      http.get("/v1/approvals?kind=desktop_application"),
-      http.get("/v1/approvals?kind=social_comment"),
-      http.get("/v1/approvals?kind=memory_maintenance"),
-    ]) as unknown as [{ requests: CommandApprovalRequest[] }, { requests: ApplicationApprovalRequest[] }, { requests: SocialApprovalRequest[] }, { requests: MemoryApprovalRequest[] }];
-    return [...commands.requests, ...applications.requests, ...social.requests, ...memory.requests];
+    const groups = await Promise.all(Object.keys(decisionRoutes).map((kind) =>
+      http.get<unknown, { requests: ExecutionApprovalRequest[] }>(`/v1/approvals?kind=${kind}`),
+    ));
+    return groups.flatMap((group) => group.requests);
   },
 
   async processes(): Promise<CommandProcessSnapshot[]> {
@@ -228,14 +252,22 @@ export const commandRuntimeApi = {
     ) as SandboxRecoverySnapshot;
   },
 
-  async decide(request: ExecutionApprovalRequest, allow: boolean): Promise<ExecutionApprovalRequest> {
+  async decide(
+    request: ExecutionApprovalRequest,
+    allow: boolean,
+    lifetime: "once" | "turn" = "once",
+  ): Promise<ExecutionApprovalRequest> {
+    if (lifetime === "turn" && (!allow || request.kind !== "computer_use" || !request.can_allow_turn)) {
+      throw new Error("这项请求不能在本任务内复用授权。");
+    }
     const payload = await http.post(
-      `/v1/approvals/${encodeURIComponent(request.request_id)}/${request.kind === "memory_maintenance" ? "memory" : request.kind === "social_comment" ? "social" : request.kind === "desktop_application" ? "application" : "command"}-decision`,
+      `/v1/approvals/${encodeURIComponent(request.request_id)}/${decisionRoutes[request.kind]}-decision`,
       {
         session_id: request.session_id,
         run_id: request.run_id,
         allow,
-        lifetime: "once",
+        lifetime,
+        ...(request.kind === "computer_use" && { expected_version: request.version }),
       },
     ) as { accepted: true; approval: ExecutionApprovalRequest };
     return payload.approval;

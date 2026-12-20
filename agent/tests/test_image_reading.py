@@ -181,7 +181,7 @@ def test_projection_and_summary_never_imply_image_observation(tmp_path: Path) ->
         Message(role="user", content="", images=(image,))
 
 
-def test_hard_image_count_cap_is_projection_only(tmp_path: Path) -> None:
+def test_small_images_do_not_hit_an_arbitrary_history_count(tmp_path: Path) -> None:
     from agent.context.tool_projection import bound_tool_images
     from agent.context.usage_anchor import estimate_rendered_tokens
 
@@ -191,13 +191,13 @@ def test_hard_image_count_cap_is_projection_only(tmp_path: Path) -> None:
         .image
     )
     messages = [
-        Message(role="tool", content="", images=(image,), uuid=str(index)) for index in range(18)
+        Message(role="tool", content="", images=(image,), uuid=str(index)) for index in range(100)
     ]
     projected, omitted = bound_tool_images(messages)
-    assert omitted == 14
-    assert sum(len(item.images) for item in projected) == 4
+    assert omitted == 0
+    assert sum(len(item.images) for item in projected) == 100
     assert all(item.images for item in messages)
-    assert not projected[0].images and projected[-1].images
+    assert projected == messages
     short = [{"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]
     long = [
         {"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "x" * 1000000}}]}

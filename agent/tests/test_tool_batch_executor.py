@@ -146,6 +146,41 @@ def test_timeout_signals_cooperative_tool_control() -> None:
     assert cancelled.wait(0.2)
 
 
+@pytest.mark.parametrize("mode", ["partial", "broken", "success"])
+def test_timeout_keeps_only_error_progress(mode: str) -> None:
+    reasons: list[str] = []
+
+    def progress(reason: str) -> ToolResult:
+        reasons.append(reason)
+        assert not tool.cancelled.is_set()
+        if mode == "broken":
+            raise ValueError("snapshot failed")
+        return ToolResult("one dispatched", is_error=mode == "partial", meta={"sent_count": 1})
+
+    class Partial(_ControlledTool):
+        def invoke(self, args: dict[str, Any]) -> ToolResult:
+            args[TOOL_INVOCATION_CONTROL_ARG].set_interruption_result(progress)
+            return super().invoke(args)
+
+    tool = Partial(threading.Event(), timeout_seconds=0.1)
+    (item,) = ToolBatchExecutor(max_workers=1).execute(
+        [_call(tool.name, "batch")],
+        registry=ToolRegistry(cast(list[Tool], [tool])),
+        default_timeout_seconds=1,
+        invocation_args=lambda _name, args, _id: args,
+    )
+    result = item.result
+    assert reasons == ["tool_timeout"]
+    assert tool.cancelled.is_set()
+    assert result.is_error and result.meta["error_kind"] == "timeout"
+    if mode == "partial":
+        assert result.text == "one dispatched"
+        assert result.meta["sent_count"] == 1
+    else:
+        assert "one dispatched" not in result.text
+        assert "sent_count" not in result.meta
+
+
 def test_recovery_continues_original_tool_without_timeout_or_extra_invocation() -> None:
     calls: list[str] = []
 
@@ -329,6 +364,15 @@ def test_stop_keeps_parallel_result_already_waiting_for_collection() -> None:
             entered.set()
             return super().invoke(args)
 
+    class Finished(_SleepTool):
+        supports_invocation_control = True
+
+        def invoke(self, args: dict[str, Any]) -> ToolResult:
+            args[TOOL_INVOCATION_CONTROL_ARG].set_interruption_result(
+                lambda reason: ToolResult(reason, is_error=True)
+            )
+            return super().invoke(args)
+
     submitted = 0
 
     def dispatch[T](submit: Callable[[], Future[T]]) -> Future[T]:
@@ -346,7 +390,7 @@ def test_stop_keeps_parallel_result_already_waiting_for_collection() -> None:
             list[Tool],
             [
                 Started(released, execution_kind="parallel_read", timeout_seconds=3),
-                _SleepTool("finished", 0),
+                Finished("finished", 0),
             ],
         )
     )

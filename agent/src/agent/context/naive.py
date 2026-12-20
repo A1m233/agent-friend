@@ -43,5 +43,7 @@ class NaiveContextManager:
             trailing_user=trailing_user,
             trailing_system=trailing_system,
         )
-        messages, _ = bound_tool_images(messages)
-        return BuildResult(messages=messages)
+        messages, omitted = bound_tool_images(messages, runtime=runtime)
+        return BuildResult(
+            messages=messages, notes={"tool_image_groups_omitted": omitted} if omitted else {}
+        )

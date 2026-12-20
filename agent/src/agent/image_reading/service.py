@@ -32,25 +32,39 @@ def _check_size(width: int, height: int) -> None:
         raise AttachmentError("image_dimensions_exceeded", "图片尺寸超限，请先缩小图片。")
 
 
-def _check_webp_header(data: bytes) -> None:
+def _check_webp_header(data: bytes) -> tuple[int, int] | None:
     # libwebp may allocate its canvas during Image.open, before Pillow's pixel check.
     if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-        return
+        return None
     chunk = data[12:16]
     if chunk == b"VP8X" and len(data) >= 30:
         if data[20] & 2:
             raise AttachmentError("image_animation_unsupported", "仅支持静态图片。")
-        _check_size(
-            1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
-        )
+        width = 1 + int.from_bytes(data[24:27], "little")
+        height = 1 + int.from_bytes(data[27:30], "little")
     elif chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
         width, height = struct.unpack("<HH", data[26:30])
-        _check_size(width & 0x3FFF, height & 0x3FFF)
+        width, height = width & 0x3FFF, height & 0x3FFF
     elif chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
         bits = int.from_bytes(data[21:25], "little")
-        _check_size((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        width, height = (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
     else:
         raise AttachmentError("image_invalid", "WebP 图片头无效。")
+    _check_size(width, height)
+    return width, height
+
+
+def image_header_size(prefix: bytes) -> tuple[int, int] | None:
+    """Read dimensions for budgeting only. This does not validate an image."""
+    try:
+        webp = _check_webp_header(prefix)
+        if webp is not None:
+            return webp
+        with Image.open(io.BytesIO(prefix), formats=("PNG", "JPEG")) as image:
+            _check_size(*image.size)
+            return image.size
+    except (AttachmentError, OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 def validate_image(data: bytes) -> tuple[int, int]:

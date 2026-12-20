@@ -86,6 +86,17 @@ describe("ToolCard", () => {
     }
   });
 
+  it("keeps a computer dispatch receipt separate from confirmation of the user goal", async () => {
+    const block: ToolBlock = {
+      kind: "tool", toolCallId: "act", name: "computer_act", status: "done",
+      args: JSON.stringify({ actions: [{ type: "press_key", key: "tab" }] }),
+      result: JSON.stringify({ status: "dispatched", effects: ["unverifiable"], sent_count: 1 }),
+    };
+    await act(async () => root.render(createElement(ToolCard, { block })));
+    expect(container.textContent).toContain("已返回操作回执");
+    expect(container.textContent).not.toContain("已完成");
+  });
+
   it.each(["accepted", "unknown"])("keeps application %s separate from command controls", async (status) => {
     const block: ToolBlock = {
       kind: "tool", toolCallId: "launch", name: "launch_desktop_application",

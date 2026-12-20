@@ -3,6 +3,7 @@ import {
   commandRuntimeApi,
   type CommandApprovalRequest,
   type ApplicationApprovalRequest,
+  type ComputerApprovalRequest,
   type MemoryApprovalRequest,
   type CommandProcessSnapshot,
   type SandboxCapabilitySnapshot,
@@ -231,6 +232,34 @@ describe("command runtime global sandbox capability", () => {
       expect(useCommandRuntimeStore.getState().approvals[request.request_id].status).toBe("cancelled");
     },
   );
+
+  it("rejects malformed and stale computer approvals across pushes and reconnection", async () => {
+    const request: ComputerApprovalRequest = {
+      ...approval(3), kind: "computer_use", can_allow_turn: true,
+      details: { application: "Notes", window_title: "Draft", operation: "act",
+        foreground: false, screenshot: false, actions: [{ type: "press_key", key: "tab" }] },
+    };
+    const store = useCommandRuntimeStore.getState();
+    const push = (item: unknown) => store.handlePush({
+      kind: "approval_changed", session_id: "session-a", seq: 1, source_kind: null, events: [], approval: item,
+    });
+    push({ ...request, details: { ...request.details, actions: [null] } });
+    push({ ...request, details: { ...request.details, actions: [] } });
+    expect(useCommandRuntimeStore.getState().approvals).toEqual({});
+    push(request);
+    expect(useCommandRuntimeStore.getState().approvals[request.request_id]).toEqual(request);
+    await expect(store.decide(request.request_id, true, { lifetime: "turn", expectedVersion: 2 }))
+      .resolves.toMatchObject({ status: "stale" });
+    expect(commandRuntimeApi.decide).not.toHaveBeenCalled();
+    store.markDisconnected();
+    vi.mocked(commandRuntimeApi.pending).mockResolvedValueOnce([request]);
+    await store.refresh();
+    expect(useCommandRuntimeStore.getState().approvals[request.request_id]).toEqual(request);
+    store.finishRun(request.run_id);
+    await expect(store.decide(request.request_id, true, { lifetime: "turn", expectedVersion: 3 }))
+      .resolves.toMatchObject({ status: "ignored" });
+    expect(commandRuntimeApi.decide).not.toHaveBeenCalled();
+  });
 
   it("retains desktop approval pushes without creating a managed process", () => {
     const request: ApplicationApprovalRequest = { ...approval(), kind: "desktop_application",

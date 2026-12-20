@@ -1,4 +1,4 @@
-"""Thread-safe shared broker for typed, one-shot approval requests."""
+"""Thread-safe broker for typed approval requests and explicit run-scoped grants."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
 from .automatic import AutomaticApprovals
@@ -14,11 +15,41 @@ from .models import (
     ApprovalDecisionLike,
     SessionApprovalMode,
     SessionApprovalModeState,
+    TurnApprovalScope,
 )
 from .reviewer import ReviewAssessment
 from .risk import CatastrophicActionPolicy
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _TurnGrant:
+    kind: str
+    mode_source: str
+    mode_version: int
+    scope: TurnApprovalScope
+
+    @classmethod
+    def for_request(cls, request: Any) -> _TurnGrant | None:
+        scope = getattr(request, "turn_scope", None)
+        if (
+            not isinstance(scope, TurnApprovalScope)
+            or not scope.target
+            or request.approval_mode != "per_request"
+            or getattr(request, "review_fallback", None)
+            or (request.risk_assessment is not None and request.risk_assessment.catastrophic)
+        ):
+            return None
+        return cls(request.kind, request.approval_mode_source, request.approval_mode_version, scope)
+
+    def covers(self, other: _TurnGrant) -> bool:
+        return (
+            self.kind == other.kind
+            and self.mode_source == other.mode_source
+            and self.mode_version == other.mode_version
+            and self.scope.covers(other.scope)
+        )
 
 
 class ApprovalModeStore(Protocol):
@@ -62,6 +93,7 @@ class ApprovalBroker:
     ) -> None:
         self._lock = threading.Lock()
         self._pending: dict[str, Any] = {}
+        self._turn_grants: dict[tuple[str, str], set[_TurnGrant]] = {}
         self._run_modes: dict[tuple[str, str], SessionApprovalModeState] = {}
         self._run_surfaces: dict[tuple[str, str], str] = {}
         self._listeners: list[Callable[[dict[str, object]], None]] = []
@@ -94,6 +126,8 @@ class ApprovalBroker:
         with self._session_lock(session_id):
             with self._lock:
                 self._run_surfaces.pop((session_id, run_id), None)
+                if cancel_pending:
+                    self._turn_grants.pop((session_id, run_id), None)
             if cancel_pending:
                 self._cancel_session_requests(session_id, lambda item: item.run_id == run_id)
 
@@ -141,6 +175,29 @@ class ApprovalBroker:
         finally:
             with self._lock:
                 self._run_modes.pop(key, None)
+                self._turn_grants.pop(key, None)
+
+    def turn_grant_current(self, request: Any) -> bool:
+        with self._session_lock(request.session_id):
+            return self.policy_current(request) and self._has_turn_grant(request)
+
+    def _has_turn_grant(self, request: Any) -> bool:
+        """Caller holds the session lock and checked the effective mode."""
+        grant = _TurnGrant.for_request(request)
+        if grant is None:
+            return False
+        if self._session_exists is not None and not self._session_exists(request.session_id):
+            return False
+        key = (request.session_id, request.run_id)
+        with self._lock:
+            source = "request" if key in self._run_modes else "session"
+            return grant.mode_source == source and any(
+                item.covers(grant) for item in self._turn_grants.get(key, ())
+            )
+
+    @staticmethod
+    def can_allow_turn(request: Any) -> bool:
+        return request.status == "pending" and _TurnGrant.for_request(request) is not None
 
     def policy_current(self, request: Any) -> bool:
         current = self.mode_state(request.session_id, request.run_id)
@@ -254,7 +311,7 @@ class ApprovalBroker:
                 request._event.set()
                 with self._lock:
                     listeners = tuple(self._listeners)
-            elif mode_state.mode == "session_auto":
+            elif mode_state.mode == "session_auto" or self._has_turn_grant(request):
                 immediate = True
                 if assessment is not None and assessment.catastrophic:
                     decision = request.cancelled_decision()
@@ -263,7 +320,9 @@ class ApprovalBroker:
                 else:
                     decision = request.fully_approved_decision()
                     request.decision_source = (
-                        "request_auto"
+                        "user_turn"
+                        if mode_state.mode == "per_request"
+                        else "request_auto"
                         if request.approval_mode_source == "request"
                         else "session_auto"
                     )
@@ -394,34 +453,52 @@ class ApprovalBroker:
         lifetime: str = "once",
         expected_version: int | None = None,
     ) -> bool:
-        if lifetime not in ENABLED_APPROVAL_LIFETIMES:
+        if lifetime == "turn":
+            if not (
+                decision.approved and session_id and run_id and expected_version and expected_kind
+            ):
+                return False
+        elif lifetime not in ENABLED_APPROVAL_LIFETIMES:
             return False
         effective_session_id = session_id or self._pending_session_id(request_id)
         if effective_session_id is None:
             return False
         lock = self._session_lock(effective_session_id)
-        with lock, self._lock:
+        with lock:
             if self._session_exists is not None and not self._session_exists(effective_session_id):
                 return False
-            request = self._pending.get(request_id)
-            if (
-                request is None
-                or (expected_version is not None and request.version != expected_version)
-                or not self._matches_pending(
-                    request,
-                    session_id=session_id,
-                    run_id=run_id,
-                    expected_kind=expected_kind,
-                    lifetime=lifetime,
-                )
-            ):
-                return False
-            request._decision = decision
-            request.decision_source = "user_once"
-            request.status = "approved" if decision.approved else "denied"
-            request.version += 1
-            request._event.set()
-            listeners = tuple(self._listeners)
+            current = self.mode_state(effective_session_id, run_id) if lifetime == "turn" else None
+            with self._lock:
+                request = self._pending.get(request_id)
+                if (
+                    request is None
+                    or (expected_version is not None and request.version != expected_version)
+                    or not self._matches_pending(
+                        request,
+                        session_id=session_id,
+                        run_id=run_id,
+                        expected_kind=expected_kind,
+                        lifetime="once",
+                    )
+                ):
+                    return False
+                if current is not None:
+                    key = (request.session_id, request.run_id)
+                    grant = _TurnGrant.for_request(request)
+                    if (
+                        grant is None
+                        or current.mode != "per_request"
+                        or current.version != grant.mode_version
+                        or (key in self._run_modes) != (grant.mode_source == "request")
+                    ):
+                        return False
+                    self._turn_grants.setdefault(key, set()).add(grant)
+                request._decision = decision
+                request.decision_source = "user_turn" if lifetime == "turn" else "user_once"
+                request.status = "approved" if decision.approved else "denied"
+                request.version += 1
+                request._event.set()
+                listeners = tuple(self._listeners)
         self._notify(listeners, request)
         return True
 
@@ -498,7 +575,19 @@ class ApprovalBroker:
         with self._session_lock(session_id):
             with self._lock:
                 self._run_surfaces.pop((session_id, run_id), None)
+                self._turn_grants.pop((session_id, run_id), None)
             self._cancel_session_requests(session_id, lambda item: item.run_id == run_id)
+
+    def finish_run(self, session_id: str, run_id: str) -> None:
+        """Retire grants even when the run completed without cancellation."""
+        with self._session_lock(session_id):
+            with self._lock:
+                self._turn_grants.pop((session_id, run_id), None)
+            self._cancel_session_requests(
+                session_id, lambda item: item.run_id == run_id and hasattr(item, "turn_scope")
+            )
+        if self.automatic is not None:
+            self.automatic.finish_run(session_id, run_id)
 
     def cancel_request(self, session_id: str, run_id: str, request_id: str) -> bool:
         """Retire only this pending proposal when its owning interaction goes away."""
@@ -509,7 +598,12 @@ class ApprovalBroker:
     def deny_session(self, session_id: str) -> None:
         """Compatibility entrypoint; new cancellation paths should use cancel_run."""
 
-        self._cancel_session_requests(session_id, lambda _item: True)
+        with self._session_lock(session_id):
+            with self._lock:
+                for key in list(self._turn_grants):
+                    if key[0] == session_id:
+                        self._turn_grants.pop(key)
+            self._cancel_session_requests(session_id, lambda _item: True)
 
     def _cancel_session_requests(
         self,

@@ -109,6 +109,8 @@ from storage_governance import (
 )
 from vendor.codex import load_lock as load_codex_lock
 from vendor.codex import stage_for_package as stage_codex_for_package
+from vendor.cua_driver import load_lock as load_cua_driver_lock
+from vendor.cua_driver import stage_for_package as stage_cua_driver_for_package
 from vendor.managed_python import load_lock as load_managed_python_lock
 from vendor.managed_python import stage_for_package as stage_managed_python_for_package
 from vendor.native_tools import stage_for_package as stage_native_tools_for_package
@@ -667,6 +669,8 @@ def _stage_runtime(
     if not codex_executable.is_file():
         raise RuntimeError("staged Codex executable is missing")
     codex_lock = load_codex_lock()
+    stage_cua_driver_for_package(vendor_dir / "cua-driver", cache_base=cache_dir, offline=offline)
+    cua_lock = load_cua_driver_lock()
     managed_python_root = stage_dir / "execution-environments" / "python"
     managed_python_executable = stage_managed_python_for_package(
         REPO_ROOT,
@@ -709,6 +713,11 @@ def _stage_runtime(
         f"Version: {codex_lock['version']}\n"
         f"Source: {codex_lock['release_url']}\n"
         "License: Apache License 2.0 (see vendor/codex/LICENSE-CODEX)\n\n"
+        "Cua Driver\n"
+        f"Version: {cua_lock['version']}\n"
+        f"Source: {cua_lock['source']}\n"
+        "License: MIT (see vendor/cua-driver/LICENSE.md)\n"
+        "Additional notices: vendor/cua-driver/THIRD_PARTY_NOTICES.md\n\n"
         "managed-python\n"
         f"Version: {managed_python_lock['runtime_version']}\n"
         f"Source: {managed_python_lock['python']['url']}\n"

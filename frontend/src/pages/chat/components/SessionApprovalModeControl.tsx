@@ -78,7 +78,7 @@ export function SessionApprovalModeControl() {
           <span className="min-w-0 flex-1">
             <span className="block font-medium">每次授权</span>
             <span className="block text-xs text-muted group-focus:text-accent-fg">
-              每个文件或命令请求都由你决定
+              由你决定每项授权请求的范围
             </span>
           </span>
           {mode === "per_request" ? <Check className="mt-0.5 size-4" aria-label="当前模式" /> : null}

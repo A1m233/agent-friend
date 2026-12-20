@@ -6,7 +6,11 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from ..tools.protocol import ToolResult
 
 TOOL_INVOCATION_CONTROL_ARG = "__agent_friend_tool_invocation_control"
 RECOVERY_WAIT_SECONDS = 480.0
@@ -27,6 +31,7 @@ class ToolInvocationControl:
         self._cancelled = threading.Event()
         self._reason = "cancelled"
         self._callbacks: dict[str, Callable[[str], None]] = {}
+        self._progress: Callable[[str], ToolResult] | None = None
         self._recovery_wait_seconds = 0.0
 
     @contextmanager
@@ -75,16 +80,40 @@ class ToolInvocationControl:
         with self._lock:
             self._callbacks.pop(token, None)
 
-    def cancel(self, reason: str) -> None:
+    def set_interruption_result(self, provider: Callable[[str], ToolResult]) -> None:
+        """Register a thread-safe progress snapshot. Never wait for I/O in this callback."""
         with self._lock:
             if self._cancelled.is_set():
-                return
+                raise ToolInvocationCancelled(self._reason)
+            self._progress = provider
+
+    def cancel(self, reason: str) -> None:
+        self.cancel_and_snapshot(reason)
+
+    def cancel_and_snapshot(self, reason: str) -> ToolResult | None:
+        with self._lock:
+            if self._cancelled.is_set():
+                return None
             self._reason = reason
             self._cancelled.set()
+            progress = self._progress
+            self._progress = None
             callbacks = tuple(self._callbacks.values())
             self._callbacks.clear()
+        # Freeze progress before cleanup unblocks an in-flight worker. Never
+        # hold the control lock while reading tool state or invoking callbacks.
+        partial = None
+        if progress is not None:
+            try:
+                result = progress(reason)
+                if result.is_error:
+                    partial = result
+            except Exception:
+                # A faulty snapshot must not mask the interruption or skip cleanup.
+                pass
         for callback in callbacks:
             try:
                 callback(reason)
             except Exception:
                 continue
+        return partial

@@ -424,6 +424,8 @@ class ToolProposals:
             "exec_command",
             "host_process_start",
             "launch_desktop_application",
+            "computer_observe",
+            "computer_act",
             "bilibili_reply",
         }:
             from ..approvals.reviewer import (
@@ -437,7 +439,7 @@ class ToolProposals:
                 transcript=visible_review_transcript(self._session),
             )
         if (
-            name == "view_image"
+            name in {"view_image", "computer_observe", "computer_act"}
             or (name == "exec_command" and "output_images" in args)
             or (name == "recover_tool_result" and args.get("mode") == "images")
         ):
@@ -458,6 +460,8 @@ class ToolProposals:
             "write_stdin",
             "terminate_command",
             "launch_desktop_application",
+            "computer_observe",
+            "computer_act",
         }:
             invocation_args.update(
                 {

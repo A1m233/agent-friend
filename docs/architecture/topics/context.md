@@ -20,9 +20,11 @@
 
 | 现象 | 触发条件和可核对的事实 |
 | --- | --- |
-| 只见结果首尾或旧图被移除 | [结果投影][py:project_tool_results]对过长的无图结果截去中段。工具图像按数量和字节数另行控制，按完整结果组移出旧图，保留最新组。 |
+| 只见结果首尾或旧图被移除 | [结果投影][py:project_tool_results]对过长的无图结果截去中段。[历史图片预算][py:image_cut]按内联体积和提供方明确的请求上限控制，成组移出旧图，保留最新完整组和旧结果的文字、引用。 |
 | 旧正文换成带 `result_ref` 的占位 | 工具结果的估算总量超过高水位时，从旧到新选择可恢复结果，目标是回落到低水位。保护续轮最后一条用户角色消息后的结果、[最近几批历史结果][py:_recent_historical_tool_indices]和固定保留项。只有恢复工具可用且整批节省足够时才新增清理记录。固定保留项仍受单条长度限制。 |
 | 成功命令的诊断字段变少 | 恢复工具已注册时，[命令投影][py:project_successful_command]只精简符合条件的缓冲模式成功退出结果，保留输出、状态和恢复引用。执行失败或有丢失字节时跳过这项精简。 |
+
+工具截图按包含 Base64 填充和前缀的体积计量。通常超过 25 MiB 后集中降至 15 MiB 以内，最新完整组可单独超过软目标。提供方明确的请求上限另行生效，用户附件占用容量但不会作为工具图被移出。支持工具图的路由对新增的内联图片做[尺寸估算][py:estimate_inline_image_tokens]，尺寸不可用时保留原估值。完整请求超预算时，先[尝试释放旧图][py:relieve_image_pressure]再进入摘要或整轮裁剪。见[历史图片回归][history-image-tests]。
 
 需要细节时，[恢复工具][py:ToolResultRecoveryTool.invoke]按当前会话的活动结果核对引用，可查询、分页或按图像能力取回图片。目标已失活时返回错误。查证旧结果不触发原工具执行。见[清理保护与占位复用][projection-tests]。
 
@@ -95,3 +97,7 @@
 [py:Conversation.continue_after_tool_error]: ../../../agent/src/agent/conversation.py
 [recovery-tests]: ../../../agent/tests/test_context_recovery_entrypoints.py
 [failure-tests]: ../../../agent_bridge/tests/test_model_failure_mapping.py
+[py:image_cut]: ../../../agent/src/agent/context/image_history.py
+[py:estimate_inline_image_tokens]: ../../../agent/src/agent/context/budget.py
+[py:relieve_image_pressure]: ../../../agent/src/agent/context/tool_projection.py
+[history-image-tests]: ../../../agent/tests/test_tool_image_history.py

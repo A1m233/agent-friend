@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unicodedata
 
 # Application budget, deliberately conservative; not a claimed QQ platform limit.
@@ -10,6 +11,7 @@ RISK_TEXT = (
     "开启后，本会话（包括桌面端）后续普通请求将不再逐项询问。\n"
     "Agent 可以读取、创建、修改、覆盖、移动和删除本地文件，运行命令，"
     "使用所申请的网络能力，并执行显式申请的 host_user 非沙箱命令。\n"
+    "也可以查看应用窗口、截图、操作键鼠并占用前台。\n"
     "现有普通待审批请求也会自动允许；灾难性高危请求仍会拒绝。\n"
     "推荐继续使用“每次授权”。只有理解上述风险才确认。"
 )
@@ -159,16 +161,36 @@ def _fields(value: object, *, key: str = "", label: str = "") -> list[str]:
     return [f"{label}：{plain_literal(rendered)}"]
 
 
+def _computer_details(details: object) -> str:
+    if not isinstance(details, dict) or not isinstance(details.get("actions"), list):
+        raise ValueError("missing computer approval details")
+    operation = {
+        "discover": "列出窗口",
+        "observe": "查看窗口",
+        "act": "操作窗口",
+    }[details["operation"]]
+    lines = [
+        f"操作：{operation}",
+        f"应用：{details['application'] or '当前桌面'}",
+        f"窗口：{details['window_title'] or '无标题'}",
+        "会占用前台" if details["foreground"] else "后台执行",
+        "包含窗口截图" if details["screenshot"] else "无截图",
+    ]
+    for index, action in enumerate(details["actions"], 1):
+        lines.append(f"动作 {index}：{json.dumps(action, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
 def approval_text(snapshot: dict[str, object], title: str) -> str:
     kind = snapshot.get("kind")
-    details: object
     if kind == "filesystem":
-        details = {key: snapshot[key] for key in ("items", "actions")}
+        body = "\n".join(_fields({key: snapshot[key] for key in ("items", "actions")}))
+    elif kind == "computer_use":
+        body = _computer_details(snapshot["details"])
     elif kind in {"command", "social_comment", "memory_maintenance"}:
-        details = snapshot["details"]
+        body = "\n".join(_fields(snapshot["details"]))
     else:
         raise ValueError("unsupported approval kind")
-    body = "\n".join(_fields(details))
     risk = snapshot.get("risk")
     risk_text = ""
     if isinstance(risk, dict) and risk.get("level") == "catastrophic":
@@ -181,9 +203,16 @@ def approval_text(snapshot: dict[str, object], title: str) -> str:
     review = snapshot.get("review")
     if fallback and isinstance(review, dict) and isinstance(review.get("rationale"), str):
         fallback += "：" + plain_literal(review["rationale"])
+    scope = (
+        "选择本次任务允许同类操作，将允许该应用实例所有窗口内相同执行方式、截图范围和动作类型的后续请求。"
+        if kind == "computer_use" and snapshot.get("can_allow_turn") is True
+        else "仅允许本次完整范围。"
+    )
     text = (
         (
-            "普通记忆修改等待授权\n"
+            "电脑操作等待授权\n"
+            if kind == "computer_use"
+            else "普通记忆修改等待授权\n"
             if kind == "memory_maintenance"
             else "B 站公开评论等待授权\n"
             if kind == "social_comment"
@@ -194,6 +223,6 @@ def approval_text(snapshot: dict[str, object], title: str) -> str:
         + "\n"
         + plain_literal(f"理由：{snapshot.get('reason', '')}\n\n{body}")
         + risk_text
-        + "\n仅允许本次完整范围。批准后仍需等待执行结果；请求约 5 分钟内有效。"
+        + f"\n{scope}批准后仍需等待执行结果。请求约 5 分钟内有效。"
     )
     return bounded(markdown_literal(text))

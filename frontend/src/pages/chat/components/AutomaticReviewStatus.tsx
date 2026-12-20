@@ -29,7 +29,8 @@ export function AutomaticReviewStatus({ toolCallId }: { toolCallId: string }) {
       && request.tool_call_id === toolCallId);
   const request = requests.at(-1);
   if (!request) return null;
-  const canRetry = !readOnly && mode === "auto_review"
+  // A computer observation cannot be carried into another run.
+  const canRetry = !("kind" in request && request.kind === "computer_use") && !readOnly && mode === "auto_review"
     && ["denied", "timed_out", "failed"].includes(request.status) && !activeRunId;
   const retry = async () => {
     setSubmitting(true);

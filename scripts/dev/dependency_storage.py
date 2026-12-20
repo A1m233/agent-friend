@@ -18,7 +18,13 @@ from build_storage.reservations import reserve
 
 @contextmanager
 def prepare_dependency(
-    repo: Path, cache: Path, *, command: bool = False, python: bool = False, native: bool = False
+    repo: Path,
+    cache: Path,
+    *,
+    command: bool = False,
+    python: bool = False,
+    native: bool = False,
+    driver: bool = False,
 ) -> Iterator[None]:
     # The pinned downloads and expanded payloads live together on the cache volume.
     # Python additionally runs a temporary venv probe on the system temporary volume.
@@ -28,8 +34,10 @@ def prepare_dependency(
     if python:
         needs.append(("managed-python", cache, 2 * GIB))
         needs.append(("managed-python-probe", Path(tempfile.gettempdir()), GIB // 2))
-    if native:
-        needs.append(("native-tools", cache, 2 * GIB))
+    if native or driver:
+        needs.append(
+            ("native-tools", cache, (2 * GIB if native else 0) + (GIB // 8 if driver else 0))
+        )
     if not needs:
         yield
         return

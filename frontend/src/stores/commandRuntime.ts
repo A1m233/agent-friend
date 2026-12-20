@@ -3,6 +3,7 @@ import { create } from "zustand";
 import {
   commandRuntimeApi,
   isActiveCommandProcess,
+  type ComputerApprovalRequest,
   type ExecutionApprovalRequest,
   type MemoryApprovalRequest,
   type CommandProcessSnapshot,
@@ -40,7 +41,11 @@ interface CommandRuntimeState {
   refreshStatus: () => Promise<void>;
   handlePush: (envelope: PushEnvelope) => void;
   finishRun: (runId: string) => void;
-  decide: (requestId: string, allow: boolean) => Promise<CommandApprovalResult>;
+  decide: (
+    requestId: string,
+    allow: boolean,
+    computer?: { expectedVersion: number; lifetime: "once" | "turn" },
+  ) => Promise<CommandApprovalResult>;
   cancel: (processId: string) => Promise<void>;
   setupWindowsSandbox: (recheck?: boolean) => Promise<CommandRuntimeStatus | null>;
   cancelSandboxRecovery: () => Promise<void>;
@@ -64,15 +69,27 @@ function validMemoryDetails(details: MemoryApprovalRequest["details"] | undefine
         && ["user", "agent"].includes(operation.replacement.speaker_origin))));
 }
 
+function validComputerApproval(request: Partial<ComputerApprovalRequest>): boolean {
+  const details = request.details;
+  return typeof request.can_allow_turn === "boolean"
+    && typeof details?.application === "string" && typeof details.window_title === "string"
+    && ["discover", "observe", "act"].includes(details.operation)
+    && typeof details.foreground === "boolean" && typeof details.screenshot === "boolean"
+    && Array.isArray(details.actions)
+    && (details.operation === "act" ? details.actions.length > 0 : details.actions.length === 0)
+    && details.actions.every((action) => typeof action?.type === "string" && action.type.length > 0);
+}
+
 function validApproval(value: unknown): value is ExecutionApprovalRequest {
   const item = value as Partial<ExecutionApprovalRequest> | undefined;
-  return (item?.kind === "command" || item?.kind === "desktop_application" || item?.kind === "social_comment" || item?.kind === "memory_maintenance")
+  return item != null
     && typeof item.request_id === "string"
     && typeof item.session_id === "string"
     && typeof item.run_id === "string"
     && typeof item.tool_call_id === "string"
     && typeof item.version === "number"
     && ((item.kind === "command" && typeof item.details?.cmd === "string")
+      || (item.kind === "computer_use" && validComputerApproval(item))
       || (item.kind === "memory_maintenance" && validMemoryDetails(item.details))
       || (item.kind === "social_comment" && typeof item.details?.text === "string" && typeof item.details.account_uid === "string" && typeof item.details.bvid === "string" && Array.isArray(item.details.mentions))
       || (item.kind === "desktop_application" && typeof item.details?.executable_path === "string"
@@ -198,7 +215,7 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
       let approvalFence = state.approvalFence;
       const approvalIds = new Set<string>();
       for (const item of approvals) {
-        if (!actionable(item)) continue;
+        if (!validApproval(item) || !actionable(item)) continue;
         approvalIds.add(item.request_id);
         const current = nextApprovals[item.request_id];
         const touchedDuringRequest = !canReconcileSnapshotAbsence(
@@ -347,10 +364,19 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
       return { approvals, processes, approvalFence, processFence };
     });
   },
-  async decide(requestId, allow) {
+  async decide(requestId, allow, computer) {
     const request = get().approvals[requestId];
     if (!request || request.status !== "pending" || get().submitting.has(requestId) || !actionable(request)) {
       return { status: "ignored" };
+    }
+    // A newer push can replace the rendered card before its click is handled.
+    if (request.kind === "computer_use" || computer) {
+      if (request.kind !== "computer_use" || request.version !== computer?.expectedVersion) {
+        return { status: "stale", message: "电脑操作请求已更新，请核对最新内容。" };
+      }
+      if (computer.lifetime === "turn" && (!allow || !request.can_allow_turn)) {
+        return { status: "ignored" };
+      }
     }
     const started = authority;
     set((state) => ({
@@ -359,10 +385,13 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
     }));
     const decidedStatus = allow ? "approved" : "denied";
     try {
-      const decided = await commandRuntimeApi.decide(request, allow);
+      const decided = computer
+        ? await commandRuntimeApi.decide(request, allow, computer.lifetime)
+        : await commandRuntimeApi.decide(request, allow);
       if (started !== authority) return { status: "ignored" };
       if (
         !validApproval(decided)
+        || decided.kind !== request.kind
         || decided.request_id !== requestId
         || decided.session_id !== request.session_id
         || decided.run_id !== request.run_id

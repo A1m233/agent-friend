@@ -3,7 +3,7 @@ import executionApprovalKinds from "./fixtures/execution-approval-kinds.json";
 
 const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock("../http", () => ({ http: { get, post } }));
-import { commandRuntimeApi, type CommandApprovalRequest, type ApplicationApprovalRequest, type MemoryApprovalRequest } from "./commandRuntime";
+import { commandRuntimeApi, type CommandApprovalRequest, type ApplicationApprovalRequest, type ComputerApprovalRequest, type MemoryApprovalRequest } from "./commandRuntime";
 
 it("queries the execution approval kinds exercised by the Bridge route contract", async () => {
   get.mockResolvedValue({ requests: [] });
@@ -48,6 +48,33 @@ describe("command approval decision API", () => {
     expect(post).toHaveBeenCalledExactlyOnceWith("/v1/approvals/approval%2Fa/application-decision", {
       session_id: "session-a", run_id: "run-a", allow: true, lifetime: "once",
     });
+  });
+
+  const computer: ComputerApprovalRequest = {
+    ...request, kind: "computer_use", can_allow_turn: true,
+    details: {
+      application: "DEMO", window_title: "Notes", operation: "observe",
+      foreground: false, screenshot: false, actions: [],
+    },
+  };
+
+  it.each([[true, "turn"], [true, "once"], [false, "once"]] as const)(
+    "sends version-bound computer decisions (%s, %s)",
+    async (allow, lifetime) => {
+      const decided = { ...computer, status: allow ? "approved" : "denied", version: 2 };
+      post.mockResolvedValue({ accepted: true, approval: decided });
+      await expect(commandRuntimeApi.decide(computer, allow, lifetime)).resolves.toEqual(decided);
+      expect(post).toHaveBeenCalledExactlyOnceWith("/v1/approvals/approval%2Fa/computer-decision", {
+        session_id: "session-a", run_id: "run-a", allow, lifetime, expected_version: 1,
+      });
+    },
+  );
+
+  it("never extends a denial, a once-only request or another kind to the whole turn", async () => {
+    await expect(commandRuntimeApi.decide(computer, false, "turn")).rejects.toThrow();
+    await expect(commandRuntimeApi.decide({ ...computer, can_allow_turn: false }, true, "turn")).rejects.toThrow();
+    await expect(commandRuntimeApi.decide(request, true, "turn")).rejects.toThrow();
+    expect(post).not.toHaveBeenCalled();
   });
 
   it("routes a frozen memory batch through its once-only decision endpoint", async () => {

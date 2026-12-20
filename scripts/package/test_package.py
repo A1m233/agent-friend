@@ -1292,6 +1292,7 @@ def test_runtime_doctor_requires_positive_boot_evidence(
 def test_doctor_without_configured_model_checks_static_html_extraction(monkeypatch, capsys) -> None:
     runtime_entry = _load("runtime_entry_without_model", PACKAGE_DIR / "runtime_entry.py")
     monkeypatch.delenv("AGENT_FRIEND_MEMORY_MODEL_DIR", raising=False)
+    monkeypatch.delenv("AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT", raising=False)
     # Real Explorer dispatch is exercised by staging with the build-owned fixture.
     monkeypatch.setattr(runtime_entry, "_smoke_desktop_applications", lambda: {"fixture": True})
 
@@ -1335,6 +1336,11 @@ def test_doctor_without_configured_model_checks_static_html_extraction(monkeypat
         "builtin_skill": True,
     }
     assert payload["checks"]["capability:managed_execution_python"] == {
+        "ok": True,
+        "status": "not-configured",
+        "source_mode": True,
+    }
+    assert payload["checks"]["capability:computer_use_driver"] == {
         "ok": True,
         "status": "not-configured",
         "source_mode": True,

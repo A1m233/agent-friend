@@ -22,7 +22,7 @@ from ..messages import Message
 from .budget import estimate_request_tokens
 from .errors import ContextBaseOverBudgetError, ContextInputTooLargeError
 from .protocol import BuildResult, RuntimeContext, assemble_messages
-from .tool_projection import project_tool_results
+from .tool_projection import project_tool_results, relieve_image_pressure
 from .turns import preserve_latest_skill_catalog, recent_turn_start_candidates
 
 RECENT_PROTECT_TURNS = 2
@@ -45,40 +45,38 @@ class FifoContextManager:
         trailing_system: str | None = None,
         runtime: RuntimeContext | None = None,
     ) -> BuildResult:
-        full = assemble_messages(
-            history=history,
-            system_prompt=system_prompt,
-            new_user_input=new_user_input,
-            new_user_attachments=new_user_attachments,
-            extra_context=extra_context,
-            pre_user_context=pre_user_context,
-            turn_context=turn_context,
-            trailing_user=trailing_user,
-            trailing_system=trailing_system,
-        )
+        def assemble(items: list[Message]) -> list[Message]:
+            return assemble_messages(
+                history=items,
+                system_prompt=system_prompt,
+                new_user_input=new_user_input,
+                new_user_attachments=new_user_attachments,
+                extra_context=extra_context,
+                pre_user_context=pre_user_context,
+                turn_context=turn_context,
+                trailing_user=trailing_user,
+                trailing_system=trailing_system,
+            )
 
         # runtime=None → 退化为 Naive（不做预算判断，与不变量 6 一致）
         if runtime is None:
-            return BuildResult(messages=full)
+            return BuildResult(messages=assemble(history))
 
         threshold = runtime.budget.trigger_threshold
         projected_history, projection = project_tool_results(
             history,
             runtime,
             protect_last_history_turn=new_user_input is None,
+            assemble=assemble,
         )
-        full = assemble_messages(
-            history=projected_history,
-            system_prompt=system_prompt,
-            new_user_input=new_user_input,
-            new_user_attachments=new_user_attachments,
-            extra_context=extra_context,
-            pre_user_context=pre_user_context,
-            turn_context=turn_context,
-            trailing_user=trailing_user,
-            trailing_system=trailing_system,
-        )
+        full = assemble(projected_history)
         full_estimate = estimate_request_tokens(full, runtime)
+        removed = 0
+        if full_estimate > threshold:
+            removed = relieve_image_pressure(projected_history, runtime, assemble)
+            if removed:
+                full = assemble(projected_history)
+                full_estimate = estimate_request_tokens(full, runtime)
         if full_estimate <= threshold:
             return BuildResult(
                 messages=full,
@@ -87,7 +85,8 @@ class FifoContextManager:
                     "context_strategy": "fifo",
                     "token_estimate": full_estimate,
                     "tool_results_truncated": projection.truncated,
-                    "tool_results_omitted": 0,
+                    "tool_results_omitted": projection.omitted,
+                    "tool_image_groups_omitted": projection.image_groups_omitted + removed,
                     "tool_results_cleared": projection.cleared,
                     "tool_result_cleared_tokens": projection.cleared_tokens,
                     "final_strategy": "full",
@@ -106,17 +105,7 @@ class FifoContextManager:
             candidates = candidates[:-1]
         for start in candidates:
             truncated = preserve_latest_skill_catalog(projected_history, projected_history[start:])
-            messages = assemble_messages(
-                history=truncated,
-                system_prompt=system_prompt,
-                new_user_input=new_user_input,
-                new_user_attachments=new_user_attachments,
-                extra_context=extra_context,
-                pre_user_context=pre_user_context,
-                turn_context=turn_context,
-                trailing_user=trailing_user,
-                trailing_system=trailing_system,
-            )
+            messages = assemble(truncated)
             chosen_start = start
             chosen_messages = messages
             chosen_estimate = estimate_request_tokens(messages, runtime)
@@ -158,7 +147,8 @@ class FifoContextManager:
                 "token_estimate": chosen_estimate,
                 "over_budget_after_truncation": False,
                 "tool_results_truncated": projection.truncated,
-                "tool_results_omitted": emergency_projection.omitted,
+                "tool_results_omitted": projection.omitted + emergency_projection.omitted,
+                "tool_image_groups_omitted": projection.image_groups_omitted + removed,
                 "tool_results_cleared": projection.cleared,
                 "tool_result_cleared_tokens": projection.cleared_tokens,
                 "final_strategy": "fifo",

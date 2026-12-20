@@ -167,6 +167,51 @@ async def card(harness: Harness) -> OutboundContent:
 
 
 @pytest.mark.asyncio
+async def test_qq_computer_grant_targets_this_run_and_can_only_be_issued_once(
+    tmp_path: Path,
+) -> None:
+    from agent.computer_use.approval import approval_current, request_approval
+    from agent.tool_runtime.control import ToolInvocationControl
+
+    h = Harness(tmp_path)
+
+    def propose() -> Any:
+        return request_approval(
+            h.broker,
+            ToolInvocationControl(),
+            session_id="session",
+            run_id="run",
+            tool_call_id="call",
+            surface="im:qq",
+            review_context=None,
+            reason="编辑文档",
+            application_id="trusted-id",
+            application="Editor",
+            window_title="测试窗口",
+            operation="act",
+            foreground=True,
+            screenshot=True,
+            actions=[{"type": "click", "x": 5, "y": 8}, {"type": "type_text", "text": "春天"}],
+        )
+
+    with h.route():
+        waiting = asyncio.create_task(asyncio.to_thread(propose))
+        content = await card(h)
+        assert "春天" in content.text and "click" in content.text
+        assert "会占用前台" in content.text and "测试窗口" in content.text
+        assert "trusted-id" not in content.text
+        payload = button(content, "本次任务允许同类操作")
+        await h.click(payload)
+        request = await waiting
+        assert approval_current(h.broker, request)
+        assert request.decision_source == "user_turn"
+        await h.click(payload)
+        assert "失效" in h.provider.sent[-1].text
+        assert (await asyncio.to_thread(propose)).decision_source == "user_turn"
+    assert not approval_current(h.broker, request)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("binding_lost", [False, True])
 async def test_shared_run_proposal_keeps_original_qq_owner_after_desktop_input(
     tmp_path: Path, binding_lost: bool

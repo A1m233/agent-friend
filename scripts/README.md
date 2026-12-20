@@ -94,7 +94,7 @@ Windows 隔离准备：identity 中的 `settings_backup.directory` 只是新建�
 | voice-input-desktop | 向已核对身份的真实 Tauri 聊天 WebView 注入模拟转写，验证改字、光标与合成 IME 事件；恢复内存草稿、不发消息、不调用 ASR。先经 desktop-visual 启动并打开聊天窗口；需 CDP，当前主要用于 Windows/WebView2 | `./scripts/voice-input-desktop/run.sh NEW_OUTPUT_DIR [CDP_URL]` | `.\scripts\voice-input-desktop\run.ps1 NEW_OUTPUT_DIR [CDP_URL]` |
 | session-memory | 对指定隔离会话副本做离线独立进程内存测量，不写输入、不调用模型；`--output` 必须新建，跨平台私有提交指标不可用时报告 null | `./scripts/session-memory/run.sh --directory PRIVATE_DIR --session-id ID --output NEW_JSON` | `.\scripts\session-memory\run.ps1 --directory PRIVATE_DIR --session-id ID --output NEW_JSON` |
 | session-recovery | 在隔离副本核验旧版主动投递导致的提交断链或已压缩历史重新展开。默认只检查，`--apply` 保留原文件备份后原子替换。须关闭占用该会话的应用，拒绝未知损坏或无法验证的后续操作，不调用模型 | `./scripts/session-recovery/run.sh --directory DATA_DIR --session-id ID` | `.\scripts\session-recovery\run.ps1 --directory DATA_DIR --session-id ID` |
-| execution-environment | 准备、校验及离线 PDF/PowerShell、表格/Word 基础读写 smoke；自带 PowerShell 7、Poppler 和预装 PDF/Office 库的只读 Python，保留固定 wheel 供会话安装隔离依赖；不含 Office 渲染或公式重算；工作树外缓存，发行包当前限 Windows x64，其他平台明确报告不支持 | `./scripts/execution-environment/run.sh prepare\|verify\|smoke [--offline]` | `.\scripts\execution-environment\run.ps1 prepare\|verify\|smoke [--offline]` |
+| execution-environment | Windows x64 开发依赖准备、校验和离线 smoke。包含 Cua Driver 的 stdio 握手与工具发现、PowerShell 7、Poppler 和预装 PDF/Office 库的只读 Python。保留固定 wheel 供会话安装隔离依赖，不含 Office 渲染或公式重算。缓存位于工作树外。dev 首次获取驱动失败时其余功能可用，联网重跑 prepare 后重启 dev。显式校验和发行构建必须取得已校验的驱动和许可声明，运行时不会下载或搜索 PATH。 | `./scripts/execution-environment/run.sh prepare\|verify\|smoke [--offline]` | `.\scripts\execution-environment\run.ps1 prepare\|verify\|smoke [--offline]` |
 | desktop-application | 原生桌面启动助手构建、测试与 Job 隔离 smoke；smoke 只启动自有夹具，非 Windows 明确不支持 | `./scripts/desktop-application/run.sh build\|test\|smoke` | `.\scripts\desktop-application\run.ps1 build\|test\|smoke` |
 | diagnostics-smoke | 合成长会话与原生 collector 性能对照（`--native-optimized`）；`--desktop-seed <新目录>` 准备隔离会话/日志，`--desktop-augment <目录>` 加入大会话/附件；`--desktop-check <目录> --desktop-action prepare/recent/cancel/all/materials/layout/focus` 连接已授权启动的真实 Tauri WebView（Windows CDP），`layout` 核对简化首屏、折叠与键盘操作并导出指定轮数，`focus` 核对焦点刷新时列表、选择和布局稳定；可用 `--desktop-pid` 采样资源；`--desktop-verify <目录> --output <JSON>` 核对实际 ZIP 并保存脱敏证据；不发起模型调用 | `./scripts/diagnostics-smoke/run.sh` | `.\scripts\diagnostics-smoke\run.ps1` |
 
@@ -311,6 +311,8 @@ Python通知代码调整后可显式执行 `restart-bridge`，复用前端的 `r
 | `codex-adapters/` | 从项目 skill 同步安装版 AF 的记忆维护包并校验 manifest 摘要 | `./scripts/codex-adapters/run.sh sync-builtin\|verify-builtin` | `.\scripts\codex-adapters\run.ps1 sync-builtin\|verify-builtin` |
 
 打包沿用 `dev-workflow` 的可信主干基线和源码验证结果，只补新增变化的检查，不因构建安装包重跑三层全量测试。经 diff 确认的既有内置 Skill / Guide 纯内容同步按 `frozen-runtime-packaging` 执行 validator、摘要与来源一致性、catalog / loader / builtin 专项；该专项替代通用后端阶段，不能仅凭 builtin 路径判断。新制品的完整性与冻结启动检查照常执行；完整安装矩阵可复用已由 package 门禁确认匹配的报告，缺少匹配报告时仍须执行。
+
+Windows x64 打包按 [Cua Driver 锁文件](package/vendor/cua_driver.lock.json) 校验官方归档、MIT 许可和第三方声明。仅将固定的驱动主程序、声明和锁文件放入 `runtime/vendor/cua-driver`，不注册系统服务。冻结 doctor 在本地启动该程序，验证 MCP 握手、版本和必需工具清单，不读取用户窗口或发出桌面输入。
 
 ## ⚠️ Windows PowerShell 第一次运行
 

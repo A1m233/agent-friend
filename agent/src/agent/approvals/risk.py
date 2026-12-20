@@ -46,7 +46,11 @@ class CatastrophicActionPolicy:
         self._critical_root_keys = frozenset(self._path_key(str(item), None) for item in roots)
 
     def assess(self, request: Any) -> RiskAssessment:
-        if getattr(request, "kind", None) in {"social_comment", "memory_maintenance"}:
+        if getattr(request, "kind", None) in {
+            "social_comment",
+            "memory_maintenance",
+            "computer_use",
+        }:
             return self._normal({"kind": request.kind, "details": request.details})
         if getattr(request, "kind", None) == "filesystem":
             return self._assess_filesystem(request)

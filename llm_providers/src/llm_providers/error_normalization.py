@@ -33,6 +33,7 @@ from .errors import (
     LLMContentPolicyError,
     LLMContextWindowError,
     LLMError,
+    LLMImageHistoryLimitError,
     LLMImageInputUnsupportedError,
     LLMModelUnavailableError,
     LLMNetworkError,
@@ -44,7 +45,7 @@ from .errors import (
     LLMTransientProviderError,
     LLMUnsupportedParameterError,
 )
-from .image_input import is_image_input_rejection
+from .image_input import image_history_limit, is_image_input_rejection
 
 _CONTEXT_WINDOW_ERROR_CODES = LLMContextWindowError.provider_codes
 
@@ -260,6 +261,20 @@ _ROUTE_CODES = {
     "privacy_constraint",
     "routing_error",
 }
+_IMAGE_LIMIT_CODES = {
+    None,
+    "",
+    "bad_request",
+    "invalid_request",
+    "invalid_request_error",
+    "invalid_value",
+    "too_many_images",
+    "image_count_exceeded",
+    "image_total_size_exceeded",
+    "request_too_large",
+    "request_too_large_error",
+    "payload_too_large",
+}
 
 
 def _safe_token(value: str | None) -> str | None:
@@ -324,6 +339,23 @@ def map_provider_error(error: Exception, *, provider_id: str | None = None) -> L
         # Preserve specific classifications, but let these use bounded timeout retries.
         cls, category = LLMTransientProviderError, "timeout"
     message = metadata.message or str(error)
+    limits = None
+    if (
+        cls in {LLMBadRequestError, LLMProviderError}
+        and metadata.message
+        and code in _IMAGE_LIMIT_CODES
+        and kind in _IMAGE_LIMIT_CODES
+        and (
+            (source == "http" and metadata.status_code in {400, 413, 422})
+            or (
+                source in {"stream_error", "failed_terminal"}
+                and metadata.status_code in {None, 400, 413, 422}
+            )
+        )
+    ):
+        limits = image_history_limit(metadata.message)
+        if limits is not None:
+            category = "image_history_limit"
     if cls is LLMBadRequestError and is_image_input_rejection(message):
         cls, category = LLMImageInputUnsupportedError, "image_input_unsupported"
     request_ref = (
@@ -332,8 +364,10 @@ def map_provider_error(error: Exception, *, provider_id: str | None = None) -> L
         else None
     )
     summary = f"Model call failed: {category}"
-    if cls is LLMTransientProviderError:
-        mapped: LLMError = LLMTransientProviderError(
+    if limits is not None:
+        mapped: LLMError = LLMImageHistoryLimitError(summary, limits=limits)
+    elif cls is LLMTransientProviderError:
+        mapped = LLMTransientProviderError(
             summary,
             provider_error_type=_safe_token(code or kind),
             status_code=metadata.status_code,
