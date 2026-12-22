@@ -894,11 +894,14 @@ def test_real_installer_receipt_drives_same_turn_reload(
         runtime_capabilities="test",
     )
     assert not result.is_error
-    assert "New instructions" in result.text
-    assert (
-        "print('new')"
-        in (context.skill_activations[target.id].resource_root / "scripts/run.py").read_text()
-    )
+    active = context.skill_activations[target.id]
+    payload = json.loads(result.text)
+    assert payload["process_status"] == "exited"
+    assert payload["skill_update"]["activation"] == "reloaded"
+    assert payload["skill_update"]["version"] == active.package_version
+    assert "New instructions" not in result.text
+    assert "New instructions" in active.contents
+    assert "print('new')" in (active.resource_root / "scripts/run.py").read_text()
     assert consume_process_update(context, process) == {}
     # A branch-only metadata change must be recognized without reinjecting Skill text.
     metadata_args = (

@@ -43,6 +43,7 @@ class ModelContextSnapshot:
 class ModelContextPlan:
     messages: tuple[Message, ...]
     next_snapshot: ModelContextSnapshot
+    skill_instructions: tuple[Message, ...] = ()
 
 
 class ModelContextProjection:
@@ -79,8 +80,9 @@ class ModelContextProjection:
             if previous is not None and self._equivalent(previous, desired):
                 continue
             additions.append(self.deltas[desired.uuid] if previous is not None else desired)
+        instructions = self._missing_instructions(messages)
         if not additions:
-            return list(messages)
+            return [*messages, *instructions]
         index = len(messages)
         if not at_end:
             index = next(
@@ -101,7 +103,32 @@ class ModelContextProjection:
         other = [
             m for m in additions if m.meta.get("model_context_contributor") != "skill_bindings"
         ]
-        return [*messages[:index], *other, *messages[index:], *bindings]
+        return [*messages[:index], *other, *messages[index:], *bindings, *instructions]
+
+    def _missing_instructions(self, messages: list[Message]) -> list[Message]:
+        # A retained binding list does not prove the matching body survived a cut.
+        # Inspect the actual candidate, without editing historical items or treating
+        # user text, tool output or a prior turn as an active instruction.
+        if not self.snapshot.skill_instructions:
+            return []
+        latest = {
+            m.meta.get("skill_activation_id"): m
+            for m in messages
+            if m.meta.get("synthetic") == "skill_instructions"
+            and m.meta.get("trusted_host_context") is True
+            and m.meta.get("skill_activation_state") == "active"
+            and m.role == "user"
+        }
+        missing = []
+        for desired in self.snapshot.skill_instructions:
+            previous = latest.get(desired.meta["skill_activation_id"])
+            if (
+                previous is None
+                or previous.meta.get("skill_activation_run") != desired.meta["skill_activation_run"]
+                or previous.content != desired.content
+            ):
+                missing.append(desired)
+        return missing
 
     def accepted_plan(self, messages: list[Message]) -> ModelContextPlan:
         contributors = {
@@ -136,6 +163,7 @@ class SessionModelContext:
         runtime_capabilities: str,
         capability_catalog: str | None,
         skill_bindings: str | None = None,
+        skill_instructions: tuple[Message, ...] = (),
     ) -> ModelContextPlan:
         """Return the immutable deltas needed at the next model boundary."""
 
@@ -285,6 +313,7 @@ class SessionModelContext:
 
         return ModelContextPlan(
             messages=tuple(messages),
+            skill_instructions=skill_instructions,
             next_snapshot=ModelContextSnapshot(
                 initialized=frozenset(initialized),
                 calendar=calendar,

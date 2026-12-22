@@ -88,10 +88,14 @@ def test_update_rebinds_body_files_and_commands_without_changing_old_process_res
     _write(root, "V2")
     result = _apply(service, turn, context, skill.id, root)
     assert not result.is_error
-    assert json.loads(result.text)["skill_update"]["activation"] == "reloaded"
-    assert "V2" in result.text
     new = context.skill_activations[skill.id]
-    assert new.contents != old.contents
+    update = json.loads(result.text)["skill_update"]
+    assert update["activation"] == "reloaded"
+    assert update["skill_id"] == skill.id
+    assert update["version"] == new.package_version
+    assert "instructions" not in update
+    assert "V2" not in result.text
+    assert new.contents != old.contents and "V2" in new.contents
     assert "V2" in (new.resource_root / "run.py").read_text()
     assert context.filesystem_authorizations.scope(old_scope) is None
     new_command = prepare_skill_snapshot(
@@ -129,7 +133,9 @@ def test_unloaded_update_is_lazy_and_can_activate_in_the_same_turn(tmp_path: Pat
         },
     )
     assert not activated.is_error
-    assert "V2" in activated.text
+    current = context.skill_activations[skill.id]
+    assert "V2" in current.contents and "V2" not in activated.text
+    assert f"<version>{current.version}</version>" in activated.text
     context.close_commands()
 
 
@@ -174,7 +180,9 @@ def test_failed_reload_blocks_old_binding_and_recovers_in_same_turn(tmp_path: Pa
         },
     )
     assert not recovered.is_error  # host caller origin survives failed reload
-    assert "V3" in recovered.text
+    current = context.skill_activations[skill.id]
+    assert "V3" in current.contents and "V3" not in recovered.text
+    assert f"<package_version>{current.package_version}</package_version>" in recovered.text
     assert not context.blocked_skills
     context.close_commands()
 
@@ -260,11 +268,12 @@ def test_missing_receipt_after_disk_change_is_not_silent_success(tmp_path: Path)
 def test_current_binding_reappears_after_compaction_and_old_binding_stays_history(
     tmp_path: Path,
 ) -> None:
+    from dataclasses import replace
     from datetime import UTC, datetime
 
     from agent.sessions.model_context import ModelContextProjection, SessionModelContext
     from agent.sessions.rollout import deserialize_model_context, serialize_model_context
-    from agent.skills.lifecycle import render_current_bindings
+    from agent.skills.lifecycle import current_skill_instructions, render_current_bindings
 
     root, service, skill = _setup(tmp_path)
     turn = service.begin_turn((SkillSelection(skill.id),))
@@ -284,7 +293,8 @@ def test_current_binding_reappears_after_compaction_and_old_binding_stays_histor
                 approval_version=None,
                 runtime_capabilities="test",
                 capability_catalog=None,
-                skill_bindings=render_current_bindings(context, "test"),
+                skill_bindings=render_current_bindings(context),
+                skill_instructions=current_skill_instructions(context, "test"),
             )
         )
 
@@ -296,6 +306,21 @@ def test_current_binding_reappears_after_compaction_and_old_binding_stays_histor
     assert history[: len(old_messages)] == old_messages
     assert "V2" in history[-1].content
     assert current.apply(history) == history
+    # Each budget candidate, retry and final build must make its own decision.
+    body = history[-1]
+    assert body.meta["synthetic"] == "skill_instructions"
+    assert current.apply(history[:-1]) == history
+    assert current.apply(history) == history
+    truncated = replace(body, content=body.content[:80])
+    untrusted = replace(body, meta={})
+    for fragment in (truncated, untrusted):
+        retained = [*history[:-1], fragment]
+        repaired = current.apply(retained)
+        assert repaired == [*retained, body]
+        assert current.apply(repaired) == repaired
+    # A surviving body needs only a restored binding, never a second body.
+    retained = [m for m in history if m.meta.get("model_context_contributor") != "skill_bindings"]
+    assert current.apply(retained) == [*retained, history[-2]]
     rebuilt = current.apply([])
     assert "V2" in rebuilt[-1].content and "V1" not in rebuilt[-1].content
     state = SessionModelContext(current.snapshot.next_snapshot)

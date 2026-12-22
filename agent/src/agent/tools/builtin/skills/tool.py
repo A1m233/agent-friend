@@ -6,9 +6,9 @@ from typing import Any, ClassVar
 
 from ....skills.models import SkillCatalogSnapshot, SkillSelection
 from ....skills.rendering import (
-    render_activated_skill,
     render_activation_issue,
     render_runtime_capability_notice,
+    render_skill_identity,
 )
 from ....skills.service import SkillCatalogService
 from ....tool_runtime.context import ToolRunContext
@@ -110,9 +110,10 @@ class SkillReadTool:
                 text=(
                     "Skill 当前版本已加载，无需重复注入。"
                     if unchanged
-                    else render_activated_skill(
-                        activation,
-                        runtime_capabilities=runtime_capabilities,
+                    else (
+                        '<skill_activation status="activated">\n'
+                        f"{render_skill_identity(activation)}\n"
+                        "</skill_activation>"
                     )
                 ),
                 meta={

@@ -35,7 +35,7 @@
 | --- | --- |
 | 预先绑定 Skill 的定时任务 | [调度器][py:ScheduledTaskRunOrchestrator.dispatch_batch]按任务快照的 ID 在本次提交前激活，记录实际来源和入口版本，携带冻结快照提交。缺服务或激活失败则在提交前结束本次任务。排队期间目录刷新不替换该副本 |
 | 自主陪伴和其他系统触发 | [会话入口][py:Execution._execute]为陪伴触发准备目录，不从系统简报推断用户点名。其他系统触发默认不走普通目录准备 |
-| 压缩与新一轮 | [绑定投影][py:render_current_bindings]从当前执行重建有效项及被阻止项。新一轮旧激活与文件范围过期。会话事件 `skill_catalog_state` 和 `skill_context` 只存元数据，不作为普通用户发言或可恢复的授权 |
+| 压缩与新一轮 | [绑定清单][py:render_current_bindings]列出当前执行的有效版本及被阻止项。激活或更新成功时工具返回回执，宿主按当前绑定[提供完整指引][py:current_skill_instructions]，只补齐本轮缺失的正文。新一轮旧激活与文件范围过期。会话事件 `skill_catalog_state` 和 `skill_context` 只存元数据，不作为普通用户发言或可恢复的授权 |
 | 继续、编辑与重复请求 | [继续原任务][py:Conversation.continue_after_tool_error]从原收件的结构化字段或旧消息关联的选择记录恢复意图，重新校验，不用旧原话匹配新安装的包。编辑重发按新输入处理。已完成请求的幂等重放跳过重新激活 |
 
 ## 加载正文后能访问什么？
@@ -81,7 +81,7 @@
 | 场景 | 验证入口 |
 | --- | --- |
 | 同名共存、别名去重、策略异常、监听遗漏 | [加载器测试][loader-tests]、[目录服务测试][service-tests]、[只读诊断][route-tests] |
-| 协议预选、普通提及、激活事件、编辑重发、继续和调度 | [协议测试][protocol-tests]、[对话测试][conversation-tests]、[续跑测试][resume-tests]、[定时任务测试][schedule-tests] |
+| 协议预选、普通提及、激活事件、编辑重发、继续和调度 | [协议测试][protocol-tests]、[对话测试][conversation-tests]、[正文去重与前缀连续性][dedup-tests]、[续跑测试][resume-tests]、[定时任务测试][schedule-tests] |
 | 只改脚本、同批切换、旧进程继续、旧范围撤销、回执缺失 | [更新生命周期][update-tests]、[命令绑定][command-tests]、[执行副本发布与清理][snapshot-tests] |
 | 来源冲突、本地修改、并发换版、提交回滚和解除固定 | [安装事务][installer-tests]、[版本策略][version-tests] |
 | 最高兼容版本、无效清单、回退、重放、重启冷却和离线基线 | [第一方更新测试][first-party-tests]、[打包基线测试][baseline-tests] |
@@ -116,6 +116,7 @@
 [py:Conversation.continue_after_tool_error]: ../../../agent/src/agent/conversation.py
 [py:ScheduledTaskRunOrchestrator.dispatch_batch]: ../../../agent_bridge/src/agent_bridge/scheduled_tasks/runner.py
 [py:render_current_bindings]: ../../../agent/src/agent/skills/lifecycle.py
+[py:current_skill_instructions]: ../../../agent/src/agent/skills/lifecycle.py
 [py:capture_package]: ../../../agent/src/agent/skills/package_snapshot.py
 [py:ToolRunContext.bind_skill]: ../../../agent/src/agent/tool_runtime/context.py
 [py:ToolRunContext.block_skill]: ../../../agent/src/agent/tool_runtime/context.py
@@ -139,6 +140,7 @@
 [route-tests]: ../../../agent_bridge/tests/test_skills_routes.py
 [protocol-tests]: ../../../agent_bridge/tests/test_skills_protocols.py
 [conversation-tests]: ../../../agent/tests/test_skill_conversation.py
+[dedup-tests]: ../../../agent/tests/test_skill_activation_deduplication.py
 [resume-tests]: ../../../agent/tests/test_skill_continuation.py
 [schedule-tests]: ../../../agent_bridge/tests/test_scheduled_task_runner.py
 [update-tests]: ../../../agent/tests/test_skill_update_lifecycle.py

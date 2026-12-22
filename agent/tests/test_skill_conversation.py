@@ -146,6 +146,15 @@ def _reopen_conversation(
     return conversation, llm
 
 
+def _single_skill_body_index(messages: list[dict[str, Any]], marker: str) -> int:
+    contents = [str(message.get("content", "")) for message in messages]
+    assert sum(content.count(marker) for content in contents) == 1
+    index = next(i for i, content in enumerate(contents) if marker in content)
+    assert messages[index]["role"] == "user"
+    assert contents[index].startswith("<skill>")
+    return index
+
+
 def test_skill_context_order_persistence_and_general_projection(tmp_path: Path) -> None:
     conversation, llm, _, selection = _conversation(tmp_path)
 
@@ -163,9 +172,7 @@ def test_skill_context_order_persistence_and_general_projection(tmp_path: Path) 
         index for index, item in enumerate(messages) if "<skills_catalog>" in item["content"]
     )
     user_index = next(index for index, item in enumerate(messages) if item["content"] == "hello")
-    skill_index = next(
-        index for index, item in enumerate(messages) if "FIRST VERSION" in item["content"]
-    )
+    skill_index = _single_skill_body_index(messages, "FIRST VERSION")
     assert "No governed filesystem search/read tools" in messages[skill_index]["content"]
     existing_context_index = next(
         index for index, item in enumerate(messages) if item["content"] == "EXISTING TURN CONTEXT"
@@ -294,10 +301,16 @@ def test_update_result_applies_before_next_serial_tool_in_same_model_batch(tmp_p
     conversation._tool_registry = ToolRegistry([UpdateAndRead(), SkillReadTool(service)])
     list(conversation.stream("update and continue", skill_selections=(selection,)))
     assert len(seen) == 1 and "SECOND VERSION" in seen[0]
-    latest = [
-        m["content"] for m in llm.received[-1] if "<skill_bindings" in str(m.get("content", ""))
-    ][-1]
-    assert "SECOND VERSION" in latest and "FIRST VERSION" not in latest
+    messages = llm.received[-1]
+    assert messages[: len(llm.received[0])] == llm.received[0]
+    added = messages[len(llm.received[0]) :]
+    latest = next(m["content"] for m in added if "<skill_bindings" in str(m.get("content")))
+    assert package_digest(target.package_root) in latest
+    assert all("FIRST VERSION" not in str(m.get("content")) for m in added)
+    skill_index = _single_skill_body_index(added, "SECOND VERSION")
+    results = [m for m in added if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in results] == ["update-0", "update-1"]
+    assert added.index(results[-1]) < skill_index
     list(conversation.stream("unrelated question"))
     latest = [
         m["content"] for m in llm.received[-1] if "<skill_bindings" in str(m.get("content", ""))
@@ -338,10 +351,6 @@ class _SkillCallingLLM:
             )
             yield LLMTurnDone(stop_reason="tool_use")
             return
-        assert any(
-            item.get("role") == "tool" and "FIRST VERSION" in item.get("content", "")
-            for item in messages
-        )
         yield LLMTextDelta("test-skill 已成功加载，我会按它的说明继续。")
         yield LLMTurnDone(stop_reason="end_turn")
 
@@ -404,8 +413,21 @@ def test_model_can_implicitly_select_and_read_skill_in_tool_loop(
         event for event in conversation.session.events if event.type == "tool_call_result"
     )
     assert result_event.payload["is_error"] is False
-    assert "No governed filesystem search/read tools" in result_event.payload["content"]
-    assert result_event.meta["extra"]["skill_activation"]["status"] == "activated"
+    activation = result_event.meta["extra"]["skill_activation"]
+    assert activation["status"] == "activated"
+    receipt = result_event.payload["content"]
+    assert "<name>test-skill</name>" in receipt
+    assert "<source>personal</source>" in receipt
+    assert f"<skill_id>{skill.id}</skill_id>" in receipt
+    assert f"<version>{skill.version}</version>" in receipt
+    assert f"<package_version>{activation['package_version']}</package_version>" in receipt
+    messages = llm.received[-1]
+    result_index = next(i for i, m in enumerate(messages) if m["role"] == "tool")
+    assert messages[result_index]["tool_call_id"] == "skill-call-1"
+    assert messages[result_index]["content"] == receipt
+    skill_index = _single_skill_body_index(messages, "FIRST VERSION")
+    assert result_index < skill_index
+    assert "No governed filesystem search/read tools" in messages[skill_index]["content"]
     assert any(getattr(event, "type", "") == "tool_call_result" for event in events)
     assert_execution_released(conversation, executions[-1])
     assert any(event.type == "user_message" for event in conversation.session.events) is (
@@ -485,7 +507,7 @@ def test_explicit_name_is_host_activated_before_the_model(tmp_path: Path) -> Non
     events = list(conversation.stream("请用 test-skill 处理这个任务"))
 
     assert len(llm.received) == 1
-    assert any("FIRST VERSION" in item.get("content", "") for item in llm.received[0])
+    _single_skill_body_index(llm.received[0], "FIRST VERSION")
     activation = next(event for event in events if isinstance(event, SkillActivationStatus))
     assert activation.status == "activated"
     assert activation.skill_id == selection.id
@@ -506,7 +528,7 @@ def test_host_provided_skill_snapshot_stays_frozen_after_catalog_refresh(tmp_pat
         )
     )
 
-    assert any("FIRST VERSION" in item.get("content", "") for item in llm.received[0])
+    _single_skill_body_index(llm.received[0], "FIRST VERSION")
     assert not any("SECOND VERSION" in item.get("content", "") for item in llm.received[0])
 
 
