@@ -389,7 +389,7 @@ class Execution:
                                 if first_turn_catalog_message is not None
                                 else None
                             ),
-                            turn_context=self.skills.skill_context_messages() or None,
+                            turn_context=self.skills.skill_error_messages() or None,
                             cancel_check=cancel_check,
                         )
                     )

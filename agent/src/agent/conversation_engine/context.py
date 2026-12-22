@@ -61,7 +61,7 @@ from ..sessions.model_context import ModelContextPlan, ModelContextProjection
 from ..skills import (
     render_runtime_capability_notice,
 )
-from ..skills.lifecycle import render_current_bindings
+from ..skills.lifecycle import current_skill_instructions, render_current_bindings
 from ..system_prompt.defaults import load_default_channel_instruction
 from ..system_prompt.surfaces import (
     DEFAULT_INTERACTION_CONTEXT_RENDERER,
@@ -237,7 +237,7 @@ class ContextBuilder:
             self._session_model_history.snapshot() if history_override is None else history_override
         )
         expired_context_deltas = self.skills.expired_model_context_delta_messages(effective_history)
-        turn_context = self.skills.skill_context_messages()
+        turn_context = self.skills.skill_error_messages()
         if self.run.turn_context:
             turn_context.append(
                 Message(
@@ -531,6 +531,12 @@ class ContextBuilder:
         current_surface = str(self.run.surface) if self.run.surface is not None else None
         current_channel = str(self.run.channel or self._session.current_channel)
         approval_state = self._approval_state()
+        tool_context = self.run.tool_context
+        instructions = (
+            current_skill_instructions(tool_context, self.skills.skill_runtime_capability_notice())
+            if tool_context and tool_context.skill_activations
+            else ()
+        )
         model_context_plan = SessionModelContext().plan(
             current_time=current_time,
             timezone=timezone,
@@ -544,17 +550,11 @@ class ContextBuilder:
             ),
             approval_mode=approval_state.mode if approval_state is not None else None,
             approval_version=approval_state.version if approval_state is not None else None,
+            skill_instructions=instructions,
             skill_bindings=(
-                render_current_bindings(
-                    self.run.tool_context, self.skills.skill_runtime_capability_notice()
-                )
-                if (
-                    self.run.tool_context is not None
-                    and (
-                        self.run.tool_context.skill_activations
-                        or self.run.tool_context.blocked_skills
-                    )
-                )
+                render_current_bindings(tool_context)
+                if instructions
+                or (tool_context is not None and tool_context.blocked_skills)
                 or any(
                     message.meta.get("model_context_contributor") == "skill_bindings"
                     for message in raw_history
@@ -652,19 +652,17 @@ class ContextBuilder:
             ),
             candidate_assessment_factory=candidate_assessment_factory,
         )
-        skill_additions = [
-            m
-            for m in context_additions
-            if m.meta.get("model_context_contributor") == "skill_bindings"
-        ]
-        boundary_context = [
-            *(
-                m
-                for m in context_additions
-                if m.meta.get("model_context_contributor") != "skill_bindings"
-            ),
-            *source.pre_user_context,
-        ]
+        skill_additions = []
+        boundary_context = []
+        for message in context_additions:
+            if (
+                message.meta.get("model_context_contributor") == "skill_bindings"
+                or message.meta.get("synthetic") == "skill_instructions"
+            ):
+                skill_additions.append(message)
+            else:
+                boundary_context.append(message)
+        boundary_context.extend(source.pre_user_context)
         active_turn_context = [*skill_additions, *source.turn_context]
         logger.info(
             "[SurfaceContextDbg] prompt_build session_id=%s run_id=%s surface=%s "

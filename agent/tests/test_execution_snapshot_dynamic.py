@@ -18,7 +18,7 @@ from agent.tools.builtin.skills import SkillReadTool
 from .test_dynamic_context_cache_continuity import _MutableTimeProvider
 from .test_session_files import chunks
 from .test_session_rollout import _create, _manager, _open_cached, _RecordingLLM, _run
-from .test_skill_conversation import _write_skill
+from .test_skill_conversation import _single_skill_body_index, _write_skill
 
 
 def test_cache_hit_refreshes_current_permission_and_calendar_before_provider(
@@ -81,7 +81,7 @@ def test_cache_hit_reads_current_skill_version_and_expires_old_activation(tmp_pa
     first.close()
 
     _write_skill(personal, "test-skill", "SECOND VERSION")
-    service.refresh()
+    updated = service.refresh().by_id()[skill.id]
     llm = _RecordingLLM()
     restarted = _manager(tmp_path, llm, skill_service=service, registry=registry)
     try:
@@ -92,7 +92,14 @@ def test_cache_hit_reads_current_skill_version_and_expires_old_activation(tmp_pa
             for item in llm.received[-1]
             if "<skill_bindings" in str(item.get("content"))
         ]
-        assert "SECOND VERSION" in bindings[-1] and "FIRST VERSION" not in bindings[-1]
+        assert updated.version in bindings[-1] and skill.version not in bindings[-1]
+        messages = llm.received[-1]
+        boundary = next(i for i, m in enumerate(messages) if m.get("content") == "again")
+        before, after = messages[:boundary], messages[boundary + 1 :]
+        _single_skill_body_index(before, "FIRST VERSION")
+        _single_skill_body_index(after, "SECOND VERSION")
+        assert all("SECOND VERSION" not in str(m.get("content")) for m in before)
+        assert all("FIRST VERSION" not in str(m.get("content")) for m in after)
         list(conversation.stream("unrelated question"))
         bindings = [
             item["content"]

@@ -28,7 +28,6 @@ from ..skills import (
     SkillCatalogService,
     SkillSelection,
     SkillTurnSnapshot,
-    render_activated_skill,
     render_activation_issue,
     render_runtime_capability_notice,
 )
@@ -163,11 +162,13 @@ class TurnSkills:
                 context.bind_skill(activation)
             prior_selections = self.selections
             self.selections = selections
+            self.snapshot = activations
+            self.append_skill_context_events(message.message_id)
+            if errors := self.skill_error_messages():
+                self._session_model_history.append(errors)
             self.snapshot = replace(
                 activations, activations=tuple(context.skill_activations.values())
             )
-            self.append_skill_context_events(message.message_id)
-            self._session_model_history.append(self.skill_context_messages())
             self.selections = self.intent.normalize((*prior_selections, *selections))
 
     def skill_read_available(self) -> bool:
@@ -208,7 +209,6 @@ class TurnSkills:
             return []
         activations = {item.record.id: item for item in snapshot.activations}
         issues = {item.skill_id: item for item in snapshot.activation_issues}
-        runtime_capabilities = self.skill_runtime_capability_notice()
         payloads: list[dict[str, Any]] = []
         for order, selection in enumerate(self.selections):
             activation = activations.get(selection.id)
@@ -222,13 +222,7 @@ class TurnSkills:
                         "skill_id": activation.record.id,
                         "name": activation.record.name,
                         "source": activation.record.source,
-                        "path": str(activation.record.entry_path),
                         "version": activation.version,
-                        "contents": activation.contents,
-                        "rendered": render_activated_skill(
-                            activation,
-                            runtime_capabilities=runtime_capabilities,
-                        ),
                     }
                 )
                 continue
@@ -243,10 +237,6 @@ class TurnSkills:
                         "skill_id": issue.skill_id,
                         "error_code": issue.code,
                         "error_message": issue.message,
-                        "rendered": render_activation_issue(
-                            issue,
-                            runtime_capabilities=runtime_capabilities,
-                        ),
                     }
                 )
         return payloads
@@ -273,26 +263,25 @@ class TurnSkills:
             approval_available=self.filesystem_approval_available(),
         )
 
-    def skill_context_messages(self) -> list[Message]:
-        messages: list[Message] = []
-        for payload in self.skill_context_payloads():
-            messages.append(
-                Message(
-                    role="user",
-                    content=str(payload["rendered"]),
-                    meta={
-                        "synthetic": "skill_instructions",
-                        "model_only": True,
-                        "trusted_host_context": True,
-                        "prompt_cache_domain": "runtime",
-                        "skill_activation_id": str(payload.get("skill_id", "")),
-                        "skill_activation_version": str(payload.get("version", "")),
-                        "skill_activation_state": "active",
-                        "scope_lifetime": "current_user_turn",
-                    },
-                )
+    def skill_error_messages(self) -> list[Message]:
+        """Successful selections are projected from live bindings, including steering."""
+        if self.snapshot is None or not self.snapshot.activation_issues:
+            return []
+        capabilities = self.skill_runtime_capability_notice()
+        return [
+            Message(
+                role="user",
+                content=render_activation_issue(issue, runtime_capabilities=capabilities),
+                meta={
+                    "synthetic": "skill_instructions",
+                    "skill_activation_state": "error",
+                    "model_only": True,
+                    "trusted_host_context": True,
+                    "prompt_cache_domain": "runtime",
+                },
             )
-        return messages
+            for issue in self.snapshot.activation_issues
+        ]
 
     @staticmethod
     def active_model_context_ids(
@@ -431,16 +420,11 @@ class TurnSkills:
 
     def skill_context_events(self, user_event_id: str) -> Iterator[Event]:
         for payload in self.skill_context_payloads():
-            durable_payload = {
-                key: value
-                for key, value in payload.items()
-                if key not in {"path", "contents", "rendered"}
-            }
             yield Event(
                 type="skill_context",
                 uuid=str(uuid4()),
                 ts=datetime.now(UTC),
-                payload={**durable_payload, "user_event_id": user_event_id},
+                payload={**payload, "user_event_id": user_event_id},
                 meta=self.run.event_meta(
                     {
                         "model": self.run.model_id(),

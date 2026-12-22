@@ -101,6 +101,9 @@ def test_resume_restores_skill_read_and_live_binding(
     assert len(results) == 1
     assert results[0].payload["is_error"] is False
     assert bindings and "FIRST VERSION" in bindings[0]
+    assert [
+        sum(str(m.get("content")).count("FIRST VERSION") for m in req) for req in llm.received
+    ] == [int(explicit), 1]
     assert conversation.session.events[: len(original_events)] == original_events
     users = [e for e in conversation.session.events if e.type == "user_message"]
     assert [e.uuid for e in users] == ["original-user"]

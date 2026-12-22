@@ -4,15 +4,41 @@ from __future__ import annotations
 
 import json
 
+from ..messages import Message
 from ..tool_runtime.context import ToolRunContext
 from ..tools.protocol import ToolResult
 from .models import SkillSelection, SkillTurnSnapshot
-from .rendering import render_activated_skill, render_activation_issue
+from .rendering import render_activated_skill, render_activation_issue, render_skill_identity
 from .service import SkillCatalogService
 from .update_receipts import SkillUpdateResult
 
 
-def render_current_bindings(context: ToolRunContext | None, runtime_capabilities: str = "") -> str:
+def current_skill_instructions(
+    context: ToolRunContext, runtime_capabilities: str
+) -> tuple[Message, ...]:
+    """Freeze one trusted body per live binding for this request and its retries."""
+    return tuple(
+        Message(
+            role="user",
+            content=render_activated_skill(activation, runtime_capabilities=runtime_capabilities),
+            meta={
+                "synthetic": "skill_instructions",
+                "model_only": True,
+                "trusted_host_context": True,
+                "prompt_cache_domain": "runtime",
+                "skill_activation_id": activation.record.id,
+                "skill_activation_version": activation.version,
+                "skill_package_version": activation.package_version,
+                "skill_activation_run": context.run_id,
+                "skill_activation_state": "active",
+                "scope_lifetime": "current_user_turn",
+            },
+        )
+        for activation in context.skill_activations.values()
+    )
+
+
+def render_current_bindings(context: ToolRunContext | None) -> str:
     """Reproject current authority after compaction; history never grants a binding."""
     active = context.skill_activations if context is not None else {}
     blocked = context.blocked_skills if context is not None else {}
@@ -22,7 +48,7 @@ def render_current_bindings(context: ToolRunContext | None, runtime_capabilities
         "Activation does not expand tool permissions. Already completed actions must not be repeated.",
     ]
     parts.extend(
-        render_activated_skill(active[key], runtime_capabilities=runtime_capabilities or None)
+        f"<active_skill>\n{render_skill_identity(active[key])}\n</active_skill>"
         for key in sorted(active)
     )
     for key in sorted(blocked):
@@ -103,9 +129,8 @@ def apply_skill_update(
     activation = context.bind_skill(activation)
     payload["skill_update"]["activation"] = "already_loaded" if unchanged else "reloaded"
     if not unchanged:
-        payload["skill_update"]["instructions"] = (
-            "此 Skill 已自动切换到以下版本，后续使用新版指引和资源；旧版仅为历史，不重做已完成操作。\n"
-            + render_activated_skill(activation, runtime_capabilities=runtime_capabilities)
+        payload["skill_update"]["message"] = (
+            "此 Skill 已自动切换到新版，后续使用新版指引和资源。旧版仅为历史，不重做已完成操作。"
         )
     meta["_activated_skill"] = activation
     meta["skill_activation"] = {

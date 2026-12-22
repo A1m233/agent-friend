@@ -51,22 +51,29 @@ def render_runtime_capability_notice(
     return " ".join(parts)
 
 
+def render_skill_identity(activation: ActivatedSkill) -> str:
+    """Fields shared by activation receipts, bindings and full instructions."""
+    record = activation.record
+    return (
+        f"<name>{escape(record.name)}</name>\n"
+        f"<skill_id>{escape(record.id)}</skill_id>\n"
+        f"<source>{record.source}</source>\n"
+        f"<version>{activation.version}</version>\n"
+        f"<package_version>{activation.package_version}</package_version>"
+    )
+
+
 def render_activated_skill(
     activation: ActivatedSkill,
     *,
     runtime_capabilities: str | None = None,
 ) -> str:
-    record = activation.record
     capabilities = runtime_capabilities or render_runtime_capability_notice(
         (), approval_available=False
     )
     return (
         "<skill>\n"
-        f"<name>{escape(record.name)}</name>\n"
-        f"<skill_id>{escape(record.id)}</skill_id>\n"
-        f"<source>{record.source}</source>\n"
-        f"<version>{activation.version}</version>\n"
-        f"<package_version>{activation.package_version}</package_version>\n"
+        f"{render_skill_identity(activation)}\n"
         f"<runtime_capabilities>{escape(capabilities)}</runtime_capabilities>\n"
         f"{activation.contents}\n"
         "</skill>"
