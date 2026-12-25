@@ -23,6 +23,7 @@ from .timeouts import ModelTimeoutPolicy
 
 if TYPE_CHECKING:
     from .catalog import ModelRuntimeConfig
+    from .responses.session import ResponsesRun
 
 DEFAULT_MODEL_RETRIES = 6
 
@@ -69,6 +70,7 @@ class ModelCallControl:
         repr=False,
         compare=False,
     )
+    responses_run: ResponsesRun | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

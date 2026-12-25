@@ -5,6 +5,8 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from ..transport_health import transport_key
+
 
 def _identity(value: str) -> None:
     if str(UUID(value)) != value:
@@ -42,6 +44,7 @@ class ConnectionDefinition:
     models: tuple[CustomModel, ...]
     credential_revision: str | None = None
     image_model: str | None = None
+    responses_transport: Literal["auto", "http"] | None = None
 
     def __post_init__(self) -> None:
         _identity(self.id)
@@ -58,6 +61,10 @@ class ConnectionDefinition:
             raise ValueError("Connection name must be non-empty")
         if self.protocol not in {"chat_completions", "responses"}:
             raise ValueError("Unsupported connection protocol")
+        if self.responses_transport is not None and (
+            self.protocol != "responses" or self.responses_transport not in ("auto", "http")
+        ):
+            raise ValueError("Invalid Responses transport")
         url = urlsplit(self.base_url)
         if (
             url.scheme not in {"https", "http"}
@@ -83,3 +90,7 @@ class ConnectionDefinition:
     def credential_name(self) -> str:
         revision = self.credential_revision or self.id
         return f"CUSTOM_LLM_{self.id}_{revision}_API_KEY"
+
+    @property
+    def transport_key(self) -> str:
+        return transport_key(self.id, self.base_url, self.protocol, self.credential_revision)

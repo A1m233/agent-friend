@@ -5,6 +5,7 @@ Set-Location (Join-Path $PSScriptRoot "..\..")
 if ($args.Count -gt 0 -and $args[0] -eq "cpa") {
     & uv run python scripts/model-connections-smoke/cpa.py @($args | Select-Object -Skip 1)
 } elseif ($args.Count -gt 0 -and $args[0] -eq "inspect") {
+    # Inspect pins Responses to HTTP so the wire budget covers every request.
     & uv run python scripts/model-connections-smoke/inspection_smoke.py @($args | Select-Object -Skip 1)
 } elseif ($args.Count -gt 0 -and $args[0] -eq "capabilities") {
     & uv run python scripts/model-connections-smoke/capability_smoke.py @($args | Select-Object -Skip 1)

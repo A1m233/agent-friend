@@ -14,6 +14,7 @@
 | 要查的问题 | 实现入口 | 行为用例 |
 | --- | --- | --- |
 | 实际发往哪个接口，历史和单次设置怎样转换？ | [客户端分派](src/llm_providers/client.py)、[非流式 Responses](src/llm_providers/responses/generate.py)、[Responses 请求](src/llm_providers/responses/request.py)、[Chat 请求](src/llm_providers/chat_request.py) | [Responses 请求与结果](tests/test_responses.py)、[Chat 请求](tests/test_chat_request.py) |
+| 自定义 Responses 何时只发新增内容，何时回退 HTTP？ | [会话与提交](src/llm_providers/responses/session.py)、[前缀核对与组帧](src/llm_providers/responses/continuation.py)、[传输选择](src/llm_providers/responses/exchange.py)、[连接失败记录](src/llm_providers/transport_health.py) | [跨轮与多图回放](tests/test_responses_incremental_integration.py)、[冷却与重测](tests/test_transport_health.py) |
 | 流式输出项交错、阶段修正或末尾缺失时，哪些结果可以交付？ | [Responses 事件处理](src/llm_providers/responses/stream.py)、[标准事件与回放](src/llm_providers/stream_events.py) | [协议一致性](tests/test_responses_protocol.py)、[历史工具 ID](tests/test_responses_history_ids.py) |
 | 请求失败后能否重试，如何停止等待？ | [错误归类](src/llm_providers/error_normalization.py)、[超时策略](src/llm_providers/timeouts.py)、[可取消流](src/llm_providers/cancellable_stream.py) | [流式恢复](tests/test_stream_recovery.py)、[非流式取消](tests/test_cancellable_completion.py) |
 

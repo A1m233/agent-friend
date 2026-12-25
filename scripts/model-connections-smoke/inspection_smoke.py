@@ -106,6 +106,9 @@ def run(target: str) -> dict[str, Any]:
                 }
                 if result.get("error"):
                     return report
+                # This smoke's egress allowlist and three-generation budget count HTTP only.
+                if protocol == "responses":
+                    body["responsesTransport"] = "http"
                 response = client.post(
                     "/internal/model-connections/inspect",
                     json={**body, "mode": "probe"},
@@ -117,6 +120,13 @@ def run(target: str) -> dict[str, Any]:
             report["passed"] = (
                 report["settings_untouched"]
                 and report["discovery"]["selected"] is not None
+                and (
+                    protocol != "responses"
+                    or (
+                        report["probe"].get("transport") == "http"
+                        and [r["method"] for r in requests] == ["GET", "POST", "POST", "POST"]
+                    )
+                )
                 and all(
                     report["probe"][kind]["status"] == "passed" for kind in ("generation", "tools")
                 )

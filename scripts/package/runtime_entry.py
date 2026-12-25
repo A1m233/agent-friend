@@ -1617,6 +1617,8 @@ def _smoke_computer_driver() -> dict[str, Any]:
 
 
 def _doctor() -> int:
+    from unittest.mock import patch
+
     checks: dict[str, dict[str, Any]] = {}
     modules = (
         "agent",
@@ -1632,13 +1634,15 @@ def _doctor() -> int:
         "sqlite_vec",
         "tokenizers",
     )
-    for name in modules:
-        try:
-            importlib.import_module(name)
-        except Exception as exc:
-            checks[f"module:{name}"] = {"ok": False, "error": str(exc)}
-        else:
-            checks[f"module:{name}"] = {"ok": True}
+    # The provider imports LiteLLM, which otherwise downloads pricing data at import.
+    with patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
+        for name in modules:
+            try:
+                importlib.import_module(name)
+            except Exception as exc:
+                checks[f"module:{name}"] = {"ok": False, "error": str(exc)}
+            else:
+                checks[f"module:{name}"] = {"ok": True}
 
     resource_loaders = {
         "persona": lambda: files("agent.personas").joinpath("default.md"),
@@ -1701,6 +1705,15 @@ def _doctor() -> int:
         }
     else:
         checks["capability:tool_schema_validation"] = {"ok": True, **schema_details}
+
+    try:
+        from capability_smoke.responses_websocket import run_responses_websocket_smoke
+
+        websocket_details = run_responses_websocket_smoke()
+    except Exception as exc:
+        checks["capability:responses_websocket"] = {"ok": False, "error_type": type(exc).__name__}
+    else:
+        checks["capability:responses_websocket"] = {"ok": True, **websocket_details}
 
     try:
         diagnostic_details = _smoke_diagnostic_evidence()

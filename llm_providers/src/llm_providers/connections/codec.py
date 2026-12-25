@@ -1,8 +1,18 @@
 """Non-secret desktop configuration decoding at the assembly boundary."""
 
-from typing import Any
+from typing import Any, Literal, cast
 
 from .definitions import ConnectionDefinition, CustomModel
+
+
+def decode_responses_transport(item: dict[str, Any]) -> Literal["auto", "http"] | None:
+    if "responsesTransport" not in item:
+        return "auto" if item.get("protocol") == "responses" else None
+    # Reject explicit null. ConnectionDefinition checks the protocol and allowed values.
+    value = item["responsesTransport"]
+    if not isinstance(value, str):
+        raise ValueError("Invalid Responses transport")
+    return cast(Literal["auto", "http"], value)
 
 
 def decode_connections(value: Any) -> tuple[ConnectionDefinition, ...]:
@@ -16,7 +26,7 @@ def decode_connections(value: Any) -> tuple[ConnectionDefinition, ...]:
         raise ValueError("Invalid connection list")
     result = []
     for item in value["connections"]:
-        if not isinstance(item, dict) or set(item) - {"imageModel"} != {
+        if not isinstance(item, dict) or set(item) - {"imageModel", "responsesTransport"} != {
             "id",
             "name",
             "baseUrl",
@@ -61,6 +71,7 @@ def decode_connections(value: Any) -> tuple[ConnectionDefinition, ...]:
                 tuple(models),
                 item["credentialRevision"],
                 item.get("imageModel"),
+                decode_responses_transport(item),
             )
         )
     return tuple(result)

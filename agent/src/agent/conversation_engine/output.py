@@ -283,6 +283,7 @@ class AssistantOutput:
                         phase=None if item.phase == "unknown" else item.phase,
                     )
                 elif isinstance(event, LLMRetryScheduled):
+                    self.run.discard_response()
                     uncommitted = tuple(
                         item.message_id for item in state.ordered_text() if not item.persisted
                     )
@@ -322,6 +323,7 @@ class AssistantOutput:
                         state.tool_seen = True
                     yield event
         except BaseException as exc:
+            self.run.discard_response()
             for item in state.items.values():
                 if item.is_image and not item.persisted:
                     from ..generated_images import save_generated_image
@@ -445,3 +447,7 @@ class AssistantOutput:
                     self.run.run_id,
                     delivery_checkpoint.payload["delivery_event_ids"],
                 )
+        # Accepting input (including the first text delta) is too early. Both
+        # text and tool proposals must have passed the durable output boundary.
+        if self.run.responses_run is not None:
+            self.run.responses_run.commit()

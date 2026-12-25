@@ -149,12 +149,18 @@ class ModelStream:
         def accepted_events(events: Iterator[Any]) -> Iterator[Any]:
             # An image result can arrive without an image start. Commit the input
             # before output tracking persists it or publishes a response item.
-            for item in events:
-                if isinstance(item, (LLMTextDelta, LLMTurnDone, LLMImageStart, LLMImageResult)):
-                    completed = accept()
-                    if completed is not None:
-                        yield completed
-                yield item
+            try:
+                for item in events:
+                    if isinstance(item, (LLMTextDelta, LLMTurnDone, LLMImageStart, LLMImageResult)):
+                        completed = accept()
+                        if completed is not None:
+                            yield completed
+                    yield item
+            finally:
+                # Propagate a suspended consumer's close to the actual provider.
+                close = getattr(events, "close", None)
+                if callable(close):
+                    close()
 
         current_messages = prepare_attempt(messages)
         while True:
@@ -231,6 +237,10 @@ class ModelStream:
                     self.pending.stage()
                     self.run.check_cancel(cancel_check)
                     self.pending.validate_pending_compaction_source()
+                    # A rebuilt local history may only have different item UUIDs.
+                    # Without an explicit epoch change, compare the actual wire prefix.
+                    if self.pending.last_cache_epoch_changed and self.run.responses_run is not None:
+                        self.run.responses_run.bypass()
                     request = ModelRequest(
                         messages=current_messages,
                         tools=tools,
@@ -238,6 +248,7 @@ class ModelStream:
                         cache_key=cache_key,
                         control=ModelCallControl(
                             cancel_check=cancel_check,
+                            responses_run=self.run.responses_run,
                             allow_output_retries=self.run.surface == DESKTOP_CHAT_SURFACE,
                             retry_limit=DEFAULT_MODEL_RETRIES - retries_used,
                             retry_attempt_offset=retries_used,

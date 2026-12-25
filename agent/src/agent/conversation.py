@@ -76,6 +76,8 @@ from .tool_runtime import (
 from .tools import ToolRegistry, ToolResult
 
 if TYPE_CHECKING:
+    from llm_providers.responses.session import ResponsesSession
+
     from memory import MemorySourceOperations
 
     from .runtime.steering import RunInputBuffer
@@ -212,6 +214,7 @@ class Conversation:
         tool_execution_evidence_store: ToolExecutionEvidenceStore | None = None,
         message_budget_renderer: MessageRenderer | None = None,
         source_operations: MemorySourceOperations | None = None,
+        responses_session: ResponsesSession | None = None,
     ):
         session.use_committed_history()
         self._session = session
@@ -226,6 +229,7 @@ class Conversation:
         self._catalog = catalog or PersonaCatalog()
         self._memory = memory
         self._source_operations = source_operations
+        self._responses_session = responses_session
         self._tool_registry = tool_registry
         # 014: tool hook 与 PostTurn 外接（由 AgentRuntime 装配时打开）
         self._tool_hook_invoker = tool_hook_invoker
@@ -637,6 +641,8 @@ class Conversation:
         append_to_session(self._store, self._session, event)
 
         self._prompt_builder = new_builder
+        if self._responses_session is not None:
+            self._responses_session.reset()
 
     def switch_model(self, name: str) -> None:
         """切换 model：落盘 ``model_change`` 事件 + 重建 :class:`LanguageModel`。
@@ -688,6 +694,8 @@ class Conversation:
         )
         append_to_session(self._store, self._session, event)
         self._llm_client = new_client
+        if self._responses_session is not None:
+            self._responses_session.reset()
 
     def switch_channel(self, to: str) -> None:
         """切换 channel：落盘 ``channel_change`` 事件（007 起新增）。

@@ -59,6 +59,7 @@ export interface ProbeResult {
   metadata: DiscoveredModel;
   generation: ProbeCheck;
   tools: ProbeCheck;
+  transport?: "ws_incremental" | "ws_full" | "http_fallback" | "http" | "unverified";
 }
 
 async function inspect<T>(payload: Record<string, unknown>): Promise<T> {
@@ -90,12 +91,20 @@ export async function discoverModels(
 export async function probeModel(
   draft: CustomConnection,
   key: string,
-  model: string,
+  model: CustomConnection["models"][number],
+  revision: number,
+  hasSavedKey: boolean,
 ): Promise<ProbeResult> {
   return inspect<ProbeResult>({
     ...draftPayload(draft, key),
     mode: "probe",
-    model,
+    model: model.name,
+    ...(draft.protocol === "responses" && {
+      modelId: model.id,
+      revision,
+      ...(hasSavedKey && { credentialRevision: draft.credentialRevision }),
+      responsesTransport: draft.responsesTransport ?? "auto",
+    }),
   });
 }
 export async function readModelMetadata(

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from llm_providers.call_observation import CallObservation
 
 from llm_providers import (
     PROMPT_CACHE_OBSERVATION_SCHEMA_REVISION,
@@ -134,6 +136,51 @@ def test_observation_keeps_missing_usage_distinct_from_zero() -> None:
     assert missing["usage"]["cache_read"] is None
     assert zero["usage"]["input_total"] == 0
     assert zero["usage"]["cache_read"] == 0
+
+
+@pytest.mark.parametrize("sent", [None, 314])
+def test_incremental_wire_size_does_not_change_cache_lineage(sent: int | None) -> None:
+    record = build_prompt_cache_observation(
+        requested_model="model",
+        provider_id="custom",
+        message_count=4,
+        tool_count=1,
+        diagnostics=LLMResponseDiagnostics(
+            transport="responses",
+            request_relation="strict_extension",
+            request_bytes=27031,
+            transport_mode="ws_incremental",
+            sent_bytes=sent,
+            response_id="private-ws-id",
+        ),
+        usage=LLMUsage(prompt_tokens=31, cached_prompt_tokens=20),
+    )
+    assert record["structure"]["request_bytes"] == 27031
+    assert record["structure"]["transport_mode"] == "ws_incremental"
+    assert record["structure"]["sent_bytes"] == sent
+    assert record["outcome"]["interpretation"] == "structure_preserved_cache_read"
+    assert "private-ws-id" not in json.dumps(record)
+
+
+def test_call_observation_separates_handshakes_frames_and_http(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="llm_providers.call_observation")
+    call = CallObservation("conversation")
+    call.websocket_handshake()
+    call.websocket_sent(371)
+    call.websocket_handshake()
+    call.sent()
+    call.finish(None)
+    (record,) = [
+        json.loads(item.message.removeprefix("model_call_observation "))
+        for item in caplog.records
+        if item.message.startswith("model_call_observation ")
+    ]
+    assert record["http_attempts"] == 1
+    assert record["websocket_handshakes"] == 2
+    assert record["websocket_frames"] == 1
+    assert record["websocket_frame_bytes"] == 371
 
 
 def test_cross_user_turn_observation_reports_exact_rebase_and_lost_prefix() -> None:

@@ -37,6 +37,7 @@ export interface CustomConnection {
   name: string;
   baseUrl: string;
   protocol: "chat_completions" | "responses";
+  responsesTransport?: "auto" | "http";
   credentialRevision: string;
   models: { id: string; name: string; contextWindow: number }[];
 }

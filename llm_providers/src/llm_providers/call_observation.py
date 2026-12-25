@@ -1,4 +1,4 @@
-"""Content-free logical-call, HTTP-send and retry-plan accounting."""
+"""Content-free logical-call, transport and retry-plan accounting."""
 
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ class CallObservation:
     route_ref: str | None = None
     call_id: str = field(default_factory=lambda: uuid4().hex)
     http_attempts: int = 0
+    websocket_handshakes: int = 0
+    websocket_frames: int = 0
+    websocket_frame_bytes: int = 0
     retry_plans: int = 0
     retry_stop: str | None = None
     timeout_policy: dict[str, Any] | None = None
@@ -50,6 +53,20 @@ class CallObservation:
     def sent(self) -> None:
         self.http_attempts += 1
         logger.info("model_http_attempt call_id=%s attempt=%d", self.call_id, self.http_attempts)
+
+    def websocket_handshake(self) -> None:
+        self.websocket_handshakes += 1
+
+    def websocket_sent(self, payload_bytes: int) -> None:
+        """Count completed application writes, excluding handshakes and heartbeats."""
+        self.websocket_frames += 1
+        self.websocket_frame_bytes += payload_bytes
+        logger.info(
+            "model_websocket_sent call_id=%s frame=%d sent_bytes=%d",
+            self.call_id,
+            self.websocket_frames,
+            payload_bytes,
+        )
 
     def finish(self, error: BaseException | None) -> None:
         reason = "completed"

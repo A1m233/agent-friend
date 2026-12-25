@@ -281,6 +281,11 @@ class LLMResponseDiagnostics:
     response_cost: float | None = None
     response_cost_source: str | None = None
     cache_observation: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    # request_bytes measures the complete projection. sent_bytes measures the
+    # JSON payload handed to the transport on this attempt, if known.
+    transport_mode: str | None = None
+    sent_bytes: int | None = None
+    transport_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -312,6 +317,9 @@ class LLMTransportDiagnostic:
     provider_error_type: str | None = None
     status_code: int | None = None
     retry_after_seconds: float | None = None
+    transport_mode: str | None = None
+    sent_bytes: int | None = None
+    transport_reason: str | None = None
 
 
 @dataclass(frozen=True)

@@ -51,8 +51,20 @@ async function input(id: string, value: string) {
     element.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
+async function choose(id: string, text: string) {
+  await act(async () => {
+    document.getElementById(id)!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+  });
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+    .find((item) => item.textContent === text);
+  if (!option) throw new Error(`missing option ${text}`);
+  await act(async () => option.click());
+}
 beforeEach(async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  Element.prototype.scrollIntoView = vi.fn();
   mock.connections = [];
   mock.save.mockReset().mockResolvedValue({ persisted: true, applied: true });
   mock.test
@@ -107,6 +119,103 @@ async function chooseDiscovered() {
     (document.querySelector('[role="checkbox"]') as HTMLButtonElement).click(),
   );
 }
+const saved: CustomConnection = {
+  id: "connection",
+  name: "Gateway",
+  baseUrl: "https://example.com/v1",
+  protocol: "responses",
+  credentialRevision: "saved",
+  models: [{ id: "selected", name: "org/my-model", contextWindow: 8192 }],
+};
+
+async function editSaved(connection: CustomConnection = saved) {
+  mock.connections = [connection];
+  await act(async () => root.render(createElement(CustomConnections)));
+  await click("编辑");
+}
+
+it("only offers transport for Responses and retains discovered models when changing transport", async () => {
+  await connectionFields();
+  expect(document.getElementById("connection-transport")).toBeNull();
+  await choose("connection-protocol", "Responses");
+  expect(document.getElementById("connection-transport")?.textContent).toContain("自动（推荐）");
+  await chooseDiscovered();
+  await click("测试模型");
+  expect(document.body.textContent).toContain("本次传输：未验证续接");
+  await choose("connection-transport", "仅 HTTP");
+  expect(document.body.textContent).not.toContain("本次传输");
+  expect(document.body.textContent).toContain("已获取 1 个模型");
+  expect(document.body.textContent).toContain("服务返回");
+  await choose("connection-transport", "自动（推荐）");
+  expect(document.body.textContent).not.toContain("模型生成：通过");
+  await choose("connection-transport", "仅 HTTP");
+  await click("保存");
+  expect(mock.save.mock.calls[0][1][0]).toMatchObject({
+    protocol: "responses",
+    responsesTransport: "http",
+    models: [{ name: "org/my-model", contextWindow: 8192 }],
+  });
+  expect(mock.test).toHaveBeenCalledTimes(1);
+});
+
+it("drops the saved transport when switching to Chat Completions", async () => {
+  await editSaved({ ...saved, responsesTransport: "http" });
+  expect(document.getElementById("connection-transport")?.textContent).toContain("仅 HTTP");
+  await choose("connection-protocol", "Chat Completions");
+  expect(document.getElementById("connection-transport")).toBeNull();
+  await click("测试模型");
+  expect(document.body.textContent).not.toContain("本次传输");
+  await click("保存");
+  expect(mock.save.mock.calls[0][1][0]).not.toHaveProperty("responsesTransport");
+});
+
+it.each([
+  ["ws_incremental", "WebSocket，已发送增量"],
+  ["ws_full", "WebSocket，完整发送"],
+  ["http_fallback", "已回退 HTTP"],
+  ["http", "仅 HTTP"],
+  ["unverified", "未验证续接"],
+])("shows %s independently of model generation and tools", async (transport, label) => {
+  const connection = transport === "http" ? { ...saved, responsesTransport: "http" as const } : saved;
+  await editSaved(connection);
+  mock.test.mockResolvedValueOnce({
+    transport,
+    generation: { status: "passed" },
+    tools: { status: "passed" },
+  });
+  await click("测试模型");
+  expect(mock.test).toHaveBeenCalledExactlyOnceWith(connection, "", saved.models[0], 4, true);
+  const status = document.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("模型生成：通过");
+  expect(status.textContent).toContain("工具调用与回传：通过");
+  expect(status.textContent).toContain(`本次传输：${label}`);
+  expect(status.querySelector(".text-danger")).toBeNull();
+  expect(mock.save).not.toHaveBeenCalled();
+});
+
+it("clears a previous successful probe when retesting fails", async () => {
+  await editSaved();
+  mock.test.mockResolvedValueOnce({
+    transport: "ws_incremental",
+    generation: { status: "passed" },
+    tools: { status: "passed" },
+  });
+  await click("测试模型");
+  mock.test.mockRejectedValueOnce(new Error("bridge_not_ready"));
+  await click("测试模型");
+  expect(document.body.textContent).not.toContain("已发送增量");
+  mock.test.mockResolvedValueOnce({
+    transport: "unverified",
+    generation: { status: "failed", code: "authentication_failed" },
+    tools: { status: "skipped" },
+  });
+  await click("测试模型");
+  const status = document.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("模型生成：鉴权失败");
+  expect(status.textContent).toContain("工具调用与回传：未执行");
+  expect(status.textContent).toContain("本次传输：未验证续接");
+});
+
 it("discovers and selects a model before saving without generating", async () => {
   await connectionFields();
   await chooseDiscovered();

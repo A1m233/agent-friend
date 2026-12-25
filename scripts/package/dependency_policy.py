@@ -56,7 +56,7 @@ REVIEWED_DIRECT_DEPENDENCIES = {
     "tzdata": "pyinstaller-hook",
     "uvicorn": "spec-collect-all",
     "watchfiles": "agent-collect-all-module-graph-native-extension",
-    "websockets": "module-graph",
+    "websockets": "pyinstaller-hook-and-capability-smoke",
 }
 
 _NAME_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")

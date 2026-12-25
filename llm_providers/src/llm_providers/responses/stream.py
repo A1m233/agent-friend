@@ -54,7 +54,9 @@ from .evidence import (
     safe_index,
     summarize,
 )
+from .exchange import ResponsesExchange
 from .request import prepare_request
+from .session import ResponsesRun
 from .transport import open_responses_stream
 
 Phase = Literal["commentary", "final_answer"] | None
@@ -100,7 +102,7 @@ class _ResponseFailure(Exception):
         self.body = {"error": error}
         self.request_id: str | None = None
         self.response_id = response_id
-        self.status_code = error.get("status_code")
+        self.status_code = error.get("status_code", payload.get("status"))
 
 
 @dataclass
@@ -490,6 +492,28 @@ class ResponsesState:
         if kind in {"response.created", "response.in_progress", "response.queued"}:
             response = _object(event.get("response"))
             self._identity(response)
+        elif kind == "responsesapi.websocket_timing":
+            # Codex sends timing data just before response.completed. Only the
+            # observed metrics envelope is safe to omit from the transcript.
+            if event.keys() != {"type", "timing_metrics"} or not isinstance(
+                event.get("timing_metrics"), dict
+            ):
+                return self._skip(event, "mixed_metadata")
+        elif kind in {"response.metadata", "codex.response.metadata", "codex.rate_limits"}:
+            # These transport notifications can precede response.created. They do
+            # not add a transcript item. A mixed envelope is still unverified.
+            if event.keys() & {
+                "response",
+                "output",
+                "item",
+                "part",
+                "content",
+                "delta",
+                "text",
+                "arguments",
+                "error",
+            }:
+                return self._skip(event, "mixed_metadata")
         elif kind == "response.output_item.added":
             item, events = self._add(_object(event.get("item")), event.get("output_index"))
             if item.kind == "function_call" and event["item"].get("arguments"):
@@ -812,6 +836,7 @@ def stream_responses(
     previous_request_witness: ProviderRequestWitness | None,
     stream_response: bool = True,
     timeout_policy: ModelTimeoutPolicy | None = None,
+    responses_run: ResponsesRun | None = None,
 ) -> Iterator[LLMStreamEvent]:
     request = prepare_request(spec, messages, tools, overrides)
     request["stream"] = stream_response
@@ -826,6 +851,7 @@ def stream_responses(
     started = time.monotonic()
     state = ResponsesState(spec)
     diagnostics = LLMResponseDiagnostics(transport="responses")
+    exchange: ResponsesExchange | None = None
 
     def notify(phase: str) -> None:
         if diagnostic_callback:
@@ -835,6 +861,9 @@ def stream_responses(
                     attempt=diagnostic_attempt,
                     attempt_elapsed_ms=int((time.monotonic() - started) * 1000),
                     transport="responses",
+                    transport_mode=diagnostics.transport_mode,
+                    transport_reason=diagnostics.transport_reason,
+                    sent_bytes=diagnostics.sent_bytes,
                     request_bytes=diagnostics.request_bytes,
                     request_fingerprint=diagnostics.request_fingerprint,
                     request_witness=diagnostics.request_witness,
@@ -850,8 +879,24 @@ def stream_responses(
     try:
         if cancel_check:
             cancel_check()
-        stream = open_responses_stream(spec, request, cancel_check, timeout_seconds, policy)
+        if responses_run is not None and stream_response:
+            exchange = ResponsesExchange(responses_run, spec)
+            cancel_check = exchange.guard(cancel_check)
+            stream = exchange.open_websocket(request, cancel_check, timeout_seconds, policy)
+        if stream is None:
+            if cancel_check:
+                cancel_check()
+            stream = open_responses_stream(spec, request, cancel_check, timeout_seconds, policy)
         witness = stream.request_witness
+        if exchange is not None:
+            diagnostics = replace(
+                diagnostics,
+                transport_mode=exchange.mode,
+                transport_reason=exchange.reason,
+                sent_bytes=exchange.sent_bytes
+                if exchange.channel is not None
+                else getattr(witness, "request_bytes", None),
+            )
         diagnostics = replace(
             diagnostics,
             stream_open_ms=int((time.monotonic() - started) * 1000),
@@ -884,6 +929,8 @@ def stream_responses(
                     diagnostics, first_chunk_ms=int((time.monotonic() - started) * 1000)
                 )
                 notify("first_chunk")
+            if exchange is not None and exchange.channel is not None and isinstance(event, dict):
+                exchange.observe(event)
             normalized = state.feed(event)
             if diagnostics.first_reasoning_delta_ms is None and any(
                 isinstance(item, LLMActivity) and item.kind == "reasoning" for item in normalized
@@ -900,15 +947,25 @@ def stream_responses(
         diagnostics = replace(
             diagnostics, response_id=state.response_id, response_model=state.response_model
         )
-        yield state.finish(diagnostics)
+        done = state.finish(diagnostics)
+        if exchange is not None and state.terminal is not None:
+            exchange.completed(state.terminal, skipped=bool(state.skipped_events))
+        yield done
     except ModelSamplingInterrupted:
         raise
-    except BaseException as error:
+    except Exception as error:
         if cancel_check:
             cancel_check()
-        if not isinstance(error, Exception):
-            raise
         failed_witness = getattr(error, "request_witness", None)
+        if exchange is not None:
+            if failed_witness is None and exchange.frame is not None:
+                failed_witness = exchange.frame.witness
+            error = exchange.failed(error) or error
+            diagnostics = replace(
+                diagnostics,
+                transport_mode=exchange.mode,
+                transport_reason=exchange.reason,
+            )
         if isinstance(failed_witness, ProviderRequestWitness):
             diagnostics = replace(
                 diagnostics,
@@ -920,22 +977,24 @@ def stream_responses(
             diagnostics, response_id=state.response_id, response_model=state.response_model
         )
         notify("request_failed")
-        if isinstance(error, LLMError):
-            if error.error_evidence is not None and error.error_evidence.protocol is not None:
-                error.error_evidence = replace(
-                    error.error_evidence,
-                    request_ref=reference(diagnostics.provider_request_id),
-                    response_ref=reference(state.response_id),
-                )
-            error.diagnostics = diagnostics  # type: ignore[attr-defined]
-            if not hasattr(error, "usage"):
-                error.usage = extract_responses_usage(state.terminal) if state.terminal else None  # type: ignore[attr-defined]
-            raise
         if isinstance(error, _ResponseFailure) and stream is not None:
             error.request_id = stream.request_id
-        mapped = map_provider_error(error, provider_id=spec.provider_id)
+        mapped = (
+            error
+            if isinstance(error, LLMError)
+            else map_provider_error(error, provider_id=spec.provider_id)
+        )
+        if exchange is not None:
+            mapped = exchange.check_replay(mapped)
+        if mapped.error_evidence is not None and mapped.error_evidence.protocol is not None:
+            mapped.error_evidence = replace(
+                mapped.error_evidence,
+                request_ref=reference(diagnostics.provider_request_id),
+                response_ref=reference(state.response_id),
+            )
         mapped.diagnostics = diagnostics  # type: ignore[attr-defined]
-        mapped.usage = extract_responses_usage(state.terminal) if state.terminal else None  # type: ignore[attr-defined]
+        if not hasattr(mapped, "usage"):
+            mapped.usage = extract_responses_usage(state.terminal) if state.terminal else None  # type: ignore[attr-defined]
         raise mapped from None
     finally:
         if state.skipped_events:
@@ -945,5 +1004,9 @@ def stream_responses(
                 state.skipped_events,
                 state.terminal.get("status") if state.terminal else "missing",
             )
-        if stream is not None:
-            stream.close()
+        try:
+            if stream is not None:
+                stream.close()
+        finally:
+            if exchange is not None:
+                exchange.close()

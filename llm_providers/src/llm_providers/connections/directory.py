@@ -49,7 +49,12 @@ class ModelDirectory:
                     processing_profile="tool-images-v1",
                     capabilities=custom_tool_image_capabilities(),
                     responses=(
-                        ResponsesRoute(custom.name, connection.base_url)
+                        ResponsesRoute(
+                            custom.name,
+                            connection.base_url,
+                            transport=connection.responses_transport or "auto",
+                            transport_key=connection.transport_key,
+                        )
                         if connection.protocol == "responses"
                         else None
                     ),

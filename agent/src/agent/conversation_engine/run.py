@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 from uuid import uuid4
 
+from llm_providers.errors import ModelSamplingInterrupted
+
 from llm_providers import (
     LanguageModel,
     ModelRuntimeConfig,
@@ -17,6 +19,7 @@ from llm_providers import (
 from ..approvals.models import SessionApprovalModeState
 from ..assistant_phase import PhaseRun
 from ..prompts import PromptBuilder
+from ..sessions.errors import SessionWriterConflictError
 from ..system_prompt.assistant_phase import phase_instruction
 from ..system_prompt.sections import PromptChannel
 from ..system_prompt.surfaces import (
@@ -28,6 +31,8 @@ from ..tool_runtime import (
 )
 
 if TYPE_CHECKING:
+    from llm_providers.responses.session import ResponsesRun
+
     from ..conversation import Conversation
     from ..steering.conversation import ConversationInputs
 
@@ -75,6 +80,9 @@ class RunScope:
         self._llm_client_factory = owner._llm_client_factory
         self._prompt_builder = owner._prompt_builder
         self._session = owner._session
+        self._responses_session = owner._responses_session
+        self.responses_run: ResponsesRun | None = None
+        self._temporary_model = False
         self.model_guard = owner.model_guard
         self.run_instruction = owner.run_instruction
         self.model: _RunModelSnapshot | None = None
@@ -155,11 +163,34 @@ class RunScope:
             release()
             raise
 
+    def begin_responses_run(self) -> None:
+        """Only the main conversation may check out the resident transport."""
+        if self._responses_session is None:
+            return
+        try:
+            self.responses_run = self._responses_session.begin_run()
+        except ModelSamplingInterrupted as exc:
+            # At checkout there is no sampling to cancel. The resident writer was
+            # released, even if the same session ID has since been recreated.
+            raise SessionWriterConflictError("会话执行者已变化") from exc
+        self._temporary_model = self.model_config() != self._session.current_model_config
+        if self._temporary_model:
+            self.responses_run.bypass()
+
+    def discard_response(self) -> None:
+        if self.responses_run is not None:
+            self.responses_run.discard()
+
     def release_model(self) -> None:
         current = self.model
         self.model = None
-        if current is not None:
-            current.release()
+        try:
+            if self.responses_run is not None:
+                self.responses_run.finish(retain=not self._temporary_model)
+                self.responses_run = None
+        finally:
+            if current is not None:
+                current.release()
 
     def client(self) -> LanguageModel:
         snapshot = self.model

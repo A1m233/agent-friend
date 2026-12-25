@@ -7,6 +7,7 @@ if [[ "${1:-}" == "cpa" ]]; then
   exec uv run python scripts/model-connections-smoke/cpa.py "$@"
 fi
 if [[ "${1:-}" == "inspect" ]]; then
+  # Inspect pins Responses to HTTP so the wire budget covers every request.
   shift
   exec uv run python scripts/model-connections-smoke/inspection_smoke.py "$@"
 fi
