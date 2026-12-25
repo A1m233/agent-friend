@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .catalog import ModelRouteCapabilities
     from .protocol import AssistantPhaseCapability
+    from .transport_health import TransportHealth
 
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -65,6 +66,9 @@ class ResponsesRoute:
     api_base: str
     parameter_profile: Literal["openai", "deepseek", "kimi"] = "openai"
     assistant_message_phase: AssistantPhaseCapability = "unverified"
+    transport: Literal["auto", "http"] = "http"
+    transport_key: str | None = None
+    health: TransportHealth | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

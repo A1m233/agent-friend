@@ -1,0 +1,31 @@
+{"mode": "auto", "method": "models"}
+{"mode": "auto", "method": "http", "step": "generate", "previous": false, "inputs": 1, "n": 1}
+{"mode": "auto", "method": "upgrade"}
+{"mode": "auto", "method": "ws", "step": "tool", "previous": false, "inputs": 1, "n": 2}
+{"mode": "auto", "method": "ws", "step": "return", "previous": true, "inputs": 1, "n": 3}
+{"mode": "auto", "method": "http", "step": "generate", "previous": false, "inputs": 1, "n": 4}
+{"mode": "auto", "method": "http", "step": "tool", "previous": false, "inputs": 1, "n": 5}
+{"mode": "auto", "method": "http", "step": "return", "previous": false, "inputs": 3, "n": 6}
+{"mode": "auto", "method": "models"}
+{"mode": "auto", "method": "http", "step": "generate", "previous": false, "inputs": 1, "n": 7}
+{"mode": "auto", "method": "upgrade"}
+{"mode": "auto", "method": "ws", "step": "tool", "previous": false, "inputs": 1, "n": 8}
+{"mode": "auto", "method": "ws", "step": "return", "previous": true, "inputs": 1, "n": 9}
+{"mode": "auto", "method": "http", "step": "generate", "previous": false, "inputs": 1, "n": 10}
+{"mode": "auto", "method": "http", "step": "tool", "previous": false, "inputs": 1, "n": 11}
+{"mode": "auto", "method": "http", "step": "return", "previous": false, "inputs": 3, "n": 12}
+{"mode": "full", "method": "models"}
+{"mode": "full", "method": "http", "step": "generate", "previous": false, "inputs": 1, "n": 13}
+{"mode": "full", "method": "upgrade"}
+{"mode": "full", "method": "ws", "step": "tool", "previous": false, "inputs": 1, "n": 14}
+{"mode": "full", "method": "upgrade"}
+{"mode": "full", "method": "ws", "step": "return", "previous": false, "inputs": 3, "n": 15}
+{"mode": "fallback", "method": "models"}
+{"mode": "fallback", "method": "http", "step": "generate", "previous": false, "inputs": 1, "n": 16}
+{"mode": "fallback", "method": "upgrade"}
+{"mode": "fallback", "method": "http", "step": "tool", "previous": false, "inputs": 1, "n": 17}
+{"mode": "fallback", "method": "http", "step": "return", "previous": false, "inputs": 3, "n": 18}
+{"mode": "missing", "method": "models"}
+{"mode": "missing", "method": "http", "step": "generate", "previous": false, "inputs": 1, "n": 19}
+{"mode": "missing", "method": "upgrade"}
+{"mode": "missing", "method": "ws", "step": "tool", "previous": false, "inputs": 1, "n": 20}

@@ -68,6 +68,14 @@ class _StreamFailure:
     error: BaseException
 
 
+@dataclass(frozen=True)
+class StreamWorker:
+    """A transport-owned event loop that outlives individual streams."""
+
+    loop: asyncio.AbstractEventLoop
+    thread: threading.Thread
+
+
 class CancellableAsyncStream:
     """Expose an async provider stream as a cancellable synchronous iterator."""
 
@@ -79,6 +87,8 @@ class CancellableAsyncStream:
         timeout_seconds: float | None = None,
         timeout_policy: ModelTimeoutPolicy | None = None,
         thread_name: str = "llm-cancellable-stream",
+        worker: StreamWorker | None = None,
+        opens_on_send: bool = False,
     ) -> None:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
@@ -95,6 +105,7 @@ class CancellableAsyncStream:
         self._response_done = threading.Event()
         self._timeout_seconds = timeout_seconds
         self._timeout_policy = timeout_policy
+        self._opens_on_send = opens_on_send
         self._last_activity_at = time.monotonic()
         self._stage_started_at = self._last_activity_at
         self._last_activity: str | None = None
@@ -108,10 +119,15 @@ class CancellableAsyncStream:
         self._task_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[None] | None = None
-        self._thread = threading.Thread(
-            target=self._run,
-            daemon=True,
-            name=thread_name,
+        self._worker = worker
+        self._thread = (
+            worker.thread
+            if worker
+            else threading.Thread(
+                target=self._run,
+                daemon=True,
+                name=thread_name,
+            )
         )
         # Source construction can take time. Check on the owner thread immediately
         # before handing off the request. Even a never-opened SDK client needs close().
@@ -119,10 +135,29 @@ class CancellableAsyncStream:
             self._cancel_check()
         except BaseException:
             self._closed.set()
-            self._thread.start()
-            self._thread.join(timeout=1.0)
+            self._start()
+            self._wait_for_cleanup()
             raise
-        self._thread.start()
+        self._start()
+
+    def _start(self) -> None:
+        if self._worker is None:
+            self._thread.start()
+        else:
+            asyncio.run_coroutine_threadsafe(self._produce(), self._worker.loop)
+
+    def _wait_for_cleanup(self) -> bool:
+        if self._worker is not None:
+            return self._done.wait(timeout=1.0)
+        self._thread.join(timeout=1.0)
+        return not self._thread.is_alive()
+
+    def _waiting_for_response(self) -> bool:
+        # HTTP opens on response headers. A socket opens once send completes;
+        # its first provider event ends the response wait.
+        return not self._opened_successfully or (
+            self._opens_on_send and self._last_activity == "response_opened"
+        )
 
     def wait_until_open(self) -> None:
         """Wait for response headers while continuing to observe cancellation."""
@@ -162,9 +197,13 @@ class CancellableAsyncStream:
             if time.monotonic() - self._last_progress_log_at >= _PROGRESS_LOG_SECONDS:
                 self._log_progress("waiting")
             policy = self._timeout_policy
-            stage = "stream_idle" if self._opened_successfully else "awaiting_response"
+            if self._opens_on_send and not self._opened_successfully:
+                # The source applies separate handshake and write deadlines.
+                return
+            awaiting_response = self._waiting_for_response()
+            stage = "awaiting_response" if awaiting_response else "stream_idle"
             timeout_seconds = (
-                (policy.idle_seconds if self._opened_successfully else policy.response_seconds)
+                (policy.response_seconds if awaiting_response else policy.idle_seconds)
                 if policy is not None
                 else self._timeout_seconds
             )
@@ -199,7 +238,7 @@ class CancellableAsyncStream:
             "last_content_category=%s queued_events=%s event_counts=%s",
             self._call_id,
             phase,
-            "stream_idle" if self._opened_successfully else "awaiting_response",
+            "awaiting_response" if self._waiting_for_response() else "stream_idle",
             round((now - self._stage_started_at) * 1000),
             round((now - self._last_activity_at) * 1000),
             round((now - progress_at) * 1000) if progress_at is not None else None,
@@ -217,12 +256,10 @@ class CancellableAsyncStream:
             task = self._task
         if loop is not None and task is not None and not task.done():
             loop.call_soon_threadsafe(self._cancel_pending_request)
-        if threading.current_thread() is not self._thread:
-            self._thread.join(timeout=1.0)
-            if self._thread.is_alive():
-                logger.warning(
-                    "model_transport_cleanup call_id=%s status=pending stage=close", self._call_id
-                )
+        if threading.current_thread() is not self._thread and not self._wait_for_cleanup():
+            logger.warning(
+                "model_transport_cleanup call_id=%s status=pending stage=close", self._call_id
+            )
 
     def _cancel_pending_request(self) -> None:
         # Recheck on the event-loop thread: completion may have entered cleanup

@@ -1,0 +1,108 @@
+{
+  "date": "2026-12-24",
+  "model": "gpt-6.3-astra",
+  "effort": "low",
+  "png_bytes": 100477,
+  "image_data_url_bytes": 133994,
+  "turns": [
+    {
+      "turn": 1,
+      "wire": {
+        "transport": "ws",
+        "bytes": 134368,
+        "input_items": 1,
+        "images": 1,
+        "previous": false,
+        "previous_matches": null,
+        "sent": true,
+        "socket": 1
+      },
+      "first_text_ms": 8875,
+      "elapsed_ms": 8952,
+      "correct": true,
+      "exposed_later_answers": false,
+      "transport": "ws_full",
+      "reason": "no_checkpoint",
+      "logical_bytes": 134357,
+      "sent_bytes": 134368,
+      "first_event_ms": 7688,
+      "open_ms": 2703,
+      "response_model_matches": true,
+      "usage": {
+        "prompt_tokens": 557,
+        "completion_tokens": 6,
+        "total_tokens": 563,
+        "cached_prompt_tokens": 0
+      }
+    },
+    {
+      "turn": 2,
+      "wire": {
+        "transport": "ws",
+        "bytes": 134648,
+        "input_items": 3,
+        "images": 1,
+        "previous": false,
+        "previous_matches": null,
+        "sent": true,
+        "socket": 2
+      },
+      "first_text_ms": 4495,
+      "elapsed_ms": 4523,
+      "correct": true,
+      "exposed_later_answers": false,
+      "transport": "ws_full",
+      "reason": "no_checkpoint",
+      "logical_bytes": 134637,
+      "sent_bytes": 134648,
+      "first_event_ms": 3390,
+      "open_ms": 0,
+      "response_model_matches": true,
+      "usage": {
+        "prompt_tokens": 588,
+        "completion_tokens": 6,
+        "total_tokens": 594,
+        "cached_prompt_tokens": 0
+      }
+    },
+    {
+      "turn": 3,
+      "wire": {
+        "transport": "ws",
+        "bytes": 134928,
+        "input_items": 5,
+        "images": 1,
+        "previous": false,
+        "previous_matches": null,
+        "sent": true,
+        "socket": 3
+      },
+      "first_text_ms": 4175,
+      "elapsed_ms": 4271,
+      "correct": true,
+      "exposed_later_answers": false,
+      "transport": "ws_full",
+      "reason": "no_checkpoint",
+      "logical_bytes": 134917,
+      "sent_bytes": 134928,
+      "first_event_ms": 2656,
+      "open_ms": 16,
+      "response_model_matches": true,
+      "usage": {
+        "prompt_tokens": 619,
+        "completion_tokens": 6,
+        "total_tokens": 625,
+        "cached_prompt_tokens": 0
+      }
+    }
+  ],
+  "log": {
+    "scope": "local time window only; no client source port in log",
+    "client_ws_connections": 3,
+    "normal_disconnects": 3,
+    "correlated_upstream_transport": null,
+    "upstream_bytes": null
+  },
+  "ws_connections": 3,
+  "scope": "AF to existing local CPA; no AF retry; before metadata handling fix"
+}

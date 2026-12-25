@@ -6,6 +6,8 @@
 
 Windows 本地测试包和安装矩阵由 `package/run.*` 在独立源码工作树和 Python 环境内运行，包含调用方未提交内容。需要桌面的安装验收在已登录的用户会话中执行。
 
+冻结运行时的 `capability:responses_websocket` 检查通过正式模型客户端向本机回环服务发出两轮 Responses 请求。服务端核对两轮复用同一连接，第二轮只收到新增输入和上一响应引用。退回 HTTP 或重传旧输入均会使这项检查失败。使用模拟回复，不访问外部服务或消耗模型额度。
+
 `package/run.*` 的 frozen doctor 包含产品版本只读查询、Release 区间与缓存恢复的离线 capability smoke；安装矩阵覆盖首次安装、旧版升级后修复和路径迁移的版本历史。旧版本场景使用隔离的、重新校验 manifest 的历史身份夹具，不冒充历史正式安装包；不访问 GitHub 或调用真实模型。
 
 `package/run.* runtime-verify` 的自主陪伴 capability smoke 还验证消息展示独立存储、B 站凭据恢复/退出、二维码图像生成，以及固定评论端点与 UID 提及表单；使用假凭据与本地 HTTP transport，不访问平台或调用模型。
@@ -342,7 +344,7 @@ Windows 安装包发布前会把桌面 EXE、匹配的 PDB 和 `symbols.json` �
 
 本机 CPA 验证：`scripts/model-connections-smoke/run.* cpa --allow-llm --output <new.json>`。只连接 `http://127.0.0.1:8317/v1`，从本机 CPA config.yaml 的 api-keys 安全读取访问密钥，使用精确模型 `gpt-5.6-luna`；先检查模型发现，再复用工具闭环、非流式 JSON、记忆/协调/压缩/通知场景。常规约 9 次生成，网关鉴权/网络失败立即跳过剩余场景，不自动重启 CPA。该命令不做 UI/系统 keyring 保存操作。
 
-保存前草稿验证：`scripts/model-connections-smoke/run.* inspect --allow-llm --target deepseek|kimi|cpa|all --output <new.json>`，通过 owner API 验证发现元数据、生成和工具回传，每目标最多 1 次列表 GET 与 3 次生成 POST。使用隔离设置路径，证明草稿不落盘；不操作桌面 UI，不停止 CPA。
+运行 `scripts/model-connections-smoke/run.* inspect --allow-llm --target deepseek|kimi|cpa|all --output <new.json>`，通过 owner API 验证保存前的模型发现、生成和工具回传。脚本对 Responses 显式选择“仅 HTTP”，每目标最多 1 次列表 GET 与 3 次生成 POST。使用隔离设置路径，证明草稿不落盘，不操作桌面 UI，不停止 CPA。自动传输与回退的离线验证见 `agent_bridge/tests/test_model_connection_transport.py`。
 
 自定义能力边界验证：`scripts/model-connections-smoke/run.* capabilities --allow-llm --output <new.json>`，CPA/Luna 默认 Responses（可传 `--protocol chat_completions`）最多 2 次生成请求，验证显式 low 与合成图片工具结果；PDF 只做确定性文件引用检查。输出脱敏 wire 元数据，不保存密钥或用户附件。
 

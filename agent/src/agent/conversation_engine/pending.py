@@ -341,6 +341,9 @@ class RequestCommit:
             self.run.check_cancel(cancel_check)
             append_to_session(self._store, self._session, edit_events)
         self._session_model_history.publish_committed(history)
+        if edit_events is not None and self.run.responses_run is not None:
+            # The new branch is already current when the next input is compared.
+            self.run.responses_run.bypass()
         if prefix_identities is not None and self._rollout_recorder is not None:
             self._session_model_history.remember_edit_prefix(
                 self._session, user_id, prefix_identities, prefix

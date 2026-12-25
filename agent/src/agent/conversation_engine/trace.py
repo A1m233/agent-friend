@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from llm_providers import (
@@ -41,20 +42,39 @@ if TYPE_CHECKING:
 logger = logging.getLogger("agent.conversation")
 
 
-def _wire_fields(diagnostics: LLMResponseDiagnostics | None) -> dict[str, Any]:
-    """Only include content-free wire metadata shared by the durable and latency records."""
+def _attempt_fields(
+    diagnostics: LLMResponseDiagnostics | LLMTransportDiagnostic | None,
+) -> dict[str, Any]:
+    """Use the full projection for comparison and separate bytes for each transport."""
+    mode = diagnostics.transport_mode if diagnostics else None
+    response_id = diagnostics.response_id if diagnostics else None
     return {
         "transport": diagnostics.transport if diagnostics else None,
+        "transport_mode": mode,
+        "transport_reason": diagnostics.transport_reason if diagnostics else None,
         "request_bytes": diagnostics.request_bytes if diagnostics else None,
+        "sent_bytes": diagnostics.sent_bytes if diagnostics else None,
         "request_fingerprint": diagnostics.request_fingerprint if diagnostics else None,
         "wire_prefix_relation": diagnostics.request_relation if diagnostics else "unavailable",
         "wire_common_prefix_items": diagnostics.common_prefix_items if diagnostics else None,
+        "provider_request_id": diagnostics.provider_request_id if diagnostics else None,
+        # Continuation IDs are live connection state. Retain only a correlation
+        # digest for new Responses transports, preserving legacy diagnostics.
+        "response_id": response_id if mode is None else None,
+        "response_ref": sha256(response_id.encode(errors="replace")).hexdigest()[:24]
+        if mode and response_id
+        else None,
+        "response_model": diagnostics.response_model if diagnostics else None,
+    }
+
+
+def _wire_fields(diagnostics: LLMResponseDiagnostics | None) -> dict[str, Any]:
+    """Only include content-free wire metadata shared by the durable and latency records."""
+    return {
+        **_attempt_fields(diagnostics),
         "stream_open_ms": diagnostics.stream_open_ms if diagnostics else None,
         "first_chunk_ms": diagnostics.first_chunk_ms if diagnostics else None,
         "first_reasoning_delta_ms": diagnostics.first_reasoning_delta_ms if diagnostics else None,
-        "provider_request_id": diagnostics.provider_request_id if diagnostics else None,
-        "response_id": diagnostics.response_id if diagnostics else None,
-        "response_model": diagnostics.response_model if diagnostics else None,
     }
 
 
@@ -104,14 +124,7 @@ class _CallTrace:
             attempt=event.attempt,
             attempt_elapsed_ms=event.attempt_elapsed_ms,
             call_elapsed_ms=self.elapsed_ms(),
-            transport=event.transport,
-            request_bytes=event.request_bytes,
-            request_fingerprint=event.request_fingerprint,
-            wire_prefix_relation=event.request_relation,
-            wire_common_prefix_items=event.common_prefix_items,
-            provider_request_id=event.provider_request_id,
-            response_id=event.response_id,
-            response_model=event.response_model,
+            **_attempt_fields(event),
             system_fingerprint=event.system_fingerprint,
             service_tier=event.service_tier,
             provider_error_type=event.provider_error_type,
@@ -148,6 +161,8 @@ class _CallTrace:
             )
 
     def failed(self, exc: BaseException) -> None:
+        diagnostics = getattr(exc, "diagnostics", None)
+        wire = _wire_fields(diagnostics) if isinstance(diagnostics, LLMResponseDiagnostics) else {}
         self.log(
             "llm_stream_preempted"
             if _interruption_reason_code(exc) == "sampling_preempted"
@@ -157,6 +172,7 @@ class _CallTrace:
             first_event_ms=self.first_event_ms,
             first_text_ms=self.first_text_ms,
             retry_count=self.retry_count,
+            **wire,
         )
 
     def completed(self, done: LLMTurnDone | None) -> None:

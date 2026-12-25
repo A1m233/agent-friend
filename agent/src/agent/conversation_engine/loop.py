@@ -240,6 +240,7 @@ class TurnLoop:
                     turn_done = event
 
             if inputs is not None and inputs.preempted:
+                self.run.discard_response()
                 self.output.settle_response()
                 turn_idx += 1
                 continue
@@ -457,6 +458,7 @@ class TurnLoop:
             # 触上限兜底中不再处理 tool_call_delta（tools=None，理论上 LLM 不该返回）
 
         if inputs is not None and inputs.preempted:
+            self.run.discard_response()
             self.output.settle_response()
             return False
         sealed = self._seal()

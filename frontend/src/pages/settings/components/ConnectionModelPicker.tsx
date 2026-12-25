@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, Trash2, ChevronDown } from "lucide-react";
 import {
   Button,
@@ -18,6 +18,14 @@ import {
   type ProbeResult,
 } from "@/lib/model-config/connections";
 
+const transportLabels: Record<NonNullable<ProbeResult["transport"]>, string> = {
+  ws_incremental: "WebSocket，已发送增量",
+  ws_full: "WebSocket，完整发送",
+  http_fallback: "已回退 HTTP",
+  http: "仅 HTTP",
+  unverified: "未验证续接",
+};
+
 export const inspectionError = (code: string) =>
   ({
     authentication_failed: "鉴权失败，请检查 API Key",
@@ -35,6 +43,7 @@ export const inspectionError = (code: string) =>
 
 interface Props {
   draft: CustomConnection;
+  revision: number;
   apiKey: string;
   busy: boolean;
   hasSavedKey: boolean;
@@ -46,6 +55,7 @@ interface Props {
 
 export function ConnectionModelPicker({
   draft,
+  revision,
   apiKey,
   busy,
   hasSavedKey,
@@ -60,10 +70,13 @@ export function ConnectionModelPicker({
   const [manual, setManual] = useState(false);
   const [name, setName] = useState("");
   const [hints, setHints] = useState<Record<string, DiscoveredModel>>({});
-  const [probes, setProbes] = useState<Record<string, ProbeResult>>({});
+  const [probes, setProbes] = useState<Partial<Record<string, ProbeResult>>>({});
   const [operation, setOperation] = useState<string | null>(null);
   const ready = !!draft.baseUrl.trim() && (!!apiKey.trim() || hasSavedKey);
   const selected = new Set(draft.models.map((m) => m.name));
+
+  // Transport changes don't invalidate discovered models or their context windows.
+  useEffect(() => setProbes({}), [draft.responsesTransport]);
 
   async function run(id: string, action: () => Promise<void>) {
     setOperation(id);
@@ -302,7 +315,8 @@ export function ConnectionModelPicker({
             loading={operation === model.id}
             onClick={() =>
               void run(model.id, async () => {
-                const result = await probeModel(draft, apiKey, model.name);
+                setProbes((previous) => ({ ...previous, [model.id]: undefined }));
+                const result = await probeModel(draft, apiKey, model, revision, hasSavedKey);
                 setProbes((previous) => ({ ...previous, [model.id]: result }));
                 if (model.contextWindow <= 0 && result.metadata.contextWindow) {
                   setHints((previous) => ({
@@ -326,34 +340,43 @@ export function ConnectionModelPicker({
           >
             测试模型
           </Button>
-          {probes[model.id] && (
-            <div role="status" className="space-y-1 text-sm">
-              {(["generation", "tools"] as const).map((kind) => {
-                const result = probes[model.id][kind];
-                return (
-                  <p
-                    key={kind}
-                    className={
-                      result.status === "failed" ? "text-danger" : "text-muted"
-                    }
-                  >
-                    {kind === "generation" ? "模型生成" : "工具调用与回传"}：
-                    {result.status === "passed"
-                      ? "通过"
-                      : result.status === "skipped"
-                        ? "未执行"
-                        : inspectionError(result.code ?? "")}
-                  </p>
-                );
-              })}
-            </div>
-          )}
+          <ProbeStatus probe={probes[model.id]} protocol={draft.protocol} />
         </div>
       ))}
       <p className="text-xs text-muted">
         测试使用当前草稿，最多发送 3
         次小请求。修改地址、密钥或协议后，需重新获取列表和测试。
       </p>
+    </div>
+  );
+}
+
+function ProbeStatus({
+  probe,
+  protocol,
+}: {
+  probe?: ProbeResult;
+  protocol: CustomConnection["protocol"];
+}) {
+  if (!probe) return null;
+  return (
+    <div role="status" className="space-y-1 text-sm text-muted">
+      {(["generation", "tools"] as const).map((kind) => {
+        const result = probe[kind];
+        return (
+          <p key={kind} className={result.status === "failed" ? "text-danger" : undefined}>
+            {kind === "generation" ? "模型生成" : "工具调用与回传"}：
+            {result.status === "passed"
+              ? "通过"
+              : result.status === "skipped"
+                ? "未执行"
+                : inspectionError(result.code ?? "")}
+          </p>
+        );
+      })}
+      {protocol === "responses" && (
+        <p>本次传输：{transportLabels[probe.transport ?? "unverified"]}</p>
+      )}
     </div>
   );
 }

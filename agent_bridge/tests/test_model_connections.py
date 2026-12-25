@@ -13,6 +13,11 @@ from llm_providers import LLMClient, default_model_runtime_config, get_model_cap
 from runtime_config import DesktopSettingsReader, EnvSource
 
 
+@pytest.fixture(autouse=True)
+def _isolate_health_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_FRIEND_DATA_DIR", str(tmp_path / "data"))
+
+
 def fixture(tmp_path: Path) -> tuple[ConnectionRuntime, dict[str, Any], str]:
     identity, revision, model = (str(UUID(int=i)) for i in (1, 2, 3))
     config = {
@@ -32,6 +37,31 @@ def fixture(tmp_path: Path) -> tuple[ConnectionRuntime, dict[str, Any], str]:
     reader.path.write_text(json.dumps({"modelConnections": config}), encoding="utf-8")
     source = EnvSource({f"CUSTOM_LLM_{identity}_{revision}_API_KEY": "fixture"})
     return ConnectionRuntime(source, reader), config, model_reference(identity, model)
+
+
+def test_transport_health_shared_until_target_replaced(tmp_path: Path) -> None:
+    runtime, config, reference = fixture(tmp_path)
+    selection = default_model_runtime_config(reference)
+    with runtime.bind(selection) as first, runtime.bind(selection) as second:
+        assert isinstance(first, LLMClient) and isinstance(second, LLMClient)
+        route = first.spec.responses
+        assert route and route.transport == "auto" and route.transport_key
+        assert second.spec.responses
+        assert route.health is second.spec.responses.health is runtime.transport_health
+        key = route.transport_key
+        attempt = runtime.transport_health.acquire(key)
+        assert attempt
+        attempt.failure(unsupported=True)
+    assert ConnectionRuntime(runtime.source, runtime.reader).transport_health.acquire(key) is None
+    token = runtime.prepare([])
+    config["connections"][0]["baseUrl"] = "https://new.example/v1"
+    config["revision"] += 1
+    runtime.reader.path.write_text(json.dumps({"modelConnections": config}), encoding="utf-8")
+    runtime.finish(token)
+    with runtime.bind(selection) as new:
+        assert isinstance(new, LLMClient) and new.spec.responses
+        assert new.spec.responses.transport_key != key
+    assert ConnectionRuntime(runtime.source, runtime.reader).transport_health.acquire(key)
 
 
 def test_execution_keeps_old_endpoint_while_next_execution_reads_edit(tmp_path: Path) -> None:
@@ -217,34 +247,70 @@ def test_draft_discovery_uses_unsaved_address_key_and_never_persists(
     assert runtime.reader.path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    "protocol,transport,reported,expected",
+    [
+        ("responses", None, "ws_incremental", "ws_incremental"),
+        ("responses", "auto", "ws_full", "ws_full"),
+        ("responses", "auto", "http_fallback", "http_fallback"),
+        ("responses", "auto", None, "unverified"),
+        ("responses", "http", None, "http"),
+        ("chat_completions", None, None, None),
+    ],
+)
 def test_draft_probe_without_context_runs_bounded_generation_and_tool_roundtrip(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+    transport: str | None,
+    reported: str | None,
+    expected: str | None,
 ) -> None:
     from types import SimpleNamespace
 
     from agent_bridge.model_connections import inspection
+    from llm_providers.stream_events import LLMResponseDiagnostics
 
     from llm_providers import LLMTurnDone, ModelRequest, ProviderAssistantTurn, ProviderToolCall
 
     runtime, _config, _reference = fixture(tmp_path)
     before = runtime.reader.path.read_bytes()
     calls: list[ModelRequest] = []
+    automatic = protocol == "responses" and transport != "http"
 
     class Client:
         def __init__(self, spec: Any, **kwargs: Any) -> None:
-            assert spec.responses.model == "unknown-model"
-            assert spec.responses.assistant_message_phase == "unverified"
+            if protocol == "responses":
+                assert spec.responses.model == "unknown-model"
+                assert spec.responses.assistant_message_phase == "unverified"
+                assert spec.responses.transport == (transport or "auto")
+                if automatic:
+                    assert (
+                        spec.responses.health
+                        and spec.responses.health is not runtime.transport_health
+                    )
+            else:
+                assert spec.responses is None
             assert spec.api_key == "draft-secret"
             assert spec.defaults["timeout"] == 25
             assert spec.timeout_is_default is False
             assert kwargs == {"network_retries": 0, "engine_overload_retries": 0}
 
         def generate(self, request: ModelRequest) -> Any:
+            assert not automatic or not calls
             calls.append(request)
             return SimpleNamespace(text="OK" if len(calls) == 1 else "connection-ok-121")
 
         def stream(self, request: ModelRequest) -> Any:
             calls.append(request)
+            if len(calls) == 3:
+                assert automatic
+                yield LLMTurnDone(
+                    "end_turn",
+                    assistant_turn=ProviderAssistantTurn("connection-ok-121"),
+                    diagnostics=LLMResponseDiagnostics(transport_mode=reported),
+                )
+                return
             yield LLMTurnDone(
                 "tool_use",
                 assistant_turn=ProviderAssistantTurn(
@@ -257,7 +323,8 @@ def test_draft_probe_without_context_runs_bounded_generation_and_tool_roundtrip(
         {
             "mode": "probe",
             "baseUrl": "https://new.example/v1",
-            "protocol": "responses",
+            "protocol": protocol,
+            **({"responsesTransport": transport} if transport else {}),
             "apiKey": "draft-secret",
             "model": "unknown-model",
         },
@@ -268,8 +335,80 @@ def test_draft_probe_without_context_runs_bounded_generation_and_tool_roundtrip(
     assert len(calls) == 3 and all(not call.control.allow_retries for call in calls)
     assert calls[0].control.deadline_monotonic is not None
     assert len({call.control.deadline_monotonic for call in calls}) == 1
+    assert calls[0].control.responses_run is None
+    assert (calls[1].control.responses_run is not None) == automatic
+    assert calls[1].control.responses_run is calls[2].control.responses_run
+    assert len(calls[1].messages) == 1
     assert calls[-1].messages[-1]["tool_call_id"] == "call-1"
+    assert result.get("transport") == expected
     assert runtime.reader.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "draft,mode,edit_during_test,clears",
+    [
+        ({}, "ws_incremental", False, True),
+        ({}, "ws_full", False, True),
+        ({}, "http_fallback", False, False),
+        ({}, "unverified", False, False),
+        ({"responsesTransport": "http"}, "http", False, False),
+        ({"revision": 0}, "ws_incremental", False, False),
+        ({"revision": True}, "ws_incremental", False, False),
+        ({"credentialRevision": str(UUID(int=7))}, "ws_incremental", False, False),
+        ({"apiKey": "other-secret"}, "ws_incremental", False, False),
+        ({"baseUrl": "https://other.example"}, "ws_incremental", False, False),
+        ({"modelId": str(UUID(int=9))}, "ws_incremental", False, False),
+        ({"model": "changed"}, "ws_incremental", False, False),
+        ({}, "ws_incremental", True, False),
+    ],
+)
+def test_manual_retest_clears_fallback_only_for_unchanged_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    draft: dict[str, Any],
+    mode: str,
+    edit_during_test: bool,
+    clears: bool,
+) -> None:
+    from agent_bridge.model_connections import inspection
+
+    runtime, config, _reference = fixture(tmp_path)
+    target = runtime.directory().connections[config["connections"][0]["id"]]
+    attempt = runtime.transport_health.acquire(target.transport_key)
+    assert attempt
+    attempt.failure(unsupported=True)
+    assert runtime.transport_health.acquire(target.transport_key) is None
+
+    def fake_probe(_connection: Any, api_key: str) -> dict[str, Any]:
+        assert api_key == draft.get("apiKey", "fixture")
+        if edit_during_test:
+            token = runtime.prepare([])
+            config["revision"] += 1
+            runtime.reader.path.write_text(
+                json.dumps({"modelConnections": config}), encoding="utf-8"
+            )
+            runtime.finish(token)
+        return {"transport": mode}
+
+    monkeypatch.setattr(inspection, "probe", fake_probe)
+    result = inspection.inspect_draft(
+        {
+            "mode": "probe",
+            "baseUrl": target.base_url,
+            "connectionId": target.id,
+            "protocol": target.protocol,
+            "credentialRevision": target.credential_revision,
+            "responsesTransport": "auto",
+            "model": target.models[0].name,
+            "modelId": target.models[0].id,
+            "revision": config["revision"],
+            **draft,
+        },
+        runtime,
+    )
+    assert result["transport"] == mode
+    restarted = ConnectionRuntime(runtime.source, runtime.reader)
+    assert (restarted.transport_health.acquire(target.transport_key) is not None) == clears
 
 
 def test_probe_auth_failure_is_redacted_and_skips_tools(
@@ -305,6 +444,7 @@ def test_probe_auth_failure_is_redacted_and_skips_tools(
     )
     assert result["generation"] == {"status": "failed", "code": "authentication_failed"}
     assert result["tools"]["status"] == "skipped"
+    assert result["transport"] == "unverified"
     assert len(calls) == 1 and "draft-secret" not in json.dumps(result)
 
 

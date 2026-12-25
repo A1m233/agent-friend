@@ -22,7 +22,7 @@
 
 - [内置模型装配][py:build_provider_spec]按产品模型 ID 校验所属服务商和推理档位，组装调用名、地址、协议和默认参数。输入窗口优先取显式覆盖或目录值，缺失时[客户端][py:LLMClient.model_limits]只接受可解析的正数输入上限。输出上限需要独立依据。实际请求的[上下文预算][context]还要考虑本次历史和动态材料。
 - [自定义目录][py:ModelDirectory.build_spec]按 `custom/<连接 UUID>/<模型 UUID>` 定位。连接给出基础地址、协议和凭据引用，模型给出远端名称与正数输入窗口。两个连接上的同名模型可以走不同协议，不能从名称继承内置模型能力。
-- [草稿检查][py:inspect_draft]不写配置。发现模型时读取远端 `/models`，窗口优先看服务返回值，本地目录仅供参考。[连接探测][py:probe]会真实调用上游，关闭自动重试，先验证文本生成，成功后再验证模拟工具调用和结果回传。两项分别报告结果，均不涉及图片。
+- [草稿检查][py:inspect_draft]不写配置。发现模型时读取远端 `/models`，窗口优先看服务返回值，本地目录仅供参考。[测试模型][py:probe]会真实调用上游，关闭自动重试，最多发出三次生成请求。先用 HTTP 验证文本生成，成功后再验证模拟工具调用和结果回传。两项分别报告结果，均不涉及图片。
 - 自定义客户端在[绑定执行][py:ConnectionRuntime.bind]时重新读取目录和凭据。修改地址后，已经绑定的执行沿用原地址。应用配置期间阻止新的自定义绑定，删除连接或其中模型前核对该连接是否在用。只有操作身份匹配且提交后的目录可读，才解除待应用状态。见[同名连接与窗口来源][directory-tests]、[执行期间改址、删除与应用失败][binding-tests]。
 
 ## 同一份请求如何发往不同协议？
@@ -33,10 +33,20 @@
 
 | 路由 | 请求和历史怎样转换 |
 | --- | --- |
-| 显式声明 Responses | [原生请求][py:prepare_request]将消息转为输入项，展开函数定义，使用客户端携带的历史，拒绝服务端存储和 `previous_response_id`。历史中工具 ID 在上次结果返回后再次使用时，仅在发出请求时重映射调用和对应结果。上次尚未配对就重用会被拒绝。 |
+| 显式声明 Responses | [原生请求][py:prepare_request]将完整有效历史转为输入项，展开函数定义，拒绝调用方启用服务端存储或指定 `previous_response_id`。历史中工具 ID 在上次结果返回后再次使用时，仅在发出请求时重映射调用和对应结果。上次尚未配对就重用会被拒绝。 |
 | 未声明 Responses | [Chat 请求][py:prepare_litellm_request]剥离原生阶段及内部分组字段，只合并显式同组的相邻助手项，保留工具事务。非流式使用 LiteLLM。流式对[匹配的 Kimi 模型][py:uses_kimi_stream_transport]直连，其余走 LiteLLM。 |
 
 单次参数按顶层键覆盖默认值，再按目标协议校验。例如 Responses 将单一输出限额转成 `max_output_tokens`，多种限额并存时拒绝。DeepSeek 关闭思考映射为 `reasoning.effort=none`，Kimi 原生路由只接受 `auto` 工具选择。[自定义档位][py:custom_effort]的 `none` 省略强度参数，`effort:none` 显式传值。转换不会改写原始模型历史。对照[请求、档位与非流式结果][responses-tests]和[历史工具 ID 配对][history-tests]。
+
+## 追问或回传工具结果时，旧图片还会再上传吗？
+
+自定义 Responses 连接的 `responsesTransport` 缺省为“自动”。主对话流可通过 WebSocket 跨轮续接。“仅 HTTP”始终发送完整请求，不尝试升级。内置路由、独立生成、记忆和摘要沿用原路径。
+
+**能否续接由会话决定。** [会话传输状态][py:ResponsesSession]在内存中保留连接和上次响应引用。通过终态校验并[成功发布助手输出][py:AssistantOutput.publish_assistant]后，引用才可用。模型、凭据和请求设置仍匹配，且上次完整输入和有序输出逐项构成本次输入前缀时，[组帧逻辑][py:prepare_frame]才附上 `previous_response_id`，只发新增项。新结果即使包含相同的图片也照发。编辑、压缩、裁图或切换模型导致历史失效时，先断开旧连接，按当前有效历史完整发送。重启后也从全量开始。见[会话提交与切换][session-tests]和[跨轮、图片与断线回归][transport-tests]。
+
+**是否再试 WebSocket 由连接决定。** [传输记录][py:TransportHealth]按连接、服务地址、协议和凭据版本跨会话及重启保留，不含对话或响应引用。明确不支持，或从未成功且传输失败后同一目标的 HTTP 请求成功，就记住回退。曾成功的连接遇到临时故障，本次执行余下请求走 HTTP。递增冷却期结束后，下一次业务请求可尝试恢复，并发请求直接走 HTTP。见[首次失败、冷却与并发回归][health-tests]。
+
+设置和首次引导的“测试模型”可用独立临时连接重试。Responses 的“本次传输”根据[工具回传实测结果][probe-tests]展示，只有增量请求成功才显示已发送增量。仅当已保存目标与凭据版本保持一致且 WebSocket 测试成功时，[重测][py:ConnectionRuntime.transport_retest]才能解除原有回退。
 
 ## 能上传文件，模型就能看到图片吗？
 
@@ -64,7 +74,9 @@ Responses 可在函数结果内传图。[Chat 转换][py:project_chat_tool_image
 
 - 传输层关闭 SDK 自动重试。客户端只对网络错误与明确的暂时性服务故障在同一路由重试。网络错误和引擎过载有各自的[重试上限][py:LLMClient._retry_limit]。服务端要求等待的时间超出上限时停止重试。普通限流、认证失败和额度不足不会触发这类重试。调用方还可收紧或关闭重试，例如通知生成关闭自动重试。
 - 只有支持丢弃未提交文本的调用方才能开启输出后重试。桌面对话开启此选项，收到 `LLMRetryScheduled` 时清空当次文本和工具参数，语音等其他调用保留默认限制。已完成的响应不能重发。上下文重建、空响应修复和去图由对话层判断，与主请求的传输重试共用预算。见[退避与取消][retry-tests]、[静默和截止时间][timeout-tests]和[共用预算回归][py:test_transport_and_empty_response_repair_share_one_budget]。
-- 按[调用日志][observation]的 `call_id` 核对 `retry_plans` 与 `http_attempts`。退避期间取消时，已有重试计划，但没有下一次 HTTP 发送。一次执行可能有多次逻辑调用。[实际请求摘要][py:witness_from_body]可用于比较前缀变化，前缀相同也不能证明上游缓存命中。
+- [Responses 传输][py:ResponsesExchange]在握手不可用且尚未发送业务请求时可直接改走 HTTP。已尝试发送后断流，普通生成按原预算恢复，可能再次计费。上游明确拒绝旧响应引用时，丢弃旧连接并按完整输入恢复。可能已经启动且无法核实的远端操作禁止自动重发。
+- 一次执行可能有多次逻辑调用。按[调用日志][observation]的 `call_id` 分开核对 `retry_plans`、`http_attempts`、`websocket_handshakes` 和 `websocket_frames`。握手不计为模型请求，退避期间取消时，已有计划也可能没有下一次发送。
+- [完整请求摘要][py:witness_from_body]用于比较前缀，`request_bytes` 记录完整投影大小。[传输诊断][events]另记 `transport_mode`、`transport_reason` 和本次发出的 JSON 字节数 `sent_bytes`。这些值只覆盖 AF 到所配服务，无法证明代理向上游发了多少字节或上游缓存是否命中。
 - [用量归一][usage]保留来源与推导标记。Responses 的 `input_tokens` 已含缓存部分，不能重复相加。Chat 可从尾块或 Kimi 的 `choice.usage` 读取用量。缓存未报告与明确为零要分开。Chat 诊断只在响应提供时记录 `response_cost` 和来源。单次返回的用量与可选成本无法证明所有尝试的实际扣费。对照[用量与缓存口径][usage-tests]、[缓存观测缺失值][cache-tests]和[重试次数核对][responses-tests]。
 
 [desktop-default]: ../../../frontend/src/lib/model-config/index.ts
@@ -105,6 +117,16 @@ Responses 可在函数结果内传图。[Chat 转换][py:project_chat_tool_image
 [py:custom_effort]: ../../../llm_providers/src/llm_providers/custom_reasoning.py
 [responses-tests]: ../../../llm_providers/tests/test_responses.py
 [history-tests]: ../../../llm_providers/tests/test_responses_history_ids.py
+[py:ResponsesSession]: ../../../llm_providers/src/llm_providers/responses/session.py
+[py:AssistantOutput.publish_assistant]: ../../../agent/src/agent/conversation_engine/output.py
+[py:prepare_frame]: ../../../llm_providers/src/llm_providers/responses/continuation.py
+[py:TransportHealth]: ../../../llm_providers/src/llm_providers/transport_health.py
+[py:ResponsesExchange]: ../../../llm_providers/src/llm_providers/responses/exchange.py
+[py:ConnectionRuntime.transport_retest]: ../../../agent_bridge/src/agent_bridge/model_connections/runtime.py
+[session-tests]: ../../../agent/tests/test_responses_session_lifecycle.py
+[transport-tests]: ../../../llm_providers/tests/test_responses_incremental_integration.py
+[health-tests]: ../../../llm_providers/tests/test_transport_health.py
+[probe-tests]: ../../../agent_bridge/tests/test_model_connection_transport.py
 [py:AttachmentInputPolicy.validate]: ../../../agent/src/agent/attachments/input_policy.py
 [py:supports_tool_images]: ../../../llm_providers/src/llm_providers/multimodal/tool_images.py
 [py:project_chat_tool_images]: ../../../llm_providers/src/llm_providers/multimodal/chat_images.py

@@ -1,0 +1,237 @@
+{
+  "date": "2026-12-24",
+  "platform": "Windows",
+  "af": "c0a86909 with worktree changes for 208",
+  "cpa": "v7.2.155-local.refresh1",
+  "cpa_base": "7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974",
+  "cpa_sha256": "c8bed11941a74f8b8a5e381d5e1039c6f8dcc993b512248177291a73140282e1",
+  "rejection": {
+    "scope": "Separate isolated instances, one synthetic credential with websockets=true. Mock upstream refuses WS with 426 but supports HTTP. No intermediate relay. Status 1006 = downstream WS closure. Before / immediately after WS rejection: matching streaming HTTP probes with default vs disabled transient cooling. Additional non-streaming probe includes the 61s check. Only controlled tests are reported, not production outcomes.",
+    "nonstream_default_cooling": [
+      {
+        "stage": "before",
+        "status": 200,
+        "ms": 16,
+        "ws_upgrades": 0,
+        "http_generations": 1
+      },
+      {
+        "stage": "ws",
+        "kind": "CLOSED",
+        "status": 1006,
+        "ms": 31,
+        "ws_upgrades": 1,
+        "http_generations": 1
+      },
+      {
+        "stage": "just_after",
+        "status": 503,
+        "ms": 63,
+        "ws_upgrades": 1,
+        "http_generations": 1
+      },
+      {
+        "stage": "after_61s",
+        "status": 200,
+        "ms": 61547,
+        "ws_upgrades": 1,
+        "http_generations": 2
+      }
+    ],
+    "stream_default_cooling": [
+      {
+        "stage": "before",
+        "status": 200,
+        "ms": 15,
+        "ws_upgrades": 0,
+        "http_generations": 1
+      },
+      {
+        "stage": "ws",
+        "kind": "CLOSED",
+        "status": 1006,
+        "ms": 46,
+        "ws_upgrades": 1,
+        "http_generations": 1
+      },
+      {
+        "stage": "just_after",
+        "status": 503,
+        "ms": 78,
+        "ws_upgrades": 1,
+        "http_generations": 1
+      }
+    ],
+    "stream_disabled_transient_cooling": [
+      {
+        "stage": "before",
+        "status": 200,
+        "ms": 15,
+        "ws_upgrades": 0,
+        "http_generations": 1
+      },
+      {
+        "stage": "ws",
+        "kind": "CLOSED",
+        "status": 1006,
+        "ms": 31,
+        "ws_upgrades": 1,
+        "http_generations": 1
+      },
+      {
+        "stage": "just_after",
+        "status": 200,
+        "ms": 47,
+        "ws_upgrades": 1,
+        "http_generations": 2
+      }
+    ],
+    "default_llmclient_retry_budget": {
+      "request_timeout_s": 5,
+      "request_retry_cpa": 1,
+      "budget": 6,
+      "seconds_before_used_retries": [
+        2,
+        4,
+        8,
+        16,
+        32
+      ],
+      "separate_sessions_rediscover_health_from_disk": [
+        {
+          "task": 1,
+          "transport": "responses",
+          "reason": "websocket_disconnected",
+          "ms": 66296,
+          "upstream_ws_attempts": 1,
+          "upstream_generation_routes": [
+            "POST"
+          ],
+          "records": [
+            {
+              "succeeded": false,
+              "failure": "http_only",
+              "failures": 1,
+              "retry_at": 0.0
+            }
+          ]
+        },
+        {
+          "task": 2,
+          "transport": "responses",
+          "reason": "remembered_or_checking",
+          "ms": 578,
+          "upstream_ws_attempts": 0,
+          "upstream_generation_routes": [
+            "POST"
+          ],
+          "records": [
+            {
+              "succeeded": false,
+              "failure": "http_only",
+              "failures": 1,
+              "retry_at": 0.0
+            }
+          ]
+        }
+      ]
+    },
+    "single_retry_budget": [
+      {
+        "task": 1,
+        "failed_as": "LLMTransientProviderError",
+        "status": 503,
+        "ms": 3875,
+        "upstream_ws_attempts": 1,
+        "upstream_generation_routes": [],
+        "records": []
+      },
+      {
+        "task": 2,
+        "failed_as": "LLMTransientProviderError",
+        "status": 503,
+        "ms": 2594,
+        "upstream_ws_attempts": 0,
+        "upstream_generation_routes": [],
+        "records": []
+      }
+    ]
+  },
+  "prior_usage": {
+    "matching": "Read-only local OAuth usage, matched with existing AF captures by two time windows, model, order and token counts. No upstream payload captures. No new real requests. Timestamps include offset.",
+    "samples": [
+      {
+        "executor_type": "CodexExecutor",
+        "failed": 0,
+        "generate": 1,
+        "latency_ms": 6202,
+        "ttft_ms": 6120,
+        "input_tokens": 557,
+        "output_tokens": 6,
+        "cached_tokens": 0,
+        "sample": "live-01",
+        "turn": 1
+      },
+      {
+        "executor_type": "CodexExecutor",
+        "failed": 0,
+        "generate": 1,
+        "latency_ms": 4502,
+        "ttft_ms": 4471,
+        "input_tokens": 588,
+        "output_tokens": 6,
+        "cached_tokens": 0,
+        "sample": "live-01",
+        "turn": 2
+      },
+      {
+        "executor_type": "CodexExecutor",
+        "failed": 0,
+        "generate": 1,
+        "latency_ms": 4252,
+        "ttft_ms": 4156,
+        "input_tokens": 619,
+        "output_tokens": 6,
+        "cached_tokens": 0,
+        "sample": "live-01",
+        "turn": 3
+      },
+      {
+        "executor_type": "CodexExecutor",
+        "failed": 0,
+        "generate": 1,
+        "latency_ms": 4289,
+        "ttft_ms": 4041,
+        "input_tokens": 557,
+        "output_tokens": 6,
+        "cached_tokens": 0,
+        "sample": "live-02",
+        "turn": 1
+      },
+      {
+        "executor_type": "CodexExecutor",
+        "failed": 0,
+        "generate": 1,
+        "latency_ms": 6080,
+        "ttft_ms": 6072,
+        "input_tokens": 588,
+        "output_tokens": 6,
+        "cached_tokens": 0,
+        "sample": "live-02",
+        "turn": 2
+      },
+      {
+        "executor_type": "CodexExecutor",
+        "failed": 0,
+        "generate": 1,
+        "latency_ms": 6548,
+        "ttft_ms": 6471,
+        "input_tokens": 619,
+        "output_tokens": 6,
+        "cached_tokens": 0,
+        "sample": "live-02",
+        "turn": 3
+      }
+    ]
+  }
+}

@@ -88,7 +88,7 @@ export function CustomConnections() {
     nextKey?: string,
   ) {
     if (!draft) return;
-    setDraft({
+    const next = {
       ...draft,
       ...change,
       models: draft.models.map((m) =>
@@ -96,7 +96,9 @@ export function CustomConnections() {
           ? { ...m, contextWindow: 0 }
           : m,
       ),
-    });
+    };
+    if (next.protocol !== "responses") delete next.responsesTransport;
+    setDraft(next);
     automaticContext.current = {};
     if (nextKey !== undefined) setKey(nextKey);
     setInspectionVersion((value) => value + 1);
@@ -321,26 +323,53 @@ export function CustomConnections() {
                     }
                   />
                 </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">接口协议</label>
-                  <Select
-                    value={draft.protocol}
-                    onValueChange={(value) =>
-                      changeConnection({
-                        protocol: value as CustomConnection["protocol"],
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="chat_completions">
-                        Chat Completions
-                      </SelectItem>
-                      <SelectItem value="responses">Responses</SelectItem>
-                    </SelectContent>
-                  </Select>
+                <div className="flex flex-wrap gap-3">
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium" htmlFor="connection-protocol">
+                      接口协议
+                    </label>
+                    <Select
+                      value={draft.protocol}
+                      onValueChange={(value) =>
+                        changeConnection({
+                          protocol: value as CustomConnection["protocol"],
+                        })
+                      }
+                    >
+                      <SelectTrigger id="connection-protocol">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="chat_completions">
+                          Chat Completions
+                        </SelectItem>
+                        <SelectItem value="responses">Responses</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {draft.protocol === "responses" && (
+                    <div className="space-y-2">
+                      <label className="text-sm font-medium" htmlFor="connection-transport">
+                        传输方式
+                      </label>
+                      <Select
+                        value={draft.responsesTransport ?? "auto"}
+                        onValueChange={(value) => {
+                          if (value !== "auto" && value !== "http") return;
+                          setDraft({ ...draft, responsesTransport: value });
+                          setError(null);
+                        }}
+                      >
+                        <SelectTrigger id="connection-transport">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="auto">自动（推荐）</SelectItem>
+                          <SelectItem value="http">仅 HTTP</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <label
@@ -379,6 +408,7 @@ export function CustomConnections() {
                 <ConnectionModelPicker
                   key={`${draft.id}-${inspectionVersion}`}
                   draft={draft}
+                  revision={revision}
                   apiKey={key}
                   busy={busy}
                   hasSavedKey={connections.some((c) => c.id === draft.id)}

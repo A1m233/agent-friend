@@ -9,7 +9,9 @@ from llm_providers.connections import (
     ModelDirectory,
     model_reference,
 )
+from llm_providers.connections.codec import decode_connections
 from llm_providers.errors import LLMModelUnavailableError
+from llm_providers.spec import ResponsesRoute
 
 
 def connection(number: int = 1, protocol: str = "responses") -> ConnectionDefinition:
@@ -45,7 +47,43 @@ def test_same_named_models_have_independent_routes_and_credentials() -> None:
     assert directory.credential_name(refs[0]) != directory.credential_name(refs[1])
     assert specs[0].responses and specs[0].responses.model == "same/model"
     assert specs[0].responses.assistant_message_phase == "unverified"
+    assert specs[0].responses.transport == "auto"
+    assert specs[0].responses.transport_key == first.transport_key
+    assert specs[0].responses.health is None
     assert specs[1].responses is None
+    assert ResponsesRoute("builtin", first.base_url).transport == "http"
+
+
+def test_responses_transport_on_saved_connections_is_strict_and_optional() -> None:
+    item = connection()
+    entry: dict[str, object] = {
+        "id": item.id,
+        "name": item.name,
+        "baseUrl": item.base_url,
+        "protocol": item.protocol,
+        "credentialRevision": item.id,
+        "models": [{"id": item.models[0].id, "name": "fixture", "contextWindow": 8192}],
+    }
+    raw = {"revision": 1, "connections": [entry]}
+    legacy = decode_connections(raw)[0]
+    assert legacy.responses_transport == "auto"
+    ref = model_reference(item.id, item.models[0].id)
+    for mode in ("auto", "http"):
+        entry["responsesTransport"] = mode
+        directory = ModelDirectory(decode_connections(raw))
+        route = directory.build_spec(directory.default_config(ref), api_key="fixture").responses
+        assert route and route.transport == mode and route.transport_key == legacy.transport_key
+    invalid_modes: tuple[object, ...] = (None, True, 1, {}, [], "", "ws", "AUTO")
+    for invalid in invalid_modes:
+        entry["responsesTransport"] = invalid
+        with pytest.raises(ValueError, match="Responses transport"):
+            decode_connections(raw)
+    entry["protocol"] = "chat_completions"
+    entry["responsesTransport"] = "http"
+    with pytest.raises(ValueError, match="Responses transport"):
+        decode_connections(raw)
+    del entry["responsesTransport"]
+    assert decode_connections(raw)[0].responses_transport is None
 
 
 def test_directory_replacement_does_not_mutate_previous_snapshot() -> None:
@@ -193,8 +231,6 @@ def test_custom_protocol_image_transport_needs_no_manual_declarations() -> None:
 
 
 def test_legacy_capability_fields_are_ignored() -> None:
-    from llm_providers.connections.codec import decode_connections
-
     item = connection()
     raw = {
         "revision": 1,

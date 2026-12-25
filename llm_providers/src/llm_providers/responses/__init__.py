@@ -1,5 +1,1 @@
-"""Native Responses adapter, private to the language-model boundary."""
-
-from .stream import stream_responses
-
-__all__ = ["stream_responses"]
+"""Native Responses adapter. Session ownership must not load provider SDKs."""

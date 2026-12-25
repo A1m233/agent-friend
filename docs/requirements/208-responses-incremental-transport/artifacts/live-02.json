@@ -1,0 +1,219 @@
+{
+  "date": "2026-12-24",
+  "model": "gpt-6.3-astra",
+  "effort": "low",
+  "png_bytes": 100477,
+  "image_data_url_bytes": 133994,
+  "turns": [
+    {
+      "turn": 1,
+      "wire": {
+        "transport": "ws",
+        "bytes": 134368,
+        "input_items": 1,
+        "images": 1,
+        "previous": false,
+        "previous_matches": null,
+        "sent": true,
+        "socket": 1
+      },
+      "event_counts": {
+        "response.created": 1,
+        "response.in_progress": 1,
+        "response.output_item.added": 1,
+        "response.content_part.added": 1,
+        "response.output_text.delta": 2,
+        "response.metadata": 1,
+        "response.output_text.done": 1,
+        "response.content_part.done": 1,
+        "response.output_item.done": 1,
+        "response.completed": 1
+      },
+      "skipped": 0,
+      "first_text_ms": 4536,
+      "checkpoint_eligible": true,
+      "has_response_id": true,
+      "output_summary": [
+        {
+          "item": "message",
+          "replayable": true,
+          "known_keys": [
+            "content",
+            "id",
+            "phase",
+            "role",
+            "status",
+            "type"
+          ],
+          "extra_key_count": 0,
+          "parts": [
+            {
+              "annotation": false,
+              "probs": false,
+              "extra_key_count": 0
+            }
+          ]
+        }
+      ],
+      "elapsed_ms": 4787,
+      "correct": true,
+      "exposed_later_answers": false,
+      "transport": "ws_full",
+      "reason": "no_checkpoint",
+      "logical_bytes": 134357,
+      "sent_bytes": 134368,
+      "first_event_ms": 3531,
+      "open_ms": 46,
+      "response_model_matches": true,
+      "usage": {
+        "prompt_tokens": 557,
+        "completion_tokens": 6,
+        "total_tokens": 563,
+        "cached_prompt_tokens": 0
+      }
+    },
+    {
+      "turn": 2,
+      "wire": {
+        "transport": "ws",
+        "bytes": 376,
+        "input_items": 1,
+        "images": 0,
+        "previous": true,
+        "previous_matches": true,
+        "sent": true,
+        "socket": 1
+      },
+      "event_counts": {
+        "response.created": 1,
+        "response.in_progress": 1,
+        "response.output_item.added": 1,
+        "response.content_part.added": 1,
+        "response.output_text.delta": 2,
+        "response.metadata": 1,
+        "response.output_text.done": 1,
+        "response.content_part.done": 1,
+        "response.output_item.done": 1,
+        "response.completed": 1
+      },
+      "skipped": 0,
+      "first_text_ms": 6112,
+      "checkpoint_eligible": true,
+      "has_response_id": true,
+      "output_summary": [
+        {
+          "item": "message",
+          "replayable": true,
+          "known_keys": [
+            "content",
+            "id",
+            "phase",
+            "role",
+            "status",
+            "type"
+          ],
+          "extra_key_count": 0,
+          "parts": [
+            {
+              "annotation": false,
+              "probs": false,
+              "extra_key_count": 0
+            }
+          ]
+        }
+      ],
+      "elapsed_ms": 6113,
+      "correct": true,
+      "exposed_later_answers": false,
+      "transport": "ws_incremental",
+      "reason": null,
+      "logical_bytes": 134637,
+      "sent_bytes": 376,
+      "first_event_ms": 4578,
+      "open_ms": 0,
+      "response_model_matches": true,
+      "usage": {
+        "prompt_tokens": 588,
+        "completion_tokens": 6,
+        "total_tokens": 594,
+        "cached_prompt_tokens": 0
+      }
+    },
+    {
+      "turn": 3,
+      "wire": {
+        "transport": "ws",
+        "bytes": 376,
+        "input_items": 1,
+        "images": 0,
+        "previous": true,
+        "previous_matches": true,
+        "sent": true,
+        "socket": 1
+      },
+      "event_counts": {
+        "response.created": 1,
+        "response.in_progress": 1,
+        "response.output_item.added": 1,
+        "response.content_part.added": 1,
+        "response.output_text.delta": 2,
+        "response.metadata": 1,
+        "response.output_text.done": 1,
+        "response.content_part.done": 1,
+        "response.output_item.done": 1,
+        "response.completed": 1
+      },
+      "skipped": 0,
+      "first_text_ms": 6514,
+      "checkpoint_eligible": true,
+      "has_response_id": true,
+      "output_summary": [
+        {
+          "item": "message",
+          "replayable": true,
+          "known_keys": [
+            "content",
+            "id",
+            "phase",
+            "role",
+            "status",
+            "type"
+          ],
+          "extra_key_count": 0,
+          "parts": [
+            {
+              "annotation": false,
+              "probs": false,
+              "extra_key_count": 0
+            }
+          ]
+        }
+      ],
+      "elapsed_ms": 6577,
+      "correct": true,
+      "exposed_later_answers": false,
+      "transport": "ws_incremental",
+      "reason": null,
+      "logical_bytes": 134917,
+      "sent_bytes": 376,
+      "first_event_ms": 4985,
+      "open_ms": 0,
+      "response_model_matches": true,
+      "usage": {
+        "prompt_tokens": 619,
+        "completion_tokens": 6,
+        "total_tokens": 625,
+        "cached_prompt_tokens": 0
+      }
+    }
+  ],
+  "log": {
+    "time_window_client_sessions": 1,
+    "time_window_upstream_ws_connects": 0,
+    "upstream_transport": null,
+    "upstream_bytes": null,
+    "scope": "client sessions and correlated WebSocket connect events in CPA INFO log during the test"
+  },
+  "ws_connections": 1,
+  "scope": "AF to existing local CPA; no AF retry; after metadata handling fix"
+}

@@ -1,0 +1,86 @@
+[
+  {
+    "number": 1,
+    "transport": "ws_full",
+    "reason": "no_checkpoint",
+    "projected_bytes": 308,
+    "sent_bytes": 319,
+    "af": {
+      "connection": "ws1",
+      "reference": null,
+      "images": 1,
+      "items": 1,
+      "full_items": 1,
+      "bytes": 319,
+      "history_sha256": "9dc69efdcb4047a5d4cefe460baa1b800d479768d65757740afeb13f428b7c80",
+      "metadata_seen": 1
+    },
+    "upstream": {
+      "connection": "ws1",
+      "reference": null,
+      "images": 1,
+      "items": 1,
+      "full_items": 1,
+      "bytes": 538,
+      "history_sha256": "9dc69efdcb4047a5d4cefe460baa1b800d479768d65757740afeb13f428b7c80",
+      "metadata_seen": 1
+    },
+    "history_equal": true
+  },
+  {
+    "number": 2,
+    "transport": "ws_incremental",
+    "reason": null,
+    "projected_bytes": 515,
+    "sent_bytes": 197,
+    "af": {
+      "connection": "ws1",
+      "reference": "resp_1",
+      "images": 0,
+      "items": 1,
+      "full_items": 3,
+      "bytes": 197,
+      "history_sha256": "ad4b8cb4b3e03b53908adad3d249ea04b5112a6aeaa7374148ddb7610dee7389",
+      "metadata_seen": 1
+    },
+    "upstream": {
+      "connection": "ws1",
+      "reference": "resp_1",
+      "images": 0,
+      "items": 1,
+      "full_items": 3,
+      "bytes": 416,
+      "history_sha256": "ad4b8cb4b3e03b53908adad3d249ea04b5112a6aeaa7374148ddb7610dee7389",
+      "metadata_seen": 1
+    },
+    "history_equal": true
+  },
+  {
+    "number": 3,
+    "transport": "ws_incremental",
+    "reason": null,
+    "projected_bytes": 730,
+    "sent_bytes": 205,
+    "af": {
+      "connection": "ws1",
+      "reference": "resp_2",
+      "images": 0,
+      "items": 1,
+      "full_items": 5,
+      "bytes": 205,
+      "history_sha256": "b0ff808b27a7ecbad8c9c55381079d2887bff4bc765dc54e839b7b3b74701a0c",
+      "metadata_seen": 1
+    },
+    "upstream": {
+      "connection": "ws1",
+      "reference": "resp_2",
+      "images": 0,
+      "items": 1,
+      "full_items": 5,
+      "bytes": 424,
+      "history_sha256": "b0ff808b27a7ecbad8c9c55381079d2887bff4bc765dc54e839b7b3b74701a0c",
+      "metadata_seen": 1
+    },
+    "history_equal": true
+  }
+]

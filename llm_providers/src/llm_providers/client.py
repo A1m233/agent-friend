@@ -61,8 +61,9 @@ from .protocol import (
 )
 from .reasoning import build_provider_reasoning_state, reasoning_detail_objects
 from .request_witness import ProviderRequestWitness
-from .responses import stream_responses
 from .responses.generate import generate_responses
+from .responses.session import ResponsesRun
+from .responses.stream import stream_responses
 from .spec import ProviderSpec
 from .stream_events import (
     LLMActivity,
@@ -637,6 +638,7 @@ class LLMClient:
         upstream = self._stream_with_network_retries(
             self.spec,
             messages,
+            responses_run=control.responses_run,
             tools=tools,
             diagnostic_callback=diagnostic_callback,
             cancel_check=cancel_check,
@@ -737,6 +739,7 @@ class LLMClient:
         retry_limit_remaining: int | None = None,
         retry_attempt_offset: int = 0,
         wait_policy: ModelTimeoutPolicy | None = None,
+        responses_run: ResponsesRun | None = None,
         **overrides: Any,
     ) -> Iterator[LLMStreamEvent]:
         """Retry an uncommitted response using one bounded attempt budget."""
@@ -746,6 +749,8 @@ class LLMClient:
         if retry_limit_remaining is not None:
             max_retries = min(max_retries, max(0, retry_limit_remaining))
         relation_witness = previous_request_witness
+        if responses_run is not None and spec.responses is None:
+            responses_run.bypass()
         for attempt in range(max_retries + 1):
             emitted = False
             image_started = False
@@ -772,6 +777,7 @@ class LLMClient:
                 diagnostic_attempt=attempt + 1,
                 cancel_check=cancel_check,
                 previous_request_witness=relation_witness,
+                responses_run=responses_run,
                 transcript_item_domains=transcript_item_domains,
                 wait_policy=wait_policy,
                 **overrides,
@@ -792,6 +798,8 @@ class LLMClient:
                     yield event
                 return
             except (LLMNetworkError, LLMTransientProviderError) as exc:
+                if isinstance(exc, LLMStreamInterruptedAfterOutputError):
+                    raise
                 retry_limit = min(self._retry_limit(exc), max_retries) if allow_retries else 0
                 if completed or image_started or (emitted and not allow_output_retries):
                     observation = current_call.get()
@@ -1077,6 +1085,7 @@ class LLMClient:
         previous_request_witness: ProviderRequestWitness | None = None,
         transcript_item_domains: tuple[str, ...] | None = None,
         wait_policy: ModelTimeoutPolicy | None = None,
+        responses_run: ResponsesRun | None = None,
         **overrides: Any,
     ) -> Iterator[LLMStreamEvent]:
         """单次流式调用 LiteLLM（generator function）。
@@ -1117,6 +1126,7 @@ class LLMClient:
             yield from stream_responses(
                 spec,
                 messages,
+                responses_run=responses_run,
                 tools=tools,
                 overrides=overrides,
                 cancel_check=cancel_check,

@@ -61,6 +61,11 @@ def product_release_cache_path() -> Path:
     return user_data_dir() / "product-info" / "releases.json"
 
 
+def responses_transport_cache_path() -> Path:
+    """Connection health across restarts, separate from credentials and sessions."""
+    return user_data_dir() / "model-connections" / "responses-transport.json"
+
+
 def command_workspaces_dir(data_root: Path | None = None) -> Path:
     """会话级命令目录根：``<user_data_dir>/command-workspaces``。"""
     return (data_root or user_data_dir()) / "command-workspaces"
@@ -177,6 +182,7 @@ __all__ = [
     "notifications_db_path",
     "persona_internal_dir",
     "personas_dir",
+    "responses_transport_cache_path",
     "scheduled_tasks_db_path",
     "session_delivery_db_path",
     "session_requests_db_path",

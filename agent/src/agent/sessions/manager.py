@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+from llm_providers.responses.session import ResponsesSession
+
 from llm_providers import (
     LanguageModelFactory,
     ModelRuntimeConfig,
@@ -125,6 +127,15 @@ class _SessionRuntimeState:
     exact_continuation_candidate: bool = False
     runtime_instance_id: str = ""
     runtime_start_reason: str = "direct_start"
+    responses_session: ResponsesSession = dataclasses.field(
+        default_factory=ResponsesSession, repr=False, compare=False
+    )
+
+    def release(self) -> None:
+        try:
+            self.responses_session.close()
+        finally:
+            self.writer_lease.release()
 
 
 @dataclasses.dataclass
@@ -342,13 +353,13 @@ class SessionManager:
         }
 
     def close(self) -> None:
-        """Release all resident writer leases during a clean Bridge shutdown."""
+        """Release resident transports and writer leases during a clean Bridge shutdown."""
 
         self._preparation.close()
         states = tuple(self._runtime_states.values())
         self._runtime_states.clear()
         for state in states:
-            state.writer_lease.release()
+            state.release()
         if self._source_operations is not None:
             self._source_operations.close()
             self._source_operations = None
@@ -397,7 +408,7 @@ class SessionManager:
         state = self._runtime_states.get(session_id)
         if state is None or state is not expected:
             return False
-        state.writer_lease.release()
+        state.release()
         if self._runtime_states.get(session_id) is not state:
             return False
         del self._runtime_states[session_id]
@@ -856,6 +867,8 @@ class SessionManager:
                 },
             )
             self._append_owned_event(owner, session_id, event)
+            if owner.state is not None:
+                owner.state.responses_session.reset()
             return target
 
     def append_received_input(
@@ -1290,12 +1303,17 @@ class SessionManager:
                 self.abort_delete_memory(operation, session_id)
                 journal.set_phase(operation_id, session_id, "selected")
             else:
-                self._runtime_states.pop(session_id, None)
-                lease.release()
+                self._release_deleted_runtime(session_id, lease)
             raise
-        self._runtime_states.pop(session_id, None)
-        lease.release()
+        self._release_deleted_runtime(session_id, lease)
         journal.set_phase(operation_id, session_id, "deleted")
+
+    def _release_deleted_runtime(self, session_id: str, lease: SessionWriterLease) -> None:
+        state = self._runtime_states.pop(session_id, None)
+        if state is None:
+            lease.release()
+        else:
+            state.release()
 
     def abort_delete_memory(self, operation: DeleteOperation, session_id: str) -> None:
         if "memory" in operation.steps:
@@ -1566,6 +1584,7 @@ class SessionManager:
                 append_received_input=receive_owned_input,
                 session_model_history=runtime_state.model_history,
                 session_model_context=runtime_state.model_context,
+                responses_session=runtime_state.responses_session,
                 prompt_cache_trace_tracker=runtime_state.prompt_cache_trace_tracker,
                 cache_epoch=runtime_state.cache_epoch,
                 rollout_recorder=runtime_state.rollout_recorder,
@@ -1576,7 +1595,7 @@ class SessionManager:
             check_cancel(cancel_check)
         except BaseException:
             if opened_here:
-                runtime_state.writer_lease.release()
+                runtime_state.release()
             raise
         self._runtime_states[session.session_id] = runtime_state
         return conversation

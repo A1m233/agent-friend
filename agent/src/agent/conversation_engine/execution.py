@@ -234,6 +234,7 @@ class Execution:
             with observe_run_phase(logger, self._run_latency_context, "model_snapshot"):
                 self.run.prompt_builder = self.run.snapshot_prompt_builder()
                 self.run.model = self.run.capture_run_model_snapshot(model_override)
+                self.run.begin_responses_run()
             persona_name = self._session.current_persona_name
             persona_id = self._session.current_persona_id
             model_snapshot = self.run.model_id()
@@ -999,10 +1000,12 @@ class Execution:
             )
 
     def _close(self) -> None:
-        self.pending.discard()
-        self.run.tool_state = None
         try:
-            self.run.release_model()
+            try:
+                self.pending.discard()
+            finally:
+                self.run.tool_state = None
+                self.run.release_model()
         finally:
             if self.run.tool_context is not None:
                 self.run.tool_context.close_commands("run_finished")

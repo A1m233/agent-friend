@@ -510,6 +510,9 @@ def test_frozen_runtime_dependencies_have_explicit_packaging_review() -> None:
     policy.validate_frozen_runtime_dependency_policy(PACKAGE_DIR.parent.parent)
     assert policy.REVIEWED_DIRECT_DEPENDENCIES["trafilatura"] == "project-hook"
     assert (
+        policy.REVIEWED_DIRECT_DEPENDENCIES["websockets"] == "pyinstaller-hook-and-capability-smoke"
+    )
+    assert (
         policy.REVIEWED_DIRECT_DEPENDENCIES["watchfiles"]
         == "agent-collect-all-module-graph-native-extension"
     )
@@ -1311,6 +1314,12 @@ def test_doctor_without_configured_model_checks_static_html_extraction(monkeypat
         "fixture": True,
     }
     assert payload["checks"]["capability:tool_schema_validation"]["ok"] is True
+    assert payload["checks"]["capability:responses_websocket"] == {
+        "ok": True,
+        "connections": 1,
+        "frames": 2,
+        "incremental": True,
+    }
     assert payload["checks"]["capability:scheduled_tasks"] == {
         "ok": True,
         "task_id": True,
@@ -1379,7 +1388,7 @@ def test_doctor_fails_closed_when_static_html_extraction_is_broken(monkeypatch, 
     }
 
 
-def test_doctor_fails_closed_when_packaged_skill_runtime_is_broken(monkeypatch, capsys) -> None:
+def test_doctor_reports_missing_packaged_capabilities_together(monkeypatch, capsys) -> None:
     runtime_entry = _load("runtime_entry_broken_skill", PACKAGE_DIR / "runtime_entry.py")
     monkeypatch.delenv("AGENT_FRIEND_MEMORY_MODEL_DIR", raising=False)
 
@@ -1387,9 +1396,14 @@ def test_doctor_fails_closed_when_packaged_skill_runtime_is_broken(monkeypatch, 
         raise RuntimeError("missing packaged builtin Skill resource")
 
     monkeypatch.setattr(runtime_entry, "_smoke_skill_catalog", fail_skill_smoke)
+    monkeypatch.setitem(sys.modules, "capability_smoke.responses_websocket", None)
 
     assert runtime_entry._doctor() == 1
     payload = json.loads(capsys.readouterr().out)
+    assert payload["checks"]["capability:responses_websocket"] == {
+        "ok": False,
+        "error_type": "ModuleNotFoundError",
+    }
     assert payload["checks"]["capability:skill_catalog_hot_reload"] == {
         "ok": False,
         "error_type": "RuntimeError",
