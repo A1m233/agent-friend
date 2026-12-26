@@ -366,7 +366,7 @@ packages = ["src/voice_bridge"]
 
 **理由**：
 
-- 跟 [`006`](../006-agent-bridge/pyproject.toml) 同款 uv workspace 模式
+- 跟 [`006`](../../../agent_bridge/pyproject.toml) 同款 uv workspace 模式
 - 不依赖 `agent` / `llm_providers` / `memory`：voice_bridge 完全不应该有 agent 编排逻辑，所有跟 agent 相关的事走 agent_bridge HTTP——保持 [`0001 §1.3`](../../decisions/0001-product-vision-and-roadmap/README.md) "底层可替换、上层稳定"
 - `httpx>=0.27.0` 用 async + streaming 转发 SSE
 - 测试用 `respx`（M7.4 单独装到 dev deps）
