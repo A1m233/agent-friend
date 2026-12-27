@@ -21,7 +21,7 @@ description: 协助完成 agent-friend 首次配置，查询和解答 agent-frie
 | --- | --- |
 | 第一次安装、配置模型、让本机 Agent 查看缺项或调整默认模型 | `references/getting-started.md` |
 | 产品是什么、能做什么、能力边界 | `references/product-overview.md` |
-| 对话、会话、搜索、附件、人格、主动联系、自主陪伴、待办、定时任务、桌宠、Skill 等怎么用 | `references/using-agent-friend.md` |
+| 对话、会话、搜索、附件、查看和操作应用窗口、电脑操作授权、人格、主动联系、自主陪伴、待办、定时任务、桌宠、Skill 等怎么用 | `references/using-agent-friend.md` |
 | 添加或安装明日方舟 / Ark-Models Spine 桌宠模型 | `references/arknights-avatar-models.md` |
 | 设置页在哪里、设置何时生效 | `references/settings-reference.md` |
 | DeepSeek / Kimi / OpenRouter 模型与 API Key | `references/model-credentials.md` |
