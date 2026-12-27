@@ -237,9 +237,12 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             assert request_service is not None
             try:
                 with (
+                    request_service.input_admission.submitting(
+                        (decoded.thread_id, decoded.user_message_id)
+                    ),
                     runtime.attachment_store.reference_guard
                     if decoded.draft_attachments and runtime.attachment_store
-                    else nullcontext()
+                    else nullcontext(),
                 ):
                     # Consume draft leases on admission, not after an arbitrarily long queue wait.
                     attachment_plan = prepare_attachment_input(
@@ -269,6 +272,10 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                             latency_started_ms=received_ms,
                             detached=enqueue,
                         )
+            except InputNotConfirmed as exc:
+                raise HTTPException(
+                    503, detail={"error": "input_unconfirmed", "message": str(exc)}
+                ) from exc
             except SessionRequestError as exc:
                 raise HTTPException(
                     409, detail={"error": exc.kind, "message": exc.message}

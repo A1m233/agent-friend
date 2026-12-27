@@ -348,6 +348,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     getRootProps,
     isDragAccept,
     isDragActive,
+    isFileDialogActive,
     isDragReject,
     isDragUnknown,
     open: openFileDialog,
@@ -667,6 +668,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   return (
     <div
       ref={rootRef}
+      data-update-blocked={isDragActive || isFileDialogActive}
       className={
         isBottomPlacement
           ? cn(

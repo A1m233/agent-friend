@@ -5,6 +5,8 @@ use std::sync::Arc;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::current_power_source;
 
 pub(crate) trait PowerInhibitor: Send {
     fn release(&mut self) -> Result<(), PowerPolicyError>;

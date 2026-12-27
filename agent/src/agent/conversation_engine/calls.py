@@ -34,6 +34,7 @@ from ..filesystem.tools import (
     FILESYSTEM_TOOL_CALL_ID_ARG,
     FILESYSTEM_TOOL_NAMES,
 )
+from ..system_prompt import DESKTOP_CHAT_SURFACE, IM_QQ_SURFACE
 from ..tool_runtime import (
     ToolRunContext,
 )
@@ -564,13 +565,32 @@ class ToolProposals:
             "bilibili_interactions",
         }:
             invocation_args[_CURRENT_SESSION_ID_ARG] = self._session.session_id
-        if name in {"send_conversation_message", "bilibili_reply"}:
+        if name in {"send_conversation_message", "bilibili_reply", "manage_app_update"}:
             invocation_args.update(
                 {
                     _CURRENT_SESSION_ID_ARG: self._session.session_id,
                     "__agent_friend_run_id": self.run.run_id or "",
                     "__agent_friend_tool_call_id": tool_call_id,
                     "__agent_friend_interaction_surface": str(self.run.surface or ""),
+                }
+            )
+        if name == "manage_app_update":
+            # The latest *applied* input wins. Never fall back to an earlier user
+            # message when the latest input is a scheduled or synthetic request.
+            current_events = self.inputs.current_tool_user_events(current_turn_start_idx)
+            latest = current_events[-1] if current_events else None
+            invocation_args.update(
+                {
+                    "__agent_friend_interaction_destination_id": self.run.destination or "",
+                    "__agent_friend_user_event_id": latest.uuid if latest is not None else "",
+                    "__agent_friend_user_initiated": (
+                        self.run.surface in (DESKTOP_CHAT_SURFACE, IM_QQ_SURFACE)
+                        and self._session.origin_kind != "inner_world"
+                        and latest is not None
+                        and latest.type == "user_message"
+                        and not latest.payload.get("request_source")
+                        and bool(str(latest.payload.get("content") or "").strip())
+                    ),
                 }
             )
         if name in {"manage_companionship", "schedule_next_wake"}:

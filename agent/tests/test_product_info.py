@@ -202,3 +202,144 @@ def test_factory_exposes_tool_without_host_version_context(
     assert "get_product_info" in registry
     assert registry.identity("get_product_info").namespace == "product_info"
     assert not (tmp_path / "product-info").exists()
+
+
+def marked(body: str) -> str:
+    return (
+        "<!-- af:users:start -->\n"
+        + body
+        + "\n<!-- af:users:end -->\n\n<details>\n<summary>安装包校验与技术信息</summary>"
+        + "\n\n构建编号 123\n\n</details>\n"
+    )
+
+
+def test_history_and_available_queries_share_cache_and_user_text(tmp_path: Path) -> None:
+    body = (
+        "## 从 0.4.7 升级到 0.4.8\n\n重新打开长对话时，等待时间缩短了。\n\n"
+        "- 修复了在高缩放屏幕上截图偏移的问题。"
+    )
+    value = {**facts(), "history_status": "first_install", "previous": None}
+    value["current"]["version"] = "0.4.7"
+    requests = []
+
+    def network(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.extensions["timeout"]["read"] <= 5
+        return httpx.Response(
+            200,
+            json=[
+                release("0.4.8", 1, marked(body).replace("构建编号 123", "X" * 50_000)),
+                release("0.4.7", 2, "上一版"),
+                release("0.4.9", 3, "尚未提供的更新"),
+            ],
+        )
+
+    query = service(
+        tmp_path,
+        network,
+        value=value,
+        clock=lambda: datetime(2026, 12, 27, tzinfo=UTC),
+    )
+    assert query.query("changes")["changelog"]["status"] == "not_applicable"
+    assert query.available_changes("0.4.8")["source"] == "live"
+    changes = query.available_changes("0.4.8")
+    assert changes == {
+        "status": "complete",
+        "from_version": "0.4.7",
+        "to_version": "0.4.8",
+        "source": "cache",
+        "fetched_at": "2026-12-27T00:00:00+00:00",
+        "stale": False,
+        "reasons": [],
+        "releases": [
+            {
+                "release_id": 1,
+                "version": "0.4.8",
+                "url": f"{REPOSITORY_URL}/releases/tag/v0.4.8",
+                "body": body,
+                "published_at": None,
+                "updated_at": None,
+            }
+        ],
+    }
+    value.update(history_status="known", previous=value["current"])
+    value["current"] = {**value["current"], "version": "0.4.8"}
+    assert query.query("changes")["changelog"] == changes
+    assert len(requests) == 1
+
+
+def test_skipped_public_release_preserves_only_applicable_sections(tmp_path: Path) -> None:
+    recent = "## 从 0.4.3 升级到 0.4.4\n\n截图更准了。\n\n- 修复了窗口边缘的偏移。"
+    earlier = "## 从 0.4.2 升级到 0.4.3\n\n聊天时能截图了。\n\n- 点击截图按钮框选。"
+    catalog = [release("0.4.2"), release("0.4.4", 2, marked(recent + "\n\n" + earlier))]
+    value = facts()
+    query = service(tmp_path, lambda r: httpx.Response(200, json=catalog), value=value)
+    full = query.available_changes("0.4.4")
+    assert full["status"] == "complete"
+    assert full["releases"][0]["body"] == recent + "\n\n" + earlier
+    value["current"]["version"] = "0.4.3"
+    partial = query.available_changes("0.4.4")
+    assert partial["releases"][0]["body"] == recent
+    assert partial["reasons"] == ["release_boundary_missing"]
+
+
+def test_duplicate_supplement_and_unmarked_older_notes(tmp_path: Path) -> None:
+    recent = "## 从 0.4.1 升级到 0.4.2\n\n修复截图偏移。\n\n- 放大显示后截图也能对准。"
+    earlier = "## 从 0.4.0 升级到 0.4.1\n\n重复的内容。\n\n- 旧说明。"
+    catalog = [
+        release("0.4.0"),
+        release("0.4.1", 2, "历史正文\n\n[下载](https://example.com)"),
+        release("0.4.2", 3, marked(recent + "\n\n" + earlier).replace("\n", "\r\n")),
+    ]
+    query = service(tmp_path, lambda r: httpx.Response(200, json=catalog))
+    result = query.query("changes")["changelog"]
+    assert result["releases"][0]["body"] == catalog[1]["body"]
+    assert result["releases"][1]["body"].splitlines() == recent.splitlines()
+
+
+def test_explicit_range_exposes_missing_middle_even_with_both_boundary_tags(tmp_path: Path) -> None:
+    recent = "## 从 0.4.1 升级到 0.4.2\n\n截图更准了。\n\n- 放大显示后截图也能对准。"
+    catalog = [release("0.4.0"), release("0.4.2", 2, marked(recent))]
+    query = service(tmp_path, lambda r: httpx.Response(200, json=catalog))
+    result = query.query("changes")["changelog"]
+    assert result["status"] == "partial"
+    assert result["reasons"] == ["release_boundary_missing"]
+    assert result["releases"][0]["body"] == recent
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "<!-- af:users:start -->没有结束标记",
+        "<!-- af:users:end -->",
+        marked(""),
+        marked("## 从 0.4.1 升级到 0.4.3\n\n错版"),
+        marked("## 从 0.4.1 升级到 0.4.2\n\n<details>技术信息</details>"),
+        marked("## 从 0.4.1 升级到 0.4.2\n\n文字\n\n## 从 0.4.0 升级到 0.4.2\n\n重复"),
+    ],
+)
+def test_bad_user_note_sections_never_expose_the_appendix(tmp_path: Path, bad: str) -> None:
+    catalog = [release("0.4.0"), release("0.4.2", 2, bad)]
+    query = service(tmp_path, lambda r: httpx.Response(200, json=catalog))
+    result = query.query("changes")["changelog"]
+    assert result["status"] == "partial"
+    assert result["reasons"] == ["missing_release_body"]
+    assert result["releases"][0]["body"] == ""
+
+
+def test_available_checks_target_and_reports_partial_catalog(tmp_path: Path) -> None:
+    value = facts()
+    query = service(tmp_path, lambda r: pytest.fail("unexpected HTTP"), value=value)
+    for invalid in ["0.4.2", "0.4.0", "0.4.3-beta", ""]:
+        assert query.available_changes(invalid)["reason"] == "invalid_version_range"
+    value["current"]["distribution"] = "trusted-beta"
+    assert query.available_changes("0.4.3")["reason"] == "not_public_stable_build"
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("private detail")
+
+    failed = service(tmp_path, fail).available_changes("0.4.3")
+    assert failed["status"] == "unavailable"
+    assert failed["releases"] == []
+    assert "release_fetch_failed" in failed["reasons"]
+    assert "private detail" not in str(failed)

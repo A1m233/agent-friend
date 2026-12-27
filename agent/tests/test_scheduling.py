@@ -101,6 +101,7 @@ def test_coordinator_prevents_driver_reentry_and_bounds_stop_wait() -> None:
     coordinator = ScheduleCoordinator((driver,), clock=lambda: now, idle_poll_seconds=0.01)
     coordinator.start()
     assert driver.started.wait(timeout=1)
+    assert not coordinator.reserve_update("active")
 
     coordinator.wake()
     coordinator.wake()

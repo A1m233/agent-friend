@@ -52,7 +52,7 @@ export function RuntimeSecretField({
   }
 
   return (
-    <div className="grid gap-2 border-t border-border py-3 first:border-t-0 first:pt-0 last:pb-0">
+    <div data-update-blocked={draft !== "" || pendingAction !== null} className="grid gap-2 border-t border-border py-3 first:border-t-0 first:pt-0 last:pb-0">
       <div className="flex min-w-0 items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="truncate text-sm font-medium">{label}</div>

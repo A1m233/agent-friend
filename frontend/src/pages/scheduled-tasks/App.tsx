@@ -205,7 +205,7 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
   const current = task?.id === id ? task : null;
   if (editing !== false && editing === id && (!id || current))
     return (
-      <ScrollArea className="h-full" viewportClassName="vertical-page-viewport">
+      <ScrollArea data-update-blocked="true" className="h-full" viewportClassName="vertical-page-viewport">
         <TaskEditor
           key={id ?? "new"}
           task={id ? editingTask : undefined}
@@ -220,7 +220,7 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
     );
   return (
     <TooltipProvider>
-    <section ref={scrollRoot} className="h-full overflow-y-auto p-6">
+    <section ref={scrollRoot} data-update-blocked={busy} className="h-full overflow-y-auto p-6">
       <header className="mb-6 flex items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-3">

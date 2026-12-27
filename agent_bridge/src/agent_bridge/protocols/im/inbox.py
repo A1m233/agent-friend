@@ -124,8 +124,8 @@ class Inbox:
         event: InboundEvent,
         *,
         arrival: tuple[float, float] | None = None,
-    ) -> None:
-        """Commit the entire source and batch assignment before releasing the gateway."""
+    ) -> bool:
+        """Commit before releasing the gateway. Return False for a replay."""
         if event.raw is None:
             raise ValueError("raw QQ dispatch required")
         payload = json.dumps([event.event_type, event.raw], ensure_ascii=False)
@@ -142,7 +142,7 @@ class Inbox:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM sources WHERE source_key=?", (source,)).fetchone():
-                return
+                return False
             previous = db.execute(
                 "SELECT * FROM batches WHERE owner=? AND chat=? AND phase='collecting'",
                 (owner, chat),
@@ -199,6 +199,13 @@ class Inbox:
                 "AND arrived<? ORDER BY arrived LIMIT 32)",
                 (now - _RETENTION,),
             )
+        return True
+
+    def pending_for_update(self) -> bool:
+        """Include offline, collecting and unconfirmed work, even after a restart."""
+        with self._db() as db:
+            row = db.execute("SELECT 1 FROM batches WHERE pending=1 LIMIT 1").fetchone()
+            return row is not None
 
     def take(self, platform: str, account: str) -> Intake | MergeWindow | None:
         """Return a closed batch or time to the next boundary. Never wait under a lock."""

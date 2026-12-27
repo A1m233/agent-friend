@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { create } from "zustand";
+import { blockUpdateDuring } from "@/lib/app-updates/windowBlockers";
 import {
   applyRuntimeCredentialGroup,
   cancelRuntimeCredentialOperation,
@@ -47,7 +48,7 @@ async function runGroupOperation(
   operation: () => Promise<RuntimeCredentialGroupSnapshot>,
 ): Promise<RuntimeCredentialGroupSnapshot> {
   try {
-    const group = await operation();
+    const group = await blockUpdateDuring(operation);
     useRuntimeCredentialStore.setState((state) => ({
       groups: replaceGroup(state.groups, group),
       error: null,

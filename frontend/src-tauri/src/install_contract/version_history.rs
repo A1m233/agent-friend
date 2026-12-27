@@ -78,6 +78,17 @@ pub fn resolve(root: &Path, receipt: &ActiveInstallReceipt, current: &BuildIdent
     {
         return value.clone();
     }
+    committed_transaction_history(root, receipt)
+        .filter(|value| validate(value, current))
+        .unwrap_or_else(|| unknown(current))
+}
+
+/// Preserve the distinction between a committed transaction and the synthesized
+/// "unknown" fallback used by display-only callers.
+pub(crate) fn committed_transaction_history(
+    root: &Path,
+    receipt: &ActiveInstallReceipt,
+) -> Option<Value> {
     let token = &receipt.transaction_id;
     if !token.is_empty()
         && token.len() <= 128
@@ -93,15 +104,12 @@ pub fn resolve(root: &Path, receipt: &ActiveInstallReceipt, current: &BuildIdent
                 .join(token)
                 .join("state.json"),
         ) {
-            if state["committed"] == true
-                && state["transactionId"] == *token
-                && validate(&state["versionHistory"], current)
-            {
-                return state["versionHistory"].clone();
+            if state["committed"] == true && state["transactionId"] == *token {
+                return Some(state["versionHistory"].clone());
             }
         }
     }
-    unknown(current)
+    None
 }
 
 pub fn prepare(root: &Path, current: &BuildIdentity, prior_install_exists: bool) -> Value {

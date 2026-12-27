@@ -7,7 +7,7 @@ mod coordinator;
 #[cfg(windows)]
 mod coordinator_peer;
 #[cfg(windows)]
-mod image_security;
+pub(crate) mod image_security;
 #[cfg(windows)]
 mod native_loader;
 #[cfg(windows)]

@@ -170,14 +170,20 @@ def test_version_status_never_certifies_a_cached_main(tmp_path, monkeypatch):
     assert status["allowed"] and status["main_check"] == "not-checked"
 
 
-def test_verify_existing_release_and_fail_closed_for_legacy_source(tmp_path):
+def test_verify_existing_release_and_fail_closed_for_legacy_source(tmp_path, monkeypatch):
+    from test_update_artifacts import ephemeral_signing
+
     root = tmp_path / "releases"
     manifest = _release_manifest(version="1.2.3", build_id="stable-one", local_test=False)
     attach_symbols(root, manifest, sample_binaries(tmp_path / "native"))
     candidate = tmp_path / "candidate.exe"
     candidate.write_bytes(b"installer")
     setup = releases.publish_installer(
-        candidate, releases_root=root, manifest=manifest, local_test=False
+        candidate,
+        releases_root=root,
+        manifest=manifest,
+        local_test=False,
+        signing=ephemeral_signing(monkeypatch),
     )
     command = [
         sys.executable,

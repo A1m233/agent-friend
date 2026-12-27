@@ -155,6 +155,7 @@ name = "app"
 version = "0.4.7"
 dependencies = [
  "age",
+ "base64 0.22.1",
  "bip39",
  "chrono",
  "core-foundation 0.10.1",
@@ -165,6 +166,7 @@ dependencies = [
  "keyring",
  "libc",
  "log",
+ "minisign-verify",
  "notify-debouncer-full",
  "objc2 0.5.2",
  "objc2 0.6.4",
@@ -1377,7 +1379,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.7.4",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -3077,6 +3079,12 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "minisign-verify"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22f9645cb765ea72b8111f36c522475d2daa0d22c957a9826437e97534bc4e9e"
 
 [[package]]
 name = "miniz_oxide"

@@ -210,6 +210,9 @@ INSTALLER_VERIFICATION_REQUIRED_FILES = {
 # isolated upgrade/repair/migration matrix before a production installer can be distributed.
 FULL_MATRIX_FILES = {
     "agent_bridge/src/agent_bridge/lifecycle.py",
+    "frontend/src-tauri/src/app_updates/handoff.rs",
+    "frontend/src-tauri/src/app_updates/install.rs",
+    "frontend/src-tauri/src/app_updates/mod.rs",
     "frontend/src-tauri/src/bin/agent-friend-installer-helper.rs",
     "frontend/src-tauri/src/install_contract.rs",
     "frontend/src-tauri/src/runtime_services/supervisor.rs",
@@ -223,7 +226,10 @@ FULL_MATRIX_FILES = {
     "scripts/package/windows/tauri.package.conf.json",
     "voice_bridge/src/voice_bridge/lifecycle.py",
 }
-FULL_MATRIX_PREFIXES = ("scripts/package/windows/installer-",)
+FULL_MATRIX_PREFIXES = (
+    "frontend/src-tauri/src/app_updates/handoff/",
+    "scripts/package/windows/installer-",
+)
 
 # Level 2 changes can alter frozen contents or package bootability without changing how an
 # existing installation transitions. They require a real frozen candidate, not the installer

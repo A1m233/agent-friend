@@ -259,6 +259,8 @@ impl Host<'_, '_> {
         .await;
         let (im, inventory) = self.finish_manager(captured).await?;
         let previous = self.local(im)?;
+        next.settings
+            .retain_local_update_preferences(&previous.settings);
         let data_root = paths::user_data_dir();
         attachment_retention::preserve(&data_root, &assets, &inventory)?;
         let steps = asset_swap::plan(&data_root, &assets)?;

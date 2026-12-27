@@ -339,6 +339,22 @@ def test_package_impact_separates_package_trigger_from_verification_level() -> N
     assert installer["fullMatrixPaths"] == ["scripts/package/windows/nsis-hooks.nsh"]
 
 
+def test_desktop_install_handoff_and_result_checks_require_the_upgrade_matrix() -> None:
+    paths = {
+        f"frontend/src-tauri/src/app_updates/{path}"
+        for path in (
+            "install.rs",
+            "mod.rs",
+            "handoff.rs",
+            "handoff/worker.rs",
+            "handoff/identity.rs",
+        )
+    }
+    impact = classify_installer_impact(paths | {"frontend/src-tauri/src/app_updates/download.rs"})
+    assert impact["fullMatrixPaths"] == sorted(paths)
+    assert impact["minimumVerificationLevel"] == PackageVerificationLevel.FULL_MATRIX
+
+
 def test_changed_paths_include_committed_staged_deleted_and_untracked(tmp_path: Path) -> None:
     def git(*args: str) -> None:
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)

@@ -263,6 +263,18 @@ class ScheduledRunTracker:
                 return 0
             return max(0, self._max_tracked - len(self._items))
 
+    def update_idle(self) -> bool:
+        # Execution can finish before the receipt or its outbound notification.
+        with self._condition:
+            if (
+                self._items
+                or self._stop_at is not None
+                or self._thread is None
+                or not self._thread.is_alive()
+            ):
+                return False
+        return self.notifications is None or not self._store.notifications.pending_ids(limit=1)
+
     def diagnostics(self) -> dict[str, object]:
         with self._condition:
             failures = [item for item in self._items.values() if item.first_failure]

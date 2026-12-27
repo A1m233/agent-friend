@@ -18,6 +18,7 @@ from .event import InboundEvent
 from .inbox import RECOVERY_SECONDS, Inbox, Intake, MergeWindow
 from .provider import IMProvider
 from .state import IMBindingKey, IMSessionBinding, IMStateStore
+from .update_guard import IMUpdateGuard
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,8 @@ class IntakeWorker:
         current: Callable[[], bool],
         process: Callable[[Intake], Awaitable[str]],
         recover_replies: Callable[[], Awaitable[None]],
+        *,
+        update_guard: IMUpdateGuard | None = None,
     ) -> None:
         self._inbox = inbox
         self._provider = provider
@@ -48,6 +51,8 @@ class IntakeWorker:
         self._unsaved: InboundEvent | None = None
         self._arrival: tuple[float, float] | None = None
         self._selected: tuple[IMSessionBinding | None] | None = None
+        self._updates = update_guard or IMUpdateGuard()
+        self._deferred_online: bool | None = None
 
     def accept(self, event: InboundEvent) -> None:
         """Called on the gateway thread. Never wait on the Bridge event loop."""
@@ -64,7 +69,9 @@ class IntakeWorker:
             self._selected = None
         if self._selected is None:
             self._selected = (self._state.get_binding(key),)
-        self._inbox.append(key, self._selected[0], event, arrival=self._arrival)
+        if self._inbox.append(key, self._selected[0], event, arrival=self._arrival):
+            # A source new to this inbox may still be a replay in the session journal.
+            self._updates.arrival(human=False)
         self._unsaved = None
         self._selected = None
         with suppress(RuntimeError):  # closing loop: the next owner will drain the journal
@@ -77,11 +84,28 @@ class IntakeWorker:
     def _start(self, online: bool) -> None:
         if self._stopped or not self._current():
             return
-        self._wake.set()
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._drain())
-        if online and (self._outbound is None or self._outbound.done()):
-            self._outbound = asyncio.create_task(self._restore_replies())
+        # Serialize claiming work with reservation, never pause the gateway's journal.
+        with self._updates.lock:
+            if self._updates.owner is not None:
+                self._deferred_online = online or bool(self._deferred_online)
+                return
+            self._wake.set()
+            if self._task is None or self._task.done():
+                self._task = asyncio.create_task(self._drain())
+            if online and (self._outbound is None or self._outbound.done()):
+                self._outbound = asyncio.create_task(self._restore_replies())
+
+    def pending_for_update(self) -> bool:
+        return self._unsaved is not None or any(
+            task is not None and not task.done() for task in (self._task, self._outbound)
+        )
+
+    def resume_after_update(self) -> None:
+        with self._updates.lock:
+            online, self._deferred_online = self._deferred_online, None
+        if online is not None:
+            with suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._start, online)
 
     async def _restore_replies(self) -> None:
         try:

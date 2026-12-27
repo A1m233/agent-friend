@@ -51,11 +51,20 @@
 
 **到期与恢复。** [提交投递时][py:SessionDeliveryStore.submit]将截止时间写入 `expires_at`。过期后停止新发送，可能已外发的旧记录仍可补齐会话副本。重启时遗留的 `sending` 记为 `unknown`。普通来源可收到失败反馈，内心会话从后续概览查结果。[桌面展示证据][py:MessageExposureService.evidence]绑定消息内容版本，无法据此判断本人已读，QQ 已读状态仍未知。
 
+## 同一个版本会提醒几次？
+
+[桌面宿主][packaging]通过 [Bridge][bridge] 同步仍有效的新版、已升级和需要用户处理的失败事件。[更新快照][py:SessionDeliveryService.sync_update_events]只刷新事实，不单独唤醒模型。正常唤醒时，更新告知和主动联系都开放才会带上[待分享事件][py:SessionDeliveryService.pending_update_events]。AF 自行选择时机、会话和措辞。暂停后恢复只考虑当前仍有效的事件。内心活动不能发起安装或改变更新偏好。
+
+本机按事件类型与目标版本去重。例如同一版本可以提醒一次“有新版”，升级后再告知一次结果。分享时须指定目标会话，并用 `update_event_id` 关联[本次唤醒收到的事件][py:CompanionshipService.may_share_update]。[投递账本][py:SessionDeliveryStore.submit]在提交消息的同一事务内为事件登记唯一投递，排队期间不再分配给后续唤醒。[目标会话写入确认][py:SessionDeliveryStore.update]后才算已告知，删除会话也不会重发。同步到本人 QQ 属于同一次分享。用户主动查询和模型看到事件都不消耗提醒机会。
+
+会话写入和 QQ 外发前再次核对联系偏好和事件有效性。关闭告知、已升级或候选被取代时撤销失效的待发消息。重启后先等宿主同步当前快照。若写入会话后中断，先按原投递核对日志，保留已写入的回执。
+
 ## 从哪些回归核对？
 
 - 人格变化看[外部编辑、回退与撤销][persona-tests]、[候选版本冲突][py:test_editor_candidate_keeps_session_base_revision_after_external_edit]和[切换后下一轮提示词][py:test_strategy_segment_persists_after_persona_switch]。
 - 唤醒看[暂停、重建与增量边界][wake-tests]、[首轮招呼和跨重启复用][runtime-tests]、[活动原文与引用][read-tests]及[未分享观察进入共享记忆][py:test_completed_inner_observation_enters_shared_memory_without_another_user_turn]。
 - 投递看[离线、过期、重启与绑定失效][delivery-tests]、[QQ 立即回复时的原消息顺序][py:test_immediate_qq_reply_sees_persisted_share]和[桌面消息来源][ui-tests]。
+- 更新告知看[正常唤醒与联系偏好][py:test_update_is_available_only_to_an_authorized_normal_wake]、[跨重启去重][py:test_update_notice_requires_current_wake_and_one_receipt_across_restarts]和[外发前撤销][py:test_update_notice_revoked_after_send_claim_blocks_qq_without_losing_receipt]。
 
 [sessions]: ../../../agent_bridge/src/agent_bridge/routes/meta.py
 [py:PersonaCatalog.find_by_name]: ../../../agent/src/agent/personas/catalog.py
@@ -98,6 +107,15 @@
 [py:SendConversationMessageTool.invoke]: ../../../agent/src/agent/tools/builtin/conversation_access/delivery.py
 [py:SessionDeliveryService.submit]: ../../../agent_bridge/src/agent_bridge/session_delivery/service.py
 [py:SessionDeliveryStore.submit]: ../../../agent/src/agent/session_delivery/store.py
+[packaging]: packaging.md
+[bridge]: bridge.md
+[py:SessionDeliveryService.sync_update_events]: ../../../agent_bridge/src/agent_bridge/session_delivery/service.py
+[py:SessionDeliveryService.pending_update_events]: ../../../agent_bridge/src/agent_bridge/session_delivery/service.py
+[py:CompanionshipService.may_share_update]: ../../../agent_bridge/src/agent_bridge/companionship/service.py
+[py:SessionDeliveryStore.update]: ../../../agent/src/agent/session_delivery/store.py
+[py:test_update_is_available_only_to_an_authorized_normal_wake]: ../../../agent_bridge/tests/test_companionship_runtime.py
+[py:test_update_notice_requires_current_wake_and_one_receipt_across_restarts]: ../../../agent_bridge/tests/test_session_delivery_service.py
+[py:test_update_notice_revoked_after_send_claim_blocks_qq_without_losing_receipt]: ../../../agent_bridge/tests/test_session_delivery_service.py
 [routes]: ../../../agent_bridge/src/agent_bridge/companionship/routes.py
 [py:SessionManager.append_delivered_message]: ../../../agent/src/agent/sessions/manager.py
 [share-ui]: ../../../frontend/src/pages/chat/components/RunExecutionDisclosure.tsx

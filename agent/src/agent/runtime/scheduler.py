@@ -91,6 +91,8 @@ class RunScheduler:
         self._dedupe: dict[tuple[str, str], str] = {}
         self._active: dict[str, str] = {}
         self._mutating_sessions: set[str] = set()
+        self._update_owner: str | None = None
+        self._update_interrupted = False
         self._ready: list[tuple[int, int, str]] = []
         self._seq = count()
         self._queued_count = 0
@@ -163,6 +165,9 @@ class RunScheduler:
     def _admit_locked(
         self, request: RunRequest, actions: list[Callable[[], None]]
     ) -> tuple[RunOutcome, str] | None:
+        if self._update_owner is not None:
+            self._update_interrupted = True
+            return RunOutcome.REJECTED, "runtime_not_accepting"
         if not self._accepting:
             return RunOutcome.REJECTED, "runtime_not_accepting"
         now = self._now()
@@ -370,6 +375,9 @@ class RunScheduler:
     ) -> Iterator[None]:
         """Prevent starts while the caller mutates the session, retaining waiters on failure."""
         with self._condition:
+            if self._update_owner is not None:
+                self._update_interrupted = True
+                raise SessionBusyError(f"session {session_id!r} is busy")
             if (
                 session_id in self._active
                 or (not cancel_queued and self._mailboxes.get(session_id))
@@ -396,6 +404,33 @@ class RunScheduler:
                 self._refresh_ready_locked(session_id)
                 self._condition.notify_all()
             self._run_actions(actions)
+
+    def update_idle(self) -> bool:
+        """Include handles retiring after execution and outstanding session mutations."""
+        with self._condition:
+            return (
+                self._accepting
+                and not self._handles
+                and not self._active
+                and not self._queued_count
+                and not self._mutating_sessions
+                and not self._update_interrupted
+            )
+
+    def reserve_update(self, attempt_id: str) -> bool:
+        # Independent of quiesce: releasing a lease must never undo a concurrent stop.
+        with self._condition:
+            if self._update_owner is not None or not self.update_idle():
+                return False
+            self._update_owner = attempt_id
+            return True
+
+    def release_update(self, attempt_id: str) -> None:
+        with self._condition:
+            if self._update_owner == attempt_id:
+                self._update_owner = None
+                self._update_interrupted = False
+                self._condition.notify_all()
 
     def activity_snapshot(self) -> RuntimeActivitySnapshot:
         with self._condition:

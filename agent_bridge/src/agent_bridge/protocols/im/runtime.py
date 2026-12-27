@@ -52,6 +52,7 @@ from .reference_aliases import IMReferenceAliasIndex
 from .reply_segments import platform_message_keys, user_message_id
 from .reply_style import Bubble, IMReplyStyle, send_bubbles
 from .state import ControlCapability, IMBindingKey, IMSessionBinding, IMStateStore
+from .update_guard import INTERACTION_GRACE_SECONDS, IMUpdateGuard
 
 if TYPE_CHECKING:
     from .control import IMControlService
@@ -140,6 +141,7 @@ class IMRuntime:
         self._inbox_path = inbox_path
         self._inbox: Inbox | None = None
         self._workers: dict[tuple[str, str], IntakeWorker] = {}
+        self._updates = IMUpdateGuard()
         self._credentials = credentials
         self._resume_base_dir = resume_base_dir
         self._lock_base_dir = lock_base_dir or resume_base_dir.parent / "im_provider_locks"
@@ -162,6 +164,10 @@ class IMRuntime:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    @property
+    def router(self) -> IMRouter:
+        return self._router
 
     def start(self) -> None:
         """加载所有已绑定凭据 + 启动每个 provider 长连。
@@ -235,6 +241,77 @@ class IMRuntime:
         if records:
             await asyncio.gather(*(_stop_one(p, lock) for _key, p, lock in records))
         self._event_loop = None
+
+    def is_current(self, binding: IMSessionBinding) -> bool:
+        """Recheck the exact owner binding, even after the original reply has finished."""
+        key = binding.key
+        return (
+            key == self._primary_binding_key("qq", key.provider_bind_id)
+            and (key.im_type, key.provider_bind_id) in self._providers
+            and self._state.matches_binding(binding)
+        )
+
+    def update_blocker(self, *, automatic: bool) -> str | None:
+        """Read activity, not presence. Idle QQ connections can remain online."""
+        try:
+            if self._inbox_path is not None:
+                with self._desired_bindings_lock:
+                    if any(key not in self._workers for key in self._desired_bindings):
+                        return "im_unavailable"
+            if (
+                self._background_stops
+                or self._router.pending_for_update()
+                or (self._approvals is not None and self._approvals.pending_for_update())
+                or (
+                    self._inbound_coalescer is not None
+                    and self._inbound_coalescer.pending_for_update()
+                )
+                or (self._inbox is not None and self._inbox.pending_for_update())
+            ):
+                return "im_busy"
+            if automatic:
+                now = datetime.now(UTC)
+                for binding in self._state.list_bindings():
+                    if (
+                        binding.key == self._primary_binding_key("qq", binding.key.provider_bind_id)
+                        and binding.last_interaction_at is not None
+                        and (now - binding.last_interaction_at).total_seconds()
+                        < INTERACTION_GRACE_SECONDS
+                    ):
+                        return "recent_interaction"
+            with self._updates.lock:
+                if self._update_busy_locked():
+                    return "im_busy"
+                if automatic and self._updates.recent():
+                    return "recent_interaction"
+        except Exception:
+            # State or inbox read failures cannot be treated as an empty queue.
+            return "im_unavailable"
+        return None
+
+    def _update_busy_locked(self) -> bool:
+        return bool(
+            self._updates.invalidated
+            or self._updates.in_flight
+            or any(worker.pending_for_update() for worker in tuple(self._workers.values()))
+        )
+
+    def reserve_update(self, attempt_id: str) -> bool:
+        """Pause new claims only. Bridge checks durable state before and after this point."""
+        with self._updates.lock:
+            if self._updates.owner is not None or self._update_busy_locked():
+                return False
+            self._updates.owner = attempt_id
+            return True
+
+    def release_update(self, attempt_id: str) -> None:
+        with self._updates.lock:
+            if self._updates.owner != attempt_id:
+                return
+            self._updates.owner = None
+            self._updates.invalidated = False
+        for worker in tuple(self._workers.values()):
+            worker.resume_after_update()
 
     def presence_snapshots(self) -> tuple[IMPresenceSnapshot, ...]:
         result: list[IMPresenceSnapshot] = []
@@ -364,7 +441,11 @@ class IMRuntime:
                     logger.warning("IM proactive alias registration failed")
             return receipt
 
-        future = asyncio.run_coroutine_threadsafe(send_bubbles(bubbles, dispatch_part), loop)
+        async def send() -> OutboundSendResult | None:
+            with self._updates.activity():
+                return await send_bubbles(bubbles, dispatch_part)
+
+        future = asyncio.run_coroutine_threadsafe(send(), loop)
         try:
             result = future.result(timeout=timeout)
         except TimeoutError:
@@ -620,6 +701,7 @@ class IMRuntime:
                 cred=cred,
                 resume_base_dir=self._resume_base_dir,
                 state_store=self._state,
+                update_guard=self._updates,
             )
         raise ValueError(f"unsupported IM type: {cred.im_type}")
 
@@ -642,6 +724,7 @@ class IMRuntime:
             lambda: self._router.recover_replies(
                 provider, lambda binding: current() and self._state.matches_binding(binding)
             ),
+            update_guard=self._updates,
         )
         self._workers[key] = worker
         provider.set_durable_inbound(worker.accept)
@@ -780,7 +863,8 @@ class IMRuntime:
                 chat_id=event.chat_id,
             )
             try:
-                await self._handle_or_coalesce_inbound(provider, event, binding_key)
+                with self._updates.activity():
+                    await self._handle_or_coalesce_inbound(provider, event, binding_key)
             except BaseException:
                 if self._deduper is not None and key is not None:
                     self._deduper.forget(key)
@@ -1016,6 +1100,13 @@ class IMRuntime:
         source_message_ids: tuple[str, ...] = (),
         intake: Intake | None = None,
     ) -> str:
+        # Replays found in either the gateway inbox or the session never reach here.
+        if (
+            provider.type == "qq"
+            and event.chat_scope == "c2c"
+            and event.user_id == event.chat_id == provider.bind_id
+        ):
+            self._updates.arrival(human=True)
         binding = self._state.get_binding(binding_key)
         if binding is None:
             await provider.send(
@@ -1205,7 +1296,12 @@ class IMRuntime:
                 return self._providers.get((provider.type, provider.bind_id)) is provider
 
             if active():
-                with dispatch_guard(active):
+                self._updates.arrival(
+                    human=provider.type == "qq"
+                    and event.chat_scope == "c2c"
+                    and event.operator_id == event.chat_id == provider.bind_id
+                )
+                with self._updates.activity(), dispatch_guard(active):
                     await control_service.handle(provider, event)
 
         return cb

@@ -283,6 +283,15 @@ class LifecycleStore:
             or (maintenance and r.resource_state in {"active", "unverified"})
         )
 
+    def all_settled(self) -> bool:
+        """Include both sandbox and host operations, even without live process handles."""
+        with self._lock:
+            return (
+                not self._closed
+                and not self.error
+                and all(_settled(record) for record in self._records.values())
+            )
+
     @staticmethod
     def _converge(records: dict[str, LifecycleRecord], operation_id: str) -> None:
         parent = records.get(operation_id)

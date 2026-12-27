@@ -75,10 +75,20 @@ class SendConversationMessageTool:
                 "minLength": 1,
                 "description": "目标会话im_destinations中的精确destination_id，仅notify_im=true时填写。",
             },
+            "update_event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100,
+                "description": (
+                    "仅在内心活动分享本次 update_events 中的更新时必填，原样使用对应的 event_id，"
+                    "同时指定 target_session_id。其他消息省略。"
+                ),
+            },
         },
         "dependencies": {
             "source_messages": ["target_session_id"],
             "destination_id": ["target_session_id"],
+            "update_event_id": ["target_session_id"],
         },
         "oneOf": [
             {

@@ -23,6 +23,7 @@ mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
 mod recovery;
+mod updates;
 mod voice;
 use lifecycle::{BridgeBoot, Readiness, Shutdown, StopPurpose, StopRequest};
 
@@ -344,6 +345,22 @@ impl RuntimeServiceSupervisor {
 
     pub(super) fn retry_failed_verification(&self) {
         self.discovery.retry_if_invalid();
+    }
+
+    /// Reuse the same verified activation used to launch Bridge and Voice.
+    pub(crate) async fn verified_update_identity(
+        &self,
+    ) -> Result<Option<(install_contract::BuildIdentity, serde_json::Value)>, String> {
+        let verified = self.discovery.verified().await?;
+        verified.validate_activation()?;
+        match verified.as_ref() {
+            RuntimeLaunchContext::Packaged {
+                identity,
+                version_history,
+                ..
+            } => Ok(Some((identity.clone(), version_history.clone()))),
+            _ => Ok(None),
+        }
     }
 
     pub(crate) async fn verify_before_recovery(&self, app: &AppHandle) -> Result<(), String> {

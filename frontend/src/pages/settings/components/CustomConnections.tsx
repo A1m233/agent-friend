@@ -160,6 +160,7 @@ export function CustomConnections() {
 
   return (
     <SettingsGroup
+      updateBlocked={busy || pending || draft !== null}
       title="自定义连接"
       description="连接服务后获取模型列表，选择模型并测试，再保存。支持 OpenAI 兼容接口。"
     >

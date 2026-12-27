@@ -93,7 +93,7 @@ export function TodosApp({ active }: { active: boolean }) {
     catch (e) { toast.error(friendlyErrorMessage(e), { id: "todo-operation", duration: 6000 }); }
     finally { setBusy(false); setRefresh((n) => n + 1); }
   }
-  return <main className="flex h-full min-h-0 flex-col bg-bg text-fg">
+  return <main data-update-blocked={busy || editor !== undefined} className="flex h-full min-h-0 flex-col bg-bg text-fg">
     <PageHeader
       className="border-b border-border p-4"
       title={<><ListTodo className="size-5" />待办</>}

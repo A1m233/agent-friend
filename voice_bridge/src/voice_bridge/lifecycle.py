@@ -7,11 +7,22 @@ import secrets
 from collections.abc import Callable
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 from runtime_config.build_identity import readiness_identity
 
 from .assembly import VoiceBridgeRuntime
+from .calls.registry import StaleUpdateAttempt, UpdateAction
 
 LIFECYCLE_TOKEN_ENV = "AGENT_FRIEND_LIFECYCLE_TOKEN"
+
+
+class UpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    attempt_id: str = Field(alias="attemptId", min_length=1, max_length=128, pattern=r"^\S+$")
+    instance_id: str = Field(alias="instanceId", min_length=1, max_length=128)
+    boot_generation: int = Field(alias="bootGeneration", ge=0)
+    automatic: bool
 
 
 class VoiceLifecycleController:
@@ -66,6 +77,19 @@ class VoiceLifecycleController:
             )
         return {"accepting": False, "activityBlocked": False}
 
+    def update(self, action: UpdateAction, payload: UpdateRequest) -> dict[str, object]:
+        registry = self.runtime.call_registry
+        if (
+            payload.instance_id != registry.instance_id
+            or payload.boot_generation != self._generation
+        ):
+            raise HTTPException(status_code=409, detail="voice_instance_changed")
+        try:
+            ready = registry.update_admission(action, payload.attempt_id, payload.automatic)
+        except StaleUpdateAttempt as exc:
+            raise HTTPException(status_code=409, detail="stale_update_attempt") from exc
+        return {"ready": ready, "reason": None if ready else "voice_activity_blocked"}
+
     def shutdown(self) -> dict[str, object]:
         self.quiesce()
         if self._shutdown_callback is None:
@@ -93,6 +117,15 @@ def register_lifecycle_routes(app: FastAPI, controller: VoiceLifecycleController
     ) -> dict[str, object]:
         authorize(x_agent_friend_lifecycle_token)
         return controller.quiesce()
+
+    @router.post("/update/{action}")
+    def update(
+        action: UpdateAction,
+        payload: UpdateRequest,
+        x_agent_friend_lifecycle_token: str | None = Header(default=None),
+    ) -> dict[str, object]:
+        authorize(x_agent_friend_lifecycle_token)
+        return controller.update(action, payload)
 
     @router.post("/shutdown")
     def shutdown(

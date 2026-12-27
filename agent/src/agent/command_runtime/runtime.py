@@ -526,6 +526,9 @@ class CommandRuntime:
         self._evidence_listeners: list[Callable[[CommandProcessSnapshot], None]] = []
         self._capability_listeners: list[Callable[[dict[str, object]], None]] = []
         self._setup_active = False
+        self._update_owner: str | None = None
+        self._update_interrupted = False
+        self._starting_recovery = 0
         self._setup_error: dict[str, str] | None = None
         if self._diagnostics.needs_repair():
             self._setup_error = {
@@ -731,7 +734,18 @@ class CommandRuntime:
                 "windows_sandbox_setup_not_applicable", "Windows sandbox only"
             )
         self._lifecycle.require_available()
-        return self._recovery.start(request_key, recheck=recheck)
+        # Settings can start recovery without an Agent run. Cover the interval
+        # until recovery has published its own durable in-progress state.
+        with self._lock:
+            if self._update_owner is not None:
+                self._update_interrupted = True
+                raise CommandRuntimeError("command_runtime_busy", "command runtime is busy")
+            self._starting_recovery += 1
+        try:
+            return self._recovery.start(request_key, recheck=recheck)
+        finally:
+            with self._lock:
+                self._starting_recovery -= 1
 
     def sandbox_recovery(self, recovery_id: str | None = None) -> dict[str, Any] | None:
         return self._recovery.snapshot(recovery_id)
@@ -760,6 +774,34 @@ class CommandRuntime:
     def _sandbox_idle(self) -> bool:
         with self._lock:
             return not self._lifecycle.error and not self._lifecycle.blockers(maintenance=True)
+
+    def update_idle(self) -> bool:
+        """A terminal process alone does not prove that its resources were released."""
+        recovery = self._recovery.snapshot()
+        with self._lock:
+            return (
+                not self._closed
+                and not self._starting_recovery
+                and not self._update_interrupted
+                and not self._setup_active
+                and not self._pending_preparations
+                and (recovery is None or recovery["result"] is not None)
+                and all(item.snapshot.terminal() for item in self._processes.values())
+                and self._lifecycle.all_settled()
+            )
+
+    def reserve_update(self, attempt_id: str) -> bool:
+        with self._lock:
+            if self._update_owner is not None or self._starting_recovery:
+                return False
+            self._update_owner = attempt_id
+            return True
+
+    def release_update(self, attempt_id: str) -> None:
+        with self._lock:
+            if self._update_owner == attempt_id:
+                self._update_owner = None
+                self._update_interrupted = False
 
     def _reconcile_sandbox_starts(self) -> None:
         if not self._reconcile_lock.acquire(timeout=self._recovery.setup_timeout_seconds(3)):

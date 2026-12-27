@@ -64,6 +64,7 @@ class PresenceRegistry:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._desktop: DesktopPresenceSnapshot | None = None
+        self._last_active_input: datetime | None = None
         self._im: dict[str, IMPresenceSnapshot] = {}
         self._last_decision: DestinationDecision | None = None
 
@@ -71,6 +72,20 @@ class PresenceRegistry:
         with self._lock:
             if self._desktop is None or snapshot.observed_at >= self._desktop.observed_at:
                 self._desktop = snapshot
+                last = snapshot.last_desktop_interaction_at
+                if (
+                    snapshot.session_state == "active"
+                    and snapshot.os_idle_ms is not None
+                    and last is not None
+                    and last <= snapshot.observed_at
+                    and (self._last_active_input is None or last > self._last_active_input)
+                ):
+                    self._last_active_input = last
+
+    def last_active_desktop_input(self) -> datetime | None:
+        """Keep the last trusted input across lock without affecting reminder routing."""
+        with self._lock:
+            return self._last_active_input
 
     def replace_im(self, snapshots: tuple[IMPresenceSnapshot, ...]) -> None:
         with self._lock:

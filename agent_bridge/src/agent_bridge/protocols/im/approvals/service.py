@@ -59,11 +59,16 @@ class IMApprovalService:
         self._providers: dict[tuple[str, str], IMProvider] = {}
         self._routes: dict[tuple[str, str], _Route] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._pending_deliveries = 0
         self._announced: dict[str, _Route] = {}
         self._shared_routes: set[tuple[str, str]] = set()
         self._local_decisions: set[str] = set()
         broker.add_listener(self._on_approval)
         state.add_binding_listener(self._binding_changed)
+
+    def pending_for_update(self) -> bool:
+        with self._lock:
+            return bool(self._routes or self._announced or self._pending_deliveries)
 
     def activate(self, provider: IMProvider) -> None:
         key = (provider.type, provider.bind_id)
@@ -456,6 +461,9 @@ class IMApprovalService:
                     self._announced[request_id] = route
             else:
                 route = self._announced.pop(request_id, None)
+            local = request_id in self._local_decisions
+            if route is not None and not local:
+                self._pending_deliveries += 1
         if route is None:
             return
         logger.info(
@@ -469,11 +477,13 @@ class IMApprovalService:
             snapshot.get("status"),
             snapshot.get("decision_source"),
         )
-        if request_id in self._local_decisions:
+        if local:
             return  # handle() sends one correlated result for this QQ decision.
         try:
             route.loop.call_soon_threadsafe(self._schedule, route, snapshot)
         except RuntimeError:
+            with self._lock:
+                self._pending_deliveries -= 1
             logger.info("IM approval delivery loop unavailable request_id=%s", request_id)
 
     def _schedule(self, route: _Route, snapshot: dict[str, object]) -> None:
@@ -483,6 +493,8 @@ class IMApprovalService:
 
     def _task_done(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
+        with self._lock:
+            self._pending_deliveries -= 1
         if not task.cancelled() and task.exception() is not None:
             logger.warning(
                 "IM approval delivery failed error_type=%s", type(task.exception()).__name__

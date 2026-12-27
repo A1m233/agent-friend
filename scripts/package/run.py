@@ -1,4 +1,4 @@
-"""Build the self-contained Windows installer without reading user credentials."""
+"""Build the self-contained Windows installer for the explicitly selected channel."""
 
 from __future__ import annotations
 
@@ -107,6 +107,7 @@ from storage_governance import (
     release_guard,
     smoke_fixtures,
 )
+from update_artifacts import PUBLIC_KEY, SIGNING_ENV, UpdateSigning
 from vendor.codex import load_lock as load_codex_lock
 from vendor.codex import stage_for_package as stage_codex_for_package
 from vendor.cua_driver import load_lock as load_cua_driver_lock
@@ -183,6 +184,7 @@ REQUIRED_FRONTEND_ENTRYPOINTS = {
 }
 DESKTOP_SHELL_ROLE_MARKER = b"agent-friend-executable-role:desktop-shell-v1"
 SECRET_NAMES = {
+    *SIGNING_ENV,
     *ALL_CREDENTIAL_NAMES,
     "VOICE_BRIDGE_VOLC_ACCESS_KEY",
     "VOICE_BRIDGE_VOLC_SECRET_KEY",
@@ -1405,6 +1407,7 @@ def _build_installer(
     profile: InstallProfile,
     verification_inputs: InstallerVerificationInputs,
     local_test: bool,
+    signing: UpdateSigning | None = None,
     main_at_build: dict[str, str] | None = None,
     verified_smoke: dict[str, Any] | None = None,
     trusted_beta: bool = False,
@@ -1476,13 +1479,18 @@ def _build_installer(
                 resource_root=resource_root,
             )
             with _timed_step("tauri-and-nsis", build_paths):
+                env = build_env | {WORKSPACE_MAINTENANCE_HOST_ENV: str(workspace_helper)}
+                if signing:
+                    env[PUBLIC_KEY] = signing.public_key
                 _run(
                     [pnpm, "tauri", "build", "--config", str(config_path), "--bundles", "nsis"],
                     cwd=REPO_ROOT / "frontend",
-                    env=build_env | {WORKSPACE_MAINTENANCE_HOST_ENV: str(workspace_helper)},
+                    env=env,
                 )
         desktop_host = build_paths.cargo_target_dir / "release" / f"{profile.main_binary_name}.exe"
         verify_workspace_helper_embedding(desktop_host, qualified_image)
+        if signing and signing.public_key.encode("ascii") not in desktop_host.read_bytes():
+            raise RuntimeError("stable desktop executable does not embed the update public key")
         _validate_embedded_frontend(
             desktop_host,
             build_paths.frontend_dist,
@@ -1518,7 +1526,7 @@ def _build_installer(
             "toolchain": _toolchain_versions(pnpm),
             "installer_verification": verification_inputs.to_json_dict(),
             "installer": {},
-            "upgrade_mode": "manual-installer",
+            "upgrade_mode": "signed-installer" if signing else "manual-installer",
             "identifier": profile.bundle_identifier,
         }
         if not local_test and not trusted_beta:
@@ -1547,6 +1555,7 @@ def _build_installer(
                 releases_root=build_paths.roots.releases_root,
                 manifest=manifest,
                 local_test=local_test,
+                signing=signing,
             )
     finally:
         if trusted_beta:
@@ -2227,6 +2236,11 @@ def _parse_args() -> argparse.Namespace:
         help="explicitly build the stable ordinary release at the synchronized project version",
     )
     parser.add_argument(
+        "--release-notes",
+        type=Path,
+        help="reviewed user Markdown for installer/all --release",
+    )
+    parser.add_argument(
         "--verification-level",
         choices=tuple(level.value for level in PackageVerificationLevel),
         help=(
@@ -2351,6 +2365,9 @@ def _validate_package_build_intent(
 
 def _execute(args: argparse.Namespace) -> int:
     validate_profile_isolation()
+    stable_installer = args.release and args.step in {"all", "installer"}
+    if args.release_notes is not None and not stable_installer:
+        raise RuntimeError("--release-notes is only valid for installer/all --release")
     profile = resolve_install_profile(args.install_profile)
     if args.for_current_install and (
         args.step not in {"all", "installer"} or profile.profile_id != "production"
@@ -2644,6 +2661,11 @@ def _execute(args: argparse.Namespace) -> int:
         local_test=args.local_test,
         trusted_beta=args.trusted_beta,
     )
+    signing = (
+        UpdateSigning.prepare(args.release_notes, str(package_version))
+        if stable_installer
+        else None
+    )
     if args.for_current_install:
         install_plan = _production_install_plan(package_version)
         print("production_install_plan: " + json.dumps(install_plan, separators=(",", ":")))
@@ -2736,6 +2758,7 @@ def _execute(args: argparse.Namespace) -> int:
                     profile=profile,
                     verification_inputs=verification_inputs,
                     local_test=args.local_test,
+                    signing=signing,
                     main_at_build=pin,
                     verified_smoke=verified,
                     trusted_beta=args.trusted_beta,
@@ -2812,4 +2835,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, ValueError) as error:
+        if "--release" not in sys.argv:
+            raise
+        raise SystemExit(f"Stable release rejected: {error}") from None

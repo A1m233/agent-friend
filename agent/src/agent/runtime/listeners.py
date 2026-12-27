@@ -38,6 +38,7 @@ EnvelopeKind = Literal[
     "run_changed",
     "notification_changed",
     "scheduled_tasks_changed",
+    "app_update_requested",
     "filesystem_approval_changed",
     "approval_changed",
     "command_process_changed",
@@ -551,19 +552,27 @@ class ListenerRegistry:
 
     def publish_scheduled_tasks_change(self) -> None:
         """Invalidate task views after a committed management operation."""
+        self._publish_hint("scheduled_tasks_changed")
+
+    def publish_app_update_request(self) -> None:
+        """Wake the native host. Authorized commands are only returned by claim."""
+        self._publish_hint("app_update_requested")
+
+    def _publish_hint(self, kind: EnvelopeKind) -> None:
         with self._lock:
             for sub in list(self._subs.values()):
-                if "scheduled_tasks_changed" not in sub.accept_kinds:
+                if kind not in sub.accept_kinds:
                     continue
                 self._seq[sub.id] += 1
                 self._safe_push(
                     sub,
                     PushEnvelope(
-                        kind="scheduled_tasks_changed",
+                        kind=kind,
                         session_id="",
                         seq=self._seq[sub.id],
                         source_kind=None,
                         events=[],
+                        runtime_instance_id=self._runtime_instance_id,
                     ),
                 )
 

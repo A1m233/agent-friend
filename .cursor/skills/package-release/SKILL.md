@@ -36,7 +36,7 @@ Windows 使用：
 .\scripts\package\run.ps1 installer-smoke-build --guide-repo <PATH> --guide-commit <SHA>
 .\scripts\package\run.ps1 installer-smoke --guide-repo <PATH> --guide-commit <SHA> --smoke-build-report <PATH>
 .\scripts\package\run.ps1 installer-smoke-verify --guide-repo <PATH> --guide-commit <SHA> --smoke-report <PATH> --candidate-build-id <ID> --candidate-installer <PATH>
-.\scripts\package\run.ps1 all --release --guide-repo <PATH> --guide-commit <SHA> --smoke-report <PATH>
+.\scripts\package\run.ps1 all --release --release-notes <USER_MARKDOWN> --guide-repo <PATH> --guide-commit <SHA> --smoke-report <PATH>
 .\scripts\package\run.ps1 all --trusted-beta --guide-repo <PATH> --guide-commit <SHA> [--verification-level <LEVEL>] [--smoke-report <PATH>]
 .\scripts\package\run.ps1 all --local-test --guide-repo <PATH> --guide-commit <SHA> [--trusted-beta] [--verification-level <LEVEL>] [--smoke-report <PATH>]
 ```
@@ -86,7 +86,7 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 1. 先运行 `version-status` 和 `installer-contract`，向用户展示项目稳定版本、源码 dirty 状态、本机最新正式版本、trusted-beta 目标与下一自动候选版本、正式制品可构建状态、脚本解析出的目录、`impact.packageRequired`、`impact.minimumVerificationLevel` 和 `verificationInputs` 中的构建与验证协议指纹。正式复用以脚本绑定实际 Guide 输入后的校验为准。若当前目标包含安装到本机 production，必须在任何实际构建前按同一渠道参数运行 `production-install-plan`；它读取真实安装注册表、active receipt 与 build identity，确定 `absent / upgrade / repair / downgrade-blocked`。不得用 `version-status` 的制品库版本代替真实安装身份。
 2. 产品稳定版本只接受用户明确给出的 SemVer，需要修改时用 `version-set` 同步。可信内测每个开发周期通过 `trusted-beta-configure <next-stable-semver>` 配置一次用户明确给出的下一稳定版本。脚本随后自动生成单调递增的 `<target>-beta.<UTC YYYYMMDD>.<sequence>`。仅在需要可信内测渠道且目标缺失或过期时询问用户，不自行选择 major/minor/patch，也不联网查远端版本。
 3. 仅需隔离验收时用 `installer-smoke` profile，完成第 4 步所需验证即返回，不追加 production 构建。需要交付安装包时按用户意图选择渠道。
-   - 正式公开发布：只有用户明确要求 release 时使用 `all --release`；先满足“公开稳定版的源码来源”，再由脚本验证稳定项目版本、clean worktree、版本与不可变制品门禁。裸 `all` 不是有效构建意图。
+   - 正式公开发布仅在用户明确要求 release 时使用。先满足“公开稳定版的源码来源”。`all --release` 和 `installer --release` 还需按[产品发布说明](#产品-github-release-与变更说明)准备 `--release-notes <USER_MARKDOWN>` 和签名环境。脚本核实项目版本、干净工作树与不可变制品。裸 `all` 不是有效构建意图。
    - 可信内测分发：用户明确要求给可信测试者使用时使用 `all --trusted-beta`，不得加 `--local-test`；脚本从已配置目标自动分配预发布版本。提醒安装包可被提取长期凭据、不得公开发布。
    - 本机测试包使用 `all --local-test`，可包含未提交代码。不得把 dirty 的 release/trusted-beta 静默降级为 local-test。只有验证凭据封装本身时才组合 `--local-test --trusted-beta`，该产物仍不可分发。
 4. 先核对当前工作流已记录的候选、报告与 Guide 输入，按 [复用范围](../../rules/windows-installer-integrity.mdc#复用候选与矩阵报告) 从缺失的步骤继续。新构建先完成“首次实际构建的共同前置”。同一候选的所有 smoke 步骤使用同一组 `--guide-repo` 和 `--guide-commit`。
@@ -100,15 +100,38 @@ macOS/Linux 使用同语义的 `./scripts/package/run.sh`。当前真正的 inst
 
 ## 产品 GitHub Release 与变更说明
 
-每次创建或更新产品 GitHub Release，正文都必须带上**相对上一正式打包版本的 changelog**，不能只写本次任务摘要或只附 commit 列表。仅整理说明时产出草稿；发布或修改远端 Release 沿用用户本次已有授权。本节不负责 Guide 仓库的 immutable release。
+每次创建或更新产品 Release，都要向用户解释**从上一交付的正式安装包升级后有什么变化**。只整理说明时交付草稿就结束。发布或修改远端正文需已有授权。Guide 的发布另走其维护流程。
 
-1. **确认两个安装包。** 写明 `上一版本 → 本次版本`。公开稳定版默认以上一个同渠道、同平台且已经交付的正式安装包为基线；排除 local-test、敏感 trusted-beta、未交付的本地构建和 Guide 版本。更新既有 Release 时，仍取目标版本之前的基线，不能把当前 `latest` 或目标本身当作上一版。查询远端仅用于确认发布记录，不据此自动选择或修改产品版本。首次发布明确注明没有前版；基线存在但无法确认时先报告证据缺口，不猜版本。
-2. **绑定实际源码。** 核对两端安装包对应的 `release.json`、版本、build ID、`source.commit` 和安装包 SHA；本地制品使用 `scripts/package/releases.py` 的现有校验入口。新发布或替换稳定版安装包时，必须先通过 `release-verify --path <精确制品目录>`，再核对目标 tag 指向其源码提交；缺少构建时远端主干证据就停止，不从当前 main 或 tag 反推补证。仅回顾历史或修改正文时，只有远端资料可用则使用可核验的官方发布记录与制品身份；历史 tag 与构建 commit 不一致时检查源码树是否等价。来源无法核实则不声称完成了精确版本对比。
-3. **按完整区间整理净变化。** 从两端实际源码的 diff 出发，结合提交、需求和验证记录解释新增、修复、行为变化及确有必要的升级注意事项。覆盖区间内所有用户可见变化，不局限于当前需求；已撤销或未进入目标安装包的变化不写成已发布能力。内部重构只有影响使用时才展开，未验证的能力不写成已通过。
-4. **正文可独立阅读。** 包含明确的比较版本、面向用户的变化摘要及精确比较链接，并保留本次安装包的版本、源码 commit、build ID、校验信息和实际验证边界。比较链接使用已核实的两端源码；只有 tag 对应打包源码或已证明源码树等价时才用 tag compare。公开正文不包含本机绝对路径、私有凭据或 native symbols。
-5. **更新后回读。** 在授权范围内写入正文、上传制品后，重新核对目标仓库、tag、正文的比较区间、安装包身份和远端发布状态。只补说明时保留已有下载链接、校验信息及其他有效内容；不因此改 tag 或替换安装包。首次发布与已有 Release 的说明更新都不能漏掉 changelog。
+### 确认版本和变化
 
-这些发布说明提供公共版本差异，不代表 AF 已能识别用户电脑升级前安装的版本；本机安装历史与 AF 对话可见的版本事实需要由产品能力另行提供。
+- 按同渠道、同平台、已交付选择前版，排除本机测试、敏感内测、未交付的构建和 Guide。修订历史正文时取目标版本之前的基线，不能拿目标自身或今天的 latest 代替。查询发布记录不授权改产品版本。首次发布注明无前版，基线无法确认时说明缺口，不能猜测。
+- 核对前后两端 `release.json`、版本、build ID、`source.commit` 和安装包 SHA。本地按脚本校验。回顾历史只剩远端资料时按官方记录和制品身份核对，tag 与构建提交不同要检查源码树等价性。无法核实就不声称精确对比。正式打包前先用已固定的目标源码写说明，打包后再与实际制品对账。
+- 对照完整区间的源码差异、需求和验证记录，列全最终进入安装包的用户可见变化。排除已撤销、未交付或仅影响内部实现的改动。未验证的效果不能写成实测结论。
+
+### 写用户版 Markdown
+
+把最值得知道的一件事写在首段。按使用场景分组，说明以前遇到的具体问题、现在能做什么或需要怎样操作。只修复问题就只写修复。重要限制、已知问题和升级前后需要做的事留在用户正文。不要复制提交记录、内部模块名或测试报告。逐条复读，确保用户只看摘要就知道是否值得升级，只看正文就知道怎么用。像“优化坐标转换”这样的句子应改成“在 Windows 上放大显示比例后，截取的画面能对准选中的窗口了”。
+
+将 UTF-8 草稿保存在工作树外。按[格式校验器](../../../scripts/package/release_notes.py)写版本标题、比较起点、单行纯文本摘要（最多 500 字）和至少一条具体变化。示意中的版本和提交必须换成本次核实值。
+
+```markdown
+## 从 0.4.7 升级到 0.4.8
+<!-- compare-from: 上一交付版源码的40位小写提交号 -->
+
+现在可以从设置里直接更新 AF，也可以在聊天时说“帮我更新”。
+
+- 在“设置 → 通用”开启自动更新后，AF 会提前下载新版，等电脑锁屏且可以安全重启时安装，也可以在下次启动时安装。
+- 更新需要重启，会暂时断开 QQ 连接。
+```
+
+首次发布只写 `## 首次发布 X.Y.Z` 并省略比较标记。若上一公开版早于上一交付版，按从新到旧补齐连续区间。例如在 0.4.5 → 0.4.6 后另写 0.4.4 → 0.4.5，每段使用自己的起点提交、摘要和变化。各段只描述本段变化，便于不同起点的用户查看。
+
+### 签名、发布和回读
+
+1. 公开稳定安装包需要 `AGENT_FRIEND_UPDATE_PUBLIC_KEY` 中的 Tauri 公钥和 `AGENT_FRIEND_UPDATE_PRIVATE_KEY_PATH` 指向的私钥。需要口令时用 `AGENT_FRIEND_UPDATE_PASSWORD_PATH` 指向 UTF-8 单行口令文件。私钥与口令文件保存在仓库外，禁止在聊天、日志、发布说明或制品中暴露。只校验制品时用公钥。
+2. 新发或替换安装包前必须通过 `release-verify --path <精确制品目录>`，核对 tag 指向打包提交。缺少来源、矩阵或签名证据就停止，不能根据当前主干或 tag 补造。检查生成的 `release-notes.md`，首段与 `latest.json` 的 `notes` 一致。用户区块标记保留，折叠附录必须含精确源码差异、版本、构建、校验信息和实际验证边界。结构通过后仍须复核可读性。
+3. 在授权范围内先用 `release-verify` 报告的 `app_update.body` 和 `app_update.assets` 备齐草稿正文和附件，再发布。正文使用 `release-notes.md`，附件仅含安装器、其 `.sha256` 与 `.sig`、`latest.json` 和 `latest.json.sig`。不得公开 `release.json`、本机路径、私有凭据或原生符号。发布后回读仓库、tag、正文区间、附件身份、发布状态和最新版下载入口，核对同一版本并验证签名。
+4. **仅补说明**时保留已有下载链接、区块标记、校验信息和有效附录。旧版无标记正文也可修订，无需重建、改 tag 或替换附件。签名清单中的摘要保留为当时的发布快照，告知用户正文与快照之间的差异。历史查询以本机可信升级区间和官方说明为准。
 
 ## 打包工作区治理
 

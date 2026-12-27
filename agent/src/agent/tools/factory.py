@@ -154,7 +154,8 @@ def make_default_registry(
     from ..product_info import ProductInfoService
     from .builtin.product_info import GetProductInfoTool
 
-    tools.append(GetProductInfoTool(ProductInfoService(cache_path=product_release_cache_path())))
+    product_info = ProductInfoService(cache_path=product_release_cache_path())
+    tools.append(GetProductInfoTool(product_info))
     from ..memory_maintenance.dispatch import MaintenanceDispatch
     from .builtin.semantic_memory import make_semantic_memory_tools
 
@@ -390,8 +391,10 @@ def make_default_registry(
             ManageCompanionshipTool,
             ScheduleNextWakeTool,
         )
+        from .builtin.product_info.update import ManageAppUpdateTool
 
         tools.extend((ManageCompanionshipTool(), ScheduleNextWakeTool()))
+        tools.append(ManageAppUpdateTool(product_info))
         tools.append(ToolResultRecoveryTool(session_store, tool_execution_evidence_store))
         tools.append(InspectToolCallsTool(session_store))
 

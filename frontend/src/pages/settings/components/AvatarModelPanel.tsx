@@ -70,7 +70,7 @@ export function AvatarModelPanel() {
   const previewScale = previewScheduler.queue;
 
   return (
-    <SettingsPageLayout title="桌宠">
+    <SettingsPageLayout updateBlocked={modelScale !== persistedModelScale || miniScale !== petMiniScalePercent} title="桌宠">
       <SettingsGroup title="形象">
         <SettingsRow
           label="当前模型"

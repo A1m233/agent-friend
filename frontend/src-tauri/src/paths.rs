@@ -152,6 +152,15 @@ pub fn instance_coordination_dir() -> PathBuf {
         .join(INSTANCE_COORDINATION_DIR)
 }
 
+/// Native update attempts must not follow a data export or roaming preferences.
+pub(crate) fn app_update_state_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .expect("local data dir")
+        .join(profile().settings_namespace)
+        .join("app-updates")
+        .join(profile().profile_id)
+}
+
 /// Tauri / bridge / memory 共享的日志目录。
 ///
 /// 与 Python 侧 `agent.paths.log_dir()` 对齐：三端共享同一根目录，便于事后排查。

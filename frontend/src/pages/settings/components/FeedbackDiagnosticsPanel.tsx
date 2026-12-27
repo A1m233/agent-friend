@@ -264,7 +264,7 @@ export function FeedbackDiagnosticsPanel({
   const includesScreenshots = renderEvidenceStatus?.pending?.automaticIncident || includeRenderEvidence;
 
   return (
-    <SettingsPageLayout title="帮助与反馈">
+    <SettingsPageLayout updateBlocked={description !== "" || submitting || renderEvidenceUpdating} title="帮助与反馈">
       <SettingsGroup title="选择相关会话" description="可多选；不选会话也能导出基础诊断信息。">
         <ScrollArea className="rounded-md border border-border" viewportClassName="max-h-60">
           <div className="flex flex-col p-2">

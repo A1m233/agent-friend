@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { DEFAULT_AVATAR_MODEL_ID } from "@/avatar-models";
 import { syncDocumentTheme } from "@/lib/settings/theme";
+import { beginUpdateBlocker } from "@/lib/app-updates/windowBlockers";
 
 export type ThemeMode = "light" | "dark";
 export type BackgroundOnlinePolicy = "followSystem" | "pluggedIn" | "always";
@@ -59,6 +60,8 @@ export interface Settings {
   modelConnections: ModelConnections;
   theme: ThemeMode;
   backgroundOnlinePolicy: BackgroundOnlinePolicy;
+  appAutoUpdate: boolean;
+  appUpdateNotify: boolean;
   reminderNotificationMode: ReminderNotificationMode;
   notificationCompletionMode: NotificationCompletionMode;
   notificationNeedsActionEnabled: boolean;
@@ -87,6 +90,8 @@ export const DEFAULT_SETTINGS: Settings = {
   modelConnections: { revision: 0, connections: [] },
   theme: "light",
   backgroundOnlinePolicy: "followSystem",
+  appAutoUpdate: false,
+  appUpdateNotify: true,
   reminderNotificationMode: "smart",
   notificationCompletionMode: "whenNotViewing",
   notificationNeedsActionEnabled: true,
@@ -171,6 +176,8 @@ function normalizeSettingsSnapshot(
       DEFAULT_SETTINGS.notificationCompletionMode;
   }
   for (const key of [
+    "appAutoUpdate",
+    "appUpdateNotify",
     "notificationNeedsActionEnabled",
     "notificationFailureEnabled",
     "notificationSoundEnabled",
@@ -324,6 +331,7 @@ export async function setSetting<K extends keyof Settings>(key: K, next: Setting
   const beforeWrite = cacheWrites;
   pending.set(key, write);
   notifyObservers();
+  const done = beginUpdateBlocker();
   try {
     const result = await invoke<WriteReceipt | null>("set_setting", { payload: { key, value: next } });
     if (result?.snapshot) {
@@ -345,6 +353,7 @@ export async function setSetting<K extends keyof Settings>(key: K, next: Setting
     }
     throw error;
   } finally {
+    done();
     if (pending.get(key) === write) {
       pending.delete(key);
       notifyObservers();

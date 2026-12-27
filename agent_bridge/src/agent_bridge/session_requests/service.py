@@ -346,6 +346,10 @@ class SessionRequestService:
                 )
                 if source_event is not None:
                     return verified_receipt(sid, source_event, message)
+            # IM owns the original arrival time. Replaying its durable inbox after
+            # a reconnect must not start another ten-minute observation period.
+            if not submitted.source.get("platform_message_keys"):
+                self.input_admission.record_new_input()
             if not allow_create or self._read(
                 sid, lambda: runtime.persistent_session_manager.exists(sid)
             ):
@@ -705,6 +709,8 @@ class SessionRequestService:
 
         # From here an exception cannot prove non-submission. The runtime's
         # observer projects each version, including immediate admission refusals.
+        if source is None and not known_input:
+            self.input_admission.record_new_input()
         return self._start_execution(
             boot=boot,
             run_id=run_id,

@@ -12,12 +12,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from agent.session_requests.errors import SessionRequestError
+from agent_bridge.protocols.im.adapters.qq import QQAdapter
 from agent_bridge.protocols.im.coalescing import combine_events
 from agent_bridge.protocols.im.coordinator import IMBindingBusyError, IMBindingCoordinator
-from agent_bridge.protocols.im.credentials import CredentialStore
-from agent_bridge.protocols.im.event import InboundEvent
+from agent_bridge.protocols.im.credentials import CredentialStore, ImCredential
+from agent_bridge.protocols.im.event import InboundEvent, InboundInteraction
 from agent_bridge.protocols.im.inbox import RECOVERY_SECONDS, Inbox, Intake, MergeWindow
 from agent_bridge.protocols.im.intake import IntakeWorker
+from agent_bridge.protocols.im.provider import OutboundSendResult
 from agent_bridge.protocols.im.reply_segments import platform_message_keys
 from agent_bridge.protocols.im.router import IMRouter
 from agent_bridge.protocols.im.runtime import IMRuntime
@@ -305,3 +307,196 @@ async def test_durable_admission_boundaries(tmp_path: Path, condition: str) -> N
         assert await im._admit_durable(provider, batch) == "target_invalid"
     router.handle_inbound.assert_not_awaited()
     provider.send.assert_not_awaited()
+
+
+def _update_runtime(tmp_path: Path) -> tuple[IMRuntime, MagicMock, MagicMock]:
+    router = MagicMock(handle_inbound=AsyncMock(), recover_replies=AsyncMock())
+    router.pending_for_update.return_value = False
+    runtime = IMRuntime(
+        router,
+        CredentialStore(base_dir=tmp_path / "creds"),
+        tmp_path / "resume",
+        state_store=IMStateStore(tmp_path / "state.json"),
+        lookup_input_source=MagicMock(return_value=None),
+        session_exists=lambda _: True,
+        inbox_path=tmp_path / "inbox.db",
+    )
+    runtime._state.set_binding(KEY, "s")
+    provider = MagicMock(type="qq", bind_id="owner", send=AsyncMock())
+    provider.status.return_value = "active"
+    runtime._providers[("qq", "owner")] = provider
+    runtime._attach_inbox(provider)
+    return runtime, router, provider
+
+
+async def test_update_queues_durable_arrivals_and_only_owner_can_resume(tmp_path: Path) -> None:
+    runtime, router, _ = _update_runtime(tmp_path)
+    worker = runtime._workers[("qq", "owner")]
+    assert runtime.update_blocker(automatic=True) is None
+    assert await asyncio.to_thread(runtime.reserve_update, "one")
+    assert not runtime.reserve_update("two")
+    worker.online()
+    event = message("during")
+    await asyncio.to_thread(worker.accept, event)
+    await asyncio.to_thread(worker.accept, event)
+    inbox = Inbox(tmp_path / "inbox.db")
+    assert inbox.pending_for_update()
+    assert runtime.update_blocker(automatic=False) == "im_busy"
+    runtime.release_update("two")
+    await asyncio.sleep(0)
+    assert worker._task is None
+    router.handle_inbound.assert_not_awaited()
+    router.recover_replies.assert_not_awaited()
+
+    await asyncio.to_thread(runtime.release_update, "one")
+    async with asyncio.timeout(5):
+        while worker._task is None or worker.pending_for_update():
+            await asyncio.sleep(0.01)
+    router.handle_inbound.assert_awaited_once()
+    router.recover_replies.assert_awaited_once()
+    assert not inbox.pending_for_update()
+    assert runtime.update_blocker(automatic=False) is None
+    assert runtime.update_blocker(automatic=True) == "recent_interaction"
+
+
+async def test_replayed_dispatch_does_not_cancel_an_update_or_reset_idle(tmp_path: Path) -> None:
+    runtime, router, _ = _update_runtime(tmp_path)
+    worker = runtime._workers[("qq", "owner")]
+    inbox = Inbox(tmp_path / "inbox.db")
+    event = message("replayed")
+    inbox.append(KEY, runtime._state.get_binding(KEY), event)
+    item = inbox.take("qq", "owner")
+    assert isinstance(item, Intake)
+    inbox.finish(item.id, "received")
+    assert runtime.reserve_update("attempt")
+    await asyncio.to_thread(worker.accept, event)
+    assert runtime.update_blocker(automatic=True) is None
+    assert runtime.update_blocker(automatic=False) is None
+    worker.halt()
+    runtime.release_update("attempt")
+    await asyncio.sleep(0)
+    assert worker._task is None
+    router.handle_inbound.assert_not_awaited()
+
+
+async def test_update_checks_unsaved_offline_and_unreadable_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, _, provider = _update_runtime(tmp_path)
+    worker = runtime._workers[("qq", "owner")]
+    inbox = runtime._inbox
+    assert inbox is not None
+    event = message("retry")
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "append", MagicMock(side_effect=OSError()))
+        with pytest.raises(OSError):
+            worker.accept(event)
+        assert not inbox.pending_for_update()
+        assert runtime.update_blocker(automatic=False) == "im_busy"
+        assert not runtime.reserve_update("attempt")
+    provider.status.return_value = "degraded"
+    worker.accept(event)
+    await asyncio.sleep(0)
+    assert worker._task is not None
+    await worker._task
+    assert runtime.update_blocker(automatic=False) == "im_busy"
+    monkeypatch.setattr(inbox, "pending_for_update", MagicMock(side_effect=sqlite3.DatabaseError()))
+    assert runtime.update_blocker(automatic=False) == "im_unavailable"
+
+
+async def test_update_rechecks_exact_qq_binding_and_recent_interaction(tmp_path: Path) -> None:
+    runtime, router, _ = _update_runtime(tmp_path)
+    old = runtime._state.set_binding(KEY, "s")
+    assert runtime.is_current(old)
+    runtime._state.record_interaction(KEY, datetime.now(UTC) - timedelta(seconds=601))
+    assert runtime.update_blocker(automatic=True) is None
+    runtime._state.record_interaction(KEY, datetime.now(UTC) - timedelta(seconds=599))
+    assert runtime.update_blocker(automatic=True) == "recent_interaction"
+    assert runtime.update_blocker(automatic=False) is None
+    router.pending_for_update.return_value = True
+    assert runtime.update_blocker(automatic=False) == "im_busy"
+    runtime._state.set_binding(KEY, "different")
+    new = runtime._state.set_binding(KEY, "s")
+    assert not runtime.is_current(old)
+    assert runtime.is_current(new)
+    other = runtime._state.set_binding(IMBindingKey("qq", "owner", "c2c", "other"), "s")
+    assert not runtime.is_current(other)
+    runtime._providers.clear()
+    assert not runtime.is_current(new)
+
+
+async def test_replay_known_only_by_session_does_not_reset_update_idle(tmp_path: Path) -> None:
+    runtime, router, _ = _update_runtime(tmp_path)
+    runtime._lookup_input_source = MagicMock(return_value=object())
+    worker = runtime._workers[("qq", "owner")]
+    worker.accept(message("already-confirmed"))
+    await asyncio.sleep(0)
+    assert worker._task is not None
+    await worker._task
+    router.handle_inbound.assert_not_awaited()
+    assert runtime.update_blocker(automatic=True) is None
+
+
+async def test_proactive_send_blocks_update_only_while_in_flight(tmp_path: Path) -> None:
+    runtime, _, provider = _update_runtime(tmp_path)
+    runtime._event_loop = asyncio.get_running_loop()
+    sending = asyncio.Event()
+    complete = asyncio.Event()
+
+    async def send(content: object) -> OutboundSendResult:
+        sending.set()
+        await complete.wait()
+        return OutboundSendResult("delivered", "outbound")
+
+    provider.send = send
+    task = asyncio.create_task(
+        asyncio.to_thread(runtime.send_proactive, "qq|owner|c2c|owner|s", "notification")
+    )
+    try:
+        await asyncio.wait_for(sending.wait(), 5)
+        assert runtime.update_blocker(automatic=False) == "im_busy"
+        assert not runtime.reserve_update("attempt")
+    finally:
+        complete.set()
+        await task
+    assert runtime.update_blocker(automatic=True) is None
+
+
+async def test_qq_control_invalidates_attempt_even_after_callback_finishes(tmp_path: Path) -> None:
+    runtime, _, provider = _update_runtime(tmp_path)
+    runtime._control_service = MagicMock(handle=AsyncMock())
+    callback = runtime._make_interaction_cb(provider)
+    assert callback is not None
+    assert runtime.reserve_update("attempt")
+    await callback(InboundInteraction("id", "INTERACTION_CREATE", "c2c", "owner", "owner", ""))
+    assert runtime.update_blocker(automatic=False) == "im_busy"
+    runtime.release_update("attempt")
+    assert runtime.update_blocker(automatic=False) is None
+    assert runtime.update_blocker(automatic=True) == "recent_interaction"
+
+
+async def test_qq_button_ack_is_already_in_flight_before_control_callback(tmp_path: Path) -> None:
+    runtime, _, _ = _update_runtime(tmp_path)
+    adapter = runtime._build_provider(ImCredential("qq", "owner", "app", "secret", "owner"))
+    assert isinstance(adapter, QQAdapter)
+    observed: list[tuple[str | None, bool]] = []
+
+    async def acknowledge(interaction_id: str, code: int) -> None:
+        blocker = runtime.update_blocker(automatic=False)
+        observed.append((blocker, runtime.reserve_update("attempt")))
+
+    api = MagicMock(acknowledge_interaction=AsyncMock(side_effect=acknowledge))
+    adapter._api = api
+    await adapter._on_interaction_event(
+        "INTERACTION_CREATE",
+        {
+            "id": "clicked",
+            "type": 11,
+            "chat_type": 2,
+            "user_openid": "owner",
+            "data": {"resolved": {"button_data": "menu", "button_id": "button"}},
+        },
+    )
+    api.acknowledge_interaction.assert_awaited_once()
+    assert observed == [("im_busy", False)]
+    assert runtime.update_blocker(automatic=False) is None

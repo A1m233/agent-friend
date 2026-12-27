@@ -275,9 +275,10 @@ def test_stackwalk_rejects_truncated_native_context_before_loading_dbghelp(tmp_p
         walk(Minidump(path), tmp_path / "not-read.exe", tmp_path)
 
 
-def test_legacy_release_remains_discoverable_with_explicit_symbol_gap(tmp_path):
+def test_legacy_release_remains_discoverable_with_explicit_symbol_gap(tmp_path, monkeypatch):
     from releases import discover_formal_releases, publish_installer
     from test_package import _release_manifest
+    from test_update_artifacts import ephemeral_signing
 
     root = tmp_path / "releases"
     candidate = tmp_path / "candidate.exe"
@@ -285,7 +286,11 @@ def test_legacy_release_remains_discoverable_with_explicit_symbol_gap(tmp_path):
     manifest = _release_manifest(version="1.2.3", build_id="legacy", local_test=False)
     attach_symbols(root, manifest, sample_binaries(tmp_path / "build"))
     installer = publish_installer(
-        candidate, releases_root=root, manifest=manifest, local_test=False
+        candidate,
+        releases_root=root,
+        manifest=manifest,
+        local_test=False,
+        signing=ephemeral_signing(monkeypatch),
     )
     path = installer.parent / "release.json"
     historical = json.loads(path.read_text(encoding="utf-8"))

@@ -406,7 +406,7 @@ fn validate_active_payload_measured(
     result
 }
 
-fn read_active_receipt(install_root: &Path) -> Result<ActiveInstallReceipt, String> {
+pub(crate) fn read_active_receipt(install_root: &Path) -> Result<ActiveInstallReceipt, String> {
     let bytes = file_scan::read_control_file(&install_root.join(ACTIVE_INSTALL_FILE))
         .map_err(|error| format!("install_integrity_receipt_unreadable: {error}"))?;
     serde_json::from_slice(&bytes)

@@ -41,6 +41,11 @@ class SessionDeliveryStore:
                 conversation_state TEXT NOT NULL DEFAULT 'queued',
                 im_state TEXT NOT NULL, message_id TEXT, provider_receipt TEXT,
                 error TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)""")
+            # Keep a receipt after a conversation is forgotten, without retaining
+            # any message, destination or session identity for that event.
+            db.execute("""CREATE TABLE IF NOT EXISTS app_update_notices (
+                event_id TEXT PRIMARY KEY, delivery_id TEXT UNIQUE NOT NULL,
+                committed INTEGER NOT NULL DEFAULT 0)""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}
             if "feedback_state" not in columns:
                 db.execute(
@@ -94,6 +99,35 @@ class SessionDeliveryStore:
         with self.connection() as db:
             return _DELIVERY_REFS.references(db, candidates, check)
 
+    @staticmethod
+    def _notice_claimed(db: sqlite3.Connection, event_id: str) -> bool:
+        # Only a journal receipt consumes the event. A cancelled, expired or
+        # deleted pending delivery can be replaced on a later authorised wake.
+        return (
+            db.execute(
+                """SELECT 1 FROM app_update_notices n
+                   LEFT JOIN deliveries d ON d.delivery_id=n.delivery_id
+                   WHERE n.event_id=? AND (n.committed=1 OR d.conversation_state='queued')""",
+                (event_id,),
+            ).fetchone()
+            is not None
+        )
+
+    def pending_notice_ids(self, event_ids: list[str]) -> list[str]:
+        with self.connection() as db:
+            return [key for key in event_ids if not self._notice_claimed(db, key)]
+
+    def active_notice_deliveries(self) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            return [
+                self._decode(row)
+                for row in db.execute(
+                    """SELECT d.* FROM app_update_notices n
+                       JOIN deliveries d ON d.delivery_id=n.delivery_id
+                       WHERE d.conversation_state='queued' OR d.im_state IN ('pending','sending')"""
+                )
+            ]
+
     def submit(
         self,
         operation_key: str,
@@ -123,6 +157,15 @@ class SessionDeliveryStore:
                     raise ValueError("delivery_operation_conflict")
                 return self._decode(existing)
             delivery_id = str(uuid4())
+            if "update_event_id" in request:
+                event_id = request["update_event_id"]
+                if self._notice_claimed(db, event_id):
+                    raise ValueError("update_event_claimed")
+                db.execute(
+                    """INSERT INTO app_update_notices(event_id,delivery_id) VALUES(?,?)
+                       ON CONFLICT(event_id) DO UPDATE SET delivery_id=excluded.delivery_id""",
+                    (event_id, delivery_id),
+                )
             db.execute(
                 """INSERT INTO deliveries (delivery_id,operation_key,fingerprint,request_json,
                    im_state,created_at,expires_at,im_binding_id,target_created_at)
@@ -182,6 +225,17 @@ class SessionDeliveryStore:
             if row is None:
                 raise ValueError("delivery_not_found")
             return self._decode(row, include_identity=include_identity)
+
+    def has_pending_work(self) -> bool:
+        """Check both delivery stages and deferred feedback without reading message bodies."""
+        with self.connection() as db:
+            pending = db.execute(
+                """SELECT 1 FROM deliveries
+                   WHERE conversation_state='queued'
+                      OR (conversation_state='committed' AND im_state IN ('pending','sending'))
+                      OR feedback_state='pending' LIMIT 1"""
+            ).fetchone()
+            return pending is not None
 
     def pending(self) -> list[dict[str, Any]]:
         with self.connection() as db:
@@ -337,6 +391,10 @@ class SessionDeliveryStore:
                 values["receipt_order"] = db.execute(
                     "SELECT COALESCE(MAX(receipt_order), 0) + 1 FROM deliveries"
                 ).fetchone()[0]
+                db.execute(
+                    "UPDATE app_update_notices SET committed=1 WHERE delivery_id=?",
+                    (delivery_id,),
+                )
             if (
                 current["feedback_state"] == "none"
                 and current["conversation_state"] != "queued"

@@ -11,6 +11,8 @@ describe("avatar scale settings", () => {
     expect(DEFAULT_SETTINGS.onboardingDismissed).toBe(false);
     expect(DEFAULT_SETTINGS.reminderNotificationMode).toBe("smart");
     expect(DEFAULT_SETTINGS.displayRecoveryProtectionEnabled).toBe(false);
+    expect(DEFAULT_SETTINGS.appAutoUpdate).toBe(false);
+    expect(DEFAULT_SETTINGS.appUpdateNotify).toBe(true);
     expect(DEFAULT_SETTINGS.chatModel).toEqual({
       provider: "deepseek",
       model: "deepseek/deepseek-flash",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -36,11 +37,44 @@ class HumanInputAdmissions:
         self._submitting: Counter[tuple[str, str]] = Counter()
         self._pending: dict[tuple[str, str], tuple[str, UserInput, InputTicket]] = {}
         self._sources: set[tuple[str, str]] = set()
+        self._update_owner: str | None = None
+        self._update_interrupted = False
+        self._last_input: float | None = None
+
+    def record_new_input(self) -> None:
+        with self._condition:
+            self._last_input = time.monotonic()
+
+    def update_blocker(self, *, recent_seconds: float = 0) -> str | None:
+        with self._condition:
+            if self._update_interrupted or self._submitting or self._pending or self._sources:
+                return "input_pending"
+            last = self._last_input
+            if last is not None and time.monotonic() - last < recent_seconds:
+                return "recent_interaction"
+            return None
+
+    def reserve_update(self, attempt_id: str) -> bool:
+        with self._condition:
+            if self._update_owner is not None or self.update_blocker() is not None:
+                return False
+            self._update_owner = attempt_id
+            return True
+
+    def release_update(self, attempt_id: str) -> None:
+        with self._condition:
+            if self._update_owner == attempt_id:
+                self._update_owner = None
+                self._update_interrupted = False
+                self._condition.notify_all()
 
     @contextmanager
     def submitting(self, key: tuple[str, str]) -> Iterator[None]:
         """Cover validation before a desktop submission has a ticket."""
         with self._condition:
+            if self._update_owner is not None:
+                self._update_interrupted = True
+                raise InputNotConfirmed("input_receipt_temporarily_unavailable")
             self._submitting[key] += 1
         try:
             yield
@@ -54,7 +88,7 @@ class HumanInputAdmissions:
     @contextmanager
     def hold(self, sid: str, message: UserInput) -> Iterator[tuple[UserInput, InputTicket] | None]:
         key = (sid, message.message_id)
-        with self._sessions.hold(sid):
+        with self.submitting(key), self._sessions.hold(sid):
             with self._condition:
                 pending = self._pending.get(key)
             if pending is None:

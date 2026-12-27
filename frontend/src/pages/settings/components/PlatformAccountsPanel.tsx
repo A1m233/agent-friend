@@ -50,7 +50,7 @@ export function PlatformAccountsPanel() {
     catch { if (current === epoch.current) setError(action === "logout" ? "退出未完成，请重试" : "暂时无法开始登录"); }
     finally { if (current === epoch.current) setBusy(false); }
   };
-  return <SettingsGroup title="B 站账号" description="登录 AF 使用的账号。AF 可以按需查看视频评论、回复和 @ 你；你的个人账号无需在这里登录。">
+  return <SettingsGroup updateBlocked={busy || running} title="B 站账号" description="登录 AF 使用的账号。AF 可以按需查看视频评论、回复和 @ 你；你的个人账号无需在这里登录。">
     <SettingsRow label="AF 的账号"><span className="text-sm">{account ? labels[account.state] : "正在读取…"}</span></SettingsRow>
     {account?.state === "authenticated" && <div className="flex items-center gap-3">
       {account.avatar?.startsWith("https://") && <img src={account.avatar} referrerPolicy="no-referrer" className="size-10 rounded-full" alt="AF 的 B 站头像" />}

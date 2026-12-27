@@ -14,14 +14,31 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
 CallState = Literal["pending", "active", "stopped", "error"]
 """通话状态机本期 3 态。``pending`` / ``ai_joined`` 等细分留给未来订阅
 ``EnableConversationStateCallback`` 再做（design §4.3.3）。"""
+
+
+UpdateAction = Literal["probe", "prepare", "recheck", "release"]
+
+
+class StaleUpdateAttempt(Exception):
+    """The request cannot claim or release this instance's dial reservation."""
+
+
+@dataclass
+class _UpdateReservation:
+    attempt_id: str
+    automatic: bool
+    expires_at: float
+    interrupted: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,11 +103,67 @@ class CallRegistry:
         self._lock = threading.RLock()
         self._dialing: set[str] = set()
         self._accepting = True
+        self._update: _UpdateReservation | None = None
+        self._retired_updates: deque[str] = deque(maxlen=256)
+
+    def _drop_update_locked(self) -> None:
+        if self._update is not None:
+            self._retired_updates.append(self._update.attempt_id)
+            self._update = None
+
+    def _current_update_locked(self) -> _UpdateReservation | None:
+        # All dial admission and update checks consult this deadline, including
+        # when the owner disappeared before sending a release.
+        if self._update is not None and monotonic() >= self._update.expires_at:
+            self._drop_update_locked()
+        return self._update
+
+    def update_admission(self, action: UpdateAction, attempt_id: str, automatic: bool) -> bool:
+        """Reserve idle call admission without changing permanent shutdown state."""
+        with self._lock:
+            reservation = self._current_update_locked()
+            if action == "probe":
+                return self._accepting and reservation is None and not self._busy_locked()
+            if attempt_id in self._retired_updates:
+                raise StaleUpdateAttempt
+            if reservation is None:
+                if action != "prepare":
+                    if action == "release":
+                        # A cancellation can arrive ahead of a delayed prepare.
+                        self._retired_updates.append(attempt_id)
+                    raise StaleUpdateAttempt
+                if not self._accepting or self._busy_locked():
+                    return False
+                self._update = _UpdateReservation(attempt_id, automatic, monotonic() + 30)
+                return True
+            if reservation.attempt_id != attempt_id or reservation.automatic != automatic:
+                raise StaleUpdateAttempt
+            if action == "release":
+                self._drop_update_locked()
+                return True
+            if reservation.interrupted or self._busy_locked():
+                self._drop_update_locked()
+                return False
+            # Duplicate preparation and rechecks never extend the deadline.
+            return True
+
+    def _busy_locked(self) -> bool:
+        return bool(self._dialing) or any(
+            b.state in ("pending", "active") or (b.stopping and b.state != "stopped")
+            for b in self._bindings.values()
+        )
+
+    def _can_dial_locked(self) -> bool:
+        reservation = self._current_update_locked()
+        if reservation is not None:
+            reservation.interrupted = True
+            return False
+        return self._accepting
 
     def reserve_dial(self, call_id: str) -> bool:
         """Prevent shutdown before the first asynchronous session mutation."""
         with self._lock:
-            if not self._accepting or call_id in self._bindings or call_id in self._dialing:
+            if not self._can_dial_locked() or call_id in self._bindings or call_id in self._dialing:
                 return False
             self._dialing.add(call_id)
             return True
@@ -108,7 +181,7 @@ class CallRegistry:
         with self._lock:
             if binding.call_id in self._bindings:
                 raise KeyError(f"call_id 重复: {binding.call_id!r}")
-            if not self._accepting:
+            if not self._can_dial_locked():
                 raise RuntimeError("voice is no longer accepting calls")
             self._bindings[binding.call_id] = binding
             self._dialing.discard(binding.call_id)
@@ -168,6 +241,7 @@ class CallRegistry:
             )
             if quiesce and not pending and not active:
                 self._accepting = False
+                self._drop_update_locked()
             return VoiceActivitySnapshot(tuple(sorted(pending)), active, self._accepting)
 
     @staticmethod

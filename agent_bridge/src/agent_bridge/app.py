@@ -39,6 +39,7 @@ from runtime_config import (
     settings_kwargs_for_mode,
 )
 
+from .app_updates.routes import register_routes as register_app_update_routes
 from .assembly import BridgeRuntime, build_migration_runtime, build_runtime
 from .attachment_reconciliation import reconcile_attachments
 from .companionship.routes import register_routes as register_companionship_routes
@@ -227,6 +228,7 @@ def create_app_with_runtime(
         register_migration_routes(app, runtime, controller)
         if migration_only:
             return app
+        register_app_update_routes(app, controller)
     register_companionship_routes(app, runtime)
     _add_tauri_production_cors(app)
     app.add_middleware(

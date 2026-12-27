@@ -88,6 +88,7 @@ class IMReplySegments:
         self._lock = threading.RLock()
         self._targets: dict[tuple[str, str], IMReplyTarget] = {}
         self._loops: dict[str, asyncio.AbstractEventLoop] = {}
+        self._finishing: set[str] = set()
         # Only the bridge event loop reads the following two maps.
         self._segments: dict[str, ReplySegment] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -97,6 +98,7 @@ class IMReplySegments:
         with self._lock:
             self._targets.clear()
             self._loops.clear()
+            self._finishing.clear()
         self._segments.clear()
         tasks = tuple(self._tasks.values())
         for task in tasks:
@@ -107,6 +109,19 @@ class IMReplySegments:
     def register(self, target: IMReplyTarget) -> None:
         with self._lock:
             self._targets.setdefault((target.binding.session_id, target.message_id), target)
+
+    def pending_for_update(self) -> bool:
+        with self._lock:
+            return bool(self._targets or self._loops or self._finishing)
+
+    def update_binding(
+        self, session_id: str, message_id: str, destination_id: str
+    ) -> IMSessionBinding | None:
+        with self._lock:
+            target = self._targets.get((session_id, message_id))
+            if target is None or target.stopped.is_set() or target.destination_id != destination_id:
+                return None
+            return target.binding
 
     def discard(self, target: IMReplyTarget) -> None:
         with self._lock:
@@ -153,7 +168,22 @@ class IMReplySegments:
                 self.discard(target)
             loop = self._loops.pop(run_id, None)
             if loop is not None and not loop.is_closed():
-                loop.call_soon_threadsafe(self._finish, run_id, False, error)
+                # The run can be terminal before the event loop even sees its
+                # last segment. Keep the update guard until all sends settle.
+                self._finishing.add(run_id)
+                loop.call_soon_threadsafe(self._finish_terminal, run_id, error)
+
+    def _finish_terminal(self, run_id: str, error: Exception | None) -> None:
+        self._finish(run_id, False, error)
+        task = self._tasks.get(run_id)
+        if task is not None:
+            task.add_done_callback(lambda _: self._release_terminal(run_id))
+        else:
+            self._release_terminal(run_id)
+
+    def _release_terminal(self, run_id: str) -> None:
+        with self._lock:
+            self._finishing.discard(run_id)
 
     def _consume(self, run_id: str, event: Any, target: IMReplyTarget | None) -> None:
         current = self._segments.get(run_id)

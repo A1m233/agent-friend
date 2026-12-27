@@ -39,7 +39,9 @@ futures-util = "0.3"
 rand = "0.8"
 png = "0.17"
 # 016 · bubble window 显隐 → 跟随轮询 task 唤醒（park / unpark 语义）
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "fs", "io-util"] }
+base64 = "0.22"
+minisign-verify = "0.2.5"
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-autostart = "2.5.1"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
@@ -72,6 +74,7 @@ windows = { version = "0.61.3", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Devices_Enumeration",
+    "Networking_Connectivity",
     "Security_Authorization_AppCapabilityAccess",
     "Win32_Foundation",
     "Win32_Security",
@@ -85,6 +88,7 @@ windows = { version = "0.61.3", features = [
     "Win32_Security_Cryptography",
     "Win32_Security_Authorization",
     "Win32_NetworkManagement_NetManagement",
+    "Win32_Networking_WinHttp",
     "Win32_System_Memory",
     "Win32_System_JobObjects",
     "Win32_System_IO",
@@ -103,6 +107,7 @@ windows = { version = "0.61.3", features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WinRT",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
     "Win32_UI_Accessibility",

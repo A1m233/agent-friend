@@ -82,6 +82,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AGENT_FRIEND_WORKSPACE_MAINTENANCE_HELPER_PATH");
     println!("cargo:rerun-if-env-changed=AGENT_FRIEND_BUILD_IDENTITY_JSON");
     println!("cargo:rerun-if-env-changed=AGENT_FRIEND_INSTALL_PROFILE_JSON");
+    println!("cargo:rerun-if-env-changed=AGENT_FRIEND_UPDATE_PUBLIC_KEY");
+    if let Some(key) = env::var_os("AGENT_FRIEND_UPDATE_PUBLIC_KEY") {
+        let key = key.to_str().expect("update public key must be UTF-8");
+        assert!(
+            !key.is_empty()
+                && key.len() <= 8192
+                && key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c)),
+            "AGENT_FRIEND_UPDATE_PUBLIC_KEY must be a single line of Tauri Base64"
+        );
+    }
     println!("cargo:rerun-if-env-changed=AGENT_FRIEND_PRODUCT_VERSION");
     let product_version = std::env::var("AGENT_FRIEND_PRODUCT_VERSION")
         .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
