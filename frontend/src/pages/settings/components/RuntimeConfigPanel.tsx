@@ -240,7 +240,7 @@ export function RuntimeConfigPanel({ focusGroup }: { focusGroup?: RuntimeConfigG
     ));
 
   return (
-    <SettingsPageLayout title="模型与凭据" actions={
+    <SettingsPageLayout updateBlocked={busy} title="模型与凭据" actions={
       <Button type="button" variant="ghost" size="sm" onClick={() => void refresh()}
         loading={loading} disabled={loading || busy}>
         {!loading && <RefreshCw className="size-4" />}刷新

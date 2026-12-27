@@ -14,10 +14,29 @@ from typing import Any
 
 from runtime_config.product_info import runtime_product_info, stable_version
 
-from .releases import MAX_BYTES, GitHubProductReleases, ReleaseCatalog, ReleaseReadError
+from .releases import (
+    MAX_BYTES,
+    GitHubProductReleases,
+    ReleaseCatalog,
+    ReleaseReadError,
+    user_release_body,
+)
 
 CACHE_SECONDS = 24 * 60 * 60
 MAX_RESULT_CHARS = 48000
+
+
+def _public_stable(current: dict[str, Any]) -> bool:
+    return (
+        current.get("profile_id") == "production"
+        and current.get("build_mode") == "formal"
+        and current.get("distribution") == "ordinary"
+        and current.get("dirty") is False
+    )
+
+
+def _unavailable(reason: str) -> dict[str, Any]:
+    return {"status": "unavailable", "reason": reason, "releases": []}
 
 
 class ProductInfoService:
@@ -43,21 +62,8 @@ class ProductInfoService:
         if operation != "changes":
             return {"error": "invalid_operation"}
         current, previous = facts.get("current"), facts.get("previous")
-        if (
-            not current
-            or current.get("profile_id") != "production"
-            or current.get("build_mode") != "formal"
-            or current.get("distribution") != "ordinary"
-            or current.get("dirty") is not False
-        ):
-            return {
-                **result,
-                "changelog": {
-                    "status": "unavailable",
-                    "reason": "not_public_stable_build",
-                    "releases": [],
-                },
-            }
+        if not current or not _public_stable(current):
+            return {**result, "changelog": _unavailable("not_public_stable_build")}
         if facts.get("history_status") != "known" or not previous:
             return {
                 **result,
@@ -72,37 +78,31 @@ class ProductInfoService:
             or previous.get("dirty") is not False
             or previous.get("distribution") != "ordinary"
         ):
-            return {
-                **result,
-                "changelog": {
-                    "status": "unavailable",
-                    "reason": "previous_not_public_stable_build",
-                    "releases": [],
-                },
-            }
-        start, end = stable_version(previous.get("version")), stable_version(current.get("version"))
+            return {**result, "changelog": _unavailable("previous_not_public_stable_build")}
+        return {
+            **result,
+            "changelog": self._changes(previous.get("version", ""), current.get("version", "")),
+        }
+
+    def available_changes(self, target_version: str) -> dict[str, Any]:
+        """Only an explicit update check supplies a host-verified future target."""
+        current = self._facts().get("current")
+        if not current or not _public_stable(current):
+            return _unavailable("not_public_stable_build")
+        return self._changes(current.get("version", ""), target_version, timeout_seconds=5)
+
+    def _changes(
+        self, previous_version: str, target_version: str, *, timeout_seconds: float = 20
+    ) -> dict[str, Any]:
+        start, end = stable_version(previous_version), stable_version(target_version)
         if start is None or end is None or start >= end:
-            return {
-                **result,
-                "changelog": {
-                    "status": "unavailable",
-                    "reason": "invalid_version_range",
-                    "releases": [],
-                },
-            }
+            return _unavailable("invalid_version_range")
         # No queue behind another slow network request: its cache can be used on
         # the next explicit query, while local versions always remain available.
         if not self._lock.acquire(blocking=False):
-            return {
-                **result,
-                "changelog": {
-                    "status": "unavailable",
-                    "reason": "query_in_progress",
-                    "releases": [],
-                },
-            }
+            return _unavailable("query_in_progress")
         try:
-            catalog, fetched_at, source, error = self._catalog(current["version"])
+            catalog, fetched_at, source, error = self._catalog(target_version, timeout_seconds)
         finally:
             self._lock.release()
         entries: list[dict[str, Any]] = []
@@ -124,7 +124,14 @@ class ProductInfoService:
                 reasons.append("result_truncated")
                 continue
             item = dict(release)
-            if not item["body"].strip():
+            item["body"], gap = user_release_body(
+                item["body"],
+                previous_version=entries[-1]["version"] if entries else previous_version,
+                version=version,
+            )
+            if gap:
+                reasons.append(gap)
+            elif not item["body"].strip():
                 reasons.append("missing_release_body")
             available = max(0, MAX_RESULT_CHARS - size)
             if len(item["body"]) > available:
@@ -135,27 +142,26 @@ class ProductInfoService:
             entries.append(item)
         if not catalog.complete:
             reasons.append("release_list_incomplete")
-        for boundary in (previous["version"], current["version"]):
+        for boundary in (previous_version, target_version):
             if boundary not in all_versions:
                 reasons.append("release_boundary_missing")
         if error:
             reasons.append(error)
         status = "complete" if not reasons else "partial" if entries else "unavailable"
         return {
-            **result,
-            "changelog": {
-                "status": status,
-                "from_version": previous["version"],
-                "to_version": current["version"],
-                "source": source,
-                "fetched_at": fetched_at,
-                "stale": source == "stale_cache",
-                "reasons": sorted(set(reasons)),
-                "releases": entries,
-            },
+            "status": status,
+            "from_version": previous_version,
+            "to_version": target_version,
+            "source": source,
+            "fetched_at": fetched_at,
+            "stale": source == "stale_cache",
+            "reasons": sorted(set(reasons)),
+            "releases": entries,
         }
 
-    def _catalog(self, target: str) -> tuple[ReleaseCatalog, str | None, str, str | None]:
+    def _catalog(
+        self, target: str, timeout_seconds: float
+    ) -> tuple[ReleaseCatalog, str | None, str, str | None]:
         now = self._clock()
         cached = self._load()
         if cached is not None:
@@ -164,7 +170,9 @@ class ProductInfoService:
             if 0 <= age < CACHE_SECONDS and any(r["version"] == target for r in catalog.releases):
                 return catalog, stamp, "cache", None
         try:
-            fresh = self._client.fetch(etag=cached[0].etag if cached else None)
+            fresh = self._client.fetch(
+                etag=cached[0].etag if cached else None, timeout_seconds=timeout_seconds
+            )
             if fresh.not_modified:
                 if cached is None:
                     raise ReleaseReadError("release_cache_missing")

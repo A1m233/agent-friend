@@ -34,6 +34,7 @@ class ScheduleCoordinator:
         self._condition = threading.Condition()
         self._stopping = False
         self._paused = False
+        self._update_owner: str | None = None
         self._woken = False
         self._thread: threading.Thread | None = None
         self._executor: ThreadPoolExecutor | None = None
@@ -98,6 +99,37 @@ class ScheduleCoordinator:
                 self._paused = False
                 self.wake()
 
+    def update_idle(self) -> bool:
+        with self._condition:
+            return (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stopping
+                and not self._paused
+                and not self._inflight
+            )
+
+    def reserve_update(self, attempt_id: str) -> bool:
+        with self._condition:
+            if self._update_owner is not None or not self.update_idle():
+                return False
+            self._update_owner = attempt_id
+            self._condition.notify_all()
+            return True
+
+    def release_update(self, attempt_id: str) -> None:
+        with self._condition:
+            if self._update_owner == attempt_id:
+                self._update_owner = None
+                self.wake()
+
+    def has_work_through(self, deadline: datetime) -> bool:
+        # Do not hold the dispatch lock across reads of the task and reminder stores.
+        return any(
+            (wake_at := driver.next_wakeup_at()) is not None and wake_at <= deadline
+            for driver in self._drivers
+        )
+
     def run_once(self) -> int:
         now = self._now()
         processed = 0
@@ -105,9 +137,17 @@ class ScheduleCoordinator:
             wake_at = driver.next_wakeup_at()
             if wake_at is not None and wake_at <= now:
                 with self._condition:
-                    if self._paused or self._stopping:
+                    if self._paused or self._stopping or self._update_owner is not None:
                         break
-                processed += driver.run_due(now)
+                    if driver.name in self._inflight:
+                        continue
+                    self._inflight.add(driver.name)
+                try:
+                    processed += driver.run_due(now)
+                finally:
+                    with self._condition:
+                        self._inflight.discard(driver.name)
+                        self.wake()
         return processed
 
     def diagnostics(self) -> dict[str, object]:
@@ -128,7 +168,9 @@ class ScheduleCoordinator:
     def _run(self) -> None:
         while True:
             with self._condition:
-                self._condition.wait_for(lambda: self._stopping or not self._paused)
+                self._condition.wait_for(
+                    lambda: self._stopping or (not self._paused and self._update_owner is None)
+                )
                 if self._stopping:
                     return
                 executor = self._executor
@@ -156,9 +198,11 @@ class ScheduleCoordinator:
             with self._condition:
                 if self._stopping:
                     return
-                if self._paused:
+                if self._paused or self._update_owner is not None:
                     continue
                 for driver in due:
+                    if driver.name in self._inflight:
+                        continue
                     self._inflight.add(driver.name)
                     executor.submit(self._run_driver, driver, now)
                 if self._woken:

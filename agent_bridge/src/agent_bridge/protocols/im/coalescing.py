@@ -110,6 +110,10 @@ class QQAttachmentTextCoalescer:
     def pending_count(self) -> int:
         return len(self._pending)
 
+    def pending_for_update(self) -> bool:
+        # Timeout callbacks can still be routing a batch after it leaves _pending.
+        return bool(self._pending or self._tasks)
+
     @property
     def max_batch_seconds(self) -> float | None:
         return self._max_batch_seconds

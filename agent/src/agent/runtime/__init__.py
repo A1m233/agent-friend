@@ -500,6 +500,15 @@ class AgentRuntime:
     def activity_snapshot(self) -> RuntimeActivitySnapshot:
         return self._scheduler.activity_snapshot()
 
+    def update_idle(self) -> bool:
+        return self._scheduler.update_idle()
+
+    def reserve_update(self, attempt_id: str) -> bool:
+        return self._scheduler.reserve_update(attempt_id)
+
+    def release_update(self, attempt_id: str) -> None:
+        self._scheduler.release_update(attempt_id)
+
     def offer_session_receipt(self, session_id: str, key: str, write: Callable[[], None]) -> bool:
         return self._scheduler.offer_session_receipt(session_id, key, write)
 

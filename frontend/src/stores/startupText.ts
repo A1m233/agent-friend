@@ -10,6 +10,7 @@ import { draftKey, useDraftStore } from "./drafts";
 import { sessionActiveRun } from "./runPresentation";
 import { useStartupChatTargetStore, type StartupChatTarget } from "./startupChatTarget";
 import { inputConflict } from "./chatInputDelivery";
+import { submissionsPaused } from "@/lib/app-updates/windowBlockers";
 
 export { useStartupTextStore, type StartupText };
 
@@ -24,6 +25,7 @@ function originalWorkspace(entry: StartupText): string | null {
 }
 
 export function queueStartupText(text: string, workspaceKey: string): boolean {
+  if (submissionsPaused()) return false;
   const { available, entry } = useStartupTextStore.getState();
   const target = useStartupChatTargetStore.getState().target;
   const chat = useConversationStore.getState();

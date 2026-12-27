@@ -1,0 +1,338 @@
+//! The native host owns update state. A push is only a wakeup to claim work
+//! from the currently supervised Bridge, never an instruction to execute.
+use super::supervisor;
+use crate::runtime_services::{
+    RuntimeServiceKind as Kind, RuntimeServicePhase as Phase, RuntimeServiceSnapshot as Owner,
+    RuntimeServiceSupervisor as Supervisor,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+use tauri::{AppHandle, Manager};
+use tokio::{sync::Notify, time::Instant};
+
+mod guard;
+#[cfg(test)]
+pub(crate) use guard::prepare_services;
+pub(super) use guard::{prepare, probe};
+
+#[derive(Default)]
+struct Relay {
+    snapshot: Notify,
+    claim: Notify,
+    // A download can complete while its source round is being checked.
+    // Serialize individual status reads, never the entire wait or a download.
+    install_status: tokio::sync::Mutex<()>,
+}
+
+pub(super) fn start(app: &AppHandle) {
+    let relay = Arc::new(Relay::default());
+    if app.manage(relay.clone()) {
+        tauri::async_runtime::spawn(run(app.clone(), supervisor(app), relay));
+    }
+}
+
+pub(super) fn changed(app: &AppHandle) {
+    if let Some(relay) = app.try_state::<Arc<Relay>>() {
+        relay.snapshot.notify_one();
+    }
+}
+
+pub(crate) fn requested(app: &AppHandle) {
+    if let Some(relay) = app.try_state::<Arc<Relay>>() {
+        relay.claim.notify_one();
+    }
+}
+
+async fn run(app: AppHandle, services: Arc<Supervisor>, relay: Arc<Relay>) {
+    let mut updates = services.subscribe(Kind::Bridge);
+    let mut claim = true;
+    let mut retry = Duration::ZERO;
+    let mut synced_boot = None;
+    loop {
+        let owner = updates.borrow_and_update().clone();
+        claim |= synced_boot != Some(owner.boot_generation);
+        if owner.phase != Phase::Ready {
+            synced_boot = None;
+            retry = Duration::ZERO;
+        } else if synchronize(&app, &services, &owner, claim).await.is_err() {
+            // Only failed synchronization needs a timer. A transient failure
+            // can otherwise strand a healthy SSE connection with no snapshot.
+            retry = (retry * 2).clamp(Duration::from_millis(400), Duration::from_secs(30));
+        } else {
+            synced_boot = Some(owner.boot_generation);
+            retry = Duration::ZERO;
+        }
+        claim = tokio::select! {
+            _ = relay.claim.notified() => true,
+            _ = relay.snapshot.notified(), if retry.is_zero() => false,
+            _ = tokio::time::sleep(retry), if !retry.is_zero() => true,
+            result = updates.changed() => {
+                if result.is_err() { return; }
+                true
+            }
+        };
+    }
+}
+
+#[derive(Deserialize)]
+struct Ack {
+    ok: bool,
+}
+
+async fn acknowledge(
+    services: &Supervisor,
+    owner: &Owner,
+    path: &'static str,
+    payload: Value,
+) -> Result<(), String> {
+    let ack: Ack = services.update_post(owner, path, payload).await?;
+    if ack.ok {
+        Ok(())
+    } else {
+        Err("bridge_unavailable".into())
+    }
+}
+
+#[derive(Deserialize)]
+struct Claim {
+    request: Option<Command>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Command {
+    id: String,
+    action: String,
+    enabled: Option<bool>,
+    target_version: Option<String>,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl Command {
+    fn valid(&self) -> bool {
+        valid_id(&self.id)
+            && match (
+                self.action.as_str(),
+                self.enabled,
+                self.target_version.as_deref(),
+            ) {
+                ("status" | "check", None, None) => true,
+                ("set_auto_update" | "set_notify", Some(_), None) => true,
+                ("install", None, Some(target)) => {
+                    crate::install_contract::version_history::stable_version(target).is_some()
+                }
+                _ => false,
+            }
+    }
+}
+
+// Keep the original instance and its boot generation bound to the install
+// through download and final admission. The handle is never sent to the model.
+fn install_handle(owner: &Owner, id: &str) -> String {
+    format!(
+        "{}:{}:{}",
+        owner.boot_generation,
+        owner.instance_id.as_deref().unwrap_or(""),
+        id
+    )
+}
+
+async fn synchronize(
+    app: &AppHandle,
+    services: &Supervisor,
+    owner: &Owner,
+    drain: bool,
+) -> Result<(), String> {
+    let snapshot = json!({"instanceId": owner.instance_id, "snapshot": super::snapshot(app)});
+    acknowledge(services, owner, "/internal/app-updates/snapshot", snapshot).await?;
+    if !drain {
+        return Ok(());
+    }
+    loop {
+        let claim: Claim = services
+            .update_post(
+                owner,
+                "/internal/app-updates/claim",
+                json!({"instanceId": owner.instance_id}),
+            )
+            .await?;
+        let Some(command) = claim.request else {
+            return Ok(());
+        };
+        let install = (command.action == "install").then(|| install_handle(owner, &command.id));
+        let result = if !command.valid() {
+            Err("invalid_update_request".to_string())
+        } else if command.action == "status" {
+            Ok(super::snapshot(app))
+        } else {
+            super::action(
+                app.clone(),
+                command.action,
+                command.enabled,
+                command.target_version,
+                install.clone(),
+            )
+            .await
+        };
+        let (snapshot, error) = match result {
+            Ok(snapshot) => (snapshot, None),
+            Err(error) => (super::snapshot(app), Some(public_reason(&error))),
+        };
+        let receipt = json!({
+            "instanceId": owner.instance_id,
+            "id": command.id,
+            "snapshot": snapshot,
+            "error": error,
+        });
+        const COMPLETE: &str = "/internal/app-updates/complete";
+        // A lost receipt can be replayed. The action cannot.
+        if acknowledge(services, owner, COMPLETE, receipt.clone())
+            .await
+            .is_err()
+        {
+            acknowledge(services, owner, COMPLETE, receipt).await?;
+        }
+        if let Some(handle) = install.filter(|_| error.is_none()) {
+            // Observe completion of the requesting turn within its short
+            // deadline, even if downloading the package takes much longer.
+            // This read cannot trigger installation or bypass the final check.
+            if !app.state::<super::Updates>().lock().ready {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = wait_for_source(&app, &handle, true).await;
+                });
+            }
+        }
+    }
+}
+
+fn public_reason(error: &str) -> String {
+    let code = error.split(':').next().unwrap_or_default();
+    if !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+    {
+        code.to_owned()
+    } else {
+        "service_unavailable".into()
+    }
+}
+
+#[derive(Deserialize)]
+struct InstallStatus {
+    status: String,
+}
+
+async fn install_ready(app: &AppHandle, handle: &str) -> Result<bool, String> {
+    let relay = app.state::<Arc<Relay>>();
+    let _read = relay.install_status.lock().await;
+    source_ready(&supervisor(app), handle).await
+}
+
+pub(crate) async fn source_ready(services: &Supervisor, handle: &str) -> Result<bool, String> {
+    let owner = services.snapshot(Kind::Bridge).await;
+    let id = handle.rsplit(':').next().unwrap_or_default();
+    if owner.phase != Phase::Ready || !valid_id(id) || handle != install_handle(&owner, id) {
+        return Err("install_cancelled".into());
+    }
+    let response: InstallStatus = services
+        .update_post(
+            &owner,
+            "/internal/app-updates/install-status",
+            json!({"instanceId": owner.instance_id, "id": id}),
+        )
+        .await?;
+    match response.status.as_str() {
+        "ready" => Ok(true),
+        "waiting" => Ok(false),
+        _ => Err("install_cancelled".into()),
+    }
+}
+
+async fn wait_for_source(app: &AppHandle, handle: &str, downloading: bool) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if downloading {
+            let updates = app.state::<super::Updates>();
+            let state = updates.lock();
+            let current = matches!(
+                &state.manual,
+                Some(super::Trigger::Manual(Some(id))) if id == handle
+            );
+            if state.stopped || state.ready || !current {
+                return Err("install_cancelled".into());
+            }
+        }
+        if install_ready(app, handle).await? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("install_cancelled".into());
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+}
+
+pub(super) async fn wait_install(app: &AppHandle, handle: &str) -> Result<(), String> {
+    wait_for_source(app, handle, false).await
+}
+
+pub(super) async fn recheck_install(app: &AppHandle, handle: &str) -> Result<(), String> {
+    if install_ready(app, handle).await? {
+        Ok(())
+    } else {
+        Err("install_cancelled".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_are_narrow_and_install_requires_a_specific_target() {
+        let mut command = json!({"id":"0123456789abcdef0123456789abcdef","action":"install"});
+        let valid = |value: &Value| {
+            serde_json::from_value::<Command>(value.clone()).is_ok_and(|command| command.valid())
+        };
+        assert!(!valid(&command));
+        command["targetVersion"] = json!("0.4.8");
+        assert!(valid(&command));
+        command["url"] = json!("file:///untrusted");
+        assert!(!valid(&command));
+        command.as_object_mut().unwrap().remove("url");
+        command["action"] = json!("set_notify");
+        assert!(!valid(&command));
+        command.as_object_mut().unwrap().remove("targetVersion");
+        assert!(!valid(&command));
+        command["enabled"] = json!(false);
+        assert!(valid(&command));
+        command["id"] = json!("invalid");
+        assert!(!valid(&command));
+    }
+
+    #[test]
+    fn install_authority_is_bound_to_the_original_bridge_boot() {
+        let mut owner = Owner::stopped(Kind::Bridge);
+        owner.instance_id = Some("first".into());
+        owner.boot_generation = 1;
+        let handle = install_handle(&owner, "request");
+        owner.boot_generation += 1;
+        assert_ne!(handle, install_handle(&owner, "request"));
+        owner.boot_generation -= 1;
+        owner.instance_id = Some("second".into());
+        assert_ne!(handle, install_handle(&owner, "request"));
+        assert_eq!(
+            public_reason("upload_pending: C:\\secret"),
+            "upload_pending"
+        );
+        assert_eq!(public_reason("unexpected file"), "service_unavailable");
+    }
+}

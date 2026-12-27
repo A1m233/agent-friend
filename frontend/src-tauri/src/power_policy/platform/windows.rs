@@ -26,21 +26,24 @@ impl WindowsPowerPlatformAdapter {
     }
 }
 
+pub(crate) fn current_power_source() -> Result<PowerSource, PowerPolicyError> {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status) }
+        .map_err(|error| PowerPolicyError::new("power_source_unavailable", error.to_string()))?;
+    Ok(match status.ACLineStatus {
+        0 => PowerSource::Battery,
+        1 => PowerSource::Ac,
+        _ => PowerSource::Unknown,
+    })
+}
+
 impl PowerPlatformAdapter for WindowsPowerPlatformAdapter {
     fn capability(&self) -> PlatformCapability {
         PlatformCapability::Supported
     }
 
     fn power_source(&self) -> Result<PowerSource, PowerPolicyError> {
-        let mut status = SYSTEM_POWER_STATUS::default();
-        unsafe { GetSystemPowerStatus(&mut status) }.map_err(|error| {
-            PowerPolicyError::new("power_source_unavailable", error.to_string())
-        })?;
-        Ok(match status.ACLineStatus {
-            0 => PowerSource::Battery,
-            1 => PowerSource::Ac,
-            _ => PowerSource::Unknown,
-        })
+        current_power_source()
     }
 
     fn acquire(&self, reason: &str) -> Result<Box<dyn PowerInhibitor>, PowerPolicyError> {

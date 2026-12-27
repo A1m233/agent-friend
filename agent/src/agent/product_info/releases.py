@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -55,12 +56,61 @@ def parse_release(value: object) -> dict[str, Any] | None:
     }
 
 
+_START = "<!-- af:users:start -->"
+_END = "<!-- af:users:end -->"
+_RANGE = re.compile(r"## 从 ([0-9.]+) 升级到 ([0-9.]+)")
+
+
+def user_release_body(body: str, *, previous_version: str, version: str) -> tuple[str, str | None]:
+    """Return applicable user notes and any evidence gap, before truncation."""
+    if "<!-- af:users:" not in body:
+        return body, None
+    invalid = ("", "missing_release_body")
+    if body.count(_START) != 1 or body.count(_END) != 1:
+        return invalid
+    _, _, remainder = body.partition(_START)
+    content, end, _ = remainder.partition(_END)
+    content = content.strip()
+    if not content or not end or "<!-- af:users:" in content or "<details" in content.casefold():
+        return invalid
+    lower = stable_version(previous_version)
+    upper = stable_version(version)
+    if lower is None or upper is None or lower >= upper:
+        return invalid
+    first, _, prose = content.partition("\n")
+    if first.rstrip() == f"## 首次发布 {version}":
+        if not prose.strip() or "\n## " in content:
+            return invalid
+        return content, None
+
+    # Additional sections cover delivered builds without a separate public release.
+    # Each section ends at the previous section's lower boundary, newest first.
+    sections = re.split(r"(?m)(?=^## )", content)
+    if sections[0]:
+        return invalid
+    result = []
+    covered = False
+    for section in sections[1:]:
+        title, _, changes = section.partition("\n")
+        match = _RANGE.fullmatch(title.rstrip())
+        if not match or not changes.strip():
+            return invalid
+        start = stable_version(match[1])
+        if stable_version(match[2]) != upper or start is None or start >= upper:
+            return invalid
+        if lower <= start:
+            result.append(section.strip())
+            covered = start == lower
+        upper = start
+    return "\n\n".join(result), None if covered else "release_boundary_missing"
+
+
 class GitHubProductReleases:
     def __init__(self, *, transport: httpx.BaseTransport | None = None) -> None:
         self._transport = transport
 
-    def fetch(self, *, etag: str | None = None) -> ReleaseCatalog:
-        deadline = time.monotonic() + 20
+    def fetch(self, *, etag: str | None = None, timeout_seconds: float = 20) -> ReleaseCatalog:
+        deadline = time.monotonic() + timeout_seconds
         total = 0
         releases: list[dict[str, Any]] = []
         first_etag = None
@@ -92,13 +142,13 @@ class GitHubProductReleases:
                         if response.status_code in {403, 429}:
                             raise ReleaseReadError("release_rate_limited")
                         response.raise_for_status()
-                        chunks: list[bytes] = []
-                        for chunk in response.iter_bytes(chunk_size=16384):
+                        raw_data = bytearray()
+                        for chunk in response.iter_bytes():
                             total += len(chunk)
                             if total > MAX_BYTES or time.monotonic() > deadline:
                                 raise ReleaseReadError("release_read_limit")
-                            chunks.append(chunk)
-                        raw = json.loads(b"".join(chunks))
+                            raw_data.extend(chunk)
+                        raw = json.loads(raw_data)
                         if not isinstance(raw, list):
                             raise ReleaseReadError("release_metadata_invalid")
                         for item in raw:

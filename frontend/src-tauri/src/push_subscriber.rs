@@ -161,7 +161,7 @@ pub fn spawn_push_subscriber(app: &AppHandle, bridge_base_url: String, updates: 
 
 async fn run_reconnecting(app: AppHandle, base_url: String, mut updates: ServiceUpdates) {
     let url = format!(
-        "{}/push/subscribe?kinds=agent_turn,run_event,session_changed,run_changed,filesystem_approval_changed,approval_changed,command_process_changed,sandbox_capability_changed,notification_changed,scheduled_tasks_changed",
+        "{}/push/subscribe?kinds=agent_turn,run_event,session_changed,run_changed,filesystem_approval_changed,approval_changed,command_process_changed,sandbox_capability_changed,notification_changed,scheduled_tasks_changed,app_update_requested",
         base_url.trim_end_matches('/')
     );
     let client = reqwest::Client::new();
@@ -220,6 +220,8 @@ async fn run_connection(
         return Err("push subscriber instance changed".into());
     }
     backoff.reset();
+    // Requests can predate this subscription or arrive during reconnect.
+    crate::app_updates::services::requested(app);
     let identity = serde_json::json!({"runtimeInstanceId":owner});
     if let Err(error) = app.emit_to("bubble", "notification://push-reconnected", &identity) {
         log::warn!("emit_to(bubble, reconnected) failed: {error}");
@@ -243,6 +245,10 @@ async fn run_connection(
             match parse_envelope_frame(frame).and_then(|env| for_instance(env, owner)) {
                 Some(env) if env.kind == "heartbeat" => {
                     log::trace!("push heartbeat seq={}", env.seq);
+                }
+                Some(env) if env.kind == "app_update_requested" => {
+                    // The signal is neither a command nor a WebView event.
+                    crate::app_updates::services::requested(app);
                 }
                 Some(env) if env.kind == "notification_changed" => {
                     crate::notification_sound::handle_push(app, &env);
@@ -400,6 +406,16 @@ data: {"kind":"agent_turn","session_id":"s1","seq":3,"source_kind":"cron:bedtime
         assert_eq!(env.seq, 3);
         assert_eq!(env.source_kind, Some("cron:bedtime".to_string()));
         assert!(env.events.is_empty());
+    }
+
+    #[test]
+    fn update_wakeup_is_bound_to_the_connected_instance() {
+        let frame = br#"data: {"kind":"app_update_requested","session_id":"","seq":1,"runtime_instance_id":"current","events":[]}"#;
+        let env = parse_envelope_frame(frame).unwrap();
+        assert!(for_instance(env.clone(), "old").is_none());
+        let current = for_instance(env, "current").unwrap();
+        assert_eq!(current.kind, "app_update_requested");
+        assert!(current.events.is_empty());
     }
 
     #[test]

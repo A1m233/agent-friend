@@ -13,6 +13,7 @@ from pathlib import Path
 from paths import resolve_package_roots
 from source_checkout import OWNER_ENV, fetch_release_main, package_checkout, release_checkout
 from storage_governance import preflight
+from update_artifacts import SIGNING_ENV, TAURI_SECRETS
 from windows_host import maybe_relay
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +66,9 @@ def _select_build_roots(args: list[str]) -> list[str]:
 
 
 def main() -> int:
+    # Signing uses dedicated file references. Never inherit inline Tauri secrets.
+    for name in TAURI_SECRETS:
+        os.environ.pop(name, None)
     args = sys.argv[1:]
     step = args[0] if args else "all"
     relayed = maybe_relay(args)
@@ -92,7 +96,8 @@ def main() -> int:
                 install = [pnpm, "install", "--frozen-lockfile"]
                 if "--offline" in args:
                     install.append("--offline")
-                subprocess.run(install, cwd=checkout / "frontend", check=True)
+                install_env = {k: v for k, v in os.environ.items() if k.upper() not in SIGNING_ENV}
+                subprocess.run(install, cwd=checkout / "frontend", env=install_env, check=True)
             return _run_package(checkout, args)
     return _run_package(ROOT, args)
 

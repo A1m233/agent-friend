@@ -74,6 +74,7 @@ function call(id: string) {
 }
 
 import { DEFAULT_SETTINGS } from "@/lib/settings";
+import { hasUpdateBlocker } from "@/lib/app-updates/windowBlockers";
 import { voiceApi } from "@/services/api/voice";
 import { activityFromBackendEvent, startVoiceOwnerCommandListener, useVoiceStore } from "./voice";
 import { invoke } from "@tauri-apps/api/core";
@@ -271,7 +272,10 @@ describe("voice store", () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
     vi.mocked(emit).mockResolvedValue(undefined);
 
-    await useVoiceStore.getState().requestStartFromAnyWindow(selected);
+    const starting = useVoiceStore.getState().requestStartFromAnyWindow(selected);
+    expect(hasUpdateBlocker()).toBe(true);
+    await starting;
+    expect(hasUpdateBlocker()).toBe(false);
 
     expect(invoke).toHaveBeenCalledWith("open_voice_call_with_start", {
       req: selected,

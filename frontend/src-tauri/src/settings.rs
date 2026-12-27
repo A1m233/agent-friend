@@ -38,6 +38,10 @@ pub struct Settings {
     #[serde(default)]
     pub background_online_policy: BackgroundOnlinePolicy,
     #[serde(default)]
+    pub app_auto_update: bool,
+    #[serde(default = "default_true")]
+    pub app_update_notify: bool,
+    #[serde(default)]
     pub reminder_notification_mode: ReminderNotificationMode,
     #[serde(default)]
     pub notification_completion_mode: NotificationCompletionMode,
@@ -296,6 +300,8 @@ impl Default for Settings {
             authorization_policy_version: 0,
             companionship_limits: CompanionshipLimits::default(),
             background_online_policy: BackgroundOnlinePolicy::FollowSystem,
+            app_auto_update: false,
+            app_update_notify: true,
             reminder_notification_mode: ReminderNotificationMode::Smart,
             notification_completion_mode: NotificationCompletionMode::WhenNotViewing,
             notification_needs_action_enabled: true,
@@ -449,6 +455,13 @@ pub(crate) fn save_first_model_defaults(
 }
 
 impl Settings {
+    /// Importing another device's settings must not grant an installation
+    /// permission or undo this user's choice about proactive update messages.
+    pub(crate) fn retain_local_update_preferences(&mut self, local: &Settings) {
+        self.app_auto_update = local.app_auto_update;
+        self.app_update_notify = local.app_update_notify;
+    }
+
     fn next_first_model_defaults(
         &self,
         expected: &Self,
@@ -902,6 +915,56 @@ pub fn get_setting(
     })
 }
 
+/// The startup installer reads this after recovery and before normal writes
+/// are admitted. Keep reads available during the final handoff check as well.
+pub(crate) fn update_preferences(app: &AppHandle) -> Result<(bool, bool), String> {
+    let state = app
+        .try_state::<Arc<Mutex<Settings>>>()
+        .ok_or("settings_unavailable")?;
+    let current = state.lock().map_err(|_| "settings_lock_failed")?;
+    Ok((current.app_auto_update, current.app_update_notify))
+}
+
+fn commit_update_preference(
+    current: &mut Settings,
+    automatic: bool,
+    enabled: bool,
+    persist: impl FnOnce(&Settings, &Settings) -> Result<(), String>,
+) -> Result<Option<&'static str>, String> {
+    let mut next = current.clone();
+    let (key, value) = if automatic {
+        ("appAutoUpdate", &mut next.app_auto_update)
+    } else {
+        ("appUpdateNotify", &mut next.app_update_notify)
+    };
+    if *value == enabled {
+        return Ok(None);
+    }
+    *value = enabled;
+    persist(current, &next)?;
+    *current = next;
+    Ok(Some(key))
+}
+
+pub(crate) fn set_update_preference(
+    app: &AppHandle,
+    automatic: bool,
+    enabled: bool,
+) -> Result<(), String> {
+    let _permit = crate::maintenance::admit()?;
+    let state = app
+        .try_state::<Arc<Mutex<Settings>>>()
+        .ok_or("settings_unavailable")?;
+    let mut current = state.lock().map_err(|_| "settings_lock_failed")?;
+    let key = commit_update_preference(&mut current, automatic, enabled, |previous, next| {
+        persist_snapshot(app, previous, next)
+    })?;
+    if let Some(key) = key {
+        publish_commit(app, &current, &[key]);
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetPayload {
@@ -957,6 +1020,9 @@ pub fn set_setting(
     let _permit = crate::maintenance::admit()?;
     if payload.key == "notificationSound" {
         return Err("请通过提示音导入或恢复默认操作更换音源".into());
+    }
+    if matches!(payload.key.as_str(), "appAutoUpdate" | "appUpdateNotify") {
+        return Err("请通过应用更新操作修改更新偏好".into());
     }
     let mut current = state
         .lock()
@@ -1144,6 +1210,80 @@ pub(crate) fn save_notification_sound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_preferences_are_independent_and_round_trip_for_legacy_settings() {
+        let mut current: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(!current.app_auto_update);
+        assert!(current.app_update_notify);
+        let defaults = Settings::default();
+        assert!(!defaults.app_auto_update);
+        assert!(defaults.app_update_notify);
+
+        let mut saved = serde_json::Value::Null;
+        for (automatic, enabled, key, expected) in [
+            (true, true, "appAutoUpdate", (true, true)),
+            (false, false, "appUpdateNotify", (true, false)),
+            (true, false, "appAutoUpdate", (false, false)),
+        ] {
+            let committed =
+                commit_update_preference(&mut current, automatic, enabled, |_, next| {
+                    saved = serde_json::json!(next);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(committed, Some(key));
+            assert_eq!(saved[key], enabled);
+            assert_eq!(saved["theme"], "dark");
+            let restored: Settings = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(restored, current);
+            assert_eq!(
+                (restored.app_auto_update, restored.app_update_notify),
+                expected
+            );
+            let receipt = notify_commit(&current, &[key], 3, |event| {
+                assert_eq!(event["key"], key);
+                assert_eq!(event["value"], enabled);
+                assert_eq!(event["snapshot"][key], enabled);
+                Err("window closed".into())
+            });
+            assert!(!receipt.notified);
+            assert_eq!(receipt.snapshot.settings, current);
+        }
+        assert_eq!(
+            commit_update_preference(&mut current, false, false, |_, _| panic!("no change")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn failed_update_preference_save_preserves_both_values() {
+        let mut current = Settings::default();
+        let before = current.clone();
+        for (automatic, enabled) in [(true, true), (false, false)] {
+            let result = commit_update_preference(&mut current, automatic, enabled, |old, next| {
+                assert_eq!(old, &before);
+                assert_ne!(old, next);
+                Err("settings_save_failed".into())
+            });
+            assert_eq!(result, Err("settings_save_failed".into()));
+            assert_eq!(current, before);
+        }
+    }
+
+    #[test]
+    fn imported_settings_cannot_replace_local_update_preferences() {
+        let mut incoming = Settings {
+            theme: ThemeMode::Dark,
+            app_auto_update: true,
+            app_update_notify: false,
+            ..Settings::default()
+        };
+        incoming.retain_local_update_preferences(&Settings::default());
+        assert!(!incoming.app_auto_update);
+        assert!(incoming.app_update_notify);
+        assert_eq!(incoming.theme, ThemeMode::Dark);
+    }
 
     #[test]
     fn missing_global_authorization_defaults_to_review_and_limits_are_bounded() {

@@ -1,4 +1,5 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { blockUpdateDuring } from "@/lib/app-updates/windowBlockers";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -70,11 +71,11 @@ export function DataMigrationPanel() {
   }, [refresh]);
 
   const handleExport = async () => {
-    const selected = await save({
+    const selected = await blockUpdateDuring(() => save({
       title: "保存 agent-friend 迁移包",
       defaultPath: `agent-friend-${new Date().toISOString().slice(0, 10)}.agentfriend-transfer`,
       filters: [{ name: "agent-friend 迁移包", extensions: ["agentfriend-transfer"] }],
-    });
+    }));
     if (!selected) return;
     setBusy("export");
     setGeneratedCode("");
@@ -94,12 +95,12 @@ export function DataMigrationPanel() {
   };
 
   const chooseImport = async () => {
-    const selected = await open({
+    const selected = await blockUpdateDuring(() => open({
       title: "选择 agent-friend 迁移包",
       multiple: false,
       directory: false,
       filters: [{ name: "agent-friend 迁移包", extensions: ["agentfriend-transfer"] }],
-    });
+    }));
     if (typeof selected === "string") setInputPath(selected);
   };
 
@@ -165,7 +166,7 @@ export function DataMigrationPanel() {
   };
 
   return (
-    <SettingsPageLayout title="数据与迁移">
+    <SettingsPageLayout updateBlocked={!!(busy || pendingCommit || inputPath || transferCode || generatedCode)} title="数据与迁移">
       <SettingsGroup title="迁移到新电脑">
         <p className="text-sm text-muted">
           生成一份加密迁移包，包含会话、记忆、人格、设置、系统凭据、QQ

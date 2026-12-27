@@ -13,6 +13,7 @@ from fastapi import APIRouter, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from runtime_config.build_identity import readiness_identity
 
+from .app_updates.guard import BridgeUpdateGuard, UpdateAttempt, UpdatePhase
 from .assembly import BridgeRuntime
 
 LIFECYCLE_TOKEN_ENV = "AGENT_FRIEND_LIFECYCLE_TOKEN"
@@ -63,6 +64,17 @@ class BridgeLifecycleController:
         self._subscription_closers: set[Callable[[], None]] = set()
         self._recovered = False
         self._dispatch_started = False
+        self.update_guard = BridgeUpdateGuard(runtime, self._can_update)
+
+    def _can_update(self) -> bool:
+        with self._lock:
+            return (
+                self._recovered
+                and self._dispatch_started
+                and not self.migration_only
+                and not self._exiting
+                and self._current is None
+            )
 
     def set_shutdown_callback(self, callback: Callable[[], None]) -> None:
         self._shutdown_callback = callback
@@ -330,6 +342,15 @@ def register_lifecycle_routes(app: FastAPI, controller: BridgeLifecycleControlle
     ) -> dict[str, object]:
         authorize(x_agent_friend_lifecycle_token)
         return controller.background_demand()
+
+    @router.post("/update/{phase}")
+    def update(
+        phase: UpdatePhase,
+        payload: UpdateAttempt,
+        x_agent_friend_lifecycle_token: str | None = Header(default=None),
+    ) -> dict[str, object]:
+        authorize(x_agent_friend_lifecycle_token)
+        return controller.update_guard.check(phase, payload)
 
     @router.post("/quiesce")
     def quiesce(

@@ -2013,8 +2013,9 @@ def _release_manifest(*, version: str, build_id: str, local_test: bool) -> dict[
     }
 
 
-def test_formal_releases_are_immutable_and_local_test_is_not_latest(tmp_path) -> None:
+def test_formal_releases_are_immutable_and_local_test_is_not_latest(tmp_path, monkeypatch) -> None:
     from test_native_symbols import attach_symbols, sample_binaries
+    from test_update_artifacts import ephemeral_signing
 
     releases = _load("package_releases_publish", PACKAGE_DIR / "releases.py")
     candidate = tmp_path / "candidate.exe"
@@ -2028,6 +2029,7 @@ def test_formal_releases_are_immutable_and_local_test_is_not_latest(tmp_path) ->
         releases_root=root,
         manifest=formal_manifest,
         local_test=False,
+        signing=ephemeral_signing(monkeypatch),
     )
     assert setup.is_file()
     try:
@@ -2068,10 +2070,15 @@ def test_invalid_formal_manifest_is_ignored_with_warning(tmp_path) -> None:
     assert len(warnings) == 1
 
 
+@pytest.mark.parametrize("local_test", [True, False])
 def test_installer_build_uses_external_cargo_target_and_generated_resource_config(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, local_test
 ) -> None:
+    from test_update_artifacts import ephemeral_signing
+
     package = _load("package_run_external_build", PACKAGE_DIR / "run.py")
+    signing_context = ephemeral_signing(monkeypatch)
+    guide_lifecycle = "transient" if local_test else "committed"
     guide_commit = "d" * 40
     guide_snapshot = "e" * 64
     monkeypatch.setattr(
@@ -2081,7 +2088,7 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
             guide_commit=guide_commit,
             snapshot_sha256=guide_snapshot,
             guide_repo=tmp_path / "guide",
-            lifecycle="transient",
+            lifecycle=guide_lifecycle,
         ),
     )
     repo = tmp_path / "repo"
@@ -2146,6 +2153,7 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
     def fake_run(command, *, cwd=package.REPO_ROOT, env=None) -> None:
         assert env is not None
         if command[1:3] == ["run", "build"]:
+            assert package.PUBLIC_KEY not in env
             assert package.WORKSPACE_MAINTENANCE_HOST_ENV not in env
             assert env["AGENT_FRIEND_PRODUCT_VERSION"] == "1.2.3"
             assert env["CARGO_TARGET_DIR"] == str(build_paths.cargo_target_dir)
@@ -2161,6 +2169,7 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
             return
         assert env["AGENT_FRIEND_PRODUCT_VERSION"] == "1.2.3"
         assert env[package.WORKSPACE_MAINTENANCE_HOST_ENV] == str(staged_helper)
+        assert env.get(package.PUBLIC_KEY) == (None if local_test else signing_context.public_key)
         assert stale_marker.exists()
         config_path = Path(command[command.index("--config") + 1])
         config = json.loads(config_path.read_text("utf-8"))
@@ -2192,10 +2201,14 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
                     brotli.compress(path.read_bytes())
                 )
         executable.write_bytes(
-            package.DESKTOP_SHELL_ROLE_MARKER + b"-with-compressed-assets" + verified_image
+            package.DESKTOP_SHELL_ROLE_MARKER
+            + b"-with-compressed-assets"
+            + verified_image
+            + env.get(package.PUBLIC_KEY, "").encode()
         )
 
-    def fake_publish(candidate, *, releases_root, manifest, local_test):
+    def fake_publish(candidate, *, releases_root, manifest, local_test, signing):
+        assert signing is (None if local_test else signing_context)
         published.update(
             candidate=candidate,
             releases_root=releases_root,
@@ -2205,6 +2218,8 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
         return tmp_path / "published.exe"
 
     monkeypatch.setattr(package, "_run", fake_run)
+    monkeypatch.setattr(package, "check_clean_source", lambda *_: None)
+    monkeypatch.setattr(package, "smoke_evidence", lambda *_: {"result": "passed"})
     monkeypatch.setattr(package, "publish_installer", fake_publish)
     monkeypatch.setattr(
         package,
@@ -2215,8 +2230,8 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
     identity = package.build_identity(
         product_version="1.2.3",
         build_id=build_paths.build_id,
-        source={"commit": "a" * 40, "dirty": True, "tree_sha256": "b" * 64},
-        local_test=True,
+        source={"commit": "a" * 40, "dirty": local_test, "tree_sha256": "b" * 64},
+        local_test=local_test,
         trusted_beta=False,
         profile=package.resolve_install_profile("production"),
     )
@@ -2232,22 +2247,30 @@ def test_installer_build_uses_external_cargo_target_and_generated_resource_confi
             file_count=10,
             build_environment=(("rustc", "rustc 1"),),
         ),
-        local_test=True,
+        local_test=local_test,
+        signing=None if local_test else signing_context,
+        main_at_build={
+            "remote": "origin",
+            "ref": "refs/heads/main",
+            "commit": "a" * 40,
+            "fetched_at": datetime.now(UTC).isoformat(),
+        },
+        verified_smoke={},
     )
 
     assert result == tmp_path / "published.exe"
-    assert published["local_test"] is True
+    assert published["local_test"] is local_test
     assert published["releases_root"] == roots.releases_root
     manifest = published["manifest"]
     assert isinstance(manifest, dict)
-    assert manifest["build_mode"] == "local-test"
-    assert manifest["release_channel"] == "local-test"
-    assert manifest["publishable"] is False
+    assert manifest["build_mode"] == ("local-test" if local_test else "formal")
+    assert manifest["release_channel"] == ("local-test" if local_test else "stable")
+    assert manifest["publishable"] is not local_test
     assert manifest["installer_verification"]["packageInputSha256"] == "c" * 64
     assert manifest["source"]["guide_baseline"] == {
         "source_commit": guide_commit,
         "snapshot_sha256": guide_snapshot,
-        "lifecycle": "transient",
+        "lifecycle": guide_lifecycle,
     }
     metadata = json.loads(package._package_metadata_path(build_paths).read_text("utf-8"))
     assert metadata["distribution"] == "ordinary"

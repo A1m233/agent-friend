@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -508,4 +509,81 @@ def test_first_wake_while_paused_does_not_introduce_on_resume(
         )
     finally:
         runtime.agent_runtime.stop()
+        runtime.close()
+
+
+def test_update_is_available_only_to_an_authorized_normal_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = isolated_runtime(tmp_path, monkeypatch, CompanionModel())
+    service = runtime.companionship
+    delivery = runtime.session_delivery
+    assert service and delivery and runtime.agent_runtime
+    manager = runtime.persistent_session_manager
+    target = manager.create(runtime.default_persona, runtime.default_model)
+    submit = Mock()
+    monkeypatch.setattr(runtime.agent_runtime, "submit", submit)
+    try:
+        delivery.sync_update_events(
+            {
+                "revision": 1,
+                "currentVersion": "0.4.8",
+                "supported": True,
+                "notify": True,
+                "events": [
+                    {
+                        "kind": "installed",
+                        "fromVersion": "0.4.7",
+                        "version": "0.4.8",
+                        "notes": "现在可以直接更新了。",
+                    }
+                ],
+            }
+        )
+        service.control("disable", user_initiated=True)
+        assert service.tick() is None
+        inner = service.control("enable", user_initiated=True)["inner_session_id"]
+        service.control("pause_activity", user_initiated=True)
+        service.store.update(lambda state: state.update(next_wake_at=None))
+        assert service.tick() is None
+        submit.assert_not_called()
+        service.control("resume_activity", user_initiated=True)
+        service.control("pause_contact", user_initiated=True)
+        event_id = "installed:0.4.8"
+        for phase in ("paused", "allowed", "delivered"):
+            if phase == "allowed":
+                service.control("resume_contact", user_initiated=True)
+            service.store.update(lambda state: state.update(next_wake_at=None))
+            wake = service.tick()
+            assert wake
+            addendum = submit.call_args.args[0].system_prompt_addendum
+            assert ('"update_events":' in addendum) == (phase == "allowed")
+            assert (event_id in addendum) == (phase == "allowed")
+            assert delivery.may_share_update(inner, wake, event_id) == (phase == "allowed")
+            assert not delivery.may_share_update(inner, wake, "available:0.4.8")
+            assert not delivery.may_share_update(target.session_id, wake, event_id)
+            assert not delivery.may_share_update(inner, "another-wake", event_id)
+            if phase == "allowed":
+                result = runtime.tool_registry.get("send_conversation_message").invoke(
+                    {
+                        "__agent_friend_current_session_id": inner,
+                        "__agent_friend_run_id": wake,
+                        "__agent_friend_tool_call_id": "share",
+                        "target_session_id": target.session_id,
+                        "content": "已经更新好了。",
+                        "update_event_id": event_id,
+                    }
+                )
+                assert not result.is_error, result.text
+                delivery.deliver_pending()
+            service.store.finish(
+                wake, outcome="completed", now=runtime.time_provider.now(), fallback_seconds=60
+            )
+            assert not delivery.may_share_update(inner, wake, event_id)
+        assert submit.call_count == 3
+        events = manager.open(target.session_id).events
+        assert [e.payload["content"] for e in events if e.type == "assistant_message"] == [
+            "已经更新好了。"
+        ]
+    finally:
         runtime.close()

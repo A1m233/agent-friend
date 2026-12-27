@@ -86,7 +86,7 @@ export function NotificationSoundSettings() {
     } finally { if (mounted.current) setBusy(false); }
   };
 
-  return <div className="flex min-w-0 flex-col gap-2">
+  return <div data-update-blocked={busy} className="flex min-w-0 flex-col gap-2">
     <SettingsRow label="提示音">
       <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
         <span className="max-w-64 truncate text-sm text-muted" title={source.kind === "custom" ? source.name : "默认"}>

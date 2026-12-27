@@ -6,7 +6,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -28,6 +28,7 @@ from agent.sessions.reading import EventFilter
 
 from ..protocols.im.delivery.once import DeliveryAttempt, deliver_once
 from ..protocols.im.state import IMStateReadError
+from .update_events import current_notices
 
 if TYPE_CHECKING:
     from agent.sessions.events import Event
@@ -52,6 +53,9 @@ class SessionDeliveryService:
         )
         self.contact_allowed: Callable[[str], bool] = lambda _sid: True
         self.may_introduce: Callable[[str, str], bool] = lambda *_: False
+        self.may_share_update: Callable[[str, str, str], bool] = lambda *_: False
+        self._update_revision = -1
+        self._update_notices: dict[str, dict[str, Any]] | None = None
         self.source_was_read: Callable[[str, str, str, str], bool] = lambda *_args: False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -59,7 +63,73 @@ class SessionDeliveryService:
         self._wake_receipts = threading.Event()
         self._wake_im = threading.Event()
         self._delivery_lock = threading.Lock()
+        self._update_lock = threading.Lock()
+        self._update_owner: str | None = None
+        self._inflight = 0
         self.contact_lock = threading.RLock()
+
+    def sync_update_events(self, snapshot: dict[str, Any]) -> None:
+        """Replace pending facts on host resync, without waking a model or starting work."""
+        revision = snapshot.get("revision")
+        if type(revision) is not int:
+            return
+        with self.contact_lock:
+            if revision < self._update_revision or (
+                revision == self._update_revision and self._update_notices is not None
+            ):
+                return
+            previous = self._update_notices
+            self._update_notices = current_notices(snapshot)
+            self._update_revision = revision
+            if previous is not None and previous.keys() == self._update_notices.keys():
+                return
+            # Cancel even if notifications are turned back on before the next
+            # delivery tick. Recover any completed journal append first.
+            try:
+                for row in self.store.active_notice_deliveries():
+                    if not self._notice_allowed(row["request"]):
+                        self._close_delivery(row, "update_event_unavailable", "cancelled")
+            except Exception:
+                # Block pending sends until reconciliation succeeds. Let the
+                # host retry this revision without accepting older snapshots.
+                self._update_notices = None
+                raise
+            self._wake_receipts.set()
+            self._wake_im.set()
+
+    def pending_update_events(self) -> list[dict[str, Any]]:
+        with self.contact_lock:
+            notices = self._update_notices
+            if not notices:
+                return []
+            return [notices[key].copy() for key in self.store.pending_notice_ids(list(notices))]
+
+    def _notice_allowed(self, request: dict[str, Any]) -> bool:
+        if "update_event_id" not in request:
+            return True
+        return request["update_event_id"] in (self._update_notices or {})
+
+    def _close_delivery(self, row: dict[str, Any], reason: str, state: str) -> None:
+        did = row["delivery_id"]
+        if row["conversation_state"] == "queued":
+            self._recover_receipt(row)
+        current = self.store.get(did)
+        self.store.update(
+            did,
+            expected_im_state=row["im_state"],
+            conversation_state=state
+            if current["conversation_state"] == "queued"
+            else current["conversation_state"],
+            im_state="cancelled" if current["im_state"] == "pending" else current["im_state"],
+            error=reason,
+        )
+
+    @staticmethod
+    def _unavailable_notice() -> ConversationAccessError:
+        return ConversationAccessError(
+            "update_event_unavailable",
+            "仅当前内心活动可关联本次仍有效的更新事件。请以本轮 update_events 为准，已失效或已投递的更新不要重新发送。",
+        )
 
     def _presence(self) -> tuple[IMPresenceSnapshot, ...]:
         im = self.runtime.im_runtime
@@ -103,6 +173,8 @@ class SessionDeliveryService:
             )
         target = str(args.get("target_session_id", ""))
         if not target:
+            if "update_event_id" in args:
+                raise self._unavailable_notice()
             if not self.may_introduce(source, run_id):
                 raise ConversationAccessError(
                     "target_missing", "请选择 list_conversations 返回的目标会话。"
@@ -203,13 +275,29 @@ class SessionDeliveryService:
             request["auto_qq"] = True
             selected = self._preferred_qq(target)
             request["destination_id"] = selected.destination_id if selected else None
-        with self._publishing_attachments(request):
-            row = self.store.submit(
-                f"{source}:{run_id}:{call_id}",
-                request,
-                im_binding_id=self._binding_id(selected, target_created_at),
-                target_created_at=target_created_at,
-            )
+        notice = "update_event_id" in args
+        with self._publishing_attachments(request), self.contact_lock if notice else nullcontext():
+            if notice:
+                event_id = args["update_event_id"]
+                if (
+                    not isinstance(event_id, str)
+                    or event_id not in (self._update_notices or {})
+                    or not self.contact_allowed(source)
+                    or not self.may_share_update(source, run_id, event_id)
+                ):
+                    raise self._unavailable_notice()
+                request["update_event_id"] = event_id
+            try:
+                row = self.store.submit(
+                    f"{source}:{run_id}:{call_id}",
+                    request,
+                    im_binding_id=self._binding_id(selected, target_created_at),
+                    target_created_at=target_created_at,
+                )
+            except ValueError as exc:
+                if str(exc) == "update_event_claimed":
+                    raise self._unavailable_notice() from exc
+                raise
         self._wake_receipts.set()
         return self.receipt(row)
 
@@ -335,18 +423,57 @@ class SessionDeliveryService:
                 return
             self._deliver(row)
 
+    def update_idle(self) -> bool:
+        with self._update_lock:
+            if self._inflight:
+                return False
+        return not self.store.has_pending_work()
+
+    def reserve_update(self, attempt_id: str) -> bool:
+        with self._update_lock:
+            if self._update_owner is not None or self._inflight:
+                return False
+            self._update_owner = attempt_id
+            return True
+
+    def release_update(self, attempt_id: str) -> None:
+        with self._update_lock:
+            if self._update_owner == attempt_id:
+                self._update_owner = None
+                self._wake_im.set()
+                self._wake_receipts.set()
+
+    @contextmanager
+    def _delivery_slot(self) -> Iterator[bool]:
+        with self._update_lock:
+            admitted = self._update_owner is None
+            if admitted:
+                self._inflight += 1
+        try:
+            yield admitted
+        finally:
+            if admitted:
+                with self._update_lock:
+                    self._inflight -= 1
+
     def _drain_feedback(self) -> None:
         for row in self.store.pending_feedback():
             if self._stop.is_set():
                 return
-            self._report_failure(row)
+            with self._delivery_slot() as admitted:
+                if not admitted:
+                    return
+                self._report_failure(row)
 
     def _deliver(self, row: dict[str, Any]) -> None:
-        if row["conversation_state"] == "queued" and row["request"].get("first_contact"):
-            with self.contact_lock:
+        with self._delivery_slot() as admitted:
+            if not admitted:
+                return
+            if row["conversation_state"] == "queued" and row["request"].get("first_contact"):
+                with self.contact_lock:
+                    self._deliver_ready(row)
+            else:
                 self._deliver_ready(row)
-        else:
-            self._deliver_ready(row)
 
     def _resolve_first_target(self, row: dict[str, Any]) -> bool:
         """Resolve at delivery time. A newly published conversation already contains its greeting."""
@@ -397,47 +524,41 @@ class SessionDeliveryService:
         request = row["request"]
         did = row["delivery_id"]
 
-        def close(reason: str, state: str) -> None:
-            if expected == "queued":
-                self._recover_receipt(row)
-            current = self.store.get(did)
-            self.store.update(
-                did,
-                expected_im_state=row["im_state"],
-                conversation_state=state
-                if current["conversation_state"] == "queued"
-                else current["conversation_state"],
-                im_state="cancelled" if current["im_state"] == "pending" else current["im_state"],
-                error=reason,
-            )
-
         repair = row["im_state"] in {"delivered", "unknown", "sending"}
         if not repair and not self.contact_allowed(request["source_session_id"]):
-            close("contact_paused", "cancelled")
+            self._close_delivery(row, "contact_paused", "cancelled")
             return
         if not repair and not self.runtime.persistent_session_manager.exists(
             request["source_session_id"]
         ):
-            close("source_missing", "cancelled")
+            self._close_delivery(row, "source_missing", "cancelled")
             return
         # A possibly delivered IM still needs its eventual conversation copy.
         # Expiry bounds new external sends, not persistence of an existing send.
         if datetime.now(UTC) >= datetime.fromisoformat(row["expires_at"]) and row[
             "im_state"
         ] not in {"delivered", "unknown", "sending"}:
-            close("delivery_expired", "expired")
+            self._close_delivery(row, "delivery_expired", "expired")
             return
+        if not repair and "update_event_id" in request:
+            with self.contact_lock:
+                if self._update_notices is None:
+                    # A restart can open the outbox before host reconciliation.
+                    return
+                if not self._notice_allowed(request):
+                    self._close_delivery(row, "update_event_unavailable", "cancelled")
+                    return
         runtime = self.runtime
         if request.get("first_contact") and not request["target_session_id"]:
             if runtime.agent_runtime is None:
                 return
             if repair:
                 if not runtime.persistent_session_manager.exists(did):
-                    close("legacy_target_unresolved", "failed")
+                    self._close_delivery(row, "legacy_target_unresolved", "failed")
                     return
                 self.store.bind_first_target(did, did, None)
             elif not self._resolve_first_target(row):
-                close("only_archived_conversations", "cancelled")
+                self._close_delivery(row, "only_archived_conversations", "cancelled")
                 return
             row = self.store.get(did, include_identity=True)
             request = row["request"]
@@ -457,7 +578,7 @@ class SessionDeliveryService:
         except SessionPersistError:
             logger.warning("delivery_waiting_for_storage delivery_id=%s", did, exc_info=True)
         except (ConversationAccessError, SessionNotFoundError, AgentError, AttachmentError) as exc:
-            close(str(exc), "failed")
+            self._close_delivery(row, str(exc), "failed")
         except ValueError as exc:
             if str(exc) != "history_changed":
                 raise
@@ -494,6 +615,7 @@ class SessionDeliveryService:
                         not repair
                         and (
                             not self.contact_allowed(request["source_session_id"])
+                            or not self._notice_allowed(request)
                             or datetime.now(UTC) >= datetime.fromisoformat(current["expires_at"])
                         )
                     )
@@ -655,12 +777,13 @@ class SessionDeliveryService:
                 and result.error_kind in {"provider_unavailable", "runtime_stopped"}
             )
             with self.contact_lock:
-                paused = retry and self.store.get(did)["error"] == "contact_paused"
+                error = self.store.get(did)["error"] if retry else None
+                cancelled = error in {"contact_paused", "update_event_unavailable"}
                 self.store.update(
                     did,
-                    im_state=("cancelled" if paused else "pending") if retry else result.outcome,
+                    im_state=("cancelled" if cancelled else "pending") if retry else result.outcome,
                     provider_receipt=result.provider_message_id,
-                    error="contact_paused" if paused else result.error_kind,
+                    error=error if cancelled else result.error_kind,
                 )
 
         def claim() -> bool:
@@ -668,6 +791,7 @@ class SessionDeliveryService:
                 current = self.store.get(did)
                 return (
                     self.contact_allowed(request["source_session_id"])
+                    and self._notice_allowed(request)
                     and datetime.now(UTC) < datetime.fromisoformat(current["expires_at"])
                     and self.store.claim_im(did)
                 )
@@ -692,7 +816,9 @@ class SessionDeliveryService:
                     text_format="markdown",
                     can_send=lambda: (
                         self.contact_allowed(request["source_session_id"])
-                        and self.store.get(did)["error"] != "contact_paused"
+                        and self._notice_allowed(request)
+                        and self.store.get(did)["error"]
+                        not in {"contact_paused", "update_event_unavailable"}
                         and datetime.now(UTC) < datetime.fromisoformat(row["expires_at"])
                         and self.runtime.persistent_session_manager.exists(
                             request["target_session_id"]

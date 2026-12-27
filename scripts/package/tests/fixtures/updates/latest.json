@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "product": "agent-friend",
+  "channel": "stable",
+  "platform": "windows-x86_64",
+  "version": "0.4.8",
+  "buildId": "20261227T000000Z-abcdef012345-12345678",
+  "notes": "Faster chat history.",
+  "installer": {
+    "name": "agent-friend_0.4.8_windows_x64-setup.exe",
+    "size": 16,
+    "sha256": "7f5c03cb1c6c1f9da1a27dc6244a4ecf09870eb84589954eecec05ca6b1de7e6",
+    "url": "https://github.com/A1m233/agent-friend/releases/download/v0.4.8/agent-friend_0.4.8_windows_x64-setup.exe",
+    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZzZPQythUlNUc1NkNkVNdWw2RUtTeVJRUzRubkxQMFhPWVRPU0p2M0lVY2N6dkZlb01HOVc0NVRvMlhSSE9tN1RwRG83WVJVNTBQbDJFRklHZVBkVTE0Rnp2WGV1MlFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzAyMzY3CWZpbGU6YWdlbnQtZnJpZW5kXzAuNC44X3dpbmRvd3NfeDY0LXNldHVwLmV4ZQo3NzZHRjNYQTVXQVNYZE45T3BzL2NtVnVlMVVYU2dSRU44TERiU1RuL1lLZXNpeExxS01pSXllK3Jmem50UVB3NDZHejJMTUc5OWZrZ09PbHVWcHBEZz09Cg=="
+  }
+}

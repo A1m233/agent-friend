@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, createElement } from "react";
+import { Activity, act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeCredentialGroupSnapshot } from "@/lib/runtime-config";
@@ -55,6 +55,28 @@ afterEach(async () => {
 });
 
 describe("runtime credential navigation", () => {
+  it("keeps the restart blocker on a hidden workspace until the credential is actually persisted", async () => {
+    const render = (mode: "hidden" | "visible") =>
+      act(async () => root.render(createElement(Activity, { mode, children: createElement(RuntimeConfigPanel) })));
+    const blocked = () => !!container.querySelector('[data-update-blocked="true"]');
+    await render("visible");
+    await click(button("编辑DeepSeek凭据"));
+    expect(blocked()).toBe(false);
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="DeepSeek API Key 新值"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "test-key");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await render("hidden");
+    expect(blocked()).toBe(true);
+    await render("visible");
+    state.applyGroup.mockResolvedValue({
+      ...state.groups[0], operation: { phase: "idle", persisted: true, applied: true },
+    });
+    await click([...container.querySelectorAll("#runtime-credential-deepseek button")].find((el) => el.textContent?.includes("保存此组"))!);
+    expect(blocked()).toBe(false);
+  });
+
   it("preserves a credential draft across collapse and tab changes and saves through the existing API", async () => {
     await click(button("编辑DeepSeek凭据"));
     const input = container.querySelector<HTMLInputElement>('input[aria-label="DeepSeek API Key 新值"]')!;

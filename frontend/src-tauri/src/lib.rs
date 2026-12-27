@@ -10,6 +10,8 @@ use tauri::{
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
+mod app_updates;
+pub use app_updates::handoff::run_internal as run_update_handoff;
 mod autostart;
 mod avatar_models;
 mod bubble_window;
@@ -634,6 +636,7 @@ fn plan_window_reveal(is_visible: bool, is_minimized: bool) -> WindowRevealPlan 
 ///
 /// 019 · 由 `show_and_focus_chat` 抽象为通用版（chat / settings 复用同款加料）。
 fn show_and_focus(app: &tauri::AppHandle, label: &'static str) -> Result<(), String> {
+    app_updates::user_activation(app);
     let app_clone = app.clone();
     app.run_on_main_thread(move || {
         if exit_windows::closing() {
@@ -848,6 +851,7 @@ fn open_voice_call_with_start(
     req: Option<VoiceStartRequest>,
 ) -> Result<(), String> {
     if let Some(req) = req {
+        app_updates::windows::invalidate(&app);
         state.set_pending_start(req)?;
     }
     show_and_focus(&app, "voice-call")
@@ -907,6 +911,7 @@ fn setup_live2d_debugger_window(app: &tauri::AppHandle) -> tauri::Result<()> {
 /// menu event handler）。tray toggle 只控制窗口 show/hide，不改桌宠尺寸偏好。
 #[tauri::command]
 fn hide_pet(app: tauri::AppHandle) -> Result<(), String> {
+    app_updates::user_activation(&app);
     pet_display_recovery::set_desired_visibility(&app, false, "hide-command")
 }
 
@@ -1124,6 +1129,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     let _ = open_help_and_feedback(app);
                 }
                 Some(TrayMenuAction::TogglePet) => {
+                    app_updates::user_activation(app);
                     if let Err(error) = pet_display_recovery::toggle_visibility(app) {
                         log::warn!("toggle pet visibility failed: {error}");
                     }
@@ -1427,6 +1433,7 @@ pub fn run() {
                     "autostart": args.iter().any(|arg| arg == "--autostart"),
                 }),
             );
+            app_updates::user_activation(app);
             if onboarding::activate(app, &args) {
                 return;
             }
@@ -1463,6 +1470,8 @@ pub fn run() {
             desktop_owner.clone(),
         ))
         .manage(bubble_window::BubbleState::default())
+        .manage(app_updates::Updates::default())
+        .manage(app_updates::windows::WindowFence::default())
         .manage(notification_sound::NotificationSoundState::default())
         .manage(PetOverlayState::default())
         .manage(PetWebviewState::default())
@@ -1573,6 +1582,9 @@ pub fn run() {
         pet_render_evidence::record_pet_render_sample,
         pet_render_evidence::mark_pet_render_incident,
         pet_render_evidence::get_pet_render_evidence_status,
+        app_updates::get_app_update_status,
+        app_updates::app_update_action,
+        app_updates::windows::app_update_window_reply,
         settings::get_setting,
         settings::set_setting,
         runtime_config::get_runtime_config_status,
@@ -1691,6 +1703,9 @@ pub fn run() {
         pet_render_evidence::record_pet_render_sample,
         pet_render_evidence::mark_pet_render_incident,
         pet_render_evidence::get_pet_render_evidence_status,
+        app_updates::get_app_update_status,
+        app_updates::app_update_action,
+        app_updates::windows::app_update_window_reply,
         settings::get_setting,
         settings::set_setting,
         runtime_config::get_runtime_config_status,
@@ -1753,6 +1768,9 @@ pub fn run() {
                 manager.record_tauri_window_event(window, event);
             }
             if matches!(event, tauri::WindowEvent::Focused(true)) {
+                if window.label() != "pet" {
+                    app_updates::user_activation(window.app_handle());
+                }
                 permissions::schedule_refresh(
                     window.app_handle(),
                     permissions::manager::PermissionRefreshReason::Focused,
@@ -2011,6 +2029,9 @@ pub fn run() {
                 {
                     log::error!("model credential cleanup pending: {error}");
                 }
+                if app_updates::bootstrap(&handle, recovered).await {
+                    return;
+                }
                 if let Err(error) = maintenance::open() {
                     data_migration::coordinator::mark_startup_blocked(&handle, &error);
                     supervisor.finish_bootstrap();
@@ -2019,6 +2040,7 @@ pub fn run() {
                 }
                 data_migration::coordinator::mark_startup_complete(&handle);
                 supervisor.finish_bootstrap();
+                app_updates::start(&handle);
                 push_subscriber::spawn_push_subscriber(
                     &handle,
                     bridge_base_url(),
@@ -2087,17 +2109,19 @@ pub fn run() {
                     log::error!("pet overlay startup fail-open failed: {error}");
                 }
                 reconcile_pet_overlay(app.handle(), "setup", true);
-                let before = pet_render_evidence::window_state(&pet);
-                let result = pet.show();
-                pet_render_evidence::operation(
-                    &pet,
-                    "visibility",
-                    "startup-show",
-                    before,
-                    result.is_ok(),
-                );
-                if let Err(error) = result {
-                    log::warn!("pet overlay startup show failed: {error}");
+                if !app_updates::handoff::restore_windows(app.handle()) {
+                    let before = pet_render_evidence::window_state(&pet);
+                    let result = pet.show();
+                    pet_render_evidence::operation(
+                        &pet,
+                        "visibility",
+                        "startup-show",
+                        before,
+                        result.is_ok(),
+                    );
+                    if let Err(error) = result {
+                        log::warn!("pet overlay startup show failed: {error}");
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -2142,6 +2166,7 @@ pub fn run() {
                 );
             }
             if let tauri::RunEvent::ExitRequested { code, .. } = &event {
+                app_updates::stop(app_handle);
                 // No code path vetoes this application's ExitRequested. Revoke
                 // in-flight restarts before their callbacks can publish Ready.
                 exit_runtime_service_supervisor.cancel_startup();

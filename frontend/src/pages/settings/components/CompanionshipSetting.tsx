@@ -47,7 +47,7 @@ export function CompanionshipSetting() {
     catch (reason) { toast.error("自主活动状态未改变", { description: String(reason) }); }
     finally { setBusy(false); }
   };
-  return <div className="flex flex-col gap-4">
+  return <div data-update-blocked={busy || editing !== null} className="flex flex-col gap-4">
     <SettingsRow label="自主陪伴">
       {status ? <Switch checked={status.enabled} disabled={busy}
         aria-label="开启自主陪伴" onCheckedChange={(enabled) => void control(enabled ? "enable" : "disable")} />

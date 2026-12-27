@@ -204,7 +204,7 @@ def test_session_store_injection_registers_history_tool(
     registry = make_default_registry(session_store=NullSessionStore())
 
     tools = registry.all_tools()
-    assert len(tools) == len(BASE_TOOL_NAMES) + 9
+    assert len(tools) == len(BASE_TOOL_NAMES) + 10
     history = registry.get("recall_past_chats")
     assert isinstance(history, ConversationHistoryTool)
     recovery = registry.get("recover_tool_result")
@@ -233,6 +233,7 @@ def test_both_key_and_store_registers_both_tools(monkeypatch: pytest.MonkeyPatch
         "send_conversation_message",
         "manage_companionship",
         "schedule_next_wake",
+        "manage_app_update",
     }
 
 

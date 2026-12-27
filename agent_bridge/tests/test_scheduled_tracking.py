@@ -112,6 +112,7 @@ def test_two_terminals_survive_sqlite_writer_and_next_plan_point(
                 tracker.track(key, run)
             if locked:
                 wait_for(lambda: tracker.diagnostics()["pending"] == 2)
+                assert not tracker.update_idle()
                 assert tracker.capacity() == 0
                 assert tracker.diagnostics()["last_error"] == "OperationalError"
                 assert tracker.diagnostics()["oldest_pending_at"]
@@ -128,6 +129,7 @@ def test_two_terminals_survive_sqlite_writer_and_next_plan_point(
             assert previous.started_at == handles[item.id].snapshot().started_at
             assert previous.finished_at == handles[item.id].snapshot().finished_at
         assert tracker.diagnostics()["pending"] == 0
+        assert tracker.update_idle()
         assert not tracker.diagnostics()["last_error"]
     finally:
         assert tracker.stop()

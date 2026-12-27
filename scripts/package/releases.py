@@ -16,6 +16,7 @@ from typing import Any
 from install_contract import InstallerVerificationInputs
 from native_symbols import validate_release_symbols
 from source_checkout import validate_main_at_build
+from update_artifacts import UpdateSigning, verify_updates, write_updates
 from versioning import SemVer
 
 FORMAL_DISTRIBUTIONS = {"ordinary", "trusted-beta"}
@@ -155,6 +156,13 @@ def _require_stable_source(manifest: dict[str, Any]) -> None:
     if (
         manifest["distribution"] != "ordinary"
         or manifest.get("release_channel") != "stable"
+        or manifest.get("profile_id", "production") != "production"
+        or manifest.get("product") != "agent-friend"
+        or manifest.get("platform") != "windows-x64"
+        or manifest.get("build_mode") != "formal"
+        or manifest.get("sensitive") is not False
+        or manifest.get("publishable") is not True
+        or source.get("dirty") is not False
         or version.prerelease
         or version.build
     ):
@@ -199,7 +207,9 @@ def verify_stable_release(directory: Path, releases_root: Path) -> dict[str, Any
     checksum = (directory / f"{name}.sha256").read_text(encoding="ascii")
     if checksum != f"{installer['sha256']}  {name}\n":
         raise RuntimeError("stable-source: installer checksum file mismatch")
-    return {key: manifest[key] for key in ("version", "build_id", "source", "installer")}
+    report = {key: manifest[key] for key in ("version", "build_id", "source", "installer")}
+    report["app_update"] = verify_updates(directory / name, manifest)
+    return report
 
 
 def discover_formal_releases(releases_root: Path) -> tuple[list[ReleaseRecord], list[str]]:
@@ -251,6 +261,7 @@ def publish_installer(
     releases_root: Path,
     manifest: dict[str, Any],
     local_test: bool,
+    signing: UpdateSigning | None = None,
 ) -> Path:
     validate_release_symbols(releases_root, manifest)
     version = str(manifest["version"])
@@ -265,6 +276,8 @@ def publish_installer(
     )
     if final_dir.exists():
         raise RuntimeError(f"release artifact already exists and is immutable: {final_dir}")
+    if (not local_test and distribution == "ordinary") != (signing is not None):
+        raise RuntimeError("update signing is required exclusively for public stable installers")
     final_dir.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".publish-", dir=final_dir.parent))
     try:
@@ -279,6 +292,8 @@ def publish_installer(
             "sha256": digest,
         }
         (temporary / f"{name}.sha256").write_text(f"{digest}  {name}\n", encoding="ascii")
+        if signing is not None:
+            write_updates(setup, manifest, signing)
         (temporary / "release.json").write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
@@ -294,7 +309,11 @@ def publish_installer(
                 "provider credentials and rebuild.\n",
                 encoding="utf-8",
             )
-        validate_release_directory(temporary, formal=not local_test, releases_root=releases_root)
+        published = validate_release_directory(
+            temporary, formal=not local_test, releases_root=releases_root
+        )
+        if signing is not None:
+            verify_updates(setup, published)
         temporary.rename(final_dir)
         return final_dir / name
     except Exception:

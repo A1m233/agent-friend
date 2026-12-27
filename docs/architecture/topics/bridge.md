@@ -55,6 +55,16 @@ sequenceDiagram
 | [受控就绪查询][py:BridgeLifecycleController.readiness] | `/internal/lifecycle/readiness` 校验管理令牌，返回服务构建身份、运行实例和 `accepting`。已停止接单时可返回 `not_ready`。[迁移管理实例][migration]返回 `maintenance` 和 `accepting=false`，只注册生命周期与迁移路由，不提供 `/healthz`。 |
 | [受控退出][py:BridgeLifecycleController.shutdown] | 等[调度器排空工作][execution]，超时返回 409，只有成功排空并且回调可用时才触发退出。配置重启超时后能否恢复接收由[桌面主管与原实例][desktop]共同核实。应用退出时撤销恢复资格，等待后台恢复与维护收尾，停止分派、投递、IM 和执行等服务，核对工作线程退出后[关闭共享资源][py:BridgeRuntime.close]。 |
 
+## 对话里要求更新，什么时候能重启？
+
+桌面聊天和本人 QQ 共用[本机更新工具][py:AppUpdateRelay.invoke]。Bridge [核对请求来源][py:UpdateOrigin.capture]，将会话、执行和工具调用关联到本轮已采纳的真人输入。QQ 还要核对原绑定。安装请求锁定目标版本。内心活动、定时任务和历史引用都不能代替用户授权。
+
+`app_update_requested` 只提醒[原生订阅者][native]来取请求。首次连接和重连时，[宿主][update-host]也会同步更新快照并补查待办。[内部接口][py:register_routes]核对管理令牌和 Bridge 实例，每个请求只领取一次。完成回执丢失时可重送回执，执行结果不明时先查状态。宿主快照按更新服务自己的 `revision` 取新值，供[内心活动][companion]读取有效事件。
+
+工具返回 `accepted` 只表示宿主已受理。[交接前复核][py:AppUpdateRelay.install_status]要求原输入仍有效、本轮正常结束且工具执行后的最终回复已落盘。QQ 还要确认原绑定的这段回复已发出。实例替换、目标变化、取消或超时都会使原请求失效。
+
+应用运行期间，手动安装和锁屏自动安装都要通过[服务检查][py:BridgeUpdateGuard.check]。检查绑定本次安装尝试、服务实例和启动代次。准备阶段暂停接收新工作，交接前再次核对执行、审批、命令、收件、投递和调度。遇到阻塞或状态未知时推迟，撤销或超时释放本次占用。锁屏自动安装另查近期交互和即将到期的工作。启动时安装、服务退出与升级结果见[构建、安装与更新][packaging]。
+
 ## 同一句话从不同入口进来，历史和回包有什么区别？
 
 | 入口 | 历史和输入来源 | 调用方收到什么 |
@@ -127,6 +137,7 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 
 ## 可复查的边界
 
+- 更新交接看[实例、来源、领取与回复确认][update-relay-tests]和[新工作到达、延迟响应与超时释放][update-guard-tests]。
 - [恢复中退出][py:test_shutdown_during_recovery_never_starts_the_dispatcher]与[受控关闭][py:test_shutdown_calls_callback_only_after_successful_drain]覆盖定时分派和退出时机。
 - [响应头、首帧、正文和满队列断流][py:test_stream_loss_releases_session_without_another_read]核对断开后同会话的下一项工作能否实际开始并完成。
 - [启动目标校验与重复提交][startup-tests]、[普通收件丢失响应][py:test_input_receipts_survive_lost_ack_and_expired_draft]和[两种 OpenAI 会话模式及流内错误][openai-tests]区分请求入口。
@@ -144,6 +155,16 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 [im]: im.md
 [scheduling]: scheduling.md
 [desktop]: desktop-runtime.md
+[packaging]: packaging.md
+[companion]: companionship.md
+[py:AppUpdateRelay.invoke]: ../../../agent_bridge/src/agent_bridge/app_updates/relay.py
+[py:UpdateOrigin.capture]: ../../../agent_bridge/src/agent_bridge/app_updates/origin.py
+[py:register_routes]: ../../../agent_bridge/src/agent_bridge/app_updates/routes.py
+[py:AppUpdateRelay.install_status]: ../../../agent_bridge/src/agent_bridge/app_updates/relay.py
+[py:BridgeUpdateGuard.check]: ../../../agent_bridge/src/agent_bridge/app_updates/guard.py
+[update-host]: ../../../frontend/src-tauri/src/app_updates/services.rs
+[update-relay-tests]: ../../../agent_bridge/tests/test_app_update_relay.py
+[update-guard-tests]: ../../../agent_bridge/tests/test_app_update_guard.py
 [migration]: migration.md
 [voice]: voice.md
 [frontend]: frontend-state.md

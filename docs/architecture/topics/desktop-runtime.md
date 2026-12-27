@@ -29,7 +29,9 @@ flowchart TD
     Recover -->|无法安全恢复| Blocked["阻止普通启动，显示本机恢复页"]
     Recover -->|无需恢复或已结清| Settings["核实设置，完成兼容写回与凭据清理"]
     Settings -->|无法安全读取设置| Blocked
-    Settings -->|成功| Open["开放普通写入和服务启动"]
+    Settings -->|成功| Update{"已有可在启动时安装的新版？"}
+    Update -->|无或推迟| Open["开放普通写入和服务启动"]
+    Update -->|允许并完成交接| Restart["退出，等待安装和重启"]
     Open --> Assets["异步准备桌宠资源"]
     Open --> Bridge["进入常规 Bridge 启动路径"]
     Bridge -->|核实普通实例就绪| Push["连接该实例的推送"]
@@ -105,6 +107,16 @@ Windows 先挂起子进程，绑定服务专属 Job Object，安装版还要绑�
 
 Windows 的桌宠透明窗覆盖虚拟桌面。[退出时撤窗][withdraw]在主线程进入清理前执行，先禁止迟到的显示和交互请求，隐藏桌宠、气泡，恢复穿透并撤下置顶，再收起其他窗口。退出请求和最终退出都执行，覆盖直接结束事件循环的路径。窗口撤下、服务接受关闭和进程退出分别确认。退出期间不依赖 WebView 回调恢复鼠标穿透。
 
+## 应用更新何时可以重启？
+
+[桌面壳的更新模块][updates]为设置和对话提供同一份状态。只有 [Windows x64 普通正式版][package]参与。主实例启动后检查一次，以后每 6 小时检查，用户也可主动检查。托盘唤出和服务重连只读取现状。用户开启自动更新后，宿主准备已验证的安装包。
+
+- **启动时**，在放行服务和普通写入前，核对上次已备好的包、供电、更新偏好和安装身份。刚恢复过数据、已接收用户操作或正在核实上次更新时，继续正常启动。
+- **运行中**，只有包已就绪且 Windows 会话明确锁屏，才安排[安装条件复核][update-install]。连续锁屏满 5 分钟后，检查外接电源、最近 10 分钟的桌面和本人 QQ 交互、未来 10 分钟的任务和提醒。忙碌时每分钟重试。解锁或休眠使原等待失效。
+- **手动更新**，只授权请求中的目标版本，免去锁屏、外接电源和近期交互限制。对话发起的请求还要等发起轮完成，核对实际送达情况。受阻后由用户重新发起。
+
+运行期间，两种入口都先检查工作和维护状态。[窗口][update-windows]保留草稿并可在新输入到达时否决，[服务][update-guard]短暂预留空闲状态，期间仍可持久接收 QQ 消息。交接前再次核对预留、身份和安装条件。任何一方不确定就释放本次准备，保留现有工作。只有收到本次提交的[交接进程][handoff]可以等待原实例退出并运行安装器。重启恢复原窗口的显示意图，核对活动安装与预期服务后才能报告成功。
+
 ## 自启与后台在线分别由谁控制？
 
 [开机自启][autostart]仅向 Windows 非调试构建的主工作区开放。启用时规范化当前用户的启动命令并附带 `--autostart`，写完回读系统状态。命令规范化失败时尝试撤销。其他平台或调试构建返回不支持。
@@ -125,6 +137,11 @@ Windows 的桌宠透明窗覆盖虚拟桌面。[退出时撤窗][withdraw]在主
 [cost]: data-access-performance.md
 [main]: ../../../frontend/src-tauri/src/main.rs
 [shell]: ../../../frontend/src-tauri/src/lib.rs
+[updates]: ../../../frontend/src-tauri/src/app_updates/mod.rs
+[update-install]: ../../../frontend/src-tauri/src/app_updates/install.rs
+[update-windows]: ../../../frontend/src-tauri/src/app_updates/windows.rs
+[update-guard]: ../../../frontend/src-tauri/src/app_updates/services/guard.rs
+[handoff]: ../../../frontend/src-tauri/src/app_updates/handoff/worker.rs
 [withdraw]: ../../../frontend/src-tauri/src/exit_windows.rs
 [identity]: ../../../frontend/src-tauri/src/desktop_instance.rs
 [gate]: ../../../frontend/src-tauri/src/startup_instance_gate.rs

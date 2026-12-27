@@ -750,6 +750,19 @@ async fn apply_current_recovery_visibility(
     receiver.await.map_err(|error| error.to_string())?
 }
 
+// The physical window is hidden during lock/display recovery even when the user
+// wants the pet visible. Preserve the user's setting across an update restart.
+#[cfg(windows)]
+pub(crate) fn desired_visibility(app: &tauri::AppHandle) -> Option<bool> {
+    app.try_state::<crate::PetOverlayState>().and_then(|state| {
+        state
+            .inner
+            .lock()
+            .ok()
+            .map(|guard| guard.display_recovery.desired_visible)
+    })
+}
+
 pub(crate) fn set_desired_visibility(
     app: &tauri::AppHandle,
     visible: bool,

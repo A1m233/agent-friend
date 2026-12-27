@@ -7,6 +7,7 @@
  */
 
 import { create } from "zustand";
+import { submissionsPaused } from "@/lib/app-updates/windowBlockers";
 import { openComposerSession, resetComposerSession, useComposerSessionStore } from "./composerSession";
 import { logRunStop } from "@/services/runStop/diagnostics";
 import { EventType, type BaseEvent } from "@ag-ui/core";
@@ -670,6 +671,10 @@ const delivery = createChatInputDelivery({
   },
 });
 const pendingInputs = delivery.pending;
+
+export function hasPendingChatInputs(): boolean {
+  return pendingInputs.size > 0;
+}
 
 function submitPreparedInput(
   input: ChatInput, userMessage: ChatMessage, onDelivery?: PendingInput["onDelivery"],
@@ -1855,6 +1860,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 
   send(text, attachments = [], references = []) {
+    if (submissionsPaused()) return { accepted: false, reason: "busy" };
     const currentId = get().currentSessionId;
     if (currentId && get().readOnlySessionIds[currentId]) return { accepted: false, reason: "read-only" };
     const trimmed = text.trim();
@@ -1993,6 +1999,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 
   async editResendLatest(text, attachments, optimisticAttachments, references) {
+    if (submissionsPaused()) return "rejected";
     const trimmed = text.trim();
     const state = get();
     const editing = state.editingMessage;

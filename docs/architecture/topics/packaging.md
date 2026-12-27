@@ -1,6 +1,6 @@
 # 桌面构建、安装与版本更新
 
-**桌面程序通过手动运行安装包更新。** 判断“我已经更新了吗”要分别核对三件事。公开 Release 说明发布了哪个版本，安装事务记录说明这台机器成功安装了哪份构建，桌面壳与服务的身份说明它们正在运行哪份代码。公开指南可以独立更新，指南变新不会改变桌面版本。
+**有更新入口的 Windows x64 公开稳定安装版**可从设置或对话发起更新，也可开启自动更新。还没有入口的旧版需要先手动安装一次。判断“我已经更新了吗”要分别核对三件事。公开 Release 说明发布了哪个版本，安装事务记录说明这台机器成功安装了哪份构建，桌面壳与服务的身份说明它们正在运行哪份代码。公开指南可以独立更新，指南变新不会改变桌面版本。
 
 ## 开发环境能验证到哪一步？
 
@@ -42,9 +42,19 @@
 
 隔离结果不覆盖用户机器上的真实升级、交互式语言选择或其他平台。按[验收边界][integrity-rule]，真实生产覆盖还需核对本机安装与目标候选，并有针对该次操作的明确授权。
 
-## 发布新版后，这台电脑会自动升级吗？
+## 哪些发布内容能让客户端识别新版？
 
-GitHub 上发布新版后，用户需要自行下载安装器并运行。发布前按原始构建记录[离线复核][py:verify_stable_release]稳定包的主干来源、Guide 基线、矩阵摘要、安装器校验文件与符号归档。[发布约定][release-policy]要求标签指向打包提交，变更说明以上一正式打包版本为起点。仅发布已验证的制品无需重新构建。
+稳定版构建用[同一份用户说明][py:parse_release_notes]生成发布页正文和更新清单中的目标版本摘要。按[发布约定][release-policy]，从同平台、同渠道上一交付版写起，说明实际使用变化、操作要求和限制。若上一公开版更早，额外标明补充区间。源码差异、构建身份、校验数据与验证范围放在折叠附录中。修订历史正文保留已签名的摘要快照。
+
+[正式打包][py:write_updates]在安装器字节确定后签名，再对包含版本、构建 ID、安装器地址、大小、摘要和签名的 `latest.json` 单独签名。私钥只在发布机使用。发布前用可信公钥[离线复核][py:verify_stable_release]原始主干来源、Guide 基线、矩阵摘要、安装器校验文件与符号归档，并[核对两份签名和说明][py:verify_updates]。标签须指向打包提交。公开附件只有安装器、校验文件、更新清单和两份签名。`release.json` 与调试符号留在本地。旧制品缺少这些证据时，不能直接作为可更新版本发布。
+
+## 发布以后，什么时候会自动安装？
+
+[桌面宿主][updates]仅对已核实的 `production` 普通正式稳定版启用更新，要求内置公钥和可用的本机更新记录。即使使用日常安装身份，本机测试包和定向内测也不参与。设置和[对话请求][external]读取同一份宿主状态。自动更新默认关闭，主动告知是另一项偏好。
+
+1. **检查与准备。** 宿主启动后和运行期间定期[检查固定发布源][feed]。清单通过验签、产品、平台、渠道与版本检查后，才接受严格高于本机版本的候选。检查失败不能解释为已经最新。开启自动更新或收到本次安装请求后，宿主[下载并校验安装器][cache]。下载中断或校验失败的文件不能执行。
+2. **选择时机。** [安装调度][install]在启动开放输入前可使用已准备的包，不等待网络。进入日常使用后，自动安装要求持续锁屏、外接电源及窗口和服务均允许重启。未就绪时推迟，解锁或条件失效时撤销等待。手动请求不要求锁屏，仍须保护进行中的工作和未保存输入。运行期间的交接见[桌面运行时][desktop]。
+3. **交给安装器。** [交接进程][worker]核实宿主与已锁定的安装器。磁盘记录仅用于恢复，必须收到本次宿主最终确认并等它退出，才能再次核验并静默启动安装器。重启依据安装事务和当前程序身份。记录失败的目标不会循环自动重装，用户可以手动重试。
 
 ## 覆盖安装到哪一步才算成功？
 
@@ -61,15 +71,20 @@ GitHub 上发布新版后，用户需要自行下载安装器并运行。发布�
 
 启动时，[桌面壳][install-contract]核对自身内嵌身份、活动回执和载荷清单，逐文件校验后再复核回执。身份或文件不符时拒绝使用该载荷，不回退到旧固定目录。[服务管理器][supervisor]还会核对[服务就绪身份][py:readiness_identity]。运行进程归属和各阶段能证明的事实见[桌面运行时][desktop]。
 
+无论从应用内发起还是手动运行安装器，[宿主][updates]都要等本机历史确认版本前进、预期服务就绪并再次核实运行身份后，才记录升级成功。受理请求、下载完成或安装进程退出都不足以证明成功。首次安装、同版修复和失败回滚不会产生新的升级成功事件。
+
 ## “这次更新了什么”依据哪两个版本？
 
 [本机版本历史][history]在升级前验证旧回执和载荷。同版本修复沿用最近一次成功升级前的版本。历史还未补写时，运行时只从与活动回执匹配的已提交事务恢复。首次安装、证据不足、分发种类不兼容分别保留相应状态。
 
-[`get_product_info`][product-tool] 的 `versions` 只读取[本地事实][py:runtime_product_info]。[`changes` 查询][py:ProductInfoService.query]仅在前后都是可信的公开稳定构建且区间已知时，读取产品仓库中高于旧版、截至当前版本的[正式发布说明][py:GitHubProductReleases.fetch]。例如从 0.4.0 跳到 0.4.2，区间包含 0.4.1 和 0.4.2。同版修复后仍查这段。边界缺失、正文缺失、结果截断或网络失败会标记资料不完整或不可用，使用过期缓存时标明来源。该查询不会安装更新。
+[`get_product_info`][product-tool] 的 `versions` 只读取[本地事实][py:runtime_product_info]。[`changes` 查询][py:ProductInfoService.query]仅在前后都是可信的公开稳定构建且区间已知时，汇总高于旧版、截至当前版本的变化。例如从 0.4.0 跳到 0.4.2，区间包含 0.4.1 和 0.4.2。同版修复后仍查这段。[可用更新查询][py:ProductInfoService.available_changes]从当前版本算到宿主查到的目标版本，首次安装也能查询。
+
+两条路径共用[公开发布记录][py:GitHubProductReleases.fetch]和缓存，先[提取适用的用户正文][py:user_release_body]再应用长度限制。新版跳过技术附录，未分区的历史正文按原文读取。边界或正文缺失、版本重复、结果截断和网络失败都会标记资料不完整或不可用，过期缓存注明来源。目标版摘要不能代替整个升级区间。
 
 ## 可复查的回归
 
 - [打包测试][package-tests]、[来源固定][stable-tests]和[指南基线][guide-tests]覆盖错误来源、临时基线恢复、过期前端嵌入和旧制品复核。
+- [发布说明][notes-tests]、[签名与附件][update-tests]和[下载校验][download-tests]覆盖说明分区、清单与安装器的一致性、来源和内容不符时的拒绝。
 - [安装契约][contract-tests]和[矩阵测试][smoke-tests]覆盖版本关系、身份隔离、指纹变化、报告错配及缺失场景。安装助手与桌面壳的 Rust 测试随对应实现维护。
 - [版本查询测试][history-tests]覆盖跨版本、首次安装、缺失历史、离线缓存和非公开构建。
 
@@ -103,6 +118,15 @@ GitHub 上发布新版后，用户需要自行下载安装器并运行。发布�
 [py:build_installer_verification_inputs]: ../../../scripts/package/install_contract.py
 [py:verify_smoke_report_for_reuse]: ../../../scripts/package/installer_smoke.py
 [py:verify_stable_release]: ../../../scripts/package/releases.py
+[py:parse_release_notes]: ../../../scripts/package/release_notes.py
+[py:write_updates]: ../../../scripts/package/update_artifacts.py
+[py:verify_updates]: ../../../scripts/package/update_artifacts.py
+[updates]: ../../../frontend/src-tauri/src/app_updates/mod.rs
+[feed]: ../../../frontend/src-tauri/src/app_updates/download.rs
+[cache]: ../../../frontend/src-tauri/src/app_updates/download/cache.rs
+[install]: ../../../frontend/src-tauri/src/app_updates/install.rs
+[worker]: ../../../frontend/src-tauri/src/app_updates/handoff/worker.rs
+[external]: external-services.md
 [integrity-rule]: ../../../.cursor/rules/windows-installer-integrity.mdc
 [release-policy]: ../../../.cursor/skills/package-release/SKILL.md
 [py:_production_install_plan]: ../../../scripts/package/run.py
@@ -116,9 +140,14 @@ GitHub 上发布新版后，用户需要自行下载安装器并运行。发布�
 [product-tool]: ../../../agent/src/agent/tools/builtin/product_info/tool.py
 [py:runtime_product_info]: ../../../runtime_config/src/runtime_config/product_info.py
 [py:ProductInfoService.query]: ../../../agent/src/agent/product_info/service.py
+[py:ProductInfoService.available_changes]: ../../../agent/src/agent/product_info/service.py
+[py:user_release_body]: ../../../agent/src/agent/product_info/releases.py
 [py:GitHubProductReleases.fetch]: ../../../agent/src/agent/product_info/releases.py
 [package-tests]: ../../../scripts/package/test_package.py
 [stable-tests]: ../../../scripts/package/test_stable_release.py
+[notes-tests]: ../../../scripts/package/test_release_notes.py
+[update-tests]: ../../../scripts/package/test_update_artifacts.py
+[download-tests]: ../../../frontend/src-tauri/src/app_updates/download/tests.rs
 [guide-tests]: ../../../scripts/package/test_guide_baseline.py
 [contract-tests]: ../../../scripts/package/test_install_contract.py
 [smoke-tests]: ../../../scripts/package/test_installer_smoke.py

@@ -19,6 +19,7 @@ Set-Location (Join-Path $PSScriptRoot "..\..")
 # Skill command failures include the runtime's sanitized diagnostic facts.
 # Installer smoke reports scenario progress and fails any normal installer run exceeding 600s.
 # Stable builds pin freshly fetched origin/main. release-verify checks existing artifacts offline.
+# Installer/all --release require --release-notes PATH and protected update signing credentials.
 # Package writes preflight shell paths and relay through same-user Explorer if redirected.
 # The normal host repeats all checks; AppData overrides remain rejected.
 # Runtime builds enforce Guide provenance, companion hashes, and non-mutating helper load smoke.

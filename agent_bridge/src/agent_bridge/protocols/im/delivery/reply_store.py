@@ -104,6 +104,7 @@ class ReplyStore:
                     WHERE ready=1;
                 CREATE INDEX IF NOT EXISTS expired_replies ON replies(expires)
                     WHERE ready=1;
+                CREATE INDEX IF NOT EXISTS reply_origin ON replies(run_id, user_id);
                 CREATE TABLE IF NOT EXISTS reply_parts(
                     reply_id TEXT NOT NULL REFERENCES replies(id), slot TEXT NOT NULL,
                     ordinal INTEGER, payload TEXT, state TEXT NOT NULL, error TEXT,
@@ -161,6 +162,33 @@ class ReplyStore:
                 ).rowcount
                 == 1
             )
+
+    def confirmed_reply(
+        self, binding: IMSessionBinding, run_id: str, message_id: str, segment_id: str
+    ) -> bool:
+        """Require a completed text delivery to this exact bound input before restart."""
+        with self.connection() as db:
+            parts = db.execute(
+                """SELECT ready, slot, state, accepted_chars FROM replies r
+                   JOIN reply_parts p ON p.reply_id=r.id
+                   WHERE run_id=? AND user_id=? AND segment_id=?
+                     AND session=? AND binding=? AND bound_at=?""",
+                (
+                    run_id,
+                    message_id,
+                    segment_id,
+                    binding.session_id,
+                    binding.binding_id,
+                    binding.updated_at.isoformat(),
+                ),
+            ).fetchall()
+        return all(
+            not ready and state == "delivered" and not slot.endswith(":abort")
+            for ready, slot, state, _ in parts
+        ) and any(
+            chars and (slot.startswith(("body:", "single:")) or slot.endswith(":finish"))
+            for _, slot, _, chars in parts
+        )
 
     def prepare(self, key: str, parts: list[ReplyPart]) -> None:
         """Freeze every body, including unsent bubbles, before attempting the first."""

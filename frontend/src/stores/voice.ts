@@ -21,6 +21,7 @@ import {
 } from "@/lib/permissions";
 import { waitForFeaturePermissions } from "@/lib/permissions/featureGuard";
 import { readActiveChatSession } from "@/lib/active-chat-session";
+import { blockUpdateDuring } from "@/lib/app-updates/windowBlockers";
 import { isTauri } from "@/utils/tauri";
 import { emitSessionsChanged } from "./sessions";
 import { canStartVoiceCall, isVoiceCallLive } from "./voiceStateMachine";
@@ -134,8 +135,9 @@ function throwIfStartCancelled(resource: VoiceCallResources): void {
   if (resource !== active) throw new VoiceStartCancelled();
 }
 
+// Intent exists before a call has a phase, during selection and inter-window handoff.
 async function captureTarget(req: StartVoiceCallRequest): Promise<StartVoiceCallRequest> {
-  const current = await readActiveChatSession();
+  const current = await blockUpdateDuring(readActiveChatSession);
   if (current?.sessionId && current.createdAt) {
     return { ...req, sessionId: current.sessionId, expectedSessionCreatedAt: current.createdAt };
   }
@@ -607,7 +609,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       }
       const intent = ++startRequest;
       const captured = req.sessionId || req.newSession != null ? req : await captureTarget(req);
-      if (intent === startRequest) await openVoiceCallWithStart(captured);
+      if (intent === startRequest) await blockUpdateDuring(() => openVoiceCallWithStart(captured));
     },
 
     async confirmTunnelConsent() {
@@ -820,7 +822,9 @@ export function startVoiceOwnerCommandListener(): () => void {
   const consumePendingVoiceStart = async () => {
     if (disposed || !isTauri()) return;
     const intent = startRequest;
-    const pending = await invoke<StartVoiceCallRequest | null>("consume_pending_voice_start").catch(() => null);
+    const pending = await blockUpdateDuring(() =>
+      invoke<StartVoiceCallRequest | null>("consume_pending_voice_start").catch(() => null),
+    );
     if (disposed || !pending || intent !== startRequest) return;
     // A queued command from an old component must never select whatever
     // happens to be open by the time the call window receives it.

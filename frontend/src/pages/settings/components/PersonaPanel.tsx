@@ -286,7 +286,7 @@ export function PersonaPanel({ active, embedded = false }: PersonaPanelProps) {
     : persona?.content ?? "";
 
   return (
-    <div className={active ? "contents" : "hidden"} aria-hidden={!active}>
+    <div data-update-blocked={editorText !== "" || editorStreaming || actionLoading} className={active ? "contents" : "hidden"} aria-hidden={!active}>
       <SettingsPageLayout
         embedded={embedded}
         title="人格"

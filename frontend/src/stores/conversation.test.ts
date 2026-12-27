@@ -73,8 +73,10 @@ import type { SessionApprovalModeState } from "@/services/api/sessions";
 import type { PushEvent } from "@/types/push";
 import type { CancelRunResponse, RunEventJournalResponse, RunSnapshot } from "@/types/run";
 import type { SessionMessageSearchResult } from "@/types/search";
+import { reserveSubmissions } from "@/lib/app-updates/windowBlockers";
 import {
   useConversationStore,
+  hasPendingChatInputs,
   messageHasConversationContent,
   resetConversationCoordinatorsForTests,
   type SendStartResult,
@@ -1185,11 +1187,29 @@ describe("conversation store · cancel lifecycle", () => {
   });
 });
 
+it("vetoes a prepared update before posting a new message and resumes after release", async () => {
+  const veto = vi.fn();
+  const resume = reserveSubmissions(performance.now() + 25_000, veto);
+  try {
+    expect(useConversationStore.getState().send("新消息")).toEqual({ accepted: false, reason: "busy" });
+    expect(veto).toHaveBeenCalledOnce();
+    expect(mockSubmit).not.toHaveBeenCalled();
+    expect(hasPendingChatInputs()).toBe(false);
+  } finally {
+    resume();
+  }
+  keepDesktopRunActive();
+  await finishAcceptedSend(useConversationStore.getState().send("新消息"));
+  expect(mockSubmit).toHaveBeenCalledOnce();
+});
+
 describe("conversation store · presentation ownership", () => {
   it("renders a single desktop reply from push without opening an execution observer", async () => {
     keepDesktopRunActive();
     const send = accepted(useConversationStore.getState().send("只显示一次"));
+    expect(hasPendingChatInputs()).toBe(true);
     await expect(send.completion).resolves.toBe("completed");
+    expect(hasPendingChatInputs()).toBe(false);
     useConversationStore.getState().applyRunEvents(send.sessionId, send.runId, replyEvents(send.runId, send.messageId, "由 run_event 投影"));
     expect(messageTexts().filter(Boolean)).toEqual(["只显示一次", "由 run_event 投影"]);
     expect(useConversationStore.getState().messages.filter((message) => message.role === "assistant")).toHaveLength(1);
@@ -1205,6 +1225,7 @@ describe("conversation store · 错误状态兜底 (AC-M3.4)", () => {
     await expect(send.completion).resolves.toBe("failed");
     const user = useConversationStore.getState().messages.find((message) => message.id === send.messageId)!;
     expect(user.inputDelivery).toBe("unknown");
+    expect(hasPendingChatInputs()).toBe(true);
     expect(user.error ?? "").not.toMatch(TECH_LEAK);
     expect(user.blocks).toMatchObject([{ kind: "text", text: "在吗" }]);
   });

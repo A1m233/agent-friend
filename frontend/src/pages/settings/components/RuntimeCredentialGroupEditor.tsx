@@ -140,7 +140,7 @@ export function RuntimeCredentialGroupEditor({
   }
 
   return (
-    <div className="grid gap-3">
+    <div data-update-blocked={busy || deleted.size > 0 || Object.values(drafts).some(Boolean)} className="grid gap-3">
       <div className="flex items-center justify-between gap-3">
         <div className="text-xs text-muted">
           {snapshot.missingRequiredFields.length > 0

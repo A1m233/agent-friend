@@ -26,6 +26,42 @@ def _user(session_id: str, text: str) -> RunRequest:
     return RunRequest(event=UserEvent(session_id=session_id, user_input=text))
 
 
+def test_update_admission_never_drains_or_reopens_a_stopping_scheduler() -> None:
+    started, finish = threading.Event(), threading.Event()
+
+    def execute(_: RunRequest, __: RunHandle) -> None:
+        started.set()
+        assert finish.wait(3)
+
+    scheduler = RunScheduler(execute, max_workers=1)
+    scheduler.start()
+    try:
+        with scheduler.try_reserve_session_mutation("existing"):
+            assert not scheduler.reserve_update("busy")
+        assert scheduler.reserve_update("owner")
+        scheduler.release_update("different")
+        with pytest.raises(SessionBusyError), scheduler.try_reserve_session_mutation("new"):
+            pytest.fail("mutation should be blocked")
+        assert not scheduler.update_idle()
+        rejected = scheduler.submit(_user("new", "input")).wait(1)
+        assert rejected is not None and rejected.outcome == RunOutcome.REJECTED
+        scheduler.release_update("owner")
+        active = scheduler.submit(_user("busy", "active"))
+        assert started.wait(2)
+        queued = scheduler.submit(_user("busy", "queued"))
+        assert not scheduler.reserve_update("busy")
+        assert not active.token.is_cancelled and not queued.token.is_cancelled
+        assert scheduler.activity_snapshot().queued == 1
+        finish.set()
+        for handle in (active, queued):
+            terminal = handle.wait(2)
+            assert terminal is not None and terminal.outcome == RunOutcome.COMPLETED
+    finally:
+        finish.set()
+        assert scheduler.stop()
+    assert not scheduler.reserve_update("stopped")
+
+
 def _system(
     session_id: str,
     *,

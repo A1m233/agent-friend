@@ -61,6 +61,7 @@ from ..event import InboundEvent, InboundInteraction
 from ..provider import OutboundSendResult, ProviderStatus
 from ..state import ControlCapability, IMStateReadError, IMStateStore
 from ..streaming import IMStreamSession, OutboundStreamContext
+from ..update_guard import IMUpdateGuard
 from .qq_delivery_errors import DispatchRevoked, classify_qq_failure
 from .qq_gateway import DISPATCH_EVENT_ID, GatewayCallbacks, QQWebSocket
 from .qq_media_logging import private_media_transport
@@ -136,8 +137,11 @@ class QQAdapter:
         cred: ImCredential,
         resume_base_dir: Path,
         state_store: IMStateStore | None = None,
+        *,
+        update_guard: IMUpdateGuard | None = None,
     ) -> None:
         self._cred = cred
+        self._updates = update_guard or IMUpdateGuard()
         self.bind_id: str = cred.user_openid or cred.bind_id
         self._resume_path = self._make_resume_path(resume_base_dir, self.bind_id)
         self._state_store = state_store
@@ -681,6 +685,13 @@ class QQAdapter:
         self, event_type: str, raw: dict[str, Any], connection: object | None = None
     ) -> None:
         """ACK QQ message-button interactions before forwarding validated controls."""
+        # The network ACK precedes the runtime callback and can itself take seconds.
+        with self._updates.activity():
+            await self._ack_and_forward(event_type, raw, connection)
+
+    async def _ack_and_forward(
+        self, event_type: str, raw: dict[str, Any], connection: object | None
+    ) -> None:
         if connection is None:
             connection = self._connection
         api = self._api

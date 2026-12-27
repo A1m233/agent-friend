@@ -303,6 +303,21 @@ class IMRouter:
             self._approvals.set_reply_target(session_id, run_id, target)
         self._replies.on_event(session_id, run_id, event)
 
+    def pending_for_update(self) -> bool:
+        return self._replies.pending_for_update() or bool(self._recovery and self._recovery.active)
+
+    def update_binding(
+        self, session_id: str, message_id: str, destination_id: str
+    ) -> IMSessionBinding | None:
+        return self._replies.update_binding(session_id, message_id, destination_id)
+
+    def update_reply_confirmed(
+        self, binding: IMSessionBinding, run_id: str, message_id: str, segment_id: str
+    ) -> bool:
+        return self._recovery is not None and self._recovery.store.confirmed_reply(
+            binding, run_id, message_id, segment_id
+        )
+
     async def stop_delivery(self) -> None:
         await self._replies.stop()
 

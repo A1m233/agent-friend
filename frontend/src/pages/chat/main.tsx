@@ -7,6 +7,8 @@ import "@/styles/index.css";
 import "@tdesign-react/chat/es/style/index.js";
 import { AppToaster } from "@/components/app/AppToaster";
 import { installProductContextMenuPolicy } from "@/lib/contextMenu";
+import { startUpdateWindowGuard } from "@/lib/app-updates/windowGuard";
+import { chatReadiness } from "@/lib/app-updates/windowReadiness";
 import { registerSettingsListener } from "@/lib/settings/listen";
 import { startSessionsChangedSubscriber } from "@/stores";
 import { startVoiceStateSubscriber } from "@/stores/voice";
@@ -17,6 +19,8 @@ import "./layout.css";
 
 recordStartupMilestone("module-loaded");
 installProductContextMenuPolicy();
+const stopUpdateGuard = startUpdateWindowGuard(chatReadiness);
+if (import.meta.hot) import.meta.hot.dispose(stopUpdateGuard);
 const settingsReady = registerSettingsListener();
 startSessionsChangedSubscriber();
 const stopVoiceState = startVoiceStateSubscriber();

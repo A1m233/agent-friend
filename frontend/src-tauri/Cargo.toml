@@ -39,7 +39,9 @@ futures-util = "0.3"
 rand = "0.8"
 png = "0.17"
 # 016 · bubble window 显隐 → 跟随轮询 task 唤醒（park / unpark 语义）
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "fs", "io-util"] }
+base64 = "0.22"
+minisign-verify = "0.2.5"
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-autostart = "2.5.1"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }

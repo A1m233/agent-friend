@@ -473,13 +473,14 @@ def test_receipt_with_long_history_and_cold_index(
         manager.close()
 
 
-@pytest.mark.parametrize("action", ["expire", "pause"])
+@pytest.mark.parametrize("action", ["expire", "pause", "mute"])
 def test_recover_written_message_before_closing_unsent_im(
     service: SessionDeliveryService,
     monkeypatch: pytest.MonkeyPatch,
     action: str,
+    notice: dict[str, Any],
 ) -> None:
-    did = submit(service)["delivery_id"]
+    did = (service.submit(notice) if action == "mute" else submit(service))["delivery_id"]
     update = service.store.update
 
     def fail_receipt(key: str, **values: Any) -> None:
@@ -497,6 +498,10 @@ def test_recover_written_message_before_closing_unsent_im(
                 "UPDATE deliveries SET expires_at=?",
                 ((datetime.now(UTC) - timedelta(hours=1)).isoformat(),),
             )
+    elif action == "mute":
+        restarted.sync_update_events(_update_snapshot(1, notify=False))
+        restarted.sync_update_events(_update_snapshot(2))
+        assert restarted.pending_update_events() == []
     else:
         restarted.cancel_source("source")
     restarted.deliver_pending()
@@ -857,3 +862,182 @@ def test_legacy_queued_image_survives_service_restart_and_delivers_once(
     assistant = [m for m in restored.messages if m.role == "assistant"]
     assert len(assistant) == 1
     assert assistant[0].attachments == [ref]
+
+
+def _update_snapshot(revision: int, *, notify: bool = True) -> dict[str, Any]:
+    return {
+        "supported": True,
+        "revision": revision,
+        "currentVersion": "0.4.7",
+        "notify": notify,
+        "events": [
+            {
+                "kind": "available",
+                "version": "0.4.8",
+                "fromVersion": "0.4.7",
+                "notes": "现在可以直接更新了。",
+                "url": "https://github.com/A1m233/agent-friend/releases/tag/v0.4.8",
+            }
+        ],
+    }
+
+
+@pytest.fixture
+def notice(service: SessionDeliveryService) -> dict[str, Any]:
+    service.runtime.persistent_session_manager.create(
+        "default", "test/model", session_id="inner", origin_kind="inner_world"
+    )
+    service.sync_update_events(_update_snapshot(1))
+    service.may_share_update = lambda sid, run, event: (
+        sid == "inner" and run == "wake" and event == "available:0.4.8"
+    )
+    return {
+        "__agent_friend_current_session_id": "inner",
+        "__agent_friend_run_id": "wake",
+        "__agent_friend_tool_call_id": "share",
+        "target_session_id": "target",
+        "content": "有新版可以用了。",
+        "update_event_id": "available:0.4.8",
+    }
+
+
+def test_update_snapshot_replaces_stale_versions_and_bounds_wake_data(
+    service: SessionDeliveryService,
+) -> None:
+    assert service.pending_update_events() == []
+    snapshot = _update_snapshot(1)
+    service.sync_update_events(snapshot)
+    event = snapshot["events"][0]
+    assert service.pending_update_events()[0]["url"] == event["url"]
+    failure = {**event, "kind": "failed", "version": "0.4.10", "reason": "x" * 300}
+    snapshot["events"].extend(
+        [
+            {**event, "kind": "installed", "version": "0.4.7", "fromVersion": "0.4.6"},
+            {**event, "kind": "installed", "version": "0.4.7", "fromVersion": None},
+            {**event, "kind": "installed", "version": "0.4.7", "fromVersion": "0.4.7"},
+            {**event, "version": "0.4.11-rc1"},
+            {**event, "version": "0.4.11", "fromVersion": "0.4.6"},
+            {**failure, "notes": "a" * 3000},
+            {**event, "version": "0.4.10"},
+            {"kind": "failed", "version": "0.4.7"},
+            None,
+        ]
+    )
+    service.sync_update_events({**snapshot, "revision": 2})
+    service.sync_update_events(_update_snapshot(1))
+    installed, failed = service.pending_update_events()
+    assert installed["event_id"] == "installed:0.4.7"
+    assert installed["from_version"] == "0.4.6"
+    assert failed["event_id"] == "failed:0.4.10"
+    assert failed["url"] is None
+    assert len(failed["notes"]) == 2048
+    assert len(failed["reason"]) == 256
+    service.sync_update_events({**snapshot, "revision": 3, "targetVersion": "0.4.11"})
+    assert service.pending_update_events() == [installed]
+    service.sync_update_events({**snapshot, "revision": 4, "supported": False})
+    assert service.pending_update_events() == []
+
+
+def test_update_notice_requires_current_wake_and_one_receipt_across_restarts(
+    service: SessionDeliveryService, notice: dict[str, Any]
+) -> None:
+    for invalid in (
+        {"__agent_friend_current_session_id": "source"},
+        {"__agent_friend_run_id": "stale"},
+        {"target_session_id": ""},
+        {"update_event_id": "installed:0.4.7"},
+    ):
+        with pytest.raises(ConversationAccessError) as error:
+            service.submit(notice | invalid)
+        assert error.value.code == "update_event_unavailable"
+    row = service.submit(notice)
+    assert service.submit(notice) == row
+    assert service.pending_update_events() == []
+    with pytest.raises(ConversationAccessError) as error:
+        service.submit({**notice, "__agent_friend_tool_call_id": "second", "content": "再提醒一次"})
+    assert error.value.code == "update_event_unavailable"
+    restarted = SessionDeliveryService(service.runtime)
+    restarted.deliver_pending()
+    assert restarted.store.get(row["delivery_id"])["conversation_state"] == "queued"
+    restarted.sync_update_events(_update_snapshot(1))
+    send = cast(Any, restarted.runtime.im_runtime).send_proactive
+    send.return_value = OutboundSendResult("unknown")
+    restarted.deliver_pending()
+    restarted.deliver_pending()
+    receipt = restarted.store.get(row["delivery_id"])
+    assert (receipt["conversation_state"], receipt["im_state"]) == ("committed", "unknown")
+    send.assert_called_once()
+    restarted.store.forget_session("target")
+    reopened = SessionDeliveryService(service.runtime)
+    reopened.sync_update_events(_update_snapshot(1))
+    assert reopened.pending_update_events() == []
+
+
+@pytest.mark.parametrize("action", ["mute", "pause", "install"])
+def test_revoked_notice_cannot_commit_and_unwritten_notice_can_be_reconsidered(
+    service: SessionDeliveryService, notice: dict[str, Any], action: str
+) -> None:
+    row = service.submit(notice)
+    stale = service.store.get(row["delivery_id"])
+    if action == "mute":
+        service.sync_update_events(_update_snapshot(2, notify=False))
+        assert service.pending_update_events() == []
+        service.sync_update_events(_update_snapshot(3))
+    elif action == "pause":
+        service.cancel_source("inner")
+    else:
+        snapshot = _update_snapshot(2)
+        snapshot["currentVersion"] = "0.4.8"
+        snapshot["events"][0]["kind"] = "installed"
+        service.sync_update_events(snapshot)
+    service._deliver(stale)
+    assert service.store.get(row["delivery_id"])["conversation_state"] == "cancelled"
+    cast(Any, service.runtime.im_runtime).send_proactive.assert_not_called()
+    if action == "install":
+        assert service.pending_update_events()[0]["event_id"] == "installed:0.4.8"
+        with pytest.raises(ConversationAccessError):
+            service.submit(notice)
+    else:
+        assert service.pending_update_events()[0]["event_id"] == notice["update_event_id"]
+        service.may_share_update = lambda *_args: True
+        service.submit({**notice, "__agent_friend_run_id": "later"})
+        service.deliver_pending()
+        assert service.pending_update_events() == []
+        cast(Any, service.runtime.im_runtime).send_proactive.assert_called_once()
+
+
+def test_update_notice_revoked_after_send_claim_blocks_qq_without_losing_receipt(
+    service: SessionDeliveryService, notice: dict[str, Any]
+) -> None:
+    did = service.submit(notice)["delivery_id"]
+    send = cast(Any, service.runtime.im_runtime).send_proactive
+
+    def check_before_send(*_args: Any, **kwargs: Any) -> OutboundSendResult:
+        assert kwargs["can_send"]()
+        service.sync_update_events(_update_snapshot(2, notify=False))
+        service.sync_update_events(_update_snapshot(3))
+        assert not kwargs["can_send"]()
+        return OutboundSendResult("failed", error_kind="provider_unavailable")
+
+    send.side_effect = check_before_send
+    service.deliver_pending()
+    service.deliver_pending()
+    send.assert_called_once()
+    receipt = service.store.get(did)
+    assert (receipt["conversation_state"], receipt["im_state"]) == ("committed", "cancelled")
+    assert service.pending_update_events() == []
+
+
+def test_update_notice_resync_failure_requires_successful_reconciliation(
+    service: SessionDeliveryService, notice: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    did = service.submit(notice)["delivery_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(service.store, "active_notice_deliveries", Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            service.sync_update_events(_update_snapshot(2, notify=False))
+    service.sync_update_events(_update_snapshot(1))
+    service.deliver_pending()
+    assert service.store.get(did)["conversation_state"] == "queued"
+    service.sync_update_events(_update_snapshot(2, notify=False))
+    assert service.store.get(did)["conversation_state"] == "cancelled"

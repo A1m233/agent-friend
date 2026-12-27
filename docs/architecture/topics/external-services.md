@@ -11,9 +11,12 @@
 | 搜索网页、读指定原文 | 配置 Tavily 后提供 `web_search` 和远端正文提取。即使没有搜索服务，`web_fetch` 仍可在本机读取公开静态页和带文本层的 PDF。 |
 | 附近地点、天气 | `nearby_place_search` 与 `weather_query` 始终注册。高德或和风天气配置缺失时，相应工具在调用时返回配置提示。 |
 | 小红书和 B 站 | [平台服务工厂][py:make_default_social_platform_service]组装搜索、读取与登录服务，小红书连接器按需启动。另有 B 站互动服务时注册互动查询、视频评论和公开回复。平台能否读取某项内容由当次结果确认。 |
-| 版本与更新说明 | `get_product_info` 始终注册。[版本服务][py:ProductInfoService.query]可以离线回答本机版本，查询变化时才可能访问公开发布记录。区间、跳版和离线缓存的判断见[安装历史与更新说明][packaging]。 |
+| 当前版本和上次升级 | `get_product_info` 始终注册。[版本服务][py:ProductInfoService.query]离线读取本机版本，仅查询上次升级的变化时才可能访问公开发布记录。 |
+| 检查新版和控制更新 | 有会话存储时注册 [`manage_app_update`][py:ManageAppUpdateTool.invoke]。操作交给本机桌面宿主，宿主不可用时返回错误。 |
 
-首次安装或升级历史不明确时，无法用最新发布说明推断用户这次换了什么版本。这项查询不会安装更新。
+首次安装或升级历史不明确时，不能根据最新发布说明推断本机上次升级的变化。用户仍可在支持更新的安装版查询新版。`status` 读取本机状态，`check` 主动检查发布源。有目标版本时，还会查询从当前版到目标版的变化。清单摘要仅代表目标版，资料不足时须说明缺口。签名校验、跳版和缓存见[安装历史与更新说明][packaging]。
+
+桌面聊天和已绑定的本人 QQ 共用[请求来源校验][py:UpdateOrigin.capture]和[宿主转交入口][py:AppUpdateRelay.invoke]。发起一次安装或修改长期偏好需要本人当轮明确请求。工具不能提供下载地址、安装路径或命令。请求受理后还可能因原会话、绑定或候选失效而停止。结果未知时先查状态，不重复发起安装。
 
 普通[数值计算][py:CalculateTool.invoke]和[日期换算][py:DateTimeCalculateTool.invoke]也随默认工具注册。前者只处理给定数值，实时行情另需来源。后者用宿主时钟判断当前时间，按目标时区的日历日判断相对日期。
 
@@ -58,7 +61,8 @@
 
 | 关注点 | 对照用例 |
 | --- | --- |
-| 服务可用性与来源 | [注册条件][factory-tests]、[搜索重试与空结果][search-tests]、[静态页与回退][fetch-tests]、[站点和提取服务失败][fetch-errors]、[公开引用跨重开][py:test_public_evidence_survives_conversation_restart_for_next_open]、[版本区间与离线缓存][product-tests] |
+| 服务可用性与来源 | [注册条件][factory-tests]、[搜索重试与空结果][search-tests]、[静态页与回退][fetch-tests]、[站点和提取服务失败][fetch-errors]、[公开引用跨重开][py:test_public_evidence_survives_conversation_restart_for_next_open] |
+| 版本与更新 | [版本区间与离线缓存][product-tests]、[工具返回][update-tests]、[请求来源与过期处理][relay-tests] |
 | 地点与预警 | [同名锚点与失效候选][nearby-tests]、[跨来源解析][location-tests]、[预警失败与过期][weather-tests] |
 | 平台读取与登录 | [资源隔离与部分材料][social-tests]、[小红书只读能力][xhs-tests]、[字幕与作品范围][bili-tests]、[请求去重与过期][request-tests]、[拒绝与原路继续][auth-tests] |
 | 公开回复 | [身份核对、拒绝和重复派发][reply-tests]、[发送次数与匿名读回][visibility-tests] |
@@ -69,6 +73,9 @@
 [py:make_default_social_platform_service]: ../../../agent/src/agent/tools/factory.py
 [py:ContextBuilder.current_tool_specs]: ../../../agent/src/agent/conversation_engine/context.py
 [py:ProductInfoService.query]: ../../../agent/src/agent/product_info/service.py
+[py:ManageAppUpdateTool.invoke]: ../../../agent/src/agent/tools/builtin/product_info/update.py
+[py:UpdateOrigin.capture]: ../../../agent_bridge/src/agent_bridge/app_updates/origin.py
+[py:AppUpdateRelay.invoke]: ../../../agent_bridge/src/agent_bridge/app_updates/relay.py
 [py:CalculateTool.invoke]: ../../../agent/src/agent/tools/builtin/calculate/tool.py
 [py:DateTimeCalculateTool.invoke]: ../../../agent/src/agent/tools/builtin/datetime_calculate/tool.py
 [py:WebSearchTool.invoke]: ../../../agent/src/agent/tools/builtin/web_search/tool.py
@@ -101,6 +108,8 @@
 [fetch-errors]: ../../../agent/tests/test_web_fetch_failures.py
 [py:test_public_evidence_survives_conversation_restart_for_next_open]: ../../../agent/tests/test_tool_calling_integration.py
 [product-tests]: ../../../agent/tests/test_product_info.py
+[update-tests]: ../../../agent/tests/test_app_update_tool.py
+[relay-tests]: ../../../agent_bridge/tests/test_app_update_relay.py
 [nearby-tests]: ../../../agent/tests/test_nearby_place_search_tool.py
 [location-tests]: ../../../agent/tests/test_location_resolver.py
 [weather-tests]: ../../../agent/tests/test_weather_query_tool.py

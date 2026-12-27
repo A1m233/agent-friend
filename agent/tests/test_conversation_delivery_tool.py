@@ -33,7 +33,24 @@ def test_delivery_wire_exposes_body_without_attachment_parameter(responses: bool
         "notify_im",
         "destination_id",
         "source_messages",
+        "update_event_id",
     }
+    assert schema["dependencies"]["update_event_id"] == ["target_session_id"]
+
+
+@pytest.mark.parametrize("value", ["", None, "x" * 101])
+def test_update_sharing_requires_an_event_and_target(value: Any) -> None:
+    tool = SendConversationMessageTool()
+    submit = Mock(return_value={"status": "queued"})
+    tool.submit = submit
+    registry = ToolRegistry([tool])
+    valid = {"content": "新版可用。", "update_event_id": "available:0.4.8"}
+    assert registry.invoke(tool.name, valid).is_error
+    args = {**valid, "target_session_id": "target"}
+    assert registry.invoke(tool.name, {**args, "update_event_id": value}).is_error
+    submit.assert_not_called()
+    assert not registry.invoke(tool.name, args).is_error
+    submit.assert_called_once_with(args)
 
 
 @pytest.mark.parametrize("attachment_value", [[], ["a" * 64], None])

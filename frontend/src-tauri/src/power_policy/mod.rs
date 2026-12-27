@@ -5,6 +5,8 @@ mod platform;
 
 pub use manager::PowerPolicyManager;
 pub use model::{BackgroundOnlinePolicy, PowerPolicySnapshot};
+#[cfg(target_os = "windows")]
+pub(crate) use platform::current_power_source;
 
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
