@@ -78,6 +78,89 @@ it("subscribes before the first read and ignores late reads and older events", a
   expect(container.textContent).toContain("50%");
 });
 
+it("uses the host's current speed and ETA only while downloading, retaining bytes across interruptions", async () => {
+  await render();
+  const progress = { downloaded: 1024 * 1024, bytesPerSecond: 512 * 1024, remainingSeconds: 2 };
+  await push({ ...progress, revision: 2, phase: "downloading" });
+  expect(container.textContent).toContain("512.0 KiB/s · 预计还需 2 秒");
+  await push({ ...progress, revision: 3, phase: "waiting", reason: "download_stalled" });
+  expect(container.textContent).toContain("下载已暂停 50% · 1.0 MiB / 2.0 MiB");
+  expect(container.textContent).toContain("下载暂时没有进展");
+  expect(container.textContent).not.toMatch(/KiB\/s|预计还需|等待安装/);
+  await push({ ...progress, revision: 4, phase: "downloading", bytesPerSecond: 0 });
+  expect(container.textContent).not.toMatch(/KiB\/s|预计还需/);
+  await push({ ...progress, revision: 5, phase: "downloading", bytesPerSecond: 256, remainingSeconds: 4096 });
+  expect(container.textContent).toContain("256 B/s · 预计还需 1 小时 9 分钟");
+  await push({ ...progress, revision: 6, phase: "downloading", remainingSeconds: null });
+  expect(container.textContent).toContain("512.0 KiB/s");
+  expect(container.textContent).not.toContain("预计还需");
+});
+
+it.each(["download_metered", "download_network_unknown"])(
+  "requires an explicit choice to continue on %s without requesting a restart", async (reason) => {
+    await render();
+    await push({ revision: 2, autoUpdate: true, phase: "waiting", reason });
+    expect(container.textContent).toContain("等待下载");
+    expect(container.textContent).toContain("按流量计费");
+    expect(container.textContent).not.toContain("立即更新并重启");
+    await act(async () => button("前往 GitHub 手动下载").click());
+    expect(mocks.openUrl).toHaveBeenCalledWith(available.url);
+    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+    mocks.invoke.mockResolvedValueOnce({ ...available, autoUpdate: true, revision: 3, phase: "downloading" });
+    const retry = button("使用当前网络继续下载");
+    await act(async () => { retry.click(); retry.click(); });
+    expect(mocks.invoke.mock.calls.slice(1)).toEqual([["app_update_action", { action: "retry", version: "1.0.1" }]]);
+    expect(button("自动更新").getAttribute("aria-checked")).toBe("true");
+    expect(container.textContent).not.toContain("已请求更新");
+  },
+);
+
+it("resumes a pending manual download without extending permission, then requires a fresh install request", async () => {
+  await render();
+  await push({ revision: 2, phase: "waiting", reason: "download_offline", downloaded: 1024, manualPending: true });
+  expect(container.textContent).toContain("网络已断开");
+  expect(container.textContent).toContain("30 分钟");
+  expect(container.textContent).toContain("重试下载不会延长");
+  expect(button("检查更新").disabled).toBe(true);
+  mocks.invoke.mockResolvedValueOnce({ ...available, revision: 3, phase: "downloading", manualPending: true });
+  await act(async () => button("重试下载").click());
+  expect(mocks.invoke).toHaveBeenLastCalledWith("app_update_action", { action: "retry", version: "1.0.1" });
+  await push({ revision: 4, phase: "downloading", downloaded: 1024 * 1024 });
+  expect(container.textContent).toContain("当前仅下载，安装前需要你确认");
+  expect(container.textContent).not.toContain("已请求更新");
+  await push({ revision: 5, phase: "ready", reason: "install_confirmation_required", downloaded: available.size! });
+  expect(container.textContent).toContain("请重新确认");
+  expect(container.textContent).not.toContain("已请求更新");
+  await act(() => useAppUpdateStore.getState().request({ action: "retry", version: "1.0.1" }));
+  expect(mocks.invoke).toHaveBeenCalledTimes(2);
+  await act(async () => button("确认安装并重启").click());
+  expect(mocks.invoke).toHaveBeenLastCalledWith("app_update_action", { action: "install", version: "1.0.1" });
+});
+
+it("rejects a stale transfer and never starts installation from a paused download", async () => {
+  await render();
+  await push({ revision: 2, phase: "waiting", reason: "download_retry", targetVersion: "1.1.0" });
+  await act(() => useAppUpdateStore.getState().request({ action: "retry", version: "1.0.1" }));
+  expect(container.textContent).toContain("可用版本已变化");
+  await act(() => useAppUpdateStore.getState().request({ action: "install", version: "1.1.0" }));
+  expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  expect(container.textContent).not.toContain("前往 GitHub 手动下载");
+});
+
+it("keeps proxy errors private and offers the fixed release page when no candidate is known", async () => {
+  await render();
+  await push({ revision: 2, phase: "waiting", reason: "update_proxy_auth" });
+  expect(container.textContent).toContain("代理服务器需要登录");
+  expect(button("重试下载").disabled).toBe(false);
+  const failed = { phase: "failed", targetVersion: null, url: "https://example.com/private" } as const;
+  await push({ ...failed, revision: 3, reason: "update_proxy_unavailable" });
+  expect(container.textContent).toContain("请检查系统代理设置");
+  await act(async () => button("前往 GitHub 手动下载").click());
+  expect(mocks.openUrl).toHaveBeenCalledWith("https://github.com/A1m233/agent-friend/releases/latest");
+  await push({ ...failed, revision: 4, reason: "https://secret@example.com:1234" });
+  expect(container.textContent).not.toMatch(/secret|example\.com/);
+});
+
 it("recovers a missed subscription on focus without starting a network check", async () => {
   mocks.listen.mockRejectedValueOnce(new Error("unavailable"));
   await render();

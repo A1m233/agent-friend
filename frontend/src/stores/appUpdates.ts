@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import {
-  canInstall, getAppUpdateStatus, listenAppUpdates, runAppUpdateAction, updateReason,
+  canInstall, canRetryDownload, getAppUpdateStatus, listenAppUpdates, runAppUpdateAction, updateReason,
   type AppUpdateAction, type AppUpdateSnapshot,
 } from "@/lib/settings/appUpdates";
 
@@ -38,12 +38,12 @@ export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
   async request(request) {
     const { snapshot, pending } = get();
     if (pending || !snapshot?.supported) return;
-    if (request.action === "install") {
+    if (request.action === "install" || request.action === "retry") {
       if (request.version !== snapshot.targetVersion) {
         set({ error: updateReason("invalid_candidate") });
         return;
       }
-      if (!canInstall(snapshot)) return;
+      if (request.action === "retry" ? !canRetryDownload(snapshot) : !canInstall(snapshot)) return;
     }
     set({ pending: request.action, error: null });
     try {

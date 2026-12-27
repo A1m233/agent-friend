@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 _TOOL_TIMEOUT = 20.0
 _REPLY_TIMEOUT = 60.0
-_DOWNLOAD_TIMEOUT = 30 * 60.0
+_INSTALL_WINDOW = 30 * 60.0
 _PREFERENCES = {"set_auto_update", "set_notify"}
 _ACTIONS = {"status", "check", "install", *_PREFERENCES}
 _MUTATIONS = {"install", *_PREFERENCES}
@@ -62,7 +62,7 @@ class AppUpdateRelay:
     def cancel_run(self, session_id: str, run_id: str) -> None:
         with self._changed:
             self._prune()
-            self._cancelled[session_id, run_id] = monotonic() + _DOWNLOAD_TIMEOUT
+            self._cancelled[session_id, run_id] = monotonic() + _INSTALL_WINDOW
             for request in self._requests.values():
                 if (request.origin.session_id, request.origin.run_id) == (session_id, run_id):
                     request.error = "app_update_stale_request"
@@ -73,7 +73,7 @@ class AppUpdateRelay:
         self._cancelled = {key: end for key, end in self._cancelled.items() if end > now}
         # Keep expired and completed IDs as tombstones for duplicate calls and ACKs.
         for key, request in list(self._requests.items()):
-            if now > request.deadline + _DOWNLOAD_TIMEOUT:
+            if now > request.deadline + _INSTALL_WINDOW:
                 del self._requests[key]
 
     def sync(self, snapshot: Snapshot) -> bool:
@@ -150,33 +150,40 @@ class AppUpdateRelay:
             self._changed.notify_all()
             return True
 
-    def install_status(self, request_id: str) -> str:
+    def install_status(self, request_id: str) -> dict[str, str | int]:
+        """Only the native host sees the remaining, non-renewable restart window."""
         with self._changed:
             request = self._requests.get(request_id)
             if request is None or request.action != "install" or not request.claimed:
-                return "cancelled"
+                return {"status": "cancelled"}
             if request.error or monotonic() >= request.deadline:
-                return "cancelled"
+                return {"status": "cancelled"}
             if not request.completed:
-                return "waiting"
+                return {"status": "waiting"}
         state = request.origin.state(self._runtime, previously_ready=request.ready)
         with self._changed:
+            now = monotonic()
             if (
                 self._closed
                 or request.error
                 or not self._matches(request)
-                or monotonic() >= request.deadline
+                or now >= request.deadline
                 or state == "cancelled"
                 or (request.ready and state == "running")
             ):
                 request.error = "app_update_stale_request"
-                return "cancelled"
+                return {"status": "cancelled"}
             if state != "ready":
-                return "waiting"
+                return {"status": "waiting"}
             if not request.ready:
+                # First confirmation of the durable reply (and delivery for QQ).
+                # Rechecks, transport retries and duplicate ACKs cannot renew it.
                 request.ready = True
-                request.deadline = monotonic() + _DOWNLOAD_TIMEOUT
-            return "ready"
+                request.deadline = now + _INSTALL_WINDOW
+            remaining_ms = int((request.deadline - now) * 1000)
+            if remaining_ms <= 0:
+                return {"status": "cancelled"}
+            return {"status": "ready", "remainingMs": remaining_ms}
 
     def invoke(self, args: dict[str, Any]) -> dict[str, Any]:
         action = args.get("action")

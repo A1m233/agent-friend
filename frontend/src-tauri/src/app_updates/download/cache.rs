@@ -81,15 +81,51 @@ pub(super) fn pin_cache(dir: &Path, create: bool) -> Result<Vec<File>, String> {
     Ok(pins)
 }
 
-fn open_read(path: &Path) -> Result<File, String> {
+/// Check the actual handle before any write. A link elsewhere on the same
+/// volume could otherwise turn resuming an update into modifying another file.
+#[cfg(windows)]
+pub(super) fn identity(file: &File) -> Result<(u64, u64), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK,
+        },
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns this handle throughout both synchronous queries.
+    unsafe {
+        GetFileInformationByHandle(handle, &mut info).map_err(|_| CACHE)?;
+        if GetFileType(handle) != FILE_TYPE_DISK || info.nNumberOfLinks != 1 {
+            return Err(CACHE.into());
+        }
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+#[cfg(unix)]
+pub(super) fn identity(file: &File) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().map_err(io_error)?;
+    if metadata.nlink() != 1 {
+        return Err(CACHE.into());
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+pub(super) fn open_regular(path: &Path, write: bool, create_new: bool) -> Result<File, String> {
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(write).create_new(create_new);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
         options
-            .share_mode(FILE_SHARE_READ.0)
+            .share_mode(if write { 0 } else { FILE_SHARE_READ.0 })
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     }
     #[cfg(unix)]
@@ -102,7 +138,12 @@ fn open_read(path: &Path) -> Result<File, String> {
     if !metadata.is_file() || !ordinary(&metadata) {
         return Err(CACHE.into());
     }
+    identity(&file)?;
     Ok(file)
+}
+
+pub(super) fn open_read(path: &Path) -> Result<File, String> {
+    open_regular(path, false, false)
 }
 
 fn read_manifest(dir: &Path) -> Result<SignedManifest, String> {

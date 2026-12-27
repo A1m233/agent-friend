@@ -1,13 +1,18 @@
+use super::super::network;
 use super::{
-    cache, key, stable_version, Candidate, Installer, SignedManifest, INVALID, MANIFEST_LIMIT,
-    PACKAGE, RELEASES, SIGNATURE_LIMIT,
+    cache, key, partial, stable_version, Candidate, Installer, SignedManifest, INVALID,
+    MANIFEST_LIMIT, PACKAGE, RELEASES, SIGNATURE, SIGNATURE_LIMIT,
 };
 use minisign_verify::PublicKey;
-use reqwest::{redirect::Policy, Client, Response, StatusCode, Url};
+use reqwest::{
+    header::{self, HeaderMap, HeaderName, HeaderValue},
+    Response, StatusCode, Url,
+};
+use std::fs::File;
 use std::future::Future;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, BufWriter};
 
 const UNAVAILABLE: &str = "update_unavailable";
 const CANCELLED: &str = "update_cancelled";
@@ -47,29 +52,6 @@ pub(super) fn allowed_redirect(initial: &Url, target: &Url) -> bool {
     }
 }
 
-fn client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent("agent-friend-updater")
-        .https_only(true)
-        .referer(false)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .redirect(Policy::custom(|attempt| {
-            let hops = attempt.previous();
-            if hops.len() <= 3
-                && hops
-                    .first()
-                    .is_some_and(|first| allowed_redirect(first, attempt.url()))
-            {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()
-        .map_err(network_error)
-}
-
 fn network_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
         "update_timeout"
@@ -79,22 +61,18 @@ fn network_error(error: reqwest::Error) -> String {
     .into()
 }
 
-async fn get(client: &Client, url: &str, timeout: Duration) -> Result<Response, String> {
-    let response = client
-        .get(url)
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(network_error)?;
+async fn metadata(name: &str, limit: usize) -> Result<String, String> {
+    let url = format!("{RELEASES}/latest/download/{name}");
+    let mut response = network::get(
+        &url,
+        headers(0),
+        Some(Duration::from_secs(15)),
+        allowed_redirect,
+    )
+    .await?;
     if response.status() != StatusCode::OK {
         return Err(UNAVAILABLE.into());
     }
-    Ok(response)
-}
-
-async fn metadata(client: &Client, name: &str, limit: usize) -> Result<String, String> {
-    let url = format!("{RELEASES}/latest/download/{name}");
-    let mut response = get(client, &url, Duration::from_secs(15)).await?;
     if response
         .content_length()
         .is_some_and(|len| len > limit as u64)
@@ -112,10 +90,9 @@ async fn metadata(client: &Client, name: &str, limit: usize) -> Result<String, S
 }
 
 pub(super) async fn latest() -> Result<SignedManifest, String> {
-    let client = client()?;
     let (body, signature) = futures_util::future::try_join(
-        metadata(&client, "latest.json", MANIFEST_LIMIT),
-        metadata(&client, "latest.json.sig", SIGNATURE_LIMIT),
+        metadata("latest.json", MANIFEST_LIMIT),
+        metadata("latest.json.sig", SIGNATURE_LIMIT),
     )
     .await?;
     Ok(SignedManifest { body, signature })
@@ -125,10 +102,10 @@ async fn verify_on_disk(
     path: PathBuf,
     installer: Installer,
     key: &PublicKey,
-) -> Result<(), String> {
+) -> Result<File, String> {
     // The updater verifies large executable bytes on the blocking pool, not the UI or async reactor.
     let key = key.clone();
-    tokio::task::spawn_blocking(move || cache::verify_file(&path, &installer, &key).map(drop))
+    tokio::task::spawn_blocking(move || cache::verify_file(&path, &installer, &key))
         .await
         .map_err(|_| cache::CACHE)?
 }
@@ -143,13 +120,115 @@ fn can_continue(progress: &impl Fn(u64) -> bool, total: u64, expected: u64) -> R
     Ok(())
 }
 
+pub(super) fn headers(offset: u64) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    if offset > 0 {
+        let value = format!("bytes={offset}-")
+            .parse()
+            .expect("ASCII byte range");
+        headers.insert(header::RANGE, value);
+    }
+    headers
+}
+
+fn single(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>, String> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .map(HeaderValue::to_str)
+        .transpose()
+        .map_err(|_| PACKAGE)?;
+    if values.next().is_some() {
+        return Err(PACKAGE.into());
+    }
+    Ok(value)
+}
+
+/// A full 200 must replace the prefix. Only a single, identity-encoded 206
+/// covering exactly the requested suffix can be appended to the same file.
+fn response_offset(response: &Response, requested: u64, total: u64) -> Result<u64, String> {
+    let headers = response.headers();
+    let offset = match response.status() {
+        StatusCode::OK if !headers.contains_key(header::CONTENT_RANGE) => 0,
+        StatusCode::PARTIAL_CONTENT if requested > 0 => {
+            let expected = format!("bytes {requested}-{}/{total}", total - 1);
+            if !single(headers, header::CONTENT_RANGE)?
+                .is_some_and(|range| range.eq_ignore_ascii_case(&expected))
+            {
+                return Err(PACKAGE.into());
+            }
+            requested
+        }
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT => return Err(PACKAGE.into()),
+        _ => return Err(UNAVAILABLE.into()),
+    };
+    let remaining = total - offset;
+    if single(headers, header::CONTENT_ENCODING)?
+        .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+        || single(headers, header::TRANSFER_ENCODING)?.is_some_and(|v| {
+            !v.eq_ignore_ascii_case("chunked") || headers.contains_key(header::CONTENT_LENGTH)
+        })
+        || single(headers, header::CONTENT_TYPE)?.is_some_and(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("multipart/")
+        })
+        || single(headers, header::CONTENT_LENGTH)?.is_some_and(|v| {
+            !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>() != Ok(remaining)
+        })
+        || response
+            .content_length()
+            .is_some_and(|len| len != remaining)
+    {
+        return Err(PACKAGE.into());
+    }
+    Ok(offset)
+}
+
+async fn receive(
+    mut response: Response,
+    mut file: File,
+    offset: u64,
+    total: u64,
+    progress: &mut (impl Fn(u64) -> bool + Send),
+) -> Result<(), String> {
+    if offset == 0 {
+        file.set_len(0).map_err(cache::io_error)?;
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(cache::io_error)?;
+    // Buffer a bounded amount on our exclusive handle. Dropping this future
+    // flushes accepted bytes without leaving a detached writer in the pool.
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let result = async {
+        let mut written = offset;
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            written += chunk.len() as u64;
+            can_continue(progress, written, total)?;
+            writer.write_all(&chunk).map_err(cache::io_error)?;
+        }
+        if written != total {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        Ok(())
+    }
+    .await;
+    writer.flush().map_err(cache::io_error)?;
+    result?;
+    writer.get_ref().sync_all().map_err(cache::io_error)
+}
+
 pub async fn prepare(
     dir: &Path,
     candidate: &Candidate,
     progress: impl Fn(u64) -> bool + Send,
 ) -> Result<(), String> {
-    prepare_with(dir, candidate, progress, key()?, |url| async move {
-        get(&client()?, &url, Duration::from_secs(3600)).await
+    prepare_with(dir, candidate, progress, key()?, |url, offset| async move {
+        network::get(&url, headers(offset), None, allowed_redirect).await
     })
     .await
 }
@@ -157,9 +236,9 @@ pub async fn prepare(
 pub(super) async fn prepare_with<F: Future<Output = Result<Response, String>>>(
     dir: &Path,
     candidate: &Candidate,
-    progress: impl Fn(u64) -> bool + Send,
+    mut progress: impl Fn(u64) -> bool + Send,
     key: PublicKey,
-    fetch: impl FnOnce(String) -> F,
+    mut fetch: impl FnMut(String, u64) -> F,
 ) -> Result<(), String> {
     let manifest = candidate.signed.authenticate(&key)?;
     if !manifest.matches(&candidate.version, &candidate.build_id, &candidate.sha256)
@@ -168,47 +247,60 @@ pub(super) async fn prepare_with<F: Future<Output = Result<Response, String>>>(
         return Err(INVALID.into());
     }
     let installer = manifest.installer;
-    can_continue(&progress, 0, installer.size)?;
     let _pins = cache::pin_cache(dir, true)?;
     let target = candidate.path(dir);
     if target.try_exists().map_err(cache::io_error)? {
-        if verify_on_disk(target.clone(), installer.clone(), &key)
-            .await
-            .is_ok()
-        {
-            can_continue(&progress, installer.size, installer.size)?;
-            return candidate.commit(dir, &key);
+        match verify_on_disk(target.clone(), installer.clone(), &key).await {
+            Ok(_verified) => {
+                can_continue(&progress, installer.size, installer.size)?;
+                partial::forget_partial(dir)?;
+                return candidate.commit(dir, &key);
+            }
+            Err(e) if e == PACKAGE || e == SIGNATURE => {}
+            Err(e) => return Err(e),
         }
-        can_continue(&progress, 0, installer.size)?;
     }
+    let (file, offset) = partial::open(dir, candidate)?;
+    can_continue(&progress, offset, installer.size)?;
     let available = fs4::available_space(dir).map_err(cache::io_error)?;
-    if available < installer.size + 16 * 1024 * 1024 {
+    if available < installer.size - offset + 16 * 1024 * 1024 {
         return Err(cache::SPACE.into());
     }
-
-    let mut response = fetch(installer.url.clone()).await?;
-    if response
-        .content_length()
-        .is_some_and(|len| len != installer.size)
-    {
-        return Err(PACKAGE.into());
+    if offset < installer.size {
+        let mut requested = offset;
+        let mut response = fetch(installer.url.clone(), requested).await?;
+        if requested > 0 && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            // Retry the signed URL once without Range. Retain the old prefix
+            // until the full response has passed all header checks.
+            drop(response);
+            can_continue(&progress, offset, installer.size)?;
+            requested = 0;
+            response = fetch(installer.url.clone(), requested).await?;
+        }
+        let start = response_offset(&response, requested, installer.size)?;
+        can_continue(&progress, start, installer.size)?;
+        let result = receive(response, file, start, installer.size, &mut progress).await;
+        if matches!(&result, Err(e) if e == PACKAGE) {
+            partial::forget_partial(dir)?;
+        }
+        result?;
+    } else {
+        drop(file);
     }
-    let (temp, file) = cache::Temporary::create(dir)?;
-    let mut file = BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(file));
-    let mut written = 0;
-    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-        written += chunk.len() as u64;
-        can_continue(&progress, written, installer.size)?;
-        file.write_all(&chunk).await.map_err(cache::io_error)?;
-    }
-    if written != installer.size {
-        return Err(PACKAGE.into());
-    }
-    file.flush().await.map_err(cache::io_error)?;
-    file.get_ref().sync_all().await.map_err(cache::io_error)?;
-    drop(file);
-    verify_on_disk(temp.0.clone(), installer, &key).await?;
-    can_continue(&progress, written, candidate.size)?;
-    temp.promote(&target)?;
+    // Even a full-length prefix restored on startup is only untrusted data.
+    let verified = match verify_on_disk(partial::path(dir), installer, &key).await {
+        Ok(file) => file,
+        Err(e) => {
+            if e == PACKAGE || e == SIGNATURE {
+                partial::forget_partial(dir)?;
+            }
+            return Err(e);
+        }
+    };
+    can_continue(&progress, candidate.size, candidate.size)?;
+    // Windows disallows rename while the verification handle pins the path.
+    // Release it only after the final callback, immediately before promotion.
+    drop(verified);
+    partial::promote(dir, &target)?;
     candidate.commit(dir, &key)
 }

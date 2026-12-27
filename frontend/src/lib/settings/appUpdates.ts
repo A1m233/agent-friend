@@ -13,6 +13,8 @@ export interface AppUpdateSnapshot extends ReleaseNotes {
   targetVersion: string | null;
   size: number | null;
   downloaded: number;
+  bytesPerSecond?: number | null;
+  remainingSeconds?: number | null;
   phase: "unsupported" | "idle" | "checking" | "available" | "downloading" | "ready"
     | "waiting" | "preparing" | "installing" | "failed" | "installed";
   reason: string | null;
@@ -30,7 +32,7 @@ export interface AppUpdateSnapshot extends ReleaseNotes {
 
 export type AppUpdateAction =
   | { action: "check" }
-  | { action: "install"; version: string }
+  | { action: "install" | "retry"; version: string }
   | { action: "set_auto_update" | "set_notify"; enabled: boolean };
 
 export function getAppUpdateStatus(): Promise<AppUpdateSnapshot> {
@@ -47,11 +49,30 @@ export function listenAppUpdates(receive: (snapshot: AppUpdateSnapshot) => void)
 }
 
 export function canInstall(snapshot: AppUpdateSnapshot): boolean {
-  return snapshot.supported && !snapshot.manualPending && !!snapshot.targetVersion
+  return snapshot.supported && !snapshot.manualPending && !!snapshot.targetVersion && !canRetryDownload(snapshot)
     && ["available", "downloading", "ready", "waiting", "failed"].includes(snapshot.phase);
 }
 
+const downloadReasons = {
+  download_offline: "网络已断开，联网后会继续下载。",
+  download_metered: "当前网络按流量计费。你可以等到切换网络后再下载，也可以使用当前流量。",
+  download_network_unknown: "暂时无法判断当前网络是否按流量计费，已暂停自动下载。",
+  download_retry: "下载中断，AF 会自动重试。",
+  download_stalled: "下载暂时没有进展，AF 会自动重试。",
+  update_proxy_unavailable: "无法连接代理服务器，请检查系统代理设置后重试。",
+  update_proxy_auth: "代理服务器需要登录，请完成验证后重试。",
+  update_timeout: "连接超时，请检查网络后重试。",
+  update_unavailable: "暂时无法获取更新，请检查网络后重试。",
+};
+
+// A retry resumes the transfer only. It never grants or renews permission to restart.
+export function canRetryDownload(snapshot: AppUpdateSnapshot): boolean {
+  return snapshot.supported && !!snapshot.targetVersion && snapshot.phase === "waiting"
+    && !!snapshot.reason && Object.hasOwn(downloadReasons, snapshot.reason);
+}
+
 const reasons: Record<string, string> = {
+  ...downloadReasons,
   check_failed: "检查更新失败，请稍后重试。",
   download_failed: "下载失败，请检查网络后重试。",
   installation_failed: "安装未完成，请确认当前版本后重试。",
@@ -92,8 +113,7 @@ const reasons: Record<string, string> = {
   update_not_configured: "当前安装包未配置更新服务。",
   update_identity_unverified: "无法确认当前安装版本，请检查是否使用了正式安装包。",
   update_reservation_expired: "准备重启超时，已取消本次安装。请稍后重试。",
-  update_unavailable: "暂时无法获取更新，请检查网络后重试。",
-  update_timeout: "连接超时，请检查网络后重试。",
+  install_confirmation_required: "安装前请重新确认。手动确认最多有效 30 分钟，重开 AF 后失效。",
   update_invalid_manifest: "更新信息不完整或已失效，请稍后重试。",
   update_invalid_signature: "无法确认更新来源，已停止本次更新。",
   update_invalid_package: "安装包校验失败，请重新检查更新。",

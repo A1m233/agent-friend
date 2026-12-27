@@ -1,11 +1,14 @@
 //! The desktop process owns the update lifecycle. A check can discover an
 //! update but cannot itself authorize a restart.
+mod connectivity;
 mod download;
 pub(crate) mod handoff;
 mod install;
+mod network;
 mod platform;
 pub(crate) mod services;
 mod state;
+mod transfer;
 pub(crate) mod windows;
 
 use crate::{
@@ -15,7 +18,9 @@ use crate::{
     },
     settings,
 };
-use state::{public_release, AppUpdateSnapshot, Record, State, Trigger, CHECK_INTERVAL};
+use state::{
+    public_release, AppUpdateSnapshot, Record, State, Trigger, CHECK_INTERVAL, MANUAL_LIMIT,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -49,15 +54,47 @@ fn supervisor(app: &AppHandle) -> Arc<RuntimeServiceSupervisor> {
 fn snapshot(app: &AppHandle) -> AppUpdateSnapshot {
     app.state::<Updates>().lock().view.clone()
 }
+
+// Throughput is a transient display detail, never part of the Bridge contract.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DesktopSnapshot {
+    #[serde(flatten)]
+    snapshot: AppUpdateSnapshot,
+    bytes_per_second: Option<u64>,
+    remaining_seconds: Option<u64>,
+}
+
+impl State {
+    fn desktop_snapshot(&self) -> DesktopSnapshot {
+        let speed = self
+            .transfer
+            .speed()
+            .filter(|_| self.view.phase == "downloading");
+        DesktopSnapshot {
+            snapshot: self.view.clone(),
+            bytes_per_second: speed,
+            remaining_seconds: speed
+                .zip(self.view.size)
+                .map(|(bps, size)| size.saturating_sub(self.view.downloaded).div_ceil(bps)),
+        }
+    }
+}
+
 fn publish(app: &AppHandle) {
-    let snapshot = app.state::<Updates>().lock().publish();
+    let snapshot = {
+        let updates = app.state::<Updates>();
+        let mut state = updates.lock();
+        state.publish();
+        state.desktop_snapshot()
+    };
     let _ = app.emit("app-update://changed", &snapshot);
     services::changed(app);
 }
 
 #[tauri::command]
-pub(crate) fn get_app_update_status(app: AppHandle) -> AppUpdateSnapshot {
-    snapshot(&app)
+pub(crate) fn get_app_update_status(app: AppHandle) -> DesktopSnapshot {
+    app.state::<Updates>().lock().desktop_snapshot()
 }
 
 #[tauri::command]
@@ -66,11 +103,13 @@ pub(crate) async fn app_update_action(
     action: String,
     enabled: Option<bool>,
     version: Option<String>,
-) -> Result<AppUpdateSnapshot, String> {
+) -> Result<DesktopSnapshot, String> {
     if window.label() != "chat" {
         return Err("not_supported".into());
     }
-    self::action(window.app_handle().clone(), action, enabled, version, None).await
+    let app = window.app_handle();
+    self::action(app.clone(), action, enabled, version, None).await?;
+    Ok(get_app_update_status(app.clone()))
 }
 
 async fn action(
@@ -88,19 +127,32 @@ async fn action(
         ("check", None, None) => {
             check(&app).await?;
         }
-        ("install", None, Some(version)) => {
-            {
-                let mut s = updates.lock();
-                if s.stopped || s.preparing || s.checking || s.manual.is_some() {
-                    return Err("update_busy".into());
-                }
-                if s.target.as_ref().map(|t| &t.version) != Some(&version) {
-                    return Err("invalid_candidate".into());
-                }
-                s.manual = Some(Trigger::Manual(request_id));
-                s.retry_at = None;
-                s.view.reason = None;
-            }
+        (operation @ ("install" | "retry"), None, Some(version)) => {
+            let request = match (operation, request_id) {
+                ("retry", None) => UpdateRequest::Retry,
+                ("install", Some(id)) => UpdateRequest::Conversation(id),
+                ("install", None) => UpdateRequest::Settings(Instant::now()),
+                _ => return Err("invalid_update_request".into()),
+            };
+            let (target, ready) = {
+                let s = updates.lock();
+                let target = s
+                    .target
+                    .as_ref()
+                    .filter(|t| t.version == version)
+                    .ok_or("invalid_candidate")?;
+                (target.clone(), s.ready)
+            };
+            let network = connectivity::subscribe();
+            let generation = *network.borrow();
+            let cost = if ready {
+                None
+            } else {
+                Some(connectivity::current().await)
+            };
+            updates
+                .lock()
+                .accept_request(&target, request, generation, cost, &state_dir())?;
             publish(&app);
             updates.wake.notify_one();
         }
@@ -152,6 +204,59 @@ async fn action(
         _ => return Err("invalid_update_request".into()),
     }
     Ok(snapshot(&app))
+}
+
+enum UpdateRequest {
+    Settings(Instant),
+    Conversation(String),
+    Retry,
+}
+
+impl State {
+    fn accept_request(
+        &mut self,
+        target: &download::Candidate,
+        request: UpdateRequest,
+        generation: u64,
+        cost: Option<connectivity::Status>,
+        dir: &std::path::Path,
+    ) -> Result<(), String> {
+        // Cost sampling can span a new manifest. Bind the action to the
+        // original signed candidate even if the displayed version is unchanged.
+        if self.target.as_ref() != Some(target) {
+            return Err("invalid_candidate".into());
+        }
+        let retry = matches!(request, UpdateRequest::Retry);
+        if self.stopped || self.preparing || self.checking || (!retry && self.manual.is_some()) {
+            return Err("update_busy".into());
+        }
+        if retry && !self.can_retry_download() {
+            return Err("invalid_update_request".into());
+        }
+        if !self.ready {
+            let mut record = self.record.clone();
+            record.request_download(target);
+            record.save(dir)?;
+            self.record = record;
+            self.transfer.resume(generation, cost);
+            self.suppress_download = false;
+            self.phase("downloading", None);
+        }
+        match request {
+            UpdateRequest::Settings(clicked) => {
+                self.manual_deadline = Some(clicked + MANUAL_LIMIT);
+                self.manual = Some(Trigger::Manual(None));
+            }
+            UpdateRequest::Conversation(handle) => {
+                self.manual_deadline = None;
+                self.manual = Some(Trigger::Manual(Some(handle)));
+            }
+            UpdateRequest::Retry => {}
+        }
+        self.retry_at = None;
+        self.view.reason = None;
+        Ok(())
+    }
 }
 
 pub(crate) fn observe_session(app: &AppHandle, locked: Option<bool>) {
@@ -374,6 +479,7 @@ pub(crate) fn start(app: &AppHandle) {
                 return;
             }
             let _ = check(&checker).await;
+            transfer::recover_manifest(&checker, &checker.state::<Updates>()).await;
             tokio::time::sleep(CHECK_INTERVAL).await;
         }
     });
@@ -385,14 +491,16 @@ async fn check(app: &AppHandle) -> Result<(), String> {
     let mut done = updates.checks.subscribe();
     let version = {
         let mut s = updates.lock();
-        if s.stopped || s.preparing || s.downloading || s.manual.is_some() {
+        if s.stopped || s.preparing {
             return Err("update_busy".into());
         }
         if s.checking {
             None
         } else {
             s.checking = true;
-            s.phase("checking", None);
+            if !s.downloading && s.manual.is_none() {
+                s.phase("checking", None);
+            }
             Some(s.current().to_owned())
         }
     };
@@ -411,18 +519,38 @@ async fn check(app: &AppHandle) -> Result<(), String> {
         s.checking = false;
         match result {
             Ok(candidate) => {
-                if s.ready && s.target != candidate {
+                let changed = s.target != candidate;
+                if s.ready && changed {
                     if let Err(error) = download::forget_ready(&cache_dir()) {
                         log::warn!("could not retire cached update: {error}");
                     }
                 }
                 s.record.last_checked_at = Some(chrono::Utc::now().to_rfc3339());
-                s.set_target(candidate, false);
+                if candidate.as_ref().map_or(true, |c| !s.record.requested(c)) {
+                    s.record.clear_download();
+                }
+                // The active writer owns its files and progress. If superseded,
+                // it cleans up only after dropping the in-flight response.
+                if changed || (!s.downloading && s.manual.is_none()) {
+                    s.set_target(candidate, false);
+                    if !s.downloading && !s.ready {
+                        let size = s
+                            .target
+                            .as_ref()
+                            .and_then(|c| download::partial_size(&cache_dir(), c).ok())
+                            .unwrap_or(0);
+                        s.view.downloaded = size;
+                        if size == 0 {
+                            let _ = download::forget_partial(&cache_dir());
+                        }
+                    }
+                }
                 if s.record.save(&state_dir()).is_err() {
                     s.phase("failed", Some("update_state_error"));
                 }
             }
-            Err(error) => s.phase("failed", Some(&error)),
+            Err(error) if !s.downloading && s.manual.is_none() => s.phase("failed", Some(&error)),
+            Err(_) => {}
         }
     }
     publish(app);

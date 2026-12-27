@@ -176,9 +176,12 @@ fn fixture_main() {
             "/internal/app-updates/install-status" => {
                 assert_eq!(payload["instanceId"], id);
                 assert_eq!(payload["id"], "0123456789abcdef0123456789abcdef");
-                let reply = if source_checked { "ready" } else { "waiting" };
-                source_checked = true;
-                json!({"status": reply})
+                if source_checked {
+                    json!({"status": "ready", "remainingMs": 30000})
+                } else {
+                    source_checked = true;
+                    json!({"status": "waiting"})
+                }
             }
             "/internal/migration/inventory" => json!({"maintenance": maintenance}),
             "/test/admission" => {
@@ -275,16 +278,17 @@ async fn update_guard_reserves_the_live_boot_and_undoes_an_aborted_handoff() {
     assert!(source_ready(&supervisor, &format!("stale:{source}"))
         .await
         .is_err());
-    assert!(!source_ready(&supervisor, &source).await.unwrap());
+    assert_eq!(source_ready(&supervisor, &source).await.unwrap(), None);
     let guard = prepare_services(supervisor.clone(), true).await.unwrap();
     assert!(reserved().await);
     assert!(supervisor.reserve_for_update().is_err());
-    assert!(
-        tokio::time::timeout(Duration::from_secs(3), source_ready(&supervisor, &source))
-            .await
-            .unwrap()
-            .unwrap()
-    );
+    let deadline = tokio::time::timeout(Duration::from_secs(3), source_ready(&supervisor, &source))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    assert!(!remaining.is_zero() && remaining <= Duration::from_secs(30));
     guard.recheck().await.unwrap();
     drop(guard);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -298,6 +302,27 @@ async fn update_guard_reserves_the_live_boot_and_undoes_an_aborted_handoff() {
     guard.recheck().await.unwrap();
     guard.commit();
     assert!(reserved().await);
+    supervisor.cleanup_owned_children().await;
+}
+
+#[tokio::test]
+async fn a_replacement_bridge_cannot_reissue_an_existing_restart_grant() {
+    use crate::app_updates::services::source_ready;
+
+    let supervisor = fixture("normal");
+    let owner = supervisor.start(None, BRIDGE).await.unwrap();
+    let source = format!(
+        "{}:{}:0123456789abcdef0123456789abcdef",
+        owner.boot_generation,
+        owner.instance_id.as_ref().unwrap()
+    );
+    assert_eq!(source_ready(&supervisor, &source).await.unwrap(), None);
+    assert!(source_ready(&supervisor, &source).await.unwrap().is_some());
+    exit_tree(&supervisor, BRIDGE).await;
+    supervisor.checked_snapshot(None, BRIDGE, None).await;
+    let replacement = supervisor.start(None, BRIDGE).await.unwrap();
+    assert_ne!(replacement.boot_generation, owner.boot_generation);
+    assert!(source_ready(&supervisor, &source).await.is_err());
     supervisor.cleanup_owned_children().await;
 }
 

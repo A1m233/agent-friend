@@ -6,10 +6,12 @@ use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 
 mod cache;
+mod partial;
 mod transport;
 pub use cache::{cached, forget_ready};
 #[cfg(windows)]
 pub use cache::{lock_installer, VerifiedInstaller};
+pub use partial::{forget_partial, has_partial, partial_size};
 pub use transport::prepare;
 
 const RELEASES: &str = "https://github.com/A1m233/agent-friend/releases";

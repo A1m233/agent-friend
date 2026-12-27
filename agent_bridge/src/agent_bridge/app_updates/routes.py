@@ -61,8 +61,8 @@ def register_routes(app: FastAPI, controller: BridgeLifecycleController) -> None
     def install_status(
         payload: InstallStatusRequest,
         x_agent_friend_lifecycle_token: str | None = Header(default=None),
-    ) -> dict[str, str]:
+    ) -> dict[str, str | int]:
         authorize(payload, x_agent_friend_lifecycle_token)
-        return {"status": relay.install_status(payload.id)}
+        return relay.install_status(payload.id)
 
     app.include_router(router)

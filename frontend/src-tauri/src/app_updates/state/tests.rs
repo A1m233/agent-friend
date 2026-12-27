@@ -1,4 +1,5 @@
 use super::super::download::fixture;
+use super::super::{connectivity::Status, UpdateRequest};
 use super::*;
 use std::{fs, path::PathBuf};
 
@@ -44,6 +45,95 @@ fn desktop() -> State {
 
 fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+
+#[test]
+fn conversation_restart_deadline_can_only_shrink_and_does_not_limit_automatic_install() {
+    let target = fixture();
+    let mut s = desktop();
+    s.set_target(Some(target.clone()), true);
+    let source = Trigger::Manual(Some("turn".into()));
+    s.manual = Some(source.clone());
+    s.view.auto_update = true;
+    let start = Instant::now();
+    s.session.observe(Some(true), start);
+    let end = start + MANUAL_LIMIT;
+    assert!(!s.still_valid_at(&target, &source, start));
+    assert!(!s.confirm_source("other", end));
+    assert!(s.confirm_source("turn", end));
+    assert!(s.confirm_source("turn", end + seconds(45)));
+    assert!(!s.expire_source("other"));
+    assert!(s.still_valid_at(&target, &source, end - Duration::from_millis(1)));
+    assert!(!s.still_valid_at(&target, &source, end));
+    assert!(s.expire_at(end));
+    assert!(!s.confirm_source("turn", end + seconds(60)));
+    assert!(!s.publish().manual_pending);
+    assert!(s.still_valid_at(&target, &Trigger::Locked(s.session.epoch), end));
+}
+
+#[test]
+fn interrupted_download_can_resume_after_restart_but_never_restores_a_grant() {
+    let dir = Journal::new();
+    let target = fixture();
+    let mut s = desktop();
+    s.set_target(Some(target.clone()), false);
+    let click = Instant::now();
+    s.accept_request(
+        &target,
+        UpdateRequest::Settings(click),
+        1,
+        Some(Status::Unrestricted),
+        &dir.0,
+    )
+    .unwrap();
+    assert_eq!(s.manual_deadline, Some(click + MANUAL_LIMIT));
+    s.phase("waiting", Some("download_stalled"));
+    s.accept_request(
+        &target,
+        UpdateRequest::Retry,
+        1,
+        Some(Status::Unrestricted),
+        &dir.0,
+    )
+    .unwrap();
+    assert_eq!(s.manual_deadline, Some(click + MANUAL_LIMIT));
+    assert!(s.expire_at(click + MANUAL_LIMIT));
+    s.phase("waiting", Some("download_metered"));
+    s.accept_request(
+        &target,
+        UpdateRequest::Retry,
+        2,
+        Some(Status::Metered),
+        &dir.0,
+    )
+    .unwrap();
+    assert!(s.manual.is_none() && s.manual_deadline.is_none());
+    assert!(s.wants_download());
+
+    let mut resumed = desktop();
+    resumed.record = Record::load(&dir.0).unwrap();
+    assert!(!resumed.wants_download());
+    resumed.set_target(Some(target.clone()), false);
+    assert!(resumed.wants_download());
+    assert!(resumed.manual.is_none() && resumed.manual_deadline.is_none());
+    resumed.set_target(Some(target.clone()), true);
+    assert_eq!(
+        resumed.view.reason.as_deref(),
+        Some("install_confirmation_required")
+    );
+    assert!(!resumed.still_valid(&target, &Trigger::Manual(None)));
+    assert!(!resumed.still_valid(&target, &Trigger::Startup));
+    let mut other = target;
+    other.sha256.push('0');
+    resumed.set_target(Some(other.clone()), false);
+    assert!(resumed
+        .accept_request(&fixture(), UpdateRequest::Settings(click), 3, None, &dir.0)
+        .is_err());
+    assert!(resumed.manual.is_none());
+    assert!(!resumed.wants_download());
+    assert!(resumed.record.clear_download());
+    resumed.record.save(&dir.0).unwrap();
+    assert!(Record::load(&dir.0).unwrap().requested_download.is_none());
 }
 
 #[test]
@@ -206,6 +296,8 @@ fn a_manual_request_binds_to_its_source_and_the_exact_package_without_enabling_a
     assert!(state.wants_download());
     assert!(!state.still_valid(&target, &manual));
     state.set_target(Some(target.clone()), true);
+    assert!(!state.still_valid(&target, &manual));
+    assert!(state.confirm_source("operation-1", Instant::now() + MANUAL_LIMIT));
     assert!(state.still_valid(&target, &manual));
     assert!(!state.still_valid(&target, &Trigger::Manual(None)));
     assert!(!state.still_valid(&target, &Trigger::Manual(Some("operation-2".into()))));
@@ -304,6 +396,7 @@ fn repeated_failures_survive_restarts_and_block_only_automatic_retries_of_that_v
     assert_eq!(failed.events[0].kind, "failed");
     let manual = Trigger::Manual(None);
     state.manual = Some(manual.clone());
+    state.manual_deadline = Some(Instant::now() + MANUAL_LIMIT);
     assert!(state.wants_download());
     state.set_target(Some(target.clone()), true);
     // The same cached file could be the cause of the previous failure.

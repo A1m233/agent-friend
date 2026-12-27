@@ -1,15 +1,18 @@
 //! The native host owns update state. A push is only a wakeup to claim work
 //! from the currently supervised Bridge, never an instruction to execute.
-use super::supervisor;
+use super::{state::MANUAL_LIMIT, supervisor};
 use crate::runtime_services::{
     RuntimeServiceKind as Kind, RuntimeServicePhase as Phase, RuntimeServiceSnapshot as Owner,
     RuntimeServiceSupervisor as Supervisor,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tauri::{AppHandle, Manager};
-use tokio::{sync::Notify, time::Instant};
+use tokio::sync::Notify;
 
 mod guard;
 #[cfg(test)]
@@ -20,6 +23,7 @@ pub(super) use guard::{prepare, probe};
 struct Relay {
     snapshot: Notify,
     claim: Notify,
+    source_changed: Notify,
     // A download can complete while its source round is being checked.
     // Serialize individual status reads, never the entire wait or a download.
     install_status: tokio::sync::Mutex<()>,
@@ -35,6 +39,7 @@ pub(super) fn start(app: &AppHandle) {
 pub(super) fn changed(app: &AppHandle) {
     if let Some(relay) = app.try_state::<Arc<Relay>>() {
         relay.snapshot.notify_one();
+        relay.source_changed.notify_waiters();
     }
 }
 
@@ -197,7 +202,12 @@ async fn synchronize(
             .await
             .is_err()
         {
-            acknowledge(services, owner, COMPLETE, receipt).await?;
+            if let Err(e) = acknowledge(services, owner, COMPLETE, receipt).await {
+                if let Some(handle) = install.as_deref() {
+                    expire_source(app, handle);
+                }
+                return Err(e);
+            }
         }
         if let Some(handle) = install.filter(|_| error.is_none()) {
             // Observe completion of the requesting turn within its short
@@ -205,9 +215,7 @@ async fn synchronize(
             // This read cannot trigger installation or bypass the final check.
             if !app.state::<super::Updates>().lock().ready {
                 let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = wait_for_source(&app, &handle, true).await;
-                });
+                tauri::async_runtime::spawn(watch_source(app, handle));
             }
         }
     }
@@ -226,22 +234,57 @@ fn public_reason(error: &str) -> String {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InstallStatus {
     status: String,
+    remaining_ms: Option<u64>,
 }
 
-async fn install_ready(app: &AppHandle, handle: &str) -> Result<bool, String> {
+impl InstallStatus {
+    fn deadline(self, sent: Instant, now: Instant) -> Result<Option<Instant>, String> {
+        // A duration avoids trusting a wall clock or sharing monotonic epochs.
+        // Charge the full round trip against it, never add it to the window.
+        match (self.status.as_str(), self.remaining_ms) {
+            ("waiting", None) => Ok(None),
+            ("ready", Some(ms)) if Duration::from_millis(ms) <= MANUAL_LIMIT => {
+                let end = sent + Duration::from_millis(ms);
+                if now >= end {
+                    return Err("install_cancelled".into());
+                }
+                Ok(Some(end))
+            }
+            _ => Err("install_cancelled".into()),
+        }
+    }
+}
+
+async fn install_ready(app: &AppHandle, handle: &str) -> Result<Option<Instant>, String> {
     let relay = app.state::<Arc<Relay>>();
     let _read = relay.install_status.lock().await;
-    source_ready(&supervisor(app), handle).await
+    let deadline = source_ready(&supervisor(app), handle).await?;
+    if let Some(end) = deadline {
+        let updates = app.state::<super::Updates>();
+        if !updates.lock().confirm_source(handle, end) {
+            return Err("install_cancelled".into());
+        }
+        updates.wake.notify_one();
+    }
+    Ok(deadline)
 }
 
-pub(crate) async fn source_ready(services: &Supervisor, handle: &str) -> Result<bool, String> {
-    let owner = services.snapshot(Kind::Bridge).await;
+fn request_id<'a>(owner: &Owner, handle: &'a str) -> Option<&'a str> {
     let id = handle.rsplit(':').next().unwrap_or_default();
-    if owner.phase != Phase::Ready || !valid_id(id) || handle != install_handle(&owner, id) {
-        return Err("install_cancelled".into());
-    }
+    (owner.phase == Phase::Ready && valid_id(id) && handle == install_handle(owner, id))
+        .then_some(id)
+}
+
+pub(crate) async fn source_ready(
+    services: &Supervisor,
+    handle: &str,
+) -> Result<Option<Instant>, String> {
+    let owner = services.snapshot(Kind::Bridge).await;
+    let id = request_id(&owner, handle).ok_or("install_cancelled")?;
+    let sent = Instant::now();
     let response: InstallStatus = services
         .update_post(
             &owner,
@@ -249,29 +292,61 @@ pub(crate) async fn source_ready(services: &Supervisor, handle: &str) -> Result<
             json!({"instanceId": owner.instance_id, "id": id}),
         )
         .await?;
-    match response.status.as_str() {
-        "ready" => Ok(true),
-        "waiting" => Ok(false),
-        _ => Err("install_cancelled".into()),
+    response.deadline(sent, Instant::now())
+}
+
+fn downloading_for(app: &AppHandle, handle: &str) -> bool {
+    let updates = app.state::<super::Updates>();
+    let state = updates.lock();
+    !state.stopped && !state.ready && state.source_matches(handle)
+}
+
+fn expire_source(app: &AppHandle, handle: &str) {
+    let updates = app.state::<super::Updates>();
+    if updates.lock().expire_source(handle) {
+        super::publish(app);
+        updates.wake.notify_one();
     }
 }
 
-async fn wait_for_source(app: &AppHandle, handle: &str, downloading: bool) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if downloading {
-            let updates = app.state::<super::Updates>();
-            let state = updates.lock();
-            let current = matches!(
-                &state.manual,
-                Some(super::Trigger::Manual(Some(id))) if id == handle
-            );
-            if state.stopped || state.ready || !current {
-                return Err("install_cancelled".into());
+async fn watch_source(app: AppHandle, handle: String) {
+    // The worker takes over as soon as the package is ready. While offline or
+    // resuming, do not poll the Bridge throughout the 30-minute window.
+    if let Ok(end) = wait_for_source(&app, &handle, true).await {
+        let relay = app.state::<Arc<Relay>>();
+        let mut bridge = supervisor(&app).subscribe(Kind::Bridge);
+        loop {
+            let changed = relay.source_changed.notified();
+            if !downloading_for(&app, &handle) {
+                return;
+            }
+            if request_id(&bridge.borrow_and_update(), &handle).is_none() || Instant::now() >= end {
+                break;
+            }
+            tokio::select! {
+                _ = changed => {}
+                result = bridge.changed() => if result.is_err() { break; },
+                _ = tokio::time::sleep_until(end.into()) => break,
             }
         }
-        if install_ready(app, handle).await? {
-            return Ok(());
+    }
+    if downloading_for(&app, &handle) {
+        expire_source(&app, &handle);
+    }
+}
+
+async fn wait_for_source(
+    app: &AppHandle,
+    handle: &str,
+    downloading: bool,
+) -> Result<Instant, String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if downloading && !downloading_for(app, handle) {
+            return Err("install_cancelled".into());
+        }
+        if let Some(end) = install_ready(app, handle).await? {
+            return Ok(end);
         }
         if Instant::now() >= deadline {
             return Err("install_cancelled".into());
@@ -281,11 +356,11 @@ async fn wait_for_source(app: &AppHandle, handle: &str, downloading: bool) -> Re
 }
 
 pub(super) async fn wait_install(app: &AppHandle, handle: &str) -> Result<(), String> {
-    wait_for_source(app, handle, false).await
+    wait_for_source(app, handle, false).await.map(|_| ())
 }
 
 pub(super) async fn recheck_install(app: &AppHandle, handle: &str) -> Result<(), String> {
-    if install_ready(app, handle).await? {
+    if install_ready(app, handle).await?.is_some() {
         Ok(())
     } else {
         Err("install_cancelled".into())
@@ -334,5 +409,31 @@ mod tests {
             "upload_pending"
         );
         assert_eq!(public_reason("unexpected file"), "service_unavailable");
+    }
+
+    #[test]
+    fn confirmation_budget_includes_the_status_round_trip() {
+        let sent = Instant::now();
+        let read = |value: Value, elapsed| {
+            serde_json::from_value::<InstallStatus>(value)
+                .unwrap()
+                .deadline(sent, sent + Duration::from_millis(elapsed))
+        };
+        let ready = json!({"status":"ready","remainingMs":500});
+        assert_eq!(
+            read(ready.clone(), 400),
+            Ok(Some(sent + Duration::from_millis(500)))
+        );
+        assert!(read(ready, 500).is_err());
+        assert_eq!(read(json!({"status":"waiting"}), 0), Ok(None));
+        for invalid in [
+            json!({"status":"waiting","remainingMs":500}),
+            json!({"status":"cancelled"}),
+            json!({"status":"ready"}),
+            json!({"status":"ready","remainingMs":0}),
+            json!({"status":"ready","remainingMs":1_800_001}),
+        ] {
+            assert!(read(invalid, 0).is_err());
+        }
     }
 }

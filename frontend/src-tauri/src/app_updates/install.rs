@@ -1,17 +1,17 @@
 //! A single worker serializes download and installation for all entry points.
-//! Only a verified package on a locked desktop can arm the retry timer.
+//! Download retries never authorize installation or poll the install guards.
 use super::{
-    cache_dir,
-    download::{self, Candidate},
+    download::Candidate,
     handoff, platform, publish, services,
     state::{Trigger, RETRY},
-    state_dir, supervisor, windows, Updates,
+    state_dir, supervisor, transfer, windows, Updates,
 };
 use crate::{maintenance, settings};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 enum Work {
+    Expired,
     Download(Candidate),
     Install(Candidate, Trigger),
     Wait(Option<Duration>),
@@ -31,11 +31,13 @@ fn next(updates: &Updates, now: Instant) -> Work {
     };
     if s.wants_download() {
         s.downloading = true;
-        s.phase("downloading", None);
         return Work::Download(target);
     }
     if !s.ready {
         return Work::Wait(None);
+    }
+    if s.expire_at(now) {
+        return Work::Expired;
     }
     if let Some(trigger) = s.manual.clone() {
         s.preparing = true;
@@ -54,8 +56,9 @@ pub(super) async fn run(app: AppHandle) {
     let updates = app.state::<Updates>();
     loop {
         match next(&updates, Instant::now()) {
+            Work::Expired => publish(&app),
             Work::Stop => return,
-            Work::Download(c) => fetch(&app, &updates, c).await,
+            Work::Download(c) => transfer::fetch(&app, &updates, c).await,
             Work::Install(c, t) => {
                 if attempt(&app, &updates, &c, t).await {
                     return;
@@ -105,49 +108,6 @@ pub(super) async fn try_startup(app: &AppHandle) -> bool {
     attempt(app, &u, &target, Trigger::Startup).await
 }
 
-async fn fetch(app: &AppHandle, u: &Updates, target: Candidate) {
-    publish(app);
-    let result = download::prepare(&cache_dir(), &target, |downloaded| {
-        let mut s = u.lock();
-        if !s.wants_download() || s.target.as_ref() != Some(&target) {
-            return false;
-        }
-        // Do not flood the four WebViews or Bridge with individual TCP chunks.
-        if downloaded.saturating_sub(s.view.downloaded) >= 2 * 1024 * 1024 {
-            s.view.downloaded = downloaded;
-            drop(s);
-            publish(app);
-        }
-        true
-    })
-    .await;
-    {
-        let mut s = u.lock();
-        s.downloading = false;
-        if s.target.as_ref() != Some(&target) || s.stopped {
-            return;
-        }
-        match result {
-            Ok(()) => {
-                s.ready = true;
-                s.view.downloaded = target.size;
-                s.phase("ready", None);
-            }
-            Err(e) => {
-                s.manual = None;
-                s.suppress_download = true;
-                s.view.downloaded = 0;
-                if e == "update_cancelled" {
-                    s.phase("available", None);
-                } else {
-                    s.phase("failed", Some(&e));
-                }
-            }
-        }
-    }
-    publish(app);
-}
-
 fn valid(
     app: &AppHandle,
     u: &Updates,
@@ -189,8 +149,9 @@ async fn attempt(app: &AppHandle, u: &Updates, target: &Candidate, trigger: Trig
             let mut s = u.lock();
             s.preparing = false;
             let manual = matches!(trigger, Trigger::Manual(_));
+            let expired = manual && s.expire_at(Instant::now());
             if manual {
-                s.manual = None;
+                s.clear_manual();
             }
             match why {
                 Refusal::Failure(e) => {
@@ -202,7 +163,9 @@ async fn attempt(app: &AppHandle, u: &Updates, target: &Candidate, trigger: Trig
                     s.phase("failed", Some(&e));
                 }
                 Refusal::Defer(e) => {
-                    if manual || !s.view.auto_update {
+                    if expired {
+                        s.phase("ready", Some("install_confirmation_required"));
+                    } else if manual || !s.view.auto_update {
                         s.phase("ready", Some(&e));
                     } else {
                         if matches!(trigger,Trigger::Locked(epoch) if epoch==s.session.epoch) {
@@ -227,10 +190,10 @@ async fn enter(
 ) -> Result<(), Refusal> {
     let automatic = !matches!(trigger, Trigger::Manual(_));
     let boot = trigger == &Trigger::Startup;
-    valid(app, u, target, trigger)?;
     if let Trigger::Manual(Some(id)) = trigger {
         services::wait_install(app, id).await?;
     }
+    valid(app, u, target, trigger)?;
     if !boot {
         maintenance::check_open()?;
         services::probe(app, automatic).await?;
@@ -287,10 +250,13 @@ async fn enter(
     // Only a one-byte pipe write remains. No disk or window queries here.
     {
         let mut s = u.lock();
-        if !s.still_valid(target, trigger) {
-            return Err("install_cancelled".to_owned().into());
-        }
-        let commit = || prepared.commit().map_err(Refusal::Failure);
+        let commit = || {
+            // The window fence itself may have waited across the deadline.
+            if !s.still_valid(target, trigger) {
+                return Err(Refusal::Defer("install_cancelled".into()));
+            }
+            prepared.commit().map_err(Refusal::Failure)
+        };
         if let Some((window, _)) = &guards {
             window.with_commit(commit)??;
         } else {
@@ -311,6 +277,7 @@ async fn enter(
 
 #[cfg(test)]
 mod tests {
+    use super::super::download;
     use super::*;
 
     #[test]

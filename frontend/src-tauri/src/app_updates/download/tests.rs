@@ -124,27 +124,269 @@ fn response(data: &'static [u8]) -> reqwest::Response {
 }
 
 #[tokio::test]
-async fn failed_transfers_leave_no_ready_or_partial_package() {
-    let dir = Scratch::new();
+async fn interruptions_keep_only_a_bounded_prefix_and_never_publish_ready() {
     let target = candidate();
-    for (data, cancel, reason) in [
-        (PAYLOAD, true, "update_cancelled"),
-        (&PAYLOAD[..12], false, PACKAGE),
-        (b"AF test fixture\n+", false, PACKAGE),
-        (b"AF test fixturE\n", false, PACKAGE),
+    for (data, cancel, reason, retained) in [
+        (PAYLOAD, true, "update_cancelled", 4),
+        (&PAYLOAD[..12], false, "update_unavailable", 12),
+        (b"AF test fixture\n+", false, PACKAGE, 0),
+        (b"AF test fixturE\n", false, PACKAGE, 0),
     ] {
+        let dir = Scratch::new();
         let result = transport::prepare_with(
             &dir.0,
             &target,
             |n| !cancel || n < 8,
             test_key(),
-            |_| async move { Ok(response(data)) },
+            |_, _| async move { Ok(response(data)) },
         )
         .await;
         assert_eq!(result.unwrap_err(), reason);
-        assert!(dir.0.read_dir().unwrap().next().is_none());
+        assert_eq!(partial_size(&dir.0, &target).unwrap(), retained);
+        assert!(!target.path(&dir.0).exists());
         assert!(cached(&dir.0, "0.4.7").unwrap().is_none());
     }
+}
+
+fn seed(dir: &Scratch, prefix: &[u8]) {
+    use std::io::Write;
+    let (mut file, offset) = partial::open(&dir.0, &candidate()).unwrap();
+    assert_eq!(offset, 0);
+    file.write_all(prefix).unwrap();
+}
+
+fn suffix() -> reqwest::Response {
+    tauri::http::Response::builder()
+        .status(206)
+        .header("Content-Range", "bytes 4-15/16")
+        .header("Content-Length", "12")
+        .body(reqwest::Body::from(&PAYLOAD[4..]))
+        .unwrap()
+        .into()
+}
+
+#[tokio::test]
+async fn dropping_a_stalled_transfer_resumes_on_the_original_signed_url() {
+    use futures_util::{stream, FutureExt, StreamExt};
+    let dir = Scratch::new();
+    let target = candidate();
+    let pending = transport::prepare_with(
+        &dir.0,
+        &target,
+        |_| true,
+        test_key(),
+        |_, offset| async move {
+            assert_eq!(offset, 0);
+            assert!(!transport::headers(offset).contains_key("Range"));
+            let chunks =
+                stream::iter([Ok::<_, std::io::Error>(&PAYLOAD[..4])]).chain(stream::pending());
+            Ok(tauri::http::Response::new(reqwest::Body::wrap_stream(chunks)).into())
+        },
+    );
+    assert!(pending.now_or_never().is_none());
+    assert_eq!(partial_size(&dir.0, &candidate()).unwrap(), 4);
+
+    let failed = transport::prepare_with(
+        &dir.0,
+        &target,
+        |_| true,
+        test_key(),
+        |_, _| async { Err("update_timeout".into()) },
+    )
+    .await;
+    assert_eq!(failed.unwrap_err(), "update_timeout");
+    assert_eq!(partial_size(&dir.0, &candidate()).unwrap(), 4);
+    transport::prepare_with(
+        &dir.0,
+        &target,
+        |_| true,
+        test_key(),
+        |url, offset| async move {
+            assert_eq!(
+                url,
+                format!("{RELEASES}/download/v0.4.8/agent-friend_0.4.8_windows_x64-setup.exe")
+            );
+            assert_eq!(offset, 4);
+            assert_eq!(transport::headers(offset)["Range"], "bytes=4-");
+            assert_eq!(transport::headers(offset)["Accept-Encoding"], "identity");
+            Ok(suffix())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(target.path(&dir.0)).unwrap(), PAYLOAD);
+    assert_eq!(partial_size(&dir.0, &target).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn reject_mixed_or_ambiguous_ranges_before_touching_the_prefix() {
+    let dir = Scratch::new();
+    let target = candidate();
+    seed(&dir, &PAYLOAD[..4]);
+    for (name, value) in [
+        ("Content-Range", "bytes 5-15/16"),
+        ("Content-Range", "bytes 4-14/16"),
+        ("Content-Range", "bytes 4-15/17"),
+        ("Content-Range", "bytes 4-15/*"),
+        ("Content-Encoding", "gzip"),
+        ("Transfer-Encoding", "gzip"),
+        ("Transfer-Encoding", "chunked"),
+        ("Content-Type", "multipart/byteranges"),
+        ("Content-Length", "13"),
+        ("Content-Length", "bad"),
+        ("duplicate", "bytes 4-15/16"),
+        ("missing", ""),
+    ] {
+        let result = transport::prepare_with(
+            &dir.0,
+            &target,
+            |_| true,
+            test_key(),
+            |_, _| async move {
+                let mut response = suffix();
+                let headers = response.headers_mut();
+                match name {
+                    "missing" => {
+                        headers.remove("Content-Range");
+                    }
+                    "duplicate" => {
+                        headers.append("Content-Range", value.parse().unwrap());
+                    }
+                    _ => {
+                        headers.insert(name, value.parse().unwrap());
+                    }
+                }
+                Ok(response)
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), PACKAGE, "{name}: {value}");
+        assert_eq!(fs::read(partial::path(&dir.0)).unwrap(), &PAYLOAD[..4]);
+        assert!(!target.path(&dir.0).exists());
+    }
+}
+
+#[tokio::test]
+async fn ignored_range_replaces_old_bytes_and_416_retries_once_without_range() {
+    for failures in 0..=2 {
+        let dir = Scratch::new();
+        let target = candidate();
+        seed(&dir, b"xxxx");
+        let mut requests = Vec::new();
+        let result = transport::prepare_with(
+            &dir.0,
+            &target,
+            |_| true,
+            test_key(),
+            |_, offset| {
+                requests.push(offset);
+                let reject = requests.len() <= failures;
+                async move {
+                    if reject {
+                        return Ok(tauri::http::Response::builder()
+                            .status(416)
+                            .body(reqwest::Body::from(&PAYLOAD[..]))
+                            .unwrap()
+                            .into());
+                    }
+                    Ok(response(PAYLOAD))
+                }
+            },
+        )
+        .await;
+        assert_eq!(requests, if failures == 0 { vec![4] } else { vec![4, 0] });
+        if failures == 2 {
+            assert_eq!(result.unwrap_err(), "update_unavailable");
+            assert_eq!(fs::read(partial::path(&dir.0)).unwrap(), b"xxxx");
+        } else {
+            result.unwrap();
+            assert_eq!(fs::read(target.path(&dir.0)).unwrap(), PAYLOAD);
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_prefix_is_verified_locally_and_corruption_cannot_be_promoted() {
+    for valid in [true, false] {
+        let dir = Scratch::new();
+        let target = candidate();
+        seed(&dir, if valid { PAYLOAD } else { b"AF test fixturE\n" });
+        let result = transport::prepare_with(
+            &dir.0,
+            &target,
+            |_| true,
+            test_key(),
+            |_, _| async { panic!("a complete prefix needs no new request") },
+        )
+        .await;
+        assert_eq!(partial_size(&dir.0, &target).unwrap(), 0);
+        assert_eq!(target.path(&dir.0).exists(), valid);
+        assert_eq!(dir.0.join("ready.json").exists(), valid);
+        if !valid {
+            assert_eq!(result.unwrap_err(), PACKAGE);
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn valid_range_headers_cannot_make_a_mixed_payload_installable() {
+    let dir = Scratch::new();
+    let target = candidate();
+    seed(&dir, b"xxxx");
+    let result = transport::prepare_with(
+        &dir.0,
+        &target,
+        |_| true,
+        test_key(),
+        |_, _| async { Ok(suffix()) },
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), PACKAGE);
+    assert_eq!(partial_size(&dir.0, &target).unwrap(), 0);
+    assert!(!target.path(&dir.0).exists());
+    assert!(!dir.0.join("ready.json").exists());
+}
+
+#[test]
+fn prefix_requires_matching_signed_bytes_length_and_file_identity() {
+    let dir = Scratch::new();
+    let target = candidate();
+    assert_eq!(partial_size(&dir.0.join("absent"), &target).unwrap(), 0);
+    seed(&dir, &PAYLOAD[..4]);
+    let mut other = target.clone();
+    other.signed.body.push(' ');
+    assert_eq!(partial_size(&dir.0, &other).unwrap(), 0);
+    assert_eq!(partial_size(&dir.0, &target).unwrap(), 4);
+    let path = partial::path(&dir.0);
+    let unrelated = dir.0.join("unrelated");
+    fs::rename(&path, &unrelated).unwrap();
+    fs::write(&path, b"ABCD").unwrap();
+    assert_eq!(partial_size(&dir.0, &target).unwrap(), 0);
+    seed(&dir, b"larger than the installer");
+    assert_eq!(partial_size(&dir.0, &target).unwrap(), 0);
+    forget_partial(&dir.0).unwrap();
+    forget_partial(&dir.0).unwrap();
+    assert_eq!(fs::read(unrelated).unwrap(), &PAYLOAD[..4]);
+    assert_eq!(dir.0.read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn never_write_through_hard_links_or_non_files() {
+    let dir = Scratch::new();
+    seed(&dir, &PAYLOAD[..4]);
+    let path = partial::path(&dir.0);
+    let other = dir.0.join("other");
+    fs::hard_link(&path, &other).unwrap();
+    assert!(partial::open(&dir.0, &candidate()).is_err());
+    assert!(forget_partial(&dir.0).is_err());
+    assert_eq!(fs::read(&other).unwrap(), &PAYLOAD[..4]);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(partial::open(&dir.0, &candidate()).is_err());
+    assert!(forget_partial(&dir.0).is_err());
+    assert!(path.is_dir());
 }
 
 #[tokio::test]
@@ -152,14 +394,14 @@ async fn cached_payload_is_reused_only_after_authentication() {
     let dir = Scratch::new();
     let target = candidate();
     let path = target.path(&dir.0);
-    let fetch = |url: String| async move {
+    let fetch = |url: String, _| async move {
         assert_eq!(
             url,
             format!("{RELEASES}/download/v0.4.8/agent-friend_0.4.8_windows_x64-setup.exe")
         );
         Ok(response(PAYLOAD))
     };
-    let offline = |_| async { Err("update_unavailable".into()) };
+    let offline = |_, _| async { Err("update_unavailable".into()) };
     transport::prepare_with(&dir.0, &target, |_| true, test_key(), fetch)
         .await
         .unwrap();

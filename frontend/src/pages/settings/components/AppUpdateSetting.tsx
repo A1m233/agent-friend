@@ -5,14 +5,45 @@ import { toast } from "sonner";
 import {
   Button, Collapsible, CollapsibleContent, CollapsibleTrigger, StatusDot, Switch,
 } from "@/components/ui";
-import { canInstall, updateReason, type AppUpdateSnapshot } from "@/lib/settings/appUpdates";
+import { canInstall, canRetryDownload, updateReason, type AppUpdateSnapshot } from "@/lib/settings/appUpdates";
 import { startAppUpdateSync, useAppUpdateStore } from "@/stores/appUpdates";
 import { isTauri } from "@/utils/tauri";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsRow } from "./SettingsRow";
 
 function sizeLabel(bytes: number) {
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
+}
+
+function downloadLabel(s: AppUpdateSnapshot) {
+  const prefix = s.phase === "downloading" ? "正在下载" : "下载已暂停";
+  if (!s.size) return `${prefix} · 已下载 ${sizeLabel(s.downloaded)}`;
+  const percent = Math.min(100, Math.floor(s.downloaded / s.size * 100));
+  return `${prefix} ${percent}% · ${sizeLabel(s.downloaded)} / ${sizeLabel(s.size)}`;
+}
+
+function timeLeft(seconds: number) {
+  if (seconds < 60) return `${Math.ceil(seconds)} 秒`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} 小时` + (minutes % 60 ? ` ${minutes % 60} 分钟` : "");
+}
+
+function downloadEstimate({ bytesPerSecond, remainingSeconds }: AppUpdateSnapshot) {
+  if (!bytesPerSecond || bytesPerSecond <= 0 || !Number.isFinite(bytesPerSecond)) return null;
+  const speed = `${sizeLabel(bytesPerSecond)}/s`;
+  if (!remainingSeconds || remainingSeconds <= 0 || !Number.isFinite(remainingSeconds)) return speed;
+  return `${speed} · 预计还需 ${timeLeft(remainingSeconds)}`;
+}
+
+function installLabel(s: AppUpdateSnapshot) {
+  if (s.reason === "install_confirmation_required") return "确认安装并重启";
+  if (s.phase === "failed") return "重试更新并重启";
+  if (s.phase === "downloading") return "下载后更新并重启";
+  return "立即更新并重启";
 }
 
 function statusLabel(s: AppUpdateSnapshot) {
@@ -21,13 +52,11 @@ function statusLabel(s: AppUpdateSnapshot) {
     case "idle": return s.lastCheckedAt ? "已是最新版本" : "尚未检查更新";
     case "checking": return "正在检查更新";
     case "available": return "发现新版本";
-    case "downloading": {
-      if (!s.size) return `已下载 ${sizeLabel(s.downloaded)}`;
-      const percent = Math.min(100, Math.floor(s.downloaded / s.size * 100));
-      return `正在下载 ${percent}% · ${sizeLabel(s.downloaded)} / ${sizeLabel(s.size)}`;
-    }
+    case "downloading": return downloadLabel(s);
     case "ready": return "新版已下载";
-    case "waiting": return "等待安装";
+    case "waiting":
+      if (canRetryDownload(s)) return s.downloaded ? downloadLabel(s) : "等待下载";
+      return "等待安装";
     case "preparing": return "正在准备重启";
     case "installing": return "正在安装更新";
     case "failed":
@@ -38,13 +67,31 @@ function statusLabel(s: AppUpdateSnapshot) {
   }
 }
 
-function ReleaseNotes({ version, url, notes }: {
+const releases = "https://github.com/A1m233/agent-friend/releases";
+
+function ReleasePage({ version, url, manualDownload }: {
+  version?: string;
+  url?: string | null;
+  manualDownload?: boolean;
+}) {
+  // Only the official release page is actionable. Text from the release cannot add links.
+  const page = version === undefined ? `${releases}/latest` : `${releases}/tag/v${version}`;
+  if (version !== undefined && (url !== page || !/^\d+\.\d+\.\d+$/.test(version))) return null;
+  return (
+    <Button type="button" variant="link" size="xs" className="self-start px-0"
+      onClick={() => void openUrl(page).catch(() => toast.error("无法打开发布页面"))}>
+      <ExternalLink />
+      {manualDownload ? "前往 GitHub 手动下载" : "在 GitHub 查看完整说明"}
+    </Button>
+  );
+}
+
+function ReleaseNotes({ version, url, notes, manualDownload }: {
   version: string;
   url: string | null;
   notes: string;
+  manualDownload?: boolean;
 }) {
-  // Only the official release page is actionable. Text from the release cannot add links.
-  const officialUrl = `https://github.com/A1m233/agent-friend/releases/tag/v${version}`;
   const text = notes.trim() || "暂时没有可用的更新说明。";
   const preview = Array.from(text.split("\n", 4).join("\n")).slice(0, 180).join("");
   return (
@@ -61,13 +108,7 @@ function ReleaseNotes({ version, url, notes }: {
           </CollapsibleTrigger>
         </Collapsible>
       )}
-      {url === officialUrl && /^\d+\.\d+\.\d+$/.test(version) && (
-        <Button type="button" variant="link" size="xs" className="px-0"
-          onClick={() => void openUrl(officialUrl).catch(() => toast.error("无法打开发布页面"))}>
-          <ExternalLink />
-          在 GitHub 查看完整说明
-        </Button>
-      )}
+      <ReleasePage version={version} url={url} manualDownload={manualDownload} />
     </div>
   );
 }
@@ -76,6 +117,10 @@ function UpdateControls({ snapshot: s }: { snapshot: AppUpdateSnapshot }) {
   const { request, pending } = useAppUpdateStore();
   const restarting = s.phase === "preparing" || s.phase === "installing";
   const downloading = s.phase === "downloading";
+  const estimate = downloading ? downloadEstimate(s) : null;
+  const retry = canRetryDownload(s);
+  const mayCharge = s.reason === "download_metered" || s.reason === "download_network_unknown";
+  const showSize = !downloading && !(retry && s.downloaded);
   const target = s.targetVersion;
   const result = s.lastResult;
   const checked = s.lastCheckedAt && new Date(s.lastCheckedAt).toLocaleString("zh-CN");
@@ -91,6 +136,7 @@ function UpdateControls({ snapshot: s }: { snapshot: AppUpdateSnapshot }) {
             />
             {statusLabel(s)}
           </div>
+          {estimate && <p className="text-xs tabular-nums text-muted">{estimate}</p>}
           <p className="text-xs text-muted">
             {s.currentVersion ? `当前版本 ${s.currentVersion}` : "当前版本未知"}
             {checked && ` · 上次检查 ${checked}`}
@@ -110,21 +156,34 @@ function UpdateControls({ snapshot: s }: { snapshot: AppUpdateSnapshot }) {
           {updateReason(s.reason, s.phase === "waiting" ? "等待适合更新的时机。" : undefined)}
         </p>
       )}
+      {s.supported && !target && s.phase === "failed" && <ReleasePage manualDownload />}
       {s.supported && target && (
         <div key={target} className="flex min-w-0 flex-col gap-3 rounded-md bg-bg p-4">
           <p className="text-sm font-medium">
-            版本 {target}{!!s.size && !downloading && ` · ${sizeLabel(s.size)}`}
+            版本 {target}{showSize && !!s.size && ` · ${sizeLabel(s.size)}`}
           </p>
-          <ReleaseNotes version={target} notes={s.notes} url={s.url} />
+          <ReleaseNotes version={target} notes={s.notes} url={s.url}
+            manualDownload={retry || downloading || s.phase === "failed"} />
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs leading-relaxed text-muted">
-              {s.manualPending && !restarting ? "已请求更新。" : ""}
-              安装时 AF 会重启，QQ 会短暂断开。
-            </p>
+            <div className="flex-auto text-xs leading-relaxed text-muted">
+              {s.manualPending && !restarting && (
+                <p>已请求更新。手动确认在 30 分钟后或重开 AF 后失效，重试下载不会延长有效期。</p>
+              )}
+              {(retry || downloading) && !s.manualPending && (
+                <p>{s.autoUpdate ? "下载后仍按自动更新设置安装。" : "当前仅下载，安装前需要你确认。"}</p>
+              )}
+              <p>安装时 AF 会重启，QQ 会短暂断开。</p>
+            </div>
+            {retry && (
+              <Button type="button" size="sm" disabled={!!pending} loading={pending === "retry"}
+                onClick={() => void request({ action: "retry", version: target })}>
+                {mayCharge ? "使用当前网络继续下载" : "重试下载"}
+              </Button>
+            )}
             {canInstall(s) && (
               <Button type="button" size="sm" disabled={!!pending} loading={pending === "install"}
                 onClick={() => void request({ action: "install", version: target })}>
-                {s.phase === "failed" ? "重试更新并重启" : downloading ? "下载后更新并重启" : "立即更新并重启"}
+                {installLabel(s)}
               </Button>
             )}
           </div>
@@ -149,7 +208,7 @@ function UpdateControls({ snapshot: s }: { snapshot: AppUpdateSnapshot }) {
       )}
       {s.supported && (
         <>
-          <SettingsRow label="自动更新" tooltip="后台下载新版。电脑接通电源、锁屏满 5 分钟且 AF 空闲时，或下次启动时，自动安装并重启。">
+          <SettingsRow label="自动更新" tooltip="使用非计费网络时在后台下载新版。电脑接通电源、锁屏满 5 分钟且 AF 空闲时，或下次启动时，自动安装并重启。">
             <Switch checked={s.autoUpdate} disabled={!!pending || s.phase === "installing"} aria-label="自动更新"
               onCheckedChange={(enabled) => void request({ action: "set_auto_update", enabled })} />
           </SettingsRow>

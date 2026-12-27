@@ -172,23 +172,51 @@ def test_install_requires_durable_reply_and_single_claim(running: Running) -> No
         key = command["id"]
         assert command == {"id": key, "action": "install", "targetVersion": "1.1.0"}
         assert relay.claim() is None
-        assert relay.install_status(key) == "waiting"
+        assert relay.install_status(key) == {"status": "waiting"}
         ack = Completion(
             instanceId=runtime.runtime_identity.bridge_instance_id, id=key, snapshot=snapshot(2)
         )
         assert relay.complete(ack) and relay.complete(ack)
         assert result.result(timeout=2)["status"] == "accepted"
-        assert relay.install_status(key) == "waiting"
+        assert relay.install_status(key) == {"status": "waiting"}
         with pytest.raises(ValueError, match="stale_request"):
             relay.invoke({**ARGS, "__agent_friend_tool_call_id": "another"})
         finish.set()
         assert terminal.wait(5)
-        assert relay.install_status(key) == "ready"
+        assert relay.install_status(key)["status"] == "ready"
         relay.sync(snapshot(3, targetVersion="1.2.0"))
-        assert relay.install_status(key) == "cancelled"
+        assert relay.install_status(key) == {"status": "cancelled"}
         relay.sync(snapshot(4))
-        assert relay.install_status(key) == "cancelled"
-        assert AppUpdateRelay(runtime).install_status(key) == "cancelled"
+        assert relay.install_status(key) == {"status": "cancelled"}
+        replacement = AppUpdateRelay(runtime)
+        replacement.sync(snapshot(5, phase="ready"))
+        assert replacement.install_status(key) == {"status": "cancelled"}
+
+
+def test_late_reply_cannot_start_a_new_install_window(
+    running: Running, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, finish, terminal, notified = running
+    relay = AppUpdateRelay(runtime)
+    relay.sync(snapshot())
+    now = 0.0
+    monkeypatch.setattr("agent_bridge.app_updates.relay.monotonic", lambda: now)
+    with ThreadPoolExecutor() as pool:
+        result = pool.submit(relay.invoke, ARGS)
+        assert notified.wait(2)
+        command = relay.claim()
+        assert command is not None
+        key = command["id"]
+        ack = Completion(instanceId="host", id=key, snapshot=snapshot(2))
+        assert relay.complete(ack)
+        assert result.result(timeout=2)["status"] == "accepted"
+        now = 59.0
+        assert relay.install_status(key) == {"status": "waiting"}
+        now = 60.0
+        finish.set()
+        assert terminal.wait(5)
+        assert relay.complete(ack)
+        assert relay.install_status(key) == {"status": "cancelled"}
 
 
 def test_manual_install_prefetch_binds_newly_checked_target(running: Running) -> None:
@@ -217,7 +245,7 @@ def test_manual_install_prefetch_binds_newly_checked_target(running: Running) ->
         assert not relay.complete(
             Completion(instanceId="host", id=command["id"], snapshot=snapshot())
         )
-        assert relay.install_status(command["id"]) == "cancelled"
+        assert relay.install_status(command["id"]) == {"status": "cancelled"}
         with pytest.raises(ValueError, match="stale_request"):
             result.result(timeout=2)
 
@@ -285,7 +313,7 @@ def test_new_input_invalidates_an_acknowledged_install(running: Running) -> None
         runtime.persistent_session_manager.append_received_input(
             "room", received_user_input(UserInput("later", "wait"), "run")
         )
-        assert relay.install_status(key) == "cancelled"
+        assert relay.install_status(key) == {"status": "cancelled"}
 
 
 async def test_qq_guard_covers_terminal_until_ledger_confirms_text(tmp_path: Path) -> None:
@@ -308,7 +336,11 @@ async def test_qq_guard_covers_terminal_until_ledger_confirms_text(tmp_path: Pat
 
 
 @pytest.mark.parametrize("via_qq", [True, False])
-async def test_real_tool_to_native_round_trip(tmp_path: Path, via_qq: bool) -> None:
+async def test_real_tool_to_native_round_trip(
+    tmp_path: Path, via_qq: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0.0
+    monkeypatch.setattr("agent_bridge.app_updates.relay.monotonic", lambda: now)
     calls: list[ModelRequest] = []
 
     class Model:
@@ -407,14 +439,25 @@ async def test_real_tool_to_native_round_trip(tmp_path: Path, via_qq: bool) -> N
             assert command and command["action"] == "install"
             key = command["id"]
             assert post("claim")["request"] is None
-            post("complete", id=key, snapshot=snapshot(2).model_dump())
+            ack = snapshot(2, phase="downloading", manualPending=True).model_dump()
+            post("complete", id=key, snapshot=ack)
             assert await asyncio.to_thread(terminal.wait, 5)
             await _join(router)
             await asyncio.sleep(0)
-            assert post("install-status", id=key)["status"] == "ready"
+            now = 45.0
+            assert post("install-status", id=key) == {"status": "ready", "remainingMs": 1_800_000}
+            now += 1799.5
+            post("complete", id=key, snapshot=ack)
+            waiting = snapshot(3, phase="waiting", reason="download_retry")
+            post("snapshot", snapshot=waiting.model_dump())
+            assert post("install-status", id=key) == {"status": "ready", "remainingMs": 500}
+            post("snapshot", snapshot=snapshot(4, phase="ready").model_dump())
             if via_qq:
                 im.is_current = lambda _: False
-                assert post("install-status", id=key)["status"] == "cancelled"
+            else:
+                now += 0.5
+            assert post("install-status", id=key) == {"status": "cancelled"}
+            assert post("claim")["request"] is None
     finally:
         controller.begin_exit()
         engine.stop()

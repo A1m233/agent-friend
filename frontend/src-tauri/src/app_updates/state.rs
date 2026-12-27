@@ -1,6 +1,7 @@
 //! Authoritative state for one desktop instance. No window or model owns an
 //! installation request, and persisted input is never an installation grant.
 use super::download::Candidate;
+use super::transfer::Transfer;
 use crate::install_contract::{version_history::stable_version, BuildIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +12,7 @@ use std::{
 pub(super) const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const LOCK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(super) const RETRY: Duration = Duration::from_secs(60);
+pub(super) const MANUAL_LIMIT: Duration = Duration::from_secs(30 * 60);
 const RECORD_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,9 +54,48 @@ pub(super) struct Record {
     pub result: Option<Event>,
     pub attempted: Option<String>,
     pub last_checked_at: Option<String>,
+    // Allows resuming bytes only. No permission to restart or use a metered link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_download: Option<DownloadId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct DownloadId {
+    version: String,
+    build: String,
+    sha256: String,
+}
+
+impl From<&Candidate> for DownloadId {
+    fn from(t: &Candidate) -> Self {
+        Self {
+            version: t.version.clone(),
+            build: t.build_id.clone(),
+            sha256: t.sha256.clone(),
+        }
+    }
 }
 
 impl Record {
+    pub fn request_download(&mut self, candidate: &Candidate) {
+        self.requested_download = Some(candidate.into());
+    }
+
+    pub fn requested(&self, candidate: &Candidate) -> bool {
+        self.requested_download.as_ref().is_some_and(|id| {
+            id.version == candidate.version
+                && id.build == candidate.build_id
+                && id.sha256 == candidate.sha256
+        })
+    }
+
+    pub fn clear_download(&mut self) -> bool {
+        self.requested_download.take().is_some()
+    }
+
+    pub fn pending_download(&self) -> bool {
+        self.requested_download.is_some()
+    }
     pub fn load(dir: &Path) -> Result<Self, String> {
         use std::io::Read;
         match std::fs::File::open(dir.join("status.json")) {
@@ -232,6 +273,8 @@ pub(super) struct State {
     pub session: Session,
     pub retry_at: Option<Instant>,
     pub manual: Option<Trigger>,
+    pub manual_deadline: Option<Instant>,
+    pub transfer: Transfer,
     pub downloading: bool,
     pub checking: bool,
     pub preparing: bool,
@@ -256,6 +299,8 @@ impl Default for State {
             session: Session::default(),
             retry_at: None,
             manual: None,
+            manual_deadline: None,
+            transfer: Transfer::default(),
             downloading: false,
             checking: false,
             preparing: false,
@@ -268,6 +313,48 @@ impl Default for State {
 }
 
 impl State {
+    pub fn clear_manual(&mut self) {
+        self.manual = None;
+        self.manual_deadline = None;
+    }
+
+    pub(super) fn source_matches(&self, handle: &str) -> bool {
+        matches!(&self.manual, Some(Trigger::Manual(Some(id))) if id == handle)
+    }
+
+    pub fn confirm_source(&mut self, handle: &str, deadline: Instant) -> bool {
+        if !self.source_matches(handle) || self.stopped {
+            return false;
+        }
+        let deadline = self
+            .manual_deadline
+            .map_or(deadline, |prior| prior.min(deadline));
+        self.manual_deadline = Some(deadline);
+        deadline > Instant::now()
+    }
+
+    pub fn expire_source(&mut self, handle: &str) -> bool {
+        if !self.source_matches(handle) || self.stopped {
+            return false;
+        }
+        self.clear_manual();
+        if self.ready && !self.preparing {
+            self.phase("ready", Some("install_confirmation_required"));
+        }
+        true
+    }
+
+    pub fn expire_at(&mut self, now: Instant) -> bool {
+        if self.manual_deadline.is_some_and(|deadline| now >= deadline) {
+            self.clear_manual();
+            if self.ready && !self.preparing {
+                self.phase("ready", Some("install_confirmation_required"));
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn current(&self) -> &str {
         self.view.current_version.as_deref().unwrap_or_default()
     }
@@ -283,7 +370,8 @@ impl State {
             self.view.downloaded = 0;
             self.ready = false;
             self.retry_at = None;
-            self.manual = None;
+            self.clear_manual();
+            self.transfer = Transfer::default();
             self.target = new;
         }
         self.suppress_download = false;
@@ -299,7 +387,11 @@ impl State {
                 self.view.downloaded = 0;
                 self.phase("failed", Some("installation_failed"));
             } else if self.ready {
-                self.phase("ready", None);
+                self.phase(
+                    "ready",
+                    (!self.view.auto_update && self.manual.is_none())
+                        .then_some("install_confirmation_required"),
+                );
             } else {
                 self.phase("available", None);
             }
@@ -349,10 +441,10 @@ impl State {
         !self.stopped
             && !self.ready
             && self.target.as_ref().is_some_and(|t| {
-                self.manual.is_some()
-                    || self.view.auto_update
-                        && !self.suppress_download
-                        && !self.record.blocks(&t.version)
+                !self.suppress_download
+                    && (self.manual.is_some()
+                        || self.record.requested(t)
+                        || self.view.auto_update && !self.record.blocks(&t.version))
             })
     }
     pub fn wait_time(&self, now: Instant) -> Option<Duration> {
@@ -382,7 +474,10 @@ impl State {
             return false;
         }
         match trigger {
-            Trigger::Manual(_) => self.manual.as_ref() == Some(trigger),
+            Trigger::Manual(_) => {
+                self.manual.as_ref() == Some(trigger)
+                    && self.manual_deadline.is_some_and(|deadline| now < deadline)
+            }
             Trigger::Startup => {
                 !self.activated && self.view.auto_update && !self.record.blocks(&target.version)
             }

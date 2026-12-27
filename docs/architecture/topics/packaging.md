@@ -56,6 +56,10 @@
 2. **选择时机。** [安装调度][install]在启动开放输入前可使用已准备的包，不等待网络。进入日常使用后，自动安装要求持续锁屏、外接电源及窗口和服务均允许重启。未就绪时推迟，解锁或条件失效时撤销等待。手动请求不要求锁屏，仍须保护进行中的工作和未保存输入。运行期间的交接见[桌面运行时][desktop]。
 3. **交给安装器。** [交接进程][worker]核实宿主与已锁定的安装器。磁盘记录仅用于恢复，必须收到本次宿主最终确认并等它退出，才能再次核验并静默启动安装器。重启依据安装事务和当前程序身份。记录失败的目标不会循环自动重装，用户可以手动重试。
 
+**断网后还会重启吗？** 宿主只从 GitHub Releases 获取更新。每一跳都重新核实目标并遵循[本机代理和例外][update-network]。没有代理时直连，代理出错时不绕过。处于计费网络或费用未知时暂停自动下载，用户可以明确允许在当前网络继续。切换网络后重新判断。
+
+[续传][transfer]只复用同一候选的进度，完整文件仍需验签。手动重启许可从点击设置按钮或确认对话回复送达起最多有效 30 分钟。重试下载不会延长许可。超过时限或重开 AF 后，手动安装需要再次确认。先前开启的自动更新仍按启动或锁屏条件独立判断。
+
 ## 覆盖安装到哪一步才算成功？
 
 [本机安装计划][py:_production_install_plan]读取当前用户的注册表、活动回执和构建身份，核对程序根、版本与摘要。记录矛盾时停止判断。隔离矩阵另有旧版固定目录升级场景。若注册表已有安装记录而缺少活动回执，计划不能将它视为首次安装。
@@ -123,6 +127,8 @@
 [py:verify_updates]: ../../../scripts/package/update_artifacts.py
 [updates]: ../../../frontend/src-tauri/src/app_updates/mod.rs
 [feed]: ../../../frontend/src-tauri/src/app_updates/download.rs
+[update-network]: ../../../frontend/src-tauri/src/app_updates/network.rs
+[transfer]: ../../../frontend/src-tauri/src/app_updates/transfer.rs
 [cache]: ../../../frontend/src-tauri/src/app_updates/download/cache.rs
 [install]: ../../../frontend/src-tauri/src/app_updates/install.rs
 [worker]: ../../../frontend/src-tauri/src/app_updates/handoff/worker.rs
