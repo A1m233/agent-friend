@@ -12,11 +12,16 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from agent.product_info import ProductInfoService
+from agent.product_info.releases import REPOSITORY_URL, GitHubProductReleases
 from agent.runtime import RunOutcome
 from agent.runtime.listeners import Subscriber
 from agent.session_requests.user_input import UserInput
 from agent.sessions.steering import received_user_input
+from agent.tools import ToolRegistry
+from agent.tools.builtin.product_info import GetProductInfoTool
 from agent_bridge.app_updates.protocol import Completion, Snapshot
 from agent_bridge.app_updates.relay import AppUpdateRelay
 from agent_bridge.app_updates.routes import register_routes
@@ -115,6 +120,88 @@ def running(
 
 
 Running = tuple[BridgeRuntime, threading.Event, threading.Event, threading.Event]
+
+
+def test_installed_notes_are_local_identity_only_and_share_the_product_cache(
+    running: Running, tmp_path: Path
+) -> None:
+    runtime, *_ = running
+    current = {
+        "profile_id": "production",
+        "distribution": "ordinary",
+        "build_mode": "formal",
+        "dirty": False,
+        "version": "0.5.0",
+        "build_id": "current",
+    }
+    facts = {
+        "history_status": "known",
+        "previous": {**current, "version": "0.4.7", "build_id": "old"},
+        "current": current,
+    }
+    requests = []
+
+    def network(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.extensions["timeout"]["read"] <= 5
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": index,
+                    "tag_name": f"v{version}",
+                    "draft": False,
+                    "prerelease": False,
+                    "html_url": f"{REPOSITORY_URL}/releases/tag/v{version}",
+                    "body": body,
+                }
+                for index, (version, body) in enumerate(
+                    [
+                        ("0.4.7", "上次发布"),
+                        (
+                            "0.5.0",
+                            "<!-- af:users:start -->\r\n## 从 0.4.7 升级到 0.5.0\r\n\r\n"
+                            "可以在设置里更新。\r\n\r\n- 详细操作。\r\n<!-- af:users:end -->"
+                            "\r\n<details>安装包校验与技术信息</details>",
+                        ),
+                        ("0.5.1", "尚未安装"),
+                    ],
+                    1,
+                )
+            ],
+        )
+
+    service = ProductInfoService(
+        cache_path=tmp_path / "releases.json",
+        facts=lambda: facts,
+        client=GitHubProductReleases(transport=httpx.MockTransport(network)),
+    )
+    runtime = replace(runtime, tool_registry=ToolRegistry([GetProductInfoTool(service)]))
+    app = FastAPI()
+    register_routes(app, BridgeLifecycleController(runtime, token="native"))
+    route = ROOT + "/installed-notes"
+    identity = {"instanceId": runtime.runtime_identity.bridge_instance_id}
+    with TestClient(app) as client:
+        assert client.post(route, json=identity).status_code == 401
+        assert client.post(route, headers=OWNER, json={"instanceId": "old"}).status_code == 409
+        assert (
+            client.post(route, headers=OWNER, json={**identity, "version": "0.5.1"}).status_code
+            == 422
+        )
+        assert not requests
+        assert client.post(route, headers=OWNER, json=identity).json() == {
+            "result": {
+                "fromVersion": "0.4.7",
+                "version": "0.5.0",
+                "buildId": "current",
+                "notes": "可以在设置里更新。",
+                "complete": True,
+            }
+        }
+        assert service.query("changes")["changelog"]["source"] == "cache"
+        facts["history_status"] = "unknown"
+        assert client.post(route, headers=OWNER, json=identity).json() == {"result": None}
+        assert len(requests) == 1
 
 
 def test_internal_routes_authenticate_instance_revision_and_snapshot_shape(

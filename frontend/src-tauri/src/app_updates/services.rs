@@ -1,6 +1,9 @@
 //! The native host owns update state. A push is only a wakeup to claim work
 //! from the currently supervised Bridge, never an instruction to execute.
-use super::{state::MANUAL_LIMIT, supervisor};
+use super::{
+    state::{InstalledNotes, MANUAL_LIMIT},
+    supervisor, Updates,
+};
 use crate::runtime_services::{
     RuntimeServiceKind as Kind, RuntimeServicePhase as Phase, RuntimeServiceSnapshot as Owner,
     RuntimeServiceSupervisor as Supervisor,
@@ -22,6 +25,7 @@ pub(super) use guard::{prepare, probe};
 #[derive(Default)]
 struct Relay {
     snapshot: Notify,
+    installed_notes: Notify,
     claim: Notify,
     source_changed: Notify,
     // A download can complete while its source round is being checked.
@@ -32,6 +36,7 @@ struct Relay {
 pub(super) fn start(app: &AppHandle) {
     let relay = Arc::new(Relay::default());
     if app.manage(relay.clone()) {
+        tauri::async_runtime::spawn(refresh_installed_notes(app.clone(), relay.clone()));
         tauri::async_runtime::spawn(run(app.clone(), supervisor(app), relay));
     }
 }
@@ -67,6 +72,7 @@ async fn run(app: AppHandle, services: Arc<Supervisor>, relay: Arc<Relay>) {
         } else {
             synced_boot = Some(owner.boot_generation);
             retry = Duration::ZERO;
+            relay.installed_notes.notify_one();
         }
         claim = tokio::select! {
             _ = relay.claim.notified() => true,
@@ -77,6 +83,60 @@ async fn run(app: AppHandle, services: Arc<Supervisor>, relay: Arc<Relay>) {
                 true
             }
         };
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotesReply {
+    result: Option<InstalledNotes>,
+}
+
+// A catalog read can take longer than a control request. Keep it out of the
+// startup, command and snapshot paths, even when the release service is down.
+async fn refresh_installed_notes(app: AppHandle, relay: Arc<Relay>) {
+    let services = supervisor(&app);
+    let updates = app.state::<Updates>();
+    let mut checks = updates.checks.subscribe();
+    let mut last_attempt = None;
+    loop {
+        tokio::select! {
+            _ = relay.installed_notes.notified() => {}
+            result = checks.changed() => if result.is_err() { return; },
+        }
+        if !updates.lock().needs_installed_notes() {
+            continue;
+        }
+        let owner = services.snapshot(Kind::Bridge).await;
+        // Retry missing or incomplete notes on a new check or Bridge boot,
+        // never once per progress update or in response to our own publish.
+        let attempt = (owner.boot_generation, *checks.borrow_and_update());
+        if owner.phase != Phase::Ready || last_attempt == Some(attempt) {
+            continue;
+        }
+        last_attempt = Some(attempt);
+        let response = services
+            .update_post_with_timeout::<NotesReply>(
+                &owner,
+                "/internal/app-updates/installed-notes",
+                json!({"instanceId": owner.instance_id}),
+                Duration::from_secs(12),
+            )
+            .await;
+        let Ok(NotesReply {
+            result: Some(notes),
+        }) = response
+        else {
+            continue;
+        };
+        let saved = updates
+            .lock()
+            .apply_installed_notes(notes, &super::state_dir());
+        match saved {
+            Ok(true) => super::publish(&app),
+            Ok(false) => {}
+            Err(_) => log::warn!("could not save installed update notes"),
+        }
     }
 }
 
