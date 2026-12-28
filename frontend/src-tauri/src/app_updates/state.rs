@@ -54,9 +54,23 @@ pub(super) struct Record {
     pub result: Option<Event>,
     pub attempted: Option<String>,
     pub last_checked_at: Option<String>,
+    // A signed installer summary alone does not cover intervening releases.
+    // Older journals and incomplete lookups are eligible for a range lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes_for_build: Option<String>,
     // Allows resuming bytes only. No permission to restart or use a metered link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_download: Option<DownloadId>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct InstalledNotes {
+    from_version: String,
+    version: String,
+    build_id: String,
+    notes: String,
+    complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +180,7 @@ impl Record {
     }
     pub fn fail(&mut self, current: &str, target: &str, reason: &str) {
         self.attempted = None;
+        self.notes_for_build = None;
         self.result = Some(Event {
             kind: "failed".into(),
             version: target.into(),
@@ -198,6 +213,7 @@ impl Record {
             return;
         }
         self.attempted = None;
+        self.notes_for_build = None;
         self.result = Some(Event {
             kind: "installed".into(),
             version: current.clone(),
@@ -313,6 +329,60 @@ impl Default for State {
 }
 
 impl State {
+    pub fn needs_installed_notes(&self) -> bool {
+        let (Some(id), Some(event)) = (&self.identity, &self.record.result) else {
+            return false;
+        };
+        self.view.supported
+            && !self.stopped
+            && !self.preparing
+            && public_release(id)
+            && event.kind == "installed"
+            && event.version == self.current()
+            && event.version == id.product_version
+            && event
+                .from_version
+                .as_deref()
+                .and_then(stable_version)
+                .zip(stable_version(&event.version))
+                .is_some_and(|(from, to)| from < to)
+            && (event.notes.trim().is_empty()
+                || self.record.notes_for_build.as_ref() != Some(&id.build_id))
+    }
+
+    /// A lookup can finish after another check, a failed upgrade, or shutdown.
+    /// Amend only the matching result, never re-confirm an installation.
+    pub fn apply_installed_notes(
+        &mut self,
+        reply: InstalledNotes,
+        dir: &Path,
+    ) -> Result<bool, String> {
+        if !self.needs_installed_notes()
+            || reply.notes.trim().is_empty()
+            || reply.notes.contains('\0')
+            || reply.notes.chars().count() > 2048
+        {
+            return Ok(false);
+        }
+        let mut next = self.record.clone();
+        let (Some(id), Some(event)) = (&self.identity, &mut next.result) else {
+            return Ok(false);
+        };
+        if reply.build_id != id.build_id
+            || reply.version != event.version
+            || event.from_version.as_ref() != Some(&reply.from_version)
+            || (!reply.complete && !event.notes.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        let changed = event.notes != reply.notes;
+        event.notes = reply.notes;
+        next.notes_for_build = reply.complete.then_some(reply.build_id);
+        next.save(dir)?;
+        self.record = next;
+        Ok(changed)
+    }
+
     pub fn clear_manual(&mut self) {
         self.manual = None;
         self.manual_deadline = None;

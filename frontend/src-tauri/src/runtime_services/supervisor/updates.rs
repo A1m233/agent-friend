@@ -15,7 +15,6 @@ fn client() -> Result<&'static reqwest::Client, String> {
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(3))
                 .build()
         })
         .as_ref()
@@ -61,6 +60,17 @@ impl RuntimeServiceSupervisor {
         path: &'static str,
         payload: Value,
     ) -> Result<T, String> {
+        self.update_post_with_timeout(expected, path, payload, Duration::from_secs(3))
+            .await
+    }
+
+    pub(crate) async fn update_post_with_timeout<T: DeserializeOwned>(
+        &self,
+        expected: &RuntimeServiceSnapshot,
+        path: &'static str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<T, String> {
         let error = match expected.service {
             RuntimeServiceKind::Bridge => "bridge_unavailable",
             RuntimeServiceKind::Voice => "voice_unavailable",
@@ -68,6 +78,7 @@ impl RuntimeServiceSupervisor {
         let token = self.update_token(expected).await.ok_or(error)?;
         let mut response = client()?
             .post(format!("{}{path}", self.lifecycle_url(expected.service)))
+            .timeout(timeout)
             .header("X-Agent-Friend-Lifecycle-Token", &token)
             .json(&payload)
             .send()
@@ -76,7 +87,7 @@ impl RuntimeServiceSupervisor {
         if response.status() != reqwest::StatusCode::OK {
             return Err(error.into());
         }
-        // All control responses are small acknowledgements or a single command.
+        // Keep both control replies and the optional notes summary bounded.
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| error)? {
             if bytes.len() + chunk.len() > 16 * 1024 {

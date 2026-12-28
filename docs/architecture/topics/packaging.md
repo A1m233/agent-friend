@@ -85,6 +85,10 @@
 
 两条路径共用[公开发布记录][py:GitHubProductReleases.fetch]和缓存，先[提取适用的用户正文][py:user_release_body]再应用长度限制。新版跳过技术附录，未分区的历史正文按原文读取。边界或正文缺失、版本重复、结果截断和网络失败都会标记资料不完整或不可用，过期缓存注明来源。目标版摘要不能代替整个升级区间。
 
+设置里的“上次更新”先显示本机已有的说明。手动运行安装包可能没有下载缓存，旧版留下的成功记录也可能缺少说明。宿主确认升级后或重读这类记录时，通过 [Bridge][installed-notes] 在后台查询同一区间的用户摘要。返回的前后版本和当前构建必须与本机记录相符，[宿主才保存说明][update-state]。补齐说明沿用原来的成功事件，不会再次提醒、下载安装包或重启。
+
+完整的区间摘要随升级记录保存，重启可以离线查看。资料不全时保留已有说明，没有可用说明时仍可打开对应版本的发布页。后续检查更新或 Bridge 重新启动时可以[再次补查][notes-refresh]，下载进度变化不会反复触发联网。
+
 ## 可复查的回归
 
 - [打包测试][package-tests]、[来源固定][stable-tests]和[指南基线][guide-tests]覆盖错误来源、临时基线恢复、过期前端嵌入和旧制品复核。
@@ -143,6 +147,9 @@
 [supervisor]: ../../../frontend/src-tauri/src/runtime_services/supervisor.rs
 [py:readiness_identity]: ../../../runtime_config/src/runtime_config/build_identity.py
 [history]: ../../../frontend/src-tauri/src/install_contract/version_history.rs
+[installed-notes]: ../../../agent_bridge/src/agent_bridge/app_updates/routes.py
+[update-state]: ../../../frontend/src-tauri/src/app_updates/state.rs
+[notes-refresh]: ../../../frontend/src-tauri/src/app_updates/services.rs
 [product-tool]: ../../../agent/src/agent/tools/builtin/product_info/tool.py
 [py:runtime_product_info]: ../../../runtime_config/src/runtime_config/product_info.py
 [py:ProductInfoService.query]: ../../../agent/src/agent/product_info/service.py

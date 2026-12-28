@@ -276,6 +276,25 @@ it("renders notes as text and opens only the release corresponding to the displa
   expect(container.textContent).toContain("上次的变化");
 });
 
+it("fills the open last-update panel when the host recovers missing installed notes", async () => {
+  const installed = {
+    kind: "installed", fromVersion: "0.4.7", version: "0.5.0", reason: null, notes: "",
+    url: "https://github.com/A1m233/agent-friend/releases/tag/v0.5.0",
+  } as const;
+  const snapshot = {
+    ...available, phase: "idle", currentVersion: installed.version, targetVersion: null,
+    url: null, size: null, notes: "", lastResult: installed,
+  } as const;
+  mocks.invoke.mockResolvedValueOnce(snapshot);
+  await render();
+  await act(async () => button("上次更新 · 0.4.7 → 0.5.0").click());
+  expect(container.textContent).toContain("暂时没有可用的更新说明");
+  await push({ ...snapshot, revision: 2, lastResult: { ...installed, notes: "现在可以在设置里更新。" } });
+  expect(container.textContent).toContain("现在可以在设置里更新。");
+  expect(container.textContent).not.toContain("暂时没有可用的更新说明");
+  expect(mocks.invoke.mock.calls).toEqual([["get_app_update_status"]]);
+});
+
 it("keeps long release notes expandable without burying the install action", async () => {
   await render();
   const notes = "第一项\n第二项\n第三项\n第四项\n第五项";

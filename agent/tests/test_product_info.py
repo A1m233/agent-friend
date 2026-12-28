@@ -7,7 +7,12 @@ from typing import Any
 import httpx
 import pytest
 from agent.product_info import ProductInfoService
-from agent.product_info.releases import API_URL, REPOSITORY_URL, GitHubProductReleases
+from agent.product_info.releases import (
+    API_URL,
+    REPOSITORY_URL,
+    GitHubProductReleases,
+    summarize_user_changes,
+)
 from agent.tools import ToolRegistry, make_default_registry
 from agent.tools.builtin.product_info import GetProductInfoTool
 
@@ -155,6 +160,7 @@ def test_non_public_build_cannot_claim_stable_changelog(
         "changes"
     )
     assert result["changelog"]["reason"] == "not_public_stable_build"
+    assert summarize_user_changes(result["changelog"]) is None
 
 
 def test_missing_body_or_boundary_is_partial_and_failure_is_visible(tmp_path: Path) -> None:
@@ -305,6 +311,10 @@ def test_explicit_range_exposes_missing_middle_even_with_both_boundary_tags(tmp_
     assert result["status"] == "partial"
     assert result["reasons"] == ["release_boundary_missing"]
     assert result["releases"][0]["body"] == recent
+    assert summarize_user_changes(result) == (
+        "截图更准了。\n\n部分版本的更新说明不完整。",
+        False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -343,3 +353,75 @@ def test_available_checks_target_and_reports_partial_catalog(tmp_path: Path) -> 
     assert failed["releases"] == []
     assert "release_fetch_failed" in failed["reasons"]
     assert "private detail" not in str(failed)
+
+
+def test_installed_summary_covers_applied_sections_and_legacy_releases(tmp_path: Path) -> None:
+    value = facts()
+    value["current"]["version"] = "0.4.3"
+    body = marked(
+        "## 从 0.4.2 升级到 0.4.3\n\n缩放后也能截图。\n\n- 详细操作。\n\n"
+        "## 从 0.4.1 升级到 0.4.2\n\n可在对话中截图。\n\n- 更多细节。\n\n"
+        "## 从 0.4.0 升级到 0.4.1\n\n已有独立发布，不应重复。"
+    )
+    catalog = [
+        release("0.4.4", 4, "未来版本"),
+        release("0.4.3", 3, body.replace("\n", "\r\n")),
+        release(
+            "0.4.1",
+            2,
+            "## 从 0.4.0 升级到 0.4.1\n\n旧版说明。\n\n"
+            "## 已知问题\n\n说明。\n\n## Windows x64 正式安装包\n\n校验信息。",
+        ),
+        release("0.4.0", 1, "已安装的旧版"),
+    ]
+    query = service(tmp_path, lambda _: httpx.Response(200, json=catalog), value=value)
+    assert summarize_user_changes(query.query("changes")["changelog"]) == (
+        "0.4.3 · 缩放后也能截图。\n\n0.4.2 · 可在对话中截图。\n\n0.4.1 · 旧版说明。",
+        True,
+    )
+
+
+def test_installed_summary_flags_gaps_stale_cache_and_truncation(tmp_path: Path) -> None:
+    now = [datetime(2026, 12, 27, tzinfo=UTC)]
+    catalog = [
+        release("0.4.0"),
+        release("0.4.1", 2, "长" * 3000),
+        release("0.4.2", 3, None),
+    ]
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if now[0].day == 27:
+            return httpx.Response(200, json=catalog)
+        raise httpx.ReadTimeout("private detail")
+
+    query = service(tmp_path, fetch, clock=lambda: now[0])
+    query.query("changes")
+    now[0] += timedelta(days=2)
+    summary = summarize_user_changes(query.query("changes")["changelog"])
+    assert summary is not None
+    notes, complete = summary
+    assert not complete and len(notes) <= 2048
+    assert notes.startswith("0.4.1 · 长")
+    assert "截断" in notes and "过期缓存" in notes and "不完整" in notes
+    assert "private detail" not in notes
+
+
+def test_installed_summary_unavailable_without_usable_user_text(tmp_path: Path) -> None:
+    query = service(tmp_path, lambda _: httpx.Response(503))
+    assert summarize_user_changes(query.query("changes")["changelog"]) is None
+    catalog = [release("0.4.0"), release("0.4.2", 2, marked(""))]
+    query = service(tmp_path, lambda _: httpx.Response(200, json=catalog))
+    assert summarize_user_changes(query.query("changes")["changelog"]) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<details><summary>安装包校验与技术信息</summary>构建编号 123</details>",
+        "## 从 0.4.2 升级到 0.4.3\n\n不属于本机版本。",
+    ],
+)
+def test_legacy_summary_skips_appendix_and_mismatched_version(tmp_path: Path, body: str) -> None:
+    catalog = [release("0.4.0"), release("0.4.2", 2, body)]
+    query = service(tmp_path, lambda _: httpx.Response(200, json=catalog))
+    assert summarize_user_changes(query.query("changes")["changelog"]) is None

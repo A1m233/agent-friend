@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from agent.product_info.releases import summarize_user_changes
+from agent.tools.builtin.product_info import GetProductInfoTool
 from agent.tools.builtin.product_info.update import ManageAppUpdateTool
 from fastapi import APIRouter, FastAPI, Header, HTTPException
 
@@ -31,6 +33,33 @@ def register_routes(app: FastAPI, controller: BridgeLifecycleController) -> None
         controller.authorize(token)
         if payload.instanceId != runtime.runtime_identity.bridge_instance_id:
             raise HTTPException(status_code=409, detail="stale_instance")
+
+    @router.post("/installed-notes")
+    def installed_notes(
+        payload: Instance, x_agent_friend_lifecycle_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        authorize(payload, x_agent_friend_lifecycle_token)
+        if GetProductInfoTool.name not in runtime.tool_registry:
+            return {"result": None}
+        reader = runtime.tool_registry.get(GetProductInfoTool.name)
+        if not isinstance(reader, GetProductInfoTool):
+            return {"result": None}
+        # Use the same verified installation interval and release cache as chat.
+        info = reader.service.query("changes", timeout_seconds=5)
+        changes = info["changelog"]
+        summary = summarize_user_changes(changes)
+        if summary is None:
+            return {"result": None}
+        notes, complete = summary
+        return {
+            "result": {
+                "fromVersion": changes["from_version"],
+                "version": changes["to_version"],
+                "buildId": info["current"]["build_id"],
+                "notes": notes,
+                "complete": complete,
+            }
+        }
 
     @router.post("/snapshot")
     def snapshot(

@@ -35,7 +35,7 @@ class GetProductInfoTool:
     }
 
     def __init__(self, service: ProductInfoService) -> None:
-        self._service = service
+        self.service = service
 
     def invoke(self, args: dict[str, Any]) -> ToolResult:
         operation = args.get("operation")
@@ -46,7 +46,7 @@ class GetProductInfoTool:
                 ),
                 is_error=True,
             )
-        result = self._service.query(str(operation))
+        result = self.service.query(str(operation))
         changelog = result.get("changelog", {})
         return ToolResult(
             text=json.dumps(result, ensure_ascii=False),

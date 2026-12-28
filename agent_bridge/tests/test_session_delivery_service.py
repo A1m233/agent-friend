@@ -938,6 +938,24 @@ def test_update_snapshot_replaces_stale_versions_and_bounds_wake_data(
     assert service.pending_update_events() == []
 
 
+def test_installed_notes_refresh_does_not_repeat_an_already_delivered_notice(
+    service: SessionDeliveryService, notice: dict[str, Any]
+) -> None:
+    snapshot = _update_snapshot(2)
+    snapshot["currentVersion"] = "0.4.8"
+    snapshot["events"][0].update(kind="installed", notes="")
+    service.sync_update_events(snapshot)
+    event_id = "installed:0.4.8"
+    assert service.pending_update_events()[0]["event_id"] == event_id
+    service.may_share_update = lambda sid, run, event: event == event_id
+    row = service.submit({**notice, "update_event_id": event_id, "content": "更新好了。"})
+    service.deliver_pending()
+    assert service.store.get(row["delivery_id"])["conversation_state"] == "committed"
+    snapshot["events"][0]["notes"] = "补齐的版本说明"
+    service.sync_update_events({**snapshot, "revision": 3})
+    assert service.pending_update_events() == []
+
+
 def test_update_notice_requires_current_wake_and_one_receipt_across_restarts(
     service: SessionDeliveryService, notice: dict[str, Any]
 ) -> None:

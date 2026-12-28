@@ -489,3 +489,147 @@ fn only_real_upgrades_replace_failure_with_success_and_repair_retains_the_origin
     state.view.current_version = Some("0.5.0".into());
     assert!(state.publish().events.is_empty());
 }
+
+fn upgrade_with_missing_notes() -> State {
+    let mut s = desktop();
+    s.identity = Some(identity("0.5.0"));
+    s.view.current_version = Some("0.5.0".into());
+    // The existing 0.5.0 journal after installing the public exe directly.
+    s.record = serde_json::from_value(serde_json::json!({
+        "result": {"kind":"installed", "version":"0.5.0", "fromVersion":"0.4.7",
+                   "notes":"", "url":release_url("0.5.0"), "reason":null},
+        "attempted":null, "lastCheckedAt":"2026-12-27T15:28:33.051616+00:00"
+    }))
+    .unwrap();
+    s
+}
+
+fn fetched_notes() -> InstalledNotes {
+    serde_json::from_value(serde_json::json!({
+        "fromVersion":"0.4.7", "version":"0.5.0", "buildId":"release-0.5.0",
+        "notes":"可以直接在设置里更新。", "complete":true
+    }))
+    .unwrap()
+}
+
+#[test]
+fn installed_notes_repair_existing_journal_and_survive_restart_without_a_new_event() {
+    let journal = Journal::new();
+    let mut s = upgrade_with_missing_notes();
+    let before = s.publish();
+    assert!(before.last_result.unwrap().notes.is_empty());
+    assert!(s.needs_installed_notes());
+    assert!(s
+        .apply_installed_notes(fetched_notes(), &journal.0)
+        .unwrap());
+
+    let mut restarted = upgrade_with_missing_notes();
+    restarted.record = Record::load(&journal.0).unwrap();
+    assert!(!restarted.needs_installed_notes());
+    let after = restarted.publish();
+    let mut expected = before.events;
+    expected[0].notes = fetched_notes().notes;
+    assert_eq!(after.events, expected);
+    assert_eq!(after.last_result.as_ref(), expected.first());
+    assert_eq!(after.last_checked_at, before.last_checked_at);
+    assert!(after.target_version.is_none());
+    assert!(!restarted.wants_download());
+}
+
+#[test]
+fn a_cached_target_summary_is_preserved_until_the_whole_range_is_known() {
+    let journal = Journal::new();
+    let mut s = upgrade_with_missing_notes();
+    let event = s.record.result.as_mut().unwrap();
+    event.from_version = Some("0.4.6".into());
+    event.notes = "目标版摘要".into();
+    let mut candidate = fixture();
+    candidate.version = "0.5.1".into();
+    s.record.request_download(&candidate);
+    let mut notes = fetched_notes();
+    notes.from_version = "0.4.6".into();
+    notes.complete = false;
+    assert!(!s.apply_installed_notes(notes, &journal.0).unwrap());
+    assert_eq!(s.record.result.as_ref().unwrap().notes, "目标版摘要");
+    let mut full = fetched_notes();
+    full.from_version = "0.4.6".into();
+    full.notes = "0.5.0 · 目标版摘要\n\n0.4.7 · 中间版摘要".into();
+    assert!(s.apply_installed_notes(full, &journal.0).unwrap());
+    let stored = Record::load(&journal.0).unwrap();
+    assert!(stored.requested(&candidate));
+    assert!(stored.result.unwrap().notes.contains("中间版摘要"));
+}
+
+#[test]
+fn no_notes_query_without_a_confirmed_supported_upgrade() {
+    let mut s = upgrade_with_missing_notes();
+    s.view.supported = false;
+    assert!(!s.needs_installed_notes());
+    s.view.supported = true;
+    s.preparing = true;
+    assert!(!s.needs_installed_notes());
+    s.preparing = false;
+    for previous in [None, Some("invalid"), Some("0.5.0"), Some("0.5.1")] {
+        s.record.result.as_mut().unwrap().from_version = previous.map(str::to_owned);
+        assert!(!s.needs_installed_notes());
+    }
+    s.record.result = None;
+    assert!(!s.needs_installed_notes());
+}
+
+#[test]
+fn late_or_mismatched_notes_cannot_replace_current_facts() {
+    let journal = Journal::new();
+    let mut s = upgrade_with_missing_notes();
+    for n in [
+        InstalledNotes {
+            from_version: "0.4.6".into(),
+            ..fetched_notes()
+        },
+        InstalledNotes {
+            version: "0.5.1".into(),
+            ..fetched_notes()
+        },
+        InstalledNotes {
+            build_id: "other".into(),
+            ..fetched_notes()
+        },
+        InstalledNotes {
+            notes: "  ".into(),
+            ..fetched_notes()
+        },
+        InstalledNotes {
+            notes: "文".repeat(2049),
+            ..fetched_notes()
+        },
+    ] {
+        assert!(!s.apply_installed_notes(n, &journal.0).unwrap());
+    }
+    assert!(s.record.result.as_ref().unwrap().notes.is_empty());
+    s.record.fail("0.5.0", "0.5.1", "installation_failed");
+    assert!(!s
+        .apply_installed_notes(fetched_notes(), &journal.0)
+        .unwrap());
+    assert_eq!(s.record.result.unwrap().kind, "failed");
+    assert!(!journal.0.join("status.json").exists());
+}
+
+#[test]
+fn incomplete_notes_are_retryable_and_failed_writes_do_not_replace_the_cache() {
+    let journal = Journal::new();
+    let mut s = upgrade_with_missing_notes();
+    let mut partial = fetched_notes();
+    partial.notes = "仅部分说明可用".into();
+    partial.complete = false;
+    assert!(s.apply_installed_notes(partial, &journal.0).unwrap());
+    s.record = Record::load(&journal.0).unwrap();
+    assert!(s.needs_installed_notes());
+    assert!(s
+        .apply_installed_notes(fetched_notes(), &journal.0.join("status.json"))
+        .is_err());
+    assert_eq!(s.record.result.as_ref().unwrap().notes, "仅部分说明可用");
+    assert!(s
+        .apply_installed_notes(fetched_notes(), &journal.0)
+        .unwrap());
+    assert!(!s.needs_installed_notes());
+}

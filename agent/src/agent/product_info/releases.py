@@ -105,6 +105,65 @@ def user_release_body(body: str, *, previous_version: str, version: str) -> tupl
     return "\n\n".join(result), None if covered else "release_boundary_missing"
 
 
+def _intro(prose: str) -> str:
+    """Use a single plain paragraph, also for older unpartitioned releases."""
+    prose = re.split(r"(?i)<details\b|<!--", prose, maxsplit=1)[0].strip()
+    lines: list[str] = []
+    for line in prose.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "<", "```")):
+            break
+        if lines and line.startswith(("- ", "* ")):
+            break
+        line = re.sub(r"\[([^\[\]]+)\]\([^()]+\)", r"\1", line)
+        line = line.removeprefix("- ").removeprefix("* ")
+        lines.append(line.replace("**", "").replace("`", ""))
+    return " ".join(lines).strip()
+
+
+def summarize_user_changes(changes: dict[str, Any]) -> tuple[str, bool] | None:
+    """Project only the local upgrade interval already selected by user_release_body."""
+    summaries: list[tuple[str, str]] = []
+    incomplete = changes["status"] != "complete"
+    for release in reversed(changes["releases"]):
+        version = release["version"]
+        body = release["body"].replace("\r\n", "\n").strip()
+        ranged = body.startswith("## 从 ")
+        # Older releases also have level-two headings for known issues and
+        # installer details. Only an upgrade heading starts another interval.
+        sections = re.split(r"(?m)(?=^## 从 )", body)[1:] if ranged else [body]
+        for section in sections:
+            title, _, rest = section.partition("\n")
+            match = _RANGE.fullmatch(title.rstrip())
+            if ranged and (not match or match[2] != version):
+                incomplete = True
+                break
+            if match and version == changes["from_version"]:
+                break
+            text = _intro(rest if title.startswith("#") else section)
+            if text:
+                summaries.append((version, text))
+            else:
+                incomplete = True
+            if match:
+                version = match[1]
+    if not summaries:
+        return None
+    if len(summaries) == 1 and summaries[0][0] == changes["to_version"]:
+        notes = summaries[0][1]
+    else:
+        notes = "\n\n".join(f"{version} · {text}" for version, text in summaries)
+    warning = ""
+    if changes.get("stale"):
+        warning = "\n\n说明来自过期缓存，内容可能不完整。"
+    elif incomplete:
+        warning = "\n\n部分版本的更新说明不完整。"
+    if len(notes) + len(warning) > 2048 or "result_truncated" in changes.get("reasons", ()):
+        warning = "\n\n说明过长，已截断。" + warning
+        notes = notes[: 2048 - len(warning)].rstrip()
+    return notes + warning, not warning
+
+
 class GitHubProductReleases:
     def __init__(self, *, transport: httpx.BaseTransport | None = None) -> None:
         self._transport = transport
