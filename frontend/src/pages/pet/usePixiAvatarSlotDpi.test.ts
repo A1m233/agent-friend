@@ -43,7 +43,7 @@ it("keeps Live2D hit bounds in sync when the first alpha scan coincides with DPI
   const dragging = vi.fn();
   const displayProfile = resolvePetDisplayProfile({
     avatarSize: "normal", rect: null, overlayDpr: 1.25,
-    viewport: { x: 0, y: 0, w: 800, h: 600, scaleFactor: 1.5 },
+    viewport: { x: 0, y: 0, w: 800, h: 600 }, referenceScale: 1.5,
   });
   function Avatar() {
     usePixiAvatarSlot(stage, publish, dragging, { displayProfile });

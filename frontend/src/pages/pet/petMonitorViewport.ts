@@ -95,6 +95,16 @@ function isUsableMonitorRect(monitor: MonitorRect): boolean {
   );
 }
 
+// The desktop origin belongs to the primary display, even when a monitor
+// to its left appears first in the native list. Never use the pet's location.
+export function getPetReferenceScale(monitors: MonitorRect[]): number | undefined {
+  const primary = monitors.find((m) =>
+    m.position.x === 0 && m.position.y === 0 && isUsableMonitorRect(m),
+  );
+  const scale = primary?.scaleFactor;
+  return scale != null && Number.isFinite(scale) && scale > 0 ? scale : undefined;
+}
+
 export function computeMonitorViewports(
   monitors: MonitorRect[],
   overlaySize: CssSize,
@@ -122,7 +132,6 @@ export function computeMonitorViewports(
       y: (monitor.position.y - minY) * scaleY,
       w: monitor.size.width * scaleX,
       h: monitor.size.height * scaleY,
-      scaleFactor: monitor.scaleFactor,
     }))
     .filter(isFiniteViewport);
 }
@@ -509,12 +518,15 @@ export function resolvePetPointFromMonitorRelativeAnchor(input: {
   };
 }
 
-export async function loadPetMonitorViewports(
+export async function loadPetMonitorLayout(
   overlayViewport: PetViewport = getPetOverlayViewport(),
-): Promise<PetViewport[]> {
-  if (!isTauri()) return [];
+): Promise<{ viewports: PetViewport[]; referenceScale?: number }> {
+  if (!isTauri()) return { viewports: [] };
   const monitors: Monitor[] = await availableMonitors();
-  return computeMonitorViewports(monitors, overlayViewport);
+  return {
+    viewports: computeMonitorViewports(monitors, overlayViewport),
+    referenceScale: getPetReferenceScale(monitors),
+  };
 }
 
 function monitorToPhysicalSnapshot(monitor: Monitor): MonitorPhysicalSnapshot {

@@ -60,9 +60,7 @@ export function sameViewportList(
 ): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
-  return a.every((viewport, index) =>
-    sameRect(viewport, b[index], epsilon) && viewport.scaleFactor === b[index].scaleFactor,
-  );
+  return a.every((viewport, index) => sameRect(viewport, b[index], epsilon));
 }
 
 export function centerPointOfRect(rect: PetRect): PetPoint {

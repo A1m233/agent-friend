@@ -169,11 +169,11 @@ describe("fitSpine38ToStage", () => {
     expect(128 * scale).toBeCloseTo(96);
   });
 
-  it.each([1.25, 1.5])("keeps normalized Spine height on the same monitor at DPR %s", (overlayDpr) => {
+  it.each([1.25, 1.5, 2])("keeps normalized Spine height at overlay DPR %s", (overlayDpr) => {
     const height = (avatarSize: "normal" | "mini", modelScale: number) => {
       const { renderScale } = resolvePetDisplayProfile({
         avatarSize, modelScale, overlayDpr, rect: null,
-        viewport: { x: 0, y: 0, w: 1600, h: 1000, scaleFactor: 1.25 },
+        viewport: { x: 0, y: 0, w: 1600, h: 1000 }, referenceScale: 1.25,
       });
       return 128 * composeSpine38DisplayScale({ normalizationScale: 0.75, renderScale }) * overlayDpr;
     };

@@ -20,8 +20,6 @@ export interface PetViewport {
   y: number;
   w: number;
   h: number;
-  /** Native monitor scale, independent of the spanning WebView's DPR. */
-  scaleFactor?: number;
 }
 
 export type PetEdge = "left" | "right";
@@ -133,6 +131,7 @@ export function resolvePetDisplayProfile(
     modelScale?: number;
     miniScale?: number;
     overlayDpr?: number;
+    referenceScale?: number;
   },
 ): PetDisplayProfile {
   const { avatarSize, rect, viewport, previousAvatarSize } = input;
@@ -140,14 +139,13 @@ export function resolvePetDisplayProfile(
   const safeViewport = isFiniteViewport(viewport) ? viewport : null;
   const modelScale = input.modelScale ?? PET_NORMAL_SCALE;
   const modeScale = avatarSize === "mini" ? (input.miniScale ?? PET_MINI_SCALE) : 1;
-  // A single WebView spans all displays. Keep the avatar's physical size tied
-  // to its monitor even if Windows reassigns the WebView DPI after resume.
-  const monitorScale = safeViewport?.scaleFactor;
-  const { overlayDpr } = input;
+  // The renderer multiplies by DPR. Cancel that factor so moving between
+  // monitors and changing the spanning WebView's DPI preserve pixel size.
+  const { referenceScale, overlayDpr } = input;
   const compensation =
-    monitorScale != null && Number.isFinite(monitorScale) && monitorScale > 0 &&
+    referenceScale != null && Number.isFinite(referenceScale) && referenceScale > 0 &&
     overlayDpr != null && Number.isFinite(overlayDpr) && overlayDpr > 0
-      ? monitorScale / overlayDpr
+      ? referenceScale / overlayDpr
       : 1;
   const renderScale = modelScale * modeScale * compensation;
   const placementKey = `${previousAvatarSize ?? "init"}->${avatarSize}`;

@@ -43,7 +43,7 @@ import {
   getPetOverlayViewport,
   loadPetDisplayPhysicalSnapshot,
   loadPetInitialPlacementPoint,
-  loadPetMonitorViewports,
+  loadPetMonitorLayout,
   rebasePetPointByMonitorAnchorWithDiagnostics,
   resolvePetMonitorRelativeAnchorForPoint,
   resolvePetPointFromMonitorRelativeAnchor,
@@ -152,6 +152,7 @@ export function PetApp() {
   const placementIntentGenerationRef = useRef(0);
   const pendingTopologyAnchorRef = useRef<PendingTopologyAnchor | null>(null);
   const [webviewDpr, setWebviewDpr] = useState(readWebviewDevicePixelRatio);
+  const [referenceScale, setReferenceScale] = useState<number>();
   const [displayTopologyGeneration, setDisplayTopologyGeneration] = useState(0);
   // AC-6 hover gate · 双源：cursorOnSprite（Rust 60Hz cursor channel 驱动）
   //                + hoverActionBarDom（ActionBar 自身 onMouseEnter/Leave 驱动）
@@ -403,10 +404,12 @@ export function PetApp() {
       setOverlayViewport((prev) =>
         sameRect(prev, nextOverlayViewport) ? prev : nextOverlayViewport,
       );
-      void loadPetMonitorViewports(nextOverlayViewport)
-        .then((nextMonitorViewports) => {
+      void loadPetMonitorLayout(nextOverlayViewport)
+        .then(({ viewports, referenceScale: primaryScale }) => {
           if (cancelled || requestId !== viewportRequestId) return;
-          const finiteMonitorViewports = nextMonitorViewports.filter(isFiniteViewport);
+          // Keep the first valid baseline across wake, temporary display loss and DPI changes.
+          setReferenceScale((prev) => prev ?? primaryScale);
+          const finiteMonitorViewports = viewports.filter(isFiniteViewport);
           if (reason !== "topology-event") {
             const hadPendingTopologyAnchor = pendingTopologyAnchorRef.current !== null;
             const appliedPendingTopologyAnchor =
@@ -552,6 +555,7 @@ export function PetApp() {
         rect: anchor,
         viewport: interactionViewport,
         overlayDpr: webviewDpr,
+        referenceScale,
         previousAvatarSize: previousPetAvatarSizeRef.current,
         modelScale:
           (scalePreview?.modelId === avatarModelId && scalePreview.modelScalePercent !== undefined
@@ -571,6 +575,7 @@ export function PetApp() {
       actionBarAnchor,
       interactionViewport,
       webviewDpr,
+      referenceScale,
       avatarModelId,
       avatarModelScalePercents,
       petAvatarSize,
