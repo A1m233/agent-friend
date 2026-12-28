@@ -551,6 +551,7 @@ export function PetApp() {
         avatarSize: petAvatarSize,
         rect: anchor,
         viewport: interactionViewport,
+        overlayDpr: webviewDpr,
         previousAvatarSize: previousPetAvatarSizeRef.current,
         modelScale:
           (scalePreview?.modelId === avatarModelId && scalePreview.modelScalePercent !== undefined
@@ -569,6 +570,7 @@ export function PetApp() {
     [
       actionBarAnchor,
       interactionViewport,
+      webviewDpr,
       avatarModelId,
       avatarModelScalePercents,
       petAvatarSize,

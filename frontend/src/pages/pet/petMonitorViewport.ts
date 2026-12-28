@@ -10,6 +10,7 @@ const EMPTY_VIEWPORT: PetViewport = { x: 0, y: 0, w: 0, h: 0 };
 interface MonitorRect {
   position: { x: number; y: number };
   size: { width: number; height: number };
+  scaleFactor?: number;
 }
 
 export interface CssSize {
@@ -121,6 +122,7 @@ export function computeMonitorViewports(
       y: (monitor.position.y - minY) * scaleY,
       w: monitor.size.width * scaleX,
       h: monitor.size.height * scaleY,
+      scaleFactor: monitor.scaleFactor,
     }))
     .filter(isFiniteViewport);
 }

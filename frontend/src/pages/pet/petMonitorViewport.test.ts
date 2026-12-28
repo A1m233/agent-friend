@@ -8,9 +8,37 @@ import {
   resolvePetPointFromMonitorRelativeAnchor,
   resolvePetViewportForRect,
 } from "./petMonitorViewport";
-import type { PetViewport } from "./petDisplayProfile";
+import { resolvePetDisplayProfile, type PetViewport } from "./petDisplayProfile";
+import { sameViewportList } from "./petGeometry";
 
 describe("petMonitorViewport · monitor-aware pet viewport", () => {
+  const monitors = [
+    { position: { x: -1440, y: 0 }, size: { width: 1440, height: 2560 }, scaleFactor: 1.5 },
+    { position: { x: 0, y: 0 }, size: { width: 2560, height: 1440 }, scaleFactor: 1.25 },
+  ];
+
+  it.each([1.25, 1.5, 2])("keeps the avatar at the target monitor DPI with overlay DPR %s", (dpr) => {
+    const overlay = { x: 0, y: 0, w: Math.round(4000 / dpr), h: Math.round(2560 / dpr) };
+    const viewports = computeMonitorViewports(monitors, overlay);
+    for (const [physicalX, expectedHeight] of [[1800, 720], [-900, 864]]) {
+      const rect = { x: (1440 + physicalX) / dpr, y: 300 / dpr, w: 200 / dpr, h: 720 / dpr };
+      const viewport = resolvePetViewportForRect(rect, viewports, overlay);
+      const input = { rect, viewport, overlayDpr: dpr, modelScale: 2, miniScale: 0.25 };
+      const normal = resolvePetDisplayProfile({ ...input, avatarSize: "normal" });
+      const mini = resolvePetDisplayProfile({ ...input, avatarSize: "mini" });
+      expect(normal.modelScale).toBe(2);
+      expect(288 * normal.renderScale * dpr).toBeCloseTo(expectedHeight);
+      expect(288 * mini.renderScale * dpr).toBeCloseTo(expectedHeight / 4);
+    }
+  });
+
+  it("refreshes monitor scale even if the screen rectangles do not change", () => {
+    const overlay = { w: 3200, h: 2048 };
+    const before = computeMonitorViewports(monitors, overlay);
+    const after = computeMonitorViewports([monitors[0], { ...monitors[1], scaleFactor: 1.75 }], overlay);
+    expect(sameViewportList(before, after)).toBe(false);
+  });
+
   it("maps physical side-by-side monitors into overlay CSS coordinates", () => {
     const viewports = computeMonitorViewports(
       [
