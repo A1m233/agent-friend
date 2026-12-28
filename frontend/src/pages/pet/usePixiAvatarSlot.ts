@@ -318,8 +318,8 @@ export function usePixiAvatarSlot(
       const ALPHA_SCAN_NULL_FRAMES = 30; // 0.5s @ 60Hz
 
       const syncBoundsIfChanged = () => {
-        applyDisplayProfile();
-
+        // readPixels sees the previous render. Cache its local bounds before
+        // changing the slot transform for the next frame (including DPI changes).
         if (!cachedOffsetRef.current && !alphaScanGivenUpRef.current) {
           const slotBounds = slot.getBounds();
           if (slotBounds.width > 0 && slotBounds.height > 0) {
@@ -357,6 +357,7 @@ export function usePixiAvatarSlot(
           }
         }
 
+        applyDisplayProfile();
         const bounds = readAlignedBounds();
         if (!bounds) return;
         const { x, y, w, h } = bounds;
