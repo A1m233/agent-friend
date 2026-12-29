@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import nullcontext
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from agent.approvals import ApprovalBroker, CatastrophicActionPolicy
@@ -68,8 +68,9 @@ from agent.skills.models import (
     SkillSource,
     SkillTurnSnapshot,
 )
-from agent.tool_runtime import ToolRunContext
-from agent.tools import ToolRegistry, ToolResult
+from agent.tool_runtime import ToolBatchExecutor, ToolInvocationControl, ToolRunContext
+from agent.tool_runtime.control import CommandWait
+from agent.tools import Tool, ToolRegistry, ToolResult
 
 COMMAND_PYTHON = str(Path(sys.executable).resolve(strict=True))
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_exec_server.py"
@@ -1693,6 +1694,158 @@ def test_terminal_state_is_hidden_until_evidence_listeners_finish(runtime: Comma
     assert delivered.wait(3)
     assert observed == ["running"]
     assert terminal.status == "exited"
+
+
+def _observe_command(
+    tool: Tool,
+    args: dict[str, Any],
+    context: ToolRunContext,
+    observe: Callable[[CommandWait], None],
+) -> ToolResult:
+    owner = threading.get_ident()
+    last_pump = 0
+    last_observed = 0
+
+    def pump() -> None:
+        nonlocal last_pump
+        last_pump += 1
+
+    def on_wait(wait: CommandWait, call_id: str) -> None:
+        nonlocal last_observed
+        assert call_id == "call-a"
+        assert threading.get_ident() == owner
+        assert last_pump > last_observed
+        last_observed = last_pump
+        observe(wait)
+
+    (result,) = ToolBatchExecutor(max_workers=1).execute(
+        [{"id": "call-a", "name": tool.name, "args": args}],
+        registry=ToolRegistry([tool]),
+        default_timeout_seconds=5,
+        invocation_args=lambda _name, public, call_id: {
+            **public,
+            COMMAND_SESSION_ID_ARG: "session-a",
+            COMMAND_RUN_ID_ARG: "run-a",
+            COMMAND_TOOL_CALL_ID_ARG: call_id,
+            COMMAND_SURFACE_ARG: "desktop_chat",
+            COMMAND_RUN_CONTEXT_ARG: context,
+        },
+        cancel_check=pump,
+        on_command_wait=on_wait,
+    )
+    return result.result
+
+
+@pytest.mark.parametrize("host", [False, True])
+@pytest.mark.parametrize("finish", ["exited", "cancelled", "timed_out"])
+def test_observing_buffered_wait_preserves_original_completion(
+    runtime: CommandRuntime, tmp_path: Path, host: bool, finish: str
+) -> None:
+    evidence = ToolExecutionEvidenceStore(tmp_path / "evidence")
+    runtime.add_evidence_listener(evidence.observe_process_snapshot)
+    tool = (HostProcessStartTool if host else ExecCommandTool)(
+        runtime,
+        _session_auto_broker(tmp_path),
+        tool_execution_evidence_store=evidence,
+        session_workspaces_root=tmp_path / "workspaces",
+    )
+    context = ToolRunContext.create("")
+    seen: list[CommandWait] = []
+
+    def observe(wait: CommandWait) -> None:
+        current = wait.snapshot()
+        if current is None:
+            return
+        assert current.status == "running" and current.mode == "buffered"
+        assert context.owns_command_handle(current.process_id)
+        seen.append(wait)
+        target = {"processId": current.process_id}
+        if len(seen) == 1:
+            runtime._handle_notification(
+                "process/output",
+                {
+                    **target,
+                    "seq": 1,
+                    "stream": "stdout",
+                    "chunk": base64.b64encode(b"x" * 64).decode(),
+                },
+            )
+            return
+        assert current.stdout_tail == b"x" * 32 and current.dropped_bytes == 32
+        if finish == "exited":
+            runtime._handle_notification("process/exited", {**target, "exitCode": 0})
+            assert wait.snapshot() is None and wait.stop() is None
+            runtime._handle_notification("process/closed", target)
+        elif finish == "cancelled":
+            stop = wait.stop()
+            assert stop is not None and stop.status in {"stopping", "cancelled"}
+
+    result = _observe_command(
+        tool,
+        {
+            "argv": [COMMAND_PYTHON, "fake:hold"],
+            "workdir": str(tmp_path.resolve()),
+            "timeout_seconds": 1 if finish == "timed_out" else 5,
+        },
+        context,
+        observe,
+    )
+    payload = json.loads(result.text)
+    assert payload["status"] == finish, payload
+    assert len(seen) >= 2 and all(wait is seen[0] for wait in seen)
+    assert seen[0].snapshot() is None and seen[0].stop() is None
+    assert not context.owns_command_handle(payload["process_id"])
+    persisted = evidence.load("session-a", result.meta["_execution_evidence_ref"])
+    assert persisted is not None and persisted.operation_id == payload["process_id"]
+    assert persisted.stdout == payload["stdout"] == "x" * 32
+
+
+def test_stdin_wait_only_observable_after_write_until_requested_output(
+    runtime: CommandRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = _start(runtime, "fake:streaming", mode="streaming")
+    context = ToolRunContext.create("")
+    _register_command_handle(context, runtime, started.process_id)
+    writes: list[bytes] = []
+    observed: list[CommandWait] = []
+
+    def write(process_id: str, chunk: bytes, **_kwargs: object) -> None:
+        control = ToolInvocationControl.current()
+        assert control is not None and control.command_wait is None
+        assert process_id == started.process_id
+        writes.append(chunk)
+
+    def observe(wait: CommandWait) -> None:
+        assert writes == [b"go"]
+        observed.append(wait)
+        runtime._handle_notification(
+            "process/output",
+            {"processId": started.process_id, "seq": 1, "stream": "pty", "chunk": "b2s="},
+        )
+        assert wait.snapshot() is None and wait.stop() is None
+
+    monkeypatch.setattr(runtime, "write", write)
+    result = _observe_command(
+        WriteStdinTool(runtime),
+        {
+            "process_id": started.process_id,
+            "chars": "go",
+            "wait_for": "output",
+            "timeout_seconds": 3,
+        },
+        context,
+        observe,
+    )
+    assert json.loads(result.text)["pty"] == "ok", result.text
+    assert len(observed) == 1 and observed[0].stop() is None
+    assert context.owns_command_handle(started.process_id)
+    assert (
+        runtime.wait(
+            started.process_id, session_id="session-a", run_id="run-a", timeout_seconds=0
+        ).status
+        == "running"
+    )
+    context.close_commands()
 
 
 def test_streaming_handle_is_closed_with_tool_run(runtime: CommandRuntime, tmp_path: Path) -> None:

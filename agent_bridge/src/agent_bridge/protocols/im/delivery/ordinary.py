@@ -58,9 +58,16 @@ class ReplyDelivery:
         *,
         index: int | None = None,
         allowed: Callable[[], bool] | None = None,
+        progress_id: str | None = None,
     ) -> OutboundSendResult:
-        self._next += 1
-        slot = f"body:{index}" if index is not None else f"single:{self._next}"
+        if progress_id is not None:
+            # Progress has its own committed source and is never a resumable body part.
+            if index is not None or not progress_id:
+                raise ValueError("invalid progress delivery")
+            slot = f"progress:{progress_id}"
+        else:
+            self._next += 1
+            slot = f"body:{index}" if index is not None else f"single:{self._next}"
         if not await asyncio.to_thread(
             self.store.claim, self.key, slot, prepared=index is not None
         ):

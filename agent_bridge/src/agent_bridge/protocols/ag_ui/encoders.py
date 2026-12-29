@@ -7,6 +7,7 @@
 | 开场               | ``RUN_STARTED``                                                 |
 | 首个 ``TextDelta``  | ``TEXT_MESSAGE_START`` + ``TEXT_MESSAGE_CONTENT``               |
 | 后续 ``TextDelta``  | ``TEXT_MESSAGE_CONTENT``                                        |
+| ``CommandProgressReply`` | 一条完整的 assistant 文本消息，保留原执行 |
 | ``ToolCallRequest``  | 切走当前文本 message → ``TEXT_MESSAGE_END`` 然后 ``TOOL_CALL_START`` + ``TOOL_CALL_ARGS``（整段 args JSON 一次性 delta）+ ``TOOL_CALL_END`` |
 | ``ToolCallResult``   | ``TOOL_CALL_RESULT``                                            |
 | ``TurnDone``         | 收尾未关闭 message（``TEXT_MESSAGE_END``）+ ``RUN_FINISHED``    |
@@ -49,7 +50,7 @@ from ag_ui.core import (
     ToolCallStartEvent,
 )
 from ag_ui.encoder import EventEncoder
-from agent.conversation_events import AssistantImage, AssistantImageStart
+from agent.conversation_events import AssistantImage, AssistantImageStart, CommandProgressReply
 from agent.runtime import AgentRuntime, RunHandle, RunOutcome, UserEvent
 from agent.system_prompt.sections import PromptChannel
 from agent.system_prompt.surfaces import InteractionSurfaceId
@@ -270,9 +271,12 @@ def encode_stream(
                             value=phase_status,
                         )
                     )
-                elif isinstance(ev, TextDelta) and ev.message_id is not None:
+                elif (
+                    isinstance(ev, (TextDelta, CommandProgressReply)) and ev.message_id is not None
+                ):
                     if ev.message_id not in open_items:
                         open_items.add(ev.message_id)
+                        item = ev.as_text_delta() if isinstance(ev, CommandProgressReply) else ev
                         yield _encode(
                             TextMessageStartEvent(
                                 type=EventType.TEXT_MESSAGE_START,
@@ -286,8 +290,8 @@ def encode_stream(
                                 name="agent_friend.assistant_message",
                                 value={
                                     "messageId": ev.message_id,
-                                    "phase": ev.phase,
-                                    "itemIndex": ev.item_index,
+                                    "phase": item.phase,
+                                    "itemIndex": item.item_index,
                                 },
                             )
                         )
@@ -298,6 +302,13 @@ def encode_stream(
                             delta=ev.text,
                         )
                     )
+                    if isinstance(ev, CommandProgressReply):
+                        open_items.remove(ev.message_id)
+                        yield _encode(
+                            TextMessageEndEvent(
+                                type=EventType.TEXT_MESSAGE_END, message_id=ev.message_id
+                            )
+                        )
                 elif isinstance(ev, TextDelta):
                     if open_message_id is None:
                         open_message_id = _new_message_id()

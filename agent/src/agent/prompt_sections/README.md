@@ -34,6 +34,7 @@
 | 消费者 | 装配入口 | 身份契约 |
 |---|---|---|
 | 普通聊天／CLI | `agent.prompts.MarkdownPromptBuilder` → 默认 composer | 默认 section |
+| 本地命令等待期间的追问 | `conversation_engine.command_progress.CommandProgress` → `progress_input` | 复用本轮公共指令和正式人格。当前命令状态随临时工具结果提供，插话保留用户角色，不另加提示段 |
 | 火红源码实验入口（不内置） | `tools.pokemon.runner` → SessionManager → AgentRuntime → Conversation | 复用 MarkdownPromptBuilder 默认身份与正式人格；个人 Skill 仅作为当前游戏的用户级说明，无额外模型人格 |
 | 任务手动继续／压缩后继续 | `Conversation.continue_after_tool_error` → 原用户目标／有来源的 task anchor → 正常工具循环 | 默认 section；摘要不恢复权限，原任务附件与 Skill 选择仍由宿主核对 |
 | 桌面／语音／IM | Bridge ag_ui／openai／im → AgentRuntime → Conversation | 同上，渠道规则独立 |

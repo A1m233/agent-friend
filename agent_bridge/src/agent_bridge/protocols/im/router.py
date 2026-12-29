@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from agent.attachments import AttachmentError, AttachmentRef
 from agent.attachments.input_policy import AttachmentInputPolicy
-from agent.conversation_events import AssistantImage, AssistantImageStart
+from agent.conversation_events import AssistantImage, AssistantImageStart, CommandProgressReply
 from agent.latency import RunLatencyContext, log_run_latency, monotonic_ms
 from agent.message_references import QuotedTextReference
 from agent.runtime import RunOutcome
@@ -422,7 +422,11 @@ class IMRouter:
             return segment is None or not segment.target.stopped.is_set()
 
         async def send_fn(
-            content: OutboundContent, *, index: int | None = None, status: bool = False
+            content: OutboundContent,
+            *,
+            index: int | None = None,
+            status: bool = False,
+            progress_id: str | None = None,
         ) -> OutboundSendResult | None:
             if not current():
                 return OutboundSendResult("failed", error_kind="binding_changed")
@@ -430,7 +434,11 @@ class IMRouter:
                 return OutboundSendResult("failed", error_kind="stopped")
             if delivery is not None:
                 return await delivery.send(
-                    send, content, index=index, allowed=None if status else body_allowed
+                    send,
+                    content,
+                    index=index,
+                    allowed=None if status else body_allowed,
+                    progress_id=progress_id,
                 )
             with dispatch_guard(lambda: status or body_allowed()):
                 return await send(content)
@@ -556,6 +564,34 @@ class IMRouter:
                 receipt.error_kind,
             )
 
+        async def send_command_reply(reply: CommandProgressReply) -> None:
+            receipt = await send_observed(
+                lambda content: send_fn(content, progress_id=reply.message_id),
+                OutboundContent(
+                    chat_id=event.chat_id,
+                    chat_scope=event.chat_scope,
+                    reply_to_message_id=event.message_id,
+                    text=reply.text,
+                ),
+            )
+            if receipt.outcome == "delivered":
+                await asyncio.to_thread(
+                    self._register_outbound_alias,
+                    provider_or_send,
+                    im_type=im_type,
+                    event=event,
+                    session_id=session_id,
+                    event_uuid=reply.message_id,
+                    provider_message_id=receipt.provider_message_id,
+                )
+            else:
+                logger.warning(
+                    "IM command reply stream_trace=%s outcome=%s error_kind=%s",
+                    stream_trace,
+                    receipt.outcome,
+                    receipt.error_kind,
+                )
+
         if stream_session is not None:
             delta_queue = asyncio.Queue()
             relay = StreamRelay(
@@ -622,7 +658,11 @@ class IMRouter:
                 agent_text = await asyncio.to_thread(run_turn)
             else:
                 agent_text = await _consume_reply_segment(
-                    segment, publish_delta, on_compaction_progress, observe_output
+                    segment,
+                    publish_delta,
+                    on_compaction_progress,
+                    observe_output,
+                    send_command_reply,
                 )
         except asyncio.CancelledError:
             stop_delivery.set()
@@ -1434,9 +1474,17 @@ async def _consume_reply_segment(
     on_text: Callable[[str], None],
     on_progress: Callable[[StreamProgressUpdate], None] | None,
     on_output: Callable[[object], None],
+    send_command_reply: Callable[[CommandProgressReply], Awaitable[None]],
 ) -> str:
     output = _ReplyText(on_text, on_progress, on_output)
+    progress_ids: set[str] = set()
     while (event := await segment.events.get()) is not None:
+        if isinstance(event, CommandProgressReply):
+            # Already committed. Never add this to the stream, final rewrite or image prefix.
+            if event.message_id and event.message_id not in progress_ids and event.text.strip():
+                progress_ids.add(event.message_id)
+                await send_command_reply(event)
+            continue
         item_id = getattr(event, "message_id", None)
         if isinstance(item_id, str) and item_id:
             segment.text_item_ids[item_id] = None

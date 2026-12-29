@@ -73,6 +73,24 @@ class AssistantSegmentStarted:
 
 
 @dataclass(frozen=True)
+class CommandProgressReply(ConversationEventContext):
+    """Committed reply to an interjection while a command still owns its worker."""
+
+    message_id: str
+    text: str
+    type: Literal["command_progress_reply"] = "command_progress_reply"
+
+    def as_text_delta(self) -> TextDelta:
+        """Project a single committed desktop item without changing the IM event."""
+        return TextDelta(
+            text=self.text,
+            message_id=self.message_id,
+            assistant_segment_id=self.assistant_segment_id,
+            reply_to_user_message_id=self.reply_to_user_message_id,
+        )
+
+
+@dataclass(frozen=True)
 class TextDelta(ConversationEventContext):
     """assistant 文本增量。
 
@@ -273,6 +291,7 @@ ConversationEvent = (
     InputReceived
     | InputApplied
     | AssistantSegmentStarted
+    | CommandProgressReply
     | TextDelta
     | AssistantImageStart
     | AssistantImage

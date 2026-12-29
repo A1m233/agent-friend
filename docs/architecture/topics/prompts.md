@@ -26,6 +26,10 @@
 
 ## 续轮和重开时，旧材料还在吗？
 
+用户在本地命令运行中插话时，[临时请求][py:progress_input]沿用本轮公共指令和人格，不追加插话提示段。[当前提案][py:command_messages]按本次调用匹配，接一条临时 `tool` 消息，包含运行状态、有界输出和当前交互界面，再按顺序接入用户消息及已经提交的过程答复。原请求的能力目录和旧界面信息不沿用。快照只供本次答复使用，主历史保留命令的真实结果。
+
+该请求只提供可用的计算、已有授权内的文件元数据查询和停止当前命令。模型负责判断最新消息是否明确要求停止。宿主核对[最新原话全文和唯一目标][py:test_exact_stop_is_bound_to_the_open_command]，并在执行前复核输入是否已更新。原命令的执行许可不授予文件查询权限。
+
 [宿主事实投影][py:ModelContextProjection.apply]在候选历史中逐项查找最近的可信记录。相同内容留在原位，变化时追加更新，压缩或编辑丢了当前事实时重新补齐。工具续轮沿用已接纳的历史，通常只需追加助手调用与工具结果。[采纳插话][py:TurnInputs.adopt]还会按输入处理附件、媒体约束和新增技能。
 
 `model_only` 限定展示范围。技能业务事件只保存元数据，已接受的模型历史仍可保留渲染后的技能说明和召回材料。[重开回归][py:test_restart_restores_terminal_assistant_dynamic_context_and_old_memory_position]验证旧记忆的位置。下一轮可以继续追加新召回。旧材料只说明当时提供过哪些线索，当前事实仍须核对来源。历史的折叠、恢复和失效见[上下文预算与检查点][context]。
@@ -51,6 +55,9 @@
 [conversation]: conversation.md
 [py:build_runtime]: ../../../agent_bridge/src/agent_bridge/assembly.py
 [py:MarkdownPromptBuilder.snapshot]: ../../../agent/src/agent/prompts.py
+[py:progress_input]: ../../../agent/src/agent/conversation_engine/progress_input.py
+[py:command_messages]: ../../../agent/src/agent/conversation_engine/command_projection.py
+[py:test_exact_stop_is_bound_to_the_open_command]: ../../../agent/tests/test_command_progress_actions.py
 [py:EffectivePersonaCatalog.read_content]: ../../../agent/src/agent/personas/effective.py
 [py:test_invalid_external_edit_uses_last_valid_and_changes_revision]: ../../../agent/tests/test_effective_persona.py
 [persona]: companionship.md

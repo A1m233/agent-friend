@@ -6,10 +6,12 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from ..command_runtime.models import CommandProcessSnapshot
     from ..tools.protocol import ToolResult
 
 TOOL_INVOCATION_CONTROL_ARG = "__agent_friend_tool_invocation_control"
@@ -18,6 +20,14 @@ RECOVERY_WAIT_SECONDS = 480.0
 
 class ToolInvocationCancelled(Exception):
     """Internal cooperative stop, never a failed evidence source fallback."""
+
+
+@dataclass(frozen=True)
+class CommandWait:
+    """Observe or stop only the process in this wait. A stale wait returns None."""
+
+    snapshot: Callable[[], CommandProcessSnapshot | None]
+    stop: Callable[[], CommandProcessSnapshot | None]
 
 
 class ToolInvocationControl:
@@ -32,6 +42,7 @@ class ToolInvocationControl:
         self._reason = "cancelled"
         self._callbacks: dict[str, Callable[[str], None]] = {}
         self._progress: Callable[[str], ToolResult] | None = None
+        self._command_wait: CommandWait | None = None
         self._recovery_wait_seconds = 0.0
 
     @contextmanager
@@ -45,6 +56,22 @@ class ToolInvocationControl:
     @classmethod
     def current(cls) -> ToolInvocationControl | None:
         return cls._current.get()
+
+    @contextmanager
+    def waiting_for_command(self, wait: CommandWait) -> Iterator[None]:
+        """Publish the worker's current wait without handing off its result or deadline."""
+        with self._lock:
+            self._command_wait = wait
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._command_wait = None
+
+    @property
+    def command_wait(self) -> CommandWait | None:
+        with self._lock:
+            return None if self._cancelled.is_set() else self._command_wait
 
     def reserve_recovery_wait(self) -> None:
         """Host-only, one bounded allowance; never reset on repeated recovery."""
