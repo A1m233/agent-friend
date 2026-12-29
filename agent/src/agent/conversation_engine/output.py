@@ -146,6 +146,7 @@ class AssistantOutput:
         content_parts: list[dict[str, Any]] | None = None,
         item_index: int | None = None,
         image: AssistantImage | None = None,
+        command_progress: bool = False,
     ) -> Event:
         meta: dict[str, Any] = self.run.event_meta(
             {
@@ -160,6 +161,8 @@ class AssistantOutput:
         if self.run.tool_state is not None:
             meta["tool_run"] = self.run.tool_state.diagnostics()
         payload: dict[str, Any] = {"content": content, "partial": partial, "phase": phase}
+        if command_progress:
+            payload["command_progress"] = True
         if phase_origin is not None:
             payload["phase_origin"] = phase_origin
         if item_index is not None:

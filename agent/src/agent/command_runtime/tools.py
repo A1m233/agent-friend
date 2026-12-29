@@ -1311,6 +1311,7 @@ class ExecCommandTool:
                 session_id=session_id,
                 run_id=run_id,
                 timeout_seconds=details.timeout_seconds,
+                control=ToolInvocationControl.current(),
             )
             if not snapshot.terminal():
                 snapshot = self._runtime.terminate(
@@ -2671,6 +2672,7 @@ class WriteStdinTool:
                 timeout_seconds=float(timeout),
                 wait_for=wait_for,
                 after_seq=args.get("after_seq") if isinstance(args.get("after_seq"), int) else None,
+                control=ToolInvocationControl.current() if wait_for != "none" else None,
             )
             if snapshot.terminal():
                 context.release_command_handle(process_id)

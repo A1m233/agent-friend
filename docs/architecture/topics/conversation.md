@@ -42,6 +42,10 @@ flowchart TD
 
 插话打断采样时，已流出的可见文字留在原段，标为 `partial` 和 `sampling_preempted`。旧请求提出的工具在[交给工作线程前][py:RunInputBuffer.dispatch_if_current]再核对输入版本，过期就记录未执行。已经派发并等待审批的操作仍按原提案处理，收件可以继续，结果先于新采纳的输入进入模型历史。
 
+**本地命令已经启动且仍在等待时**，执行者可以[先采纳插话并答复][py:CommandProgress.on_wait]。没有新输入时，命令输出和时间流逝都不触发模型请求。过程答复在提交后才交给新回复段，桌面可在[命令退出前收到推送并补读][py:test_progress_is_visible_on_push_and_reconnect_before_command_exit]。新的插话或命令先结束时，丢弃过期草稿，保留已采纳的输入。
+
+原工作线程继续等候真实结果。业务事件按发生顺序保存，模型历史把[结果配回原提案][py:test_result_stays_with_original_proposal_after_progress]，再接上插话和已提交的答复。同批尚未派发的操作仍按原输入版本复核。主循环拿到结果后按最新要求继续，过程答复不结束本轮。
+
 ## 模型何时看到输入，用户何时看到答复？
 
 普通新输入先提交本地业务历史。[首次组装][py:ContextBuilder.build_openai_messages_first_turn_stream]使用输入前的历史和本次原话、引用、附件，按需加入 Skill 和记忆召回。工具返回或采纳插话后，循环从更新后的模型历史接着构建请求。第一轮采样前已经采纳插话时也走这条路径。具体材料见[提示词装配][prompts]和[上下文管理][context]。
@@ -87,6 +91,9 @@ flowchart TD
 [py:Conversation.dispatch_system_turn]: ../../../agent/src/agent/conversation.py
 [py:SessionRequestService._start_execution]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
 [py:TurnLoop.drive]: ../../../agent/src/agent/conversation_engine/loop.py
+[py:CommandProgress.on_wait]: ../../../agent/src/agent/conversation_engine/command_progress.py
+[py:test_progress_is_visible_on_push_and_reconnect_before_command_exit]: ../../../agent_bridge/tests/test_desktop_command_progress.py
+[py:test_result_stays_with_original_proposal_after_progress]: ../../../agent/tests/test_command_wait_history.py
 [py:ConversationInputs._record_application]: ../../../agent/src/agent/steering/conversation.py
 [semantics]: session-semantics.md
 [py:RunInputBuffer.dispatch_if_current]: ../../../agent/src/agent/runtime/steering.py

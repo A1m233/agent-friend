@@ -96,6 +96,8 @@ class ToolProposals:
         self._message_renderer = owner._message_renderer
         self._session = owner._session
         self._tool_hook_invoker = owner._tool_hook_invoker
+        self._tool_pre_hook = owner._tool_pre_hook
+        self._tool_post_hook = owner._tool_post_hook
         self._tool_registry = owner._tool_registry
 
     def accumulate_tool_call_delta(
@@ -316,6 +318,8 @@ class ToolProposals:
         args: dict[str, Any],
         *,
         current_turn_start_idx: int | None = None,
+        tool_run_context: ToolRunContext | None = None,
+        tool_call_id: str = "",
     ) -> ToolResult:
         """调一次工具，把所有异常转为 :class:`ToolResult` ``is_error=True``。
 
@@ -341,6 +345,8 @@ class ToolProposals:
                     name,
                     args,
                     current_turn_start_idx=current_turn_start_idx,
+                    tool_run_context=tool_run_context,
+                    tool_call_id=tool_call_id,
                 )
                 return registry.invoke(name, invocation_args)
             except Exception as exc:
@@ -349,6 +355,12 @@ class ToolProposals:
                     is_error=True,
                 )
 
+        if self._tool_pre_hook is not None or self._tool_post_hook is not None:
+            blocked = self._tool_pre_hook(name, args) if self._tool_pre_hook else None
+            result = blocked if blocked is not None else _default_invoke()
+            if self._tool_post_hook is not None:
+                self._tool_post_hook(name, args, result)
+            return result
         if self._tool_hook_invoker is not None:
             return self._tool_hook_invoker(name, args, _default_invoke)
         return _default_invoke()

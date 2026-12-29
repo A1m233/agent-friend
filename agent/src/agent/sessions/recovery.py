@@ -23,7 +23,7 @@ from .recovery_scan import RecoverySource
 from .session import Session
 from .store import SessionStore, acquire_session_writer_lease, recovery_sources
 from .tool_execution_evidence import ToolExecutionEvidenceStore
-from .tool_transactions import interrupted_evidence, tool_transaction_key
+from .tool_transactions import interrupted_evidence, tool_reply_owner, tool_transaction_key
 
 logger = logging.getLogger(__name__)
 
@@ -645,6 +645,7 @@ class ToolTransactionReconciler:
                 "run_id": self._run_id(request),
                 "result_origin": result_origin,
                 "owner_runtime_instance_id": self._runtime_instance_id,
+                **tool_reply_owner(request),
             },
         )
 

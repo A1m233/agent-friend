@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
-from ..conversation_events import ConversationEvent, TurnDone
+from ..conversation_events import CommandProgressReply, ConversationEvent, TurnDone
 from ..sessions.changes import SessionChange
 from .inbox import AgentEvent, SystemTriggerEvent, UserEvent
 from .models import RunSnapshot
@@ -116,6 +116,10 @@ class _RunJournal:
 
 def _serialize_conversation_event(cev: ConversationEvent) -> dict[str, Any]:
     """ConversationEvent dataclass → 可 JSON 化 dict（自带 ``type`` discriminator）。"""
+    if isinstance(cev, CommandProgressReply):
+        # Live push and journal catch-up must share one sequence number and the
+        # same message identity as persisted history.
+        cev = cev.as_text_delta()
     payload = asdict(cev)
     for key in ("assistant_segment_id", "reply_to_user_message_id", "session_created_at"):
         if payload.get(key) is None:

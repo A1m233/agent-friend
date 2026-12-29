@@ -9,7 +9,12 @@ from threading import Event, Thread
 from typing import Any, cast
 
 from agent.attachments import AttachmentRef
-from agent.conversation_events import AssistantImage, AssistantImageStart, ToolCallResult
+from agent.conversation_events import (
+    AssistantImage,
+    AssistantImageStart,
+    CommandProgressReply,
+    ToolCallResult,
+)
 from agent.runtime import RunHandle, RunOutcome, RunRequest, UserEvent
 from agent_bridge.protocols.ag_ui.encoders import encode_stream
 from agent_bridge.session_turns import SessionTurnCoordinator
@@ -212,6 +217,34 @@ def test_item_identity_and_phase_survive_agui_without_provider_decisions() -> No
             "replyToUserMessageId": "input",
         },
     ]
+
+
+def test_committed_command_reply_closes_its_message_before_the_tool_returns() -> None:
+    resumed = False
+
+    class ProgressConversation(_ConversationStub):
+        def stream(self, _user_input: str, **kwargs: Any) -> Iterator[ConversationEvent]:
+            nonlocal resumed
+            yield CommandProgressReply(message_id="progress", text="Still working")
+            resumed = True
+            yield TextDelta(text="Finished", message_id="final", phase="final_answer")
+            yield TurnDone()
+
+    stream = encode_stream(
+        lambda: cast(Conversation, ProgressConversation()), "start", thread_id="s", run_id="r"
+    )
+    events = (json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in stream)
+    assert next(events)["type"] == "RUN_STARTED"
+    start, meta, content, end = (next(events) for _ in range(4))
+    assert start["type"] == "TEXT_MESSAGE_START"
+    assert meta["value"]["phase"] == "unknown"
+    assert content["type"] == "TEXT_MESSAGE_CONTENT" and content["delta"] == "Still working"
+    assert end["type"] == "TEXT_MESSAGE_END"
+    assert start["messageId"] == content["messageId"] == end["messageId"] == "progress"
+    assert not resumed
+    remaining = list(events)
+    assert [e["messageId"] for e in remaining if "messageId" in e] == ["final"] * 3
+    assert remaining[-1]["type"] == "RUN_FINISHED"
 
 
 def test_encode_stream_waits_for_session_turn_lock() -> None:

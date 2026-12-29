@@ -44,6 +44,7 @@ from ..tool_runtime import (
     ToolRunContext,
     ToolRunState,
 )
+from .command_progress import CommandProgress
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -80,6 +81,7 @@ class TurnLoop:
         self.trace = trace
         self.calls = calls
         self.tools = tools
+        self.command_progress = CommandProgress(owner, run, inputs, output, usage, trace, calls)
         self._memory = owner._memory
         self._session = owner._session
         self._voice_latency_context = owner._voice_latency_context
@@ -327,8 +329,10 @@ class TurnLoop:
                 )
                 yield self.done(runtime, "refusal" if refused else "end_turn")
                 return
+            self.command_progress.begin_batch(request, turn_idx, len(tool_calls))
             yield from self.tools.execute(
                 tool_calls,
+                on_command_wait=partial(self.command_progress.on_wait, context=context),
                 publish_proposals=partial(
                     self.output.publish_assistant,
                     completed_assistant_turn,
