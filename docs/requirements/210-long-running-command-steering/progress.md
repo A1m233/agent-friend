@@ -2,7 +2,7 @@
 
 ## 总体状态
 
-COMPLETED。基线 `df955af5`，Windows。见 [需求](requirement.md) 和 [技术方案](design.md)。用户已按现有验证证据确认验收。桌面使用组件回放，QQ 使用模拟收件，未做实机收发。
+COMPLETED。开发基线 `df955af5`，Windows。见 [需求](requirement.md) 和 [技术方案](design.md)。用户确认验收后，在主干 `11da67b0` 上补做了[桌面端到端验收](evidence-index.md)。真实 Tauri 窗口中连续两次追问均在原命令结束前得到答复。QQ 仅验证了模拟收件。
 
 ## 实现任务
 
@@ -14,12 +14,13 @@ COMPLETED。基线 `df955af5`，Windows。见 [需求](requirement.md) 和 [技�
 - [x] 受影响的架构说明与消费者清单
 - [x] 自动化分层验证与授权的模型抽查
 - [x] 用户确认以桌面组件回放、QQ 模拟收件和模型抽查等现有证据完成验收
+- [x] 合入后复核 Windows 桌面上的真实下载、连续追问、会话切换和校验接续
 
 ## 验收
 
 | 项目 | 证据与状态 |
 | --- | --- |
-| AC-1 桌面连续追问 | `test_desktop_command_progress.py` 通过。假模型走正式入口，HTTP 收件、两次实时推送和重连补读均在命令结束前可见，命令与校验各一次。前端组件离线回放确认追问下分别显示，任务完成后最后一条进度可展开查看。未启动真实桌面窗口。 |
+| AC-1 桌面连续追问 | `test_desktop_command_progress.py` 覆盖实时推送和重连补读。[桌面实测 E-002、E-003](evidence-index.md) 中，两条答复分别显示在对应追问下。切换会话后返回没有重复。下载一次，随后按原约定发起并完成一次 SHA-256 校验，整轮只结束一次。 |
 | AC-2 QQ 可见性和归属 | `test_im_steering.py`、`test_im_reply_recovery.py` 的模拟投递覆盖自然与流式、跨端交替和绑定失效。先收到正文再释放命令，未向真实 QQ 发送。 |
 | AC-3 真实进度 | `test_command_progress_actions.py` 验证文件大小及计算结果，拒绝无授权和伪造的范围。`test_command_progress_runtime.py` 覆盖沙箱和宿主工具、交互式等待，底层执行器为替身。真实模型在三种模拟输出下分别计算正确、只报已知值、说明无法判断。 |
 | AC-4 修改安排 | `test_command_wait_history.py` 验证旧批次未派发项失效。`test_command_progress_actions.py` 验证精确停止、逐字核对和撤回竞争。真实模型区分保留构建但不发布和明确终止。 |
@@ -45,3 +46,4 @@ COMPLETED。基线 `df955af5`，Windows。见 [需求](requirement.md) 和 [技�
 | 2026-12-29 | Windows 后端全量初跑 7479 通过、17 跳过、11 失败、20 错误。后两类均在 `scripts/package`。独立复现 Windows 恢复环境变量后 Git 子进程缺少空值 `GIT_CONFIG_VALUE_0`。只在打包用例的测试进程设 `GIT_CONFIG_COUNT=0`，用 `scripts/check/run.ps1 --stage backend -p no_external_http -q --tb=short scripts/package` 复跑该组，291 通过、2 跳过。未修改 Git 配置和打包代码。 |
 | 2026-12-29 | 最终版本以原 Git 环境重跑后端专项，覆盖全部变更测试文件，以及会话插话、运行时插话、工具批量派发、执行证据、事务和 IM 回复风格。275 项全部通过，含全仓 lint、格式、类型和架构检查。检查计划仅选 backend 与 frontend，不要求 Windows 打包。未测试 macOS。 |
 | 2026-12-29 | 用户确认验收完成，要求立即合入主干并推送。 |
+| 2026-12-30 | Windows 桌面实测通过。首次连接失败时未启动命令，重试后在 25% 和 75% 两处均能追问。第二次答复误称上次看错，详见[实测记录及局限](evidence-index.md)。 |
