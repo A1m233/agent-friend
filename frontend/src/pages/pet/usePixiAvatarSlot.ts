@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import * as PIXI from "pixi.js";
 import type { PetInteractionCallbacks } from "./usePetInteractions";
 import { findVisibleRegion } from "@/pet/petAlphaHitTest";
-import type { PetDisplayProfile } from "./petDisplayProfile";
+import type { PetDisplayProfile, PetRect } from "./petDisplayProfile";
 import type { PetWebviewDisplayContext } from "./petWebviewDisplayContext";
 import { syncPixiRendererDpr } from "@/pet/avatarRuntime/pixiRendererDpr";
 import { isPrimaryPointerButton } from "@/pet/pointerInput";
@@ -94,7 +94,7 @@ export function usePixiAvatarSlot(
   // 18b Win mixed DPR mitigation（issue 012）：alpha-scan 在 readPixels 不可用时整体降级
   // 到 17a 矩形行为。useRef 暴露给 usePetPassthrough 同步读，避免再起一条 React state 链路。
   const alphaScanGivenUpRef = useRef(false);
-  const resetInitialAnchorAlignmentRef = useRef<(() => void) | null>(null);
+  const resetScanRef = useRef<(() => void) | null>(null);
   const interactionsRef = options.interactionsRef;
   const displayProfileRef = useRef<PetDisplayProfile | null>(
     options.displayProfile ?? null,
@@ -113,7 +113,7 @@ export function usePixiAvatarSlot(
     // 空 slot / fallback → Hiyori 切换：Hiyori 像素更多，可能扫到（mac 第一次切换就是这场景）
     // Win mixed DPR 下重试还是会再次触发降级，无副作用
     alphaScanGivenUpRef.current = false;
-    resetInitialAnchorAlignmentRef.current?.();
+    resetScanRef.current?.();
   }, []);
 
   useEffect(() => {
@@ -171,12 +171,43 @@ export function usePixiAvatarSlot(
       // 18 · alpha-scan 一次锁定 visible bounds 在 cachedOffsetRef 内（hook 顶部 useRef，
       // 让 invalidateAnchor 从外部清掉触发重扫）。drag 时只更新 slot.x/y，spriteScreen 跟随。
       let initialAnchorAligned = initialAnchorPoint === null;
+      let nullScanCount = 0;
+      const captureFrame = (bounds: PetRect | null) => ({
+        x: slot.x,
+        y: slot.y,
+        scale: slot.scale.x,
+        width: pixi.canvas.width,
+        height: pixi.canvas.height,
+        bounds,
+      });
+      const matchesFrame = (frame: ReturnType<typeof captureFrame>) =>
+        frame.x === slot.x && frame.y === slot.y && frame.scale === slot.scale.x &&
+        frame.width === pixi.canvas.width && frame.height === pixi.canvas.height;
+      let clippedFrame: ReturnType<typeof captureFrame> | null = null;
 
-      resetInitialAnchorAlignmentRef.current = () => {
+      resetScanRef.current = () => {
+        clippedFrame = null;
+        nullScanCount = 0;
         if (initialAnchorPoint) {
           initialAnchorAligned = false;
         }
       };
+
+      // 拖动可能发生在两帧之间。先丢弃旧画面的裁边样本，
+      // 等新位置实际渲染后才重扫，避免把旧像素绑定到新位置。
+      const canScan = () => {
+        if (cachedOffsetRef.current || alphaScanGivenUpRef.current) return false;
+        if (!clippedFrame) return true;
+        if (!matchesFrame(clippedFrame)) {
+          clippedFrame = captureFrame(null);
+          return false;
+        }
+        return !clippedFrame.bounds && !dragArmed;
+      };
+
+      // 有裁边样本时可按几何中心定位，不能一直等待完整轮廓而把拖动吸回初始锚点。
+      const canPlace = () =>
+        cachedOffsetRef.current !== null || clippedFrame !== null || alphaScanGivenUpRef.current;
 
       const computeBounds = () => {
         const cached = cachedOffsetRef.current;
@@ -212,11 +243,9 @@ export function usePixiAvatarSlot(
         if (!bounds) return null;
         if (initialAnchorAligned || !initialAnchorPoint) return bounds;
 
-        const hasStableBounds =
-          cachedOffsetRef.current !== null || alphaScanGivenUpRef.current;
         const dx = initialAnchorPoint.x - (bounds.x + bounds.w / 2);
         const dy = initialAnchorPoint.y - (bounds.y + bounds.h / 2);
-        if (hasStableBounds) {
+        if (canPlace()) {
           initialAnchorAligned = true;
         }
 
@@ -234,8 +263,14 @@ export function usePixiAvatarSlot(
         return bounds;
       };
 
-      const emitSpritePos = () => {
+      const readScreenBounds = () => {
         const bounds = readAlignedBounds();
+        // 裁边轮廓只用于当前画面的命中与操作栏定位，不能作为模型的完整局部边界。
+        return clippedFrame?.bounds && matchesFrame(clippedFrame) ? clippedFrame.bounds : bounds;
+      };
+
+      const emitSpritePos = () => {
+        const bounds = readScreenBounds();
         if (!bounds) return;
         const { x, y, w, h } = bounds;
         // React state 用 CSS px（驱动 ActionBar 定位）
@@ -269,7 +304,7 @@ export function usePixiAvatarSlot(
         const shouldApplyPlacement =
           lastAppliedPlacementKeyRef.current !== profile.placementKey;
         if (shouldApplyPlacement && profile.placementPoint) {
-          if (profile.edge && !cachedOffsetRef.current && !alphaScanGivenUpRef.current) {
+          if (profile.edge && !canPlace()) {
             return;
           }
           const boundsAfterCenteringScale = computeBounds();
@@ -290,8 +325,7 @@ export function usePixiAvatarSlot(
 
       // —— ticker 持续同步 + alpha-scan 推 visible bounds 一次锁定 ——
       //
-      // alpha-scan 仅在 `cachedOffsetRef.current` 还未锁定时尝试（每帧 ticker 调用 → 一旦
-      // 扫到有效 visible bounds 就锁住，之后永不重扫）。这样：
+      // 仅完整轮廓可以锁定为模型局部边界，裁边时等待位置、比例或画布变化。
       // - 第一次扫成功后锁定 visible 区域相对 slot.position 的 offset，spriteScreen 紧贴
       //   Hiyori 像素轮廓，gap 自动适配
       // - 之后 drag 时只更新 slot.x/y，spriteScreen 跟随
@@ -314,13 +348,12 @@ export function usePixiAvatarSlot(
       // ~0.29（跟 issue 012 README 实测 Win 错位 width 91/320=0.28 几乎一样），用 ratio
       // 判别会误伤 mac 正常 alpha-scan。所以只用"持续返 null"这一信号。
       let lastBounds = { x: NaN, y: NaN, w: NaN, h: NaN };
-      let nullScanCount = 0;
       const ALPHA_SCAN_NULL_FRAMES = 30; // 0.5s @ 60Hz
 
       const syncBoundsIfChanged = () => {
         // readPixels sees the previous render. Cache its local bounds before
         // changing the slot transform for the next frame (including DPI changes).
-        if (!cachedOffsetRef.current && !alphaScanGivenUpRef.current) {
+        if (canScan()) {
           const slotBounds = slot.getBounds();
           if (slotBounds.width > 0 && slotBounds.height > 0) {
             const scanned = findVisibleRegion(pixi, {
@@ -329,8 +362,12 @@ export function usePixiAvatarSlot(
               w: slotBounds.width,
               h: slotBounds.height,
             });
-            if (scanned) {
+            if (scanned && !scanned.complete) {
               nullScanCount = 0;
+              clippedFrame = captureFrame(scanned.bounds);
+            } else if (scanned) {
+              nullScanCount = 0;
+              clippedFrame = null;
               const { bounds, centroid } = scanned;
               cachedOffsetRef.current = {
                 dx: (bounds.x - slot.x) / (slot.scale.x || 1),
@@ -358,7 +395,7 @@ export function usePixiAvatarSlot(
         }
 
         applyDisplayProfile();
-        const bounds = readAlignedBounds();
+        const bounds = readScreenBounds();
         if (!bounds) return;
         const { x, y, w, h } = bounds;
         if (
@@ -490,7 +527,7 @@ export function usePixiAvatarSlot(
         appInstance = null;
       }
       slotRef.current = null;
-      resetInitialAnchorAlignmentRef.current = null;
+      resetScanRef.current = null;
       setApp(null);
       // cleanup 时清空 React state（避免残留旧 sprite 位置驱动 ActionBar）
       setSpriteScreen(null);
@@ -505,7 +542,7 @@ export function usePixiAvatarSlot(
 
     cachedOffsetRef.current = null;
     alphaScanGivenUpRef.current = false;
-    resetInitialAnchorAlignmentRef.current?.();
+    resetScanRef.current?.();
   }, [app, displayContextDpr]);
 
   return { slotRef, app, invalidateAnchor, alphaScanGivenUpRef };

@@ -17,9 +17,9 @@
 import type * as PIXI from "pixi.js";
 import {
   alphaHitTestFromApp,
+  findAdaptiveVisibleRegionFromApp,
   findVisibleBoundsFromApp,
-  findVisibleRegionFromApp,
-  type VisibleRegionSample,
+  type AdaptiveVisibleRegionSample,
 } from "./avatarRuntime/framebuffer";
 
 /** alpha > 此阈值（0–255）才视为命中。30 (~12%) 经验值，过滤抗锯齿边缘的极淡像素。 */
@@ -39,7 +39,7 @@ export interface PixelRegion {
   h: number;
 }
 
-export type { VisibleRegionSample };
+export type { VisibleRegionSample } from "./avatarRuntime/framebuffer";
 
 /**
  * 取 PIXI canvas 上 cursor 位置的 alpha 值，判断是否命中不透明像素。
@@ -75,6 +75,12 @@ export function findVisibleBounds(
 export function findVisibleRegion(
   app: PIXI.Application | null,
   region: PixelRegion,
-): VisibleRegionSample | null {
-  return findVisibleRegionFromApp(app, region, ALPHA_THRESHOLD);
+): AdaptiveVisibleRegionSample | null {
+  // Live2D 的几何范围已包含模型，只需留出判断裁边的余量，保持单次读取。
+  return findAdaptiveVisibleRegionFromApp(app, region, {
+    threshold: ALPHA_THRESHOLD,
+    paddingRatio: 0,
+    minPaddingPx: 2,
+    maxPasses: 1,
+  });
 }
