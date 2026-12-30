@@ -130,6 +130,8 @@ export function resolvePetDisplayProfile(
     previousAvatarSize?: PetAvatarSize | null;
     modelScale?: number;
     miniScale?: number;
+    overlayDpr?: number;
+    referenceScale?: number;
   },
 ): PetDisplayProfile {
   const { avatarSize, rect, viewport, previousAvatarSize } = input;
@@ -137,7 +139,15 @@ export function resolvePetDisplayProfile(
   const safeViewport = isFiniteViewport(viewport) ? viewport : null;
   const modelScale = input.modelScale ?? PET_NORMAL_SCALE;
   const modeScale = avatarSize === "mini" ? (input.miniScale ?? PET_MINI_SCALE) : 1;
-  const renderScale = modelScale * modeScale;
+  // The renderer multiplies by DPR. Cancel that factor so moving between
+  // monitors and changing the spanning WebView's DPI preserve pixel size.
+  const { referenceScale, overlayDpr } = input;
+  const compensation =
+    referenceScale != null && Number.isFinite(referenceScale) && referenceScale > 0 &&
+    overlayDpr != null && Number.isFinite(overlayDpr) && overlayDpr > 0
+      ? referenceScale / overlayDpr
+      : 1;
+  const renderScale = modelScale * modeScale * compensation;
   const placementKey = `${previousAvatarSize ?? "init"}->${avatarSize}`;
 
   if (

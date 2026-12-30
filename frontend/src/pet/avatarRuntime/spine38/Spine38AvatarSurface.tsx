@@ -338,8 +338,7 @@ export function Spine38AvatarSurface({
       const profile = displayProfileRef.current;
       const effectiveScale = composeSpine38DisplayScale({
         normalizationScale: normalizationScaleRef.current,
-        userScale: profile.modelScale,
-        displayModeScale: profile.modeScale,
+        renderScale: profile.renderScale,
       });
       const nextScaleX = effectiveScale;
       const nextScaleY = effectiveScale;
@@ -734,8 +733,7 @@ export function Spine38AvatarSurface({
             layoutBoundsRef.current = localVisualBounds;
             const effectiveScale = composeSpine38DisplayScale({
               normalizationScale,
-              userScale: displayProfileRef.current.modelScale,
-              displayModeScale: displayProfileRef.current.modeScale,
+              renderScale: displayProfileRef.current.renderScale,
             });
             slot.scale.set(effectiveScale);
             let normalizedBounds = toScreenRegion(

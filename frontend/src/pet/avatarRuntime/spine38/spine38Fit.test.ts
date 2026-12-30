@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { resolvePetDisplayProfile } from "@/pages/pet/petDisplayProfile";
 import {
   boundsToRegion,
   composeSpine38DisplayScale,
@@ -168,25 +169,17 @@ describe("fitSpine38ToStage", () => {
     expect(128 * scale).toBeCloseTo(96);
   });
 
-  it("keeps normalization, future user scale, and ActionBar mini mode independent", () => {
-    const normal = composeSpine38DisplayScale({
-      normalizationScale: 0.75,
-      userScale: 1,
-      displayModeScale: 1,
-    });
-    const mini = composeSpine38DisplayScale({
-      normalizationScale: 0.75,
-      userScale: 1,
-      displayModeScale: 0.5,
-    });
-    const futureUserScaledMini = composeSpine38DisplayScale({
-      normalizationScale: 0.75,
-      userScale: 1.2,
-      displayModeScale: 0.5,
-    });
-
-    expect(normal).toBeCloseTo(0.75);
-    expect(mini).toBeCloseTo(normal * 0.5);
-    expect(futureUserScaledMini).toBeCloseTo(normal * 1.2 * 0.5);
+  it.each([1.25, 1.5, 2])("keeps normalized Spine height at overlay DPR %s", (overlayDpr) => {
+    const height = (avatarSize: "normal" | "mini", modelScale: number) => {
+      const { renderScale } = resolvePetDisplayProfile({
+        avatarSize, modelScale, overlayDpr, rect: null,
+        viewport: { x: 0, y: 0, w: 1600, h: 1000 }, referenceScale: 1.25,
+      });
+      return 128 * composeSpine38DisplayScale({ normalizationScale: 0.75, renderScale }) * overlayDpr;
+    };
+    expect(height("normal", 1)).toBeCloseTo(120);
+    expect(height("mini", 1)).toBeCloseTo(60);
+    expect(height("mini", 1.2)).toBeCloseTo(72);
+    expect(height("normal", 2)).toBeCloseTo(240);
   });
 });

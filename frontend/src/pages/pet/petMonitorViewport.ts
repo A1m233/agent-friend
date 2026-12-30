@@ -10,6 +10,7 @@ const EMPTY_VIEWPORT: PetViewport = { x: 0, y: 0, w: 0, h: 0 };
 interface MonitorRect {
   position: { x: number; y: number };
   size: { width: number; height: number };
+  scaleFactor?: number;
 }
 
 export interface CssSize {
@@ -92,6 +93,16 @@ function isUsableMonitorRect(monitor: MonitorRect): boolean {
     monitor.size.width > 0 &&
     monitor.size.height > 0
   );
+}
+
+// The desktop origin belongs to the primary display, even when a monitor
+// to its left appears first in the native list. Never use the pet's location.
+export function getPetReferenceScale(monitors: MonitorRect[]): number | undefined {
+  const primary = monitors.find((m) =>
+    m.position.x === 0 && m.position.y === 0 && isUsableMonitorRect(m),
+  );
+  const scale = primary?.scaleFactor;
+  return scale != null && Number.isFinite(scale) && scale > 0 ? scale : undefined;
 }
 
 export function computeMonitorViewports(
@@ -507,12 +518,15 @@ export function resolvePetPointFromMonitorRelativeAnchor(input: {
   };
 }
 
-export async function loadPetMonitorViewports(
+export async function loadPetMonitorLayout(
   overlayViewport: PetViewport = getPetOverlayViewport(),
-): Promise<PetViewport[]> {
-  if (!isTauri()) return [];
+): Promise<{ viewports: PetViewport[]; referenceScale?: number }> {
+  if (!isTauri()) return { viewports: [] };
   const monitors: Monitor[] = await availableMonitors();
-  return computeMonitorViewports(monitors, overlayViewport);
+  return {
+    viewports: computeMonitorViewports(monitors, overlayViewport),
+    referenceScale: getPetReferenceScale(monitors),
+  };
 }
 
 function monitorToPhysicalSnapshot(monitor: Monitor): MonitorPhysicalSnapshot {

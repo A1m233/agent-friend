@@ -2,15 +2,60 @@ import { describe, expect, it } from "vitest";
 
 import {
   computeMonitorViewports,
+  getPetReferenceScale,
   rebasePetPointByMonitorAnchor,
   resolvePetInitialPlacementPoint,
   resolvePetMonitorRelativeAnchorForPoint,
   resolvePetPointFromMonitorRelativeAnchor,
   resolvePetViewportForRect,
 } from "./petMonitorViewport";
-import type { PetViewport } from "./petDisplayProfile";
+import { resolvePetDisplayProfile, type PetViewport } from "./petDisplayProfile";
 
 describe("petMonitorViewport · monitor-aware pet viewport", () => {
+  const monitors = [
+    { position: { x: -1440, y: 0 }, size: { width: 1440, height: 2560 }, scaleFactor: 1.5 },
+    { position: { x: 0, y: 0 }, size: { width: 2560, height: 1440 }, scaleFactor: 1.25 },
+  ];
+
+  it.each([1.25, 1.5, 2])("keeps the original pixel height on both screens at DPR %s", (dpr) => {
+    const overlay = { x: 0, y: 0, w: Math.round(4000 / dpr), h: Math.round(2560 / dpr) };
+    const viewports = computeMonitorViewports(monitors, overlay);
+    for (const physicalX of [1800, -900, -100]) {
+      const rect = { x: (1440 + physicalX) / dpr, y: 300 / dpr, w: 200 / dpr, h: 720 / dpr };
+      const viewport = resolvePetViewportForRect(rect, viewports, overlay);
+      const input = {
+        rect, viewport, overlayDpr: dpr, referenceScale: getPetReferenceScale(monitors),
+        modelScale: 2, miniScale: 0.25,
+      };
+      const normal = resolvePetDisplayProfile({ ...input, avatarSize: "normal" });
+      const mini = resolvePetDisplayProfile({ ...input, avatarSize: "mini" });
+      expect(normal.modelScale).toBe(2);
+      expect(288 * normal.renderScale * dpr).toBeCloseTo(720);
+      expect(288 * mini.renderScale * dpr).toBeCloseTo(180);
+    }
+  });
+
+  it("uses the primary display even when it is last or has the larger scale", () => {
+    expect(getPetReferenceScale(monitors)).toBe(1.25);
+    expect(getPetReferenceScale([...monitors].reverse())).toBe(1.25);
+    expect(getPetReferenceScale([monitors[0], { ...monitors[1], scaleFactor: 1.75 }])).toBe(1.75);
+    expect(getPetReferenceScale([monitors[1]])).toBe(1.25);
+  });
+
+  it("ignores incomplete display snapshots and preserves user scale without a reference", () => {
+    expect(getPetReferenceScale([])).toBeUndefined();
+    expect(getPetReferenceScale([monitors[0]])).toBeUndefined();
+    for (const scaleFactor of [0, -1, NaN, Infinity, undefined]) {
+      const referenceScale = getPetReferenceScale([{ ...monitors[1], scaleFactor }]);
+      expect(referenceScale).toBeUndefined();
+      const profile = resolvePetDisplayProfile({
+        avatarSize: "normal", rect: null, viewport: { x: 0, y: 0, w: 800, h: 600 },
+        modelScale: 1.6, referenceScale, overlayDpr: 1.5,
+      });
+      expect(profile.renderScale).toBe(1.6);
+    }
+  });
+
   it("maps physical side-by-side monitors into overlay CSS coordinates", () => {
     const viewports = computeMonitorViewports(
       [

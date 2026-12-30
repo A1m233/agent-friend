@@ -21,8 +21,7 @@ const DEFAULT_FIT = {
 
 export interface Spine38ScaleFactors {
   normalizationScale: number;
-  userScale: number;
-  displayModeScale: number;
+  renderScale: number;
 }
 
 function resolveFitBoxSize(stageSize: number, configuredSize?: number | null): number {
@@ -38,12 +37,11 @@ function resolveFitBoxSize(stageSize: number, configuredSize?: number | null): n
 
 export function composeSpine38DisplayScale({
   normalizationScale,
-  userScale,
-  displayModeScale,
+  renderScale,
 }: Spine38ScaleFactors): number {
-  const factors = [normalizationScale, userScale, displayModeScale];
+  const factors = [normalizationScale, renderScale];
   if (factors.some((value) => !Number.isFinite(value) || value <= 0)) return 1;
-  return normalizationScale * userScale * displayModeScale;
+  return normalizationScale * renderScale;
 }
 
 export function resolveSpine38NormalizationScale(
