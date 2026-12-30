@@ -17,6 +17,8 @@ from memory import (
     ConversationFragment,
 )
 
+from ..approvals.origin import InvocationOrigin
+from ..approvals.reviewer import REVIEW_CONTEXT_ARG, ReviewContext, visible_review_transcript
 from ..command_runtime.tools import (
     COMMAND_EXECUTION_CHECKPOINT_ARG,
     COMMAND_RUN_CONTEXT_ARG,
@@ -28,17 +30,13 @@ from ..command_runtime.tools import (
 )
 from ..filesystem.tools import (
     FILESYSTEM_LEDGER_ARG,
-    FILESYSTEM_RUN_ID_ARG,
-    FILESYSTEM_SESSION_ID_ARG,
-    FILESYSTEM_SURFACE_ARG,
-    FILESYSTEM_TOOL_CALL_ID_ARG,
     FILESYSTEM_TOOL_NAMES,
 )
-from ..system_prompt import DESKTOP_CHAT_SURFACE, IM_QQ_SURFACE
 from ..tool_runtime import (
     ToolRunContext,
 )
 from ..tools import ToolResult
+from ..tools.access import ToolAccess
 from ..tools.builtin.skills import (
     SKILL_CATALOG_SNAPSHOT_ARG,
     SKILL_READ_TOOL_NAME,
@@ -96,6 +94,8 @@ class ToolProposals:
         self._message_renderer = owner._message_renderer
         self._session = owner._session
         self._tool_hook_invoker = owner._tool_hook_invoker
+        self._tool_pre_hook = owner._tool_pre_hook
+        self._tool_post_hook = owner._tool_post_hook
         self._tool_registry = owner._tool_registry
 
     def accumulate_tool_call_delta(
@@ -316,6 +316,8 @@ class ToolProposals:
         args: dict[str, Any],
         *,
         current_turn_start_idx: int | None = None,
+        tool_run_context: ToolRunContext | None = None,
+        tool_call_id: str = "",
     ) -> ToolResult:
         """调一次工具，把所有异常转为 :class:`ToolResult` ``is_error=True``。
 
@@ -341,6 +343,8 @@ class ToolProposals:
                     name,
                     args,
                     current_turn_start_idx=current_turn_start_idx,
+                    tool_run_context=tool_run_context,
+                    tool_call_id=tool_call_id,
                 )
                 return registry.invoke(name, invocation_args)
             except Exception as exc:
@@ -349,9 +353,49 @@ class ToolProposals:
                     is_error=True,
                 )
 
+        if self._tool_pre_hook is not None or self._tool_post_hook is not None:
+            blocked = self._tool_pre_hook(name, args) if self._tool_pre_hook else None
+            result = blocked if blocked is not None else _default_invoke()
+            if self._tool_post_hook is not None:
+                self._tool_post_hook(name, args, result)
+            return result
         if self._tool_hook_invoker is not None:
             return self._tool_hook_invoker(name, args, _default_invoke)
         return _default_invoke()
+
+    def capture_origin(self, current_turn_start_idx: int | None) -> InvocationOrigin:
+        events = self.inputs.current_tool_user_events(current_turn_start_idx)
+        return InvocationOrigin.capture(
+            self._session,
+            events[-1] if events else None,
+            run_id=self.run.run_id,
+            surface=self.run.surface,
+            destination=self.run.destination,
+        )
+
+    def capture_review(self) -> ReviewContext:
+        return ReviewContext(
+            model=self.run.client(),
+            transcript=visible_review_transcript(self._session),
+        )
+
+    def capture_batch(
+        self, calls: list[dict[str, Any]], current_turn_start_idx: int
+    ) -> tuple[InvocationOrigin, ReviewContext | None]:
+        from ..memory_maintenance.dispatch import TOOL_NAMES
+
+        needs_owner = needs_review = False
+        registry = self._tool_registry
+        for call in calls:
+            name = call["name"]
+            if registry is None or name not in registry:
+                continue
+            access = registry.access_for(name, call["args"])
+            # Memory queries also expose the current source for later evidence checks.
+            needs_owner |= access.requires_owner or name in TOOL_NAMES
+            needs_review |= access.approval_kind is not None
+        origin = self.capture_origin(current_turn_start_idx if needs_owner else None)
+        return origin, self.capture_review() if needs_review else None
 
     def tool_args_with_invocation_context(
         self,
@@ -362,39 +406,66 @@ class ToolProposals:
         tool_run_context: ToolRunContext | None = None,
         tool_call_id: str = "",
         read_action_input: Callable[[], ConversationFragment] | None = None,
+        origin: InvocationOrigin | None = None,
+        review_context: ReviewContext | None = None,
     ) -> dict[str, Any]:
         """给内置工具补运行时隐藏上下文；不改变 LLM 原始 tool args。"""
         invocation_args = dict(args)
         from ..memory_maintenance.dispatch import INVOCATION_ARG, TOOL_NAMES
 
-        if name in TOOL_NAMES:
-            from ..approvals.reviewer import ReviewContext, visible_review_transcript
+        origin = origin or self.capture_origin(current_turn_start_idx)
+        registry = self._tool_registry
+        access = (
+            registry.access_for(name, args) if registry is not None and name in registry else None
+        )
+        approval = access is not None and access.approval_kind is not None
+        review = (review_context or self.capture_review()) if approval else None
+        if review is not None and access != ToolAccess.MEMORY_MAINTENANCE:
+            invocation_args[REVIEW_CONTEXT_ARG] = review
+        if access == ToolAccess.MEMORY_MAINTENANCE or name in TOOL_NAMES:
             from ..memory_maintenance.service import MaintenanceInvocation
 
-            current_events = self.inputs.current_tool_user_events(current_turn_start_idx)
-            user_event = next(
-                (
-                    event
-                    for event in reversed(current_events)
-                    if event.type == "user_message" and not event.payload.get("request_source")
-                ),
-                None,
-            )
             user_ref = (
-                f"{self._session.session_id}#{user_event.uuid}"
-                if user_event is not None and self._session.origin_kind != "inner_world"
+                f"{self._session.session_id}#{origin.owner_message_id}"
+                if origin.owner_message_id
                 else None
             )
             invocation_args[INVOCATION_ARG] = MaintenanceInvocation(
                 session_id=self._session.session_id,
-                run_id=self.run.run_id or "",
+                run_id=origin.run_id,
                 tool_call_id=tool_call_id,
-                surface=str(self.run.surface or ""),
+                surface=origin.surface,
                 user_source_ref=user_ref,
-                review_context=ReviewContext(
-                    model=self.run.client(),
-                    transcript=visible_review_transcript(self._session),
-                ),
+                review_context=review,
+            )
+        elif access is not None and access.requires_owner:
+            invocation_args["__agent_friend_user_initiated"] = origin.owner_message_id is not None
+        # Approvals always carry the host's execution identity. Existing services
+        # and scoped handles keep the argument names used by their consumers.
+        if access == ToolAccess.SOCIAL_COMMENT or name in {
+            "send_conversation_message",
+            "manage_app_update",
+        }:
+            invocation_args.update(
+                {
+                    _CURRENT_SESSION_ID_ARG: self._session.session_id,
+                    "__agent_friend_run_id": origin.run_id,
+                    "__agent_friend_tool_call_id": tool_call_id,
+                    "__agent_friend_interaction_surface": origin.surface,
+                }
+            )
+        elif (
+            (approval and access != ToolAccess.MEMORY_MAINTENANCE)
+            or name in {"write_stdin", "terminate_command", "view_image", "imagegen"}
+            or (access == ToolAccess.SCOPED and name in FILESYSTEM_TOOL_NAMES)
+        ):
+            invocation_args.update(
+                {
+                    COMMAND_SESSION_ID_ARG: self._session.session_id,
+                    COMMAND_RUN_ID_ARG: origin.run_id,
+                    COMMAND_SURFACE_ARG: origin.surface,
+                    COMMAND_TOOL_CALL_ID_ARG: tool_call_id,
+                }
             )
         if name == "bilibili_reply":
             from ..memory_feed import CORE_MEMORY_BARRIER_ARG, project_core_action_input
@@ -421,24 +492,6 @@ class ToolProposals:
                         cancel_check=cancel_check,
                     )
                 )
-        if name in FILESYSTEM_TOOL_NAMES or name in {
-            "exec_command",
-            "host_process_start",
-            "launch_desktop_application",
-            "computer_observe",
-            "computer_act",
-            "bilibili_reply",
-        }:
-            from ..approvals.reviewer import (
-                REVIEW_CONTEXT_ARG,
-                ReviewContext,
-                visible_review_transcript,
-            )
-
-            invocation_args[REVIEW_CONTEXT_ARG] = ReviewContext(
-                model=self.run.client(),
-                transcript=visible_review_transcript(self._session),
-            )
         if (
             name in {"view_image", "computer_observe", "computer_act"}
             or (name == "exec_command" and "output_images" in args)
@@ -466,10 +519,6 @@ class ToolProposals:
         }:
             invocation_args.update(
                 {
-                    COMMAND_SESSION_ID_ARG: self._session.session_id,
-                    COMMAND_RUN_ID_ARG: self.run.run_id or "",
-                    COMMAND_SURFACE_ARG: str(self.run.surface or ""),
-                    COMMAND_TOOL_CALL_ID_ARG: tool_call_id,
                     COMMAND_RUN_CONTEXT_ARG: tool_run_context,
                     COMMAND_SKILL_SNAPSHOT_ARG: self.skills.snapshot,
                     COMMAND_EXECUTION_CHECKPOINT_ARG: (
@@ -501,18 +550,8 @@ class ToolProposals:
                 args,
             )
         if name in FILESYSTEM_TOOL_NAMES or name in {"view_image", "imagegen"}:
-            invocation_args.update(
-                {
-                    FILESYSTEM_LEDGER_ARG: (
-                        tool_run_context.filesystem_authorizations
-                        if tool_run_context is not None
-                        else None
-                    ),
-                    FILESYSTEM_SESSION_ID_ARG: self._session.session_id,
-                    FILESYSTEM_RUN_ID_ARG: self.run.run_id or "",
-                    FILESYSTEM_SURFACE_ARG: str(self.run.surface or ""),
-                    FILESYSTEM_TOOL_CALL_ID_ARG: tool_call_id,
-                }
+            invocation_args[FILESYSTEM_LEDGER_ARG] = (
+                tool_run_context.filesystem_authorizations if tool_run_context is not None else None
             )
         if name == SKILL_READ_TOOL_NAME and self.skills.snapshot is not None:
             invocation_args[SKILL_CATALOG_SNAPSHOT_ARG] = self.skills.snapshot.catalog
@@ -565,45 +604,18 @@ class ToolProposals:
             "bilibili_interactions",
         }:
             invocation_args[_CURRENT_SESSION_ID_ARG] = self._session.session_id
-        if name in {"send_conversation_message", "bilibili_reply", "manage_app_update"}:
-            invocation_args.update(
-                {
-                    _CURRENT_SESSION_ID_ARG: self._session.session_id,
-                    "__agent_friend_run_id": self.run.run_id or "",
-                    "__agent_friend_tool_call_id": tool_call_id,
-                    "__agent_friend_interaction_surface": str(self.run.surface or ""),
-                }
-            )
         if name == "manage_app_update":
-            # The latest *applied* input wins. Never fall back to an earlier user
-            # message when the latest input is a scheduled or synthetic request.
-            current_events = self.inputs.current_tool_user_events(current_turn_start_idx)
-            latest = current_events[-1] if current_events else None
             invocation_args.update(
                 {
-                    "__agent_friend_interaction_destination_id": self.run.destination or "",
-                    "__agent_friend_user_event_id": latest.uuid if latest is not None else "",
-                    "__agent_friend_user_initiated": (
-                        self.run.surface in (DESKTOP_CHAT_SURFACE, IM_QQ_SURFACE)
-                        and self._session.origin_kind != "inner_world"
-                        and latest is not None
-                        and latest.type == "user_message"
-                        and not latest.payload.get("request_source")
-                        and bool(str(latest.payload.get("content") or "").strip())
-                    ),
+                    "__agent_friend_interaction_destination_id": origin.destination,
+                    "__agent_friend_user_event_id": origin.owner_message_id or "",
                 }
             )
         if name in {"manage_companionship", "schedule_next_wake"}:
-            current_events = self.inputs.current_tool_user_events(current_turn_start_idx)
             invocation_args.update(
                 {
                     "__agent_friend_current_session_id": self._session.session_id,
-                    "__agent_friend_run_id": self.run.run_id or "",
-                    "__agent_friend_user_initiated": self._session.origin_kind != "inner_world"
-                    and any(
-                        event.type == "user_message" and not event.payload.get("request_source")
-                        for event in current_events
-                    ),
+                    "__agent_friend_run_id": origin.run_id,
                 }
             )
         if name in {"social_search", "social_read"}:
@@ -624,15 +636,17 @@ class ToolProposals:
                     invocation_args["__agent_friend_resolved_evidence_url"] = (
                         evidence.normalized_url
                     )
-        if name == "request_social_auth":
+        if access == ToolAccess.INTERACTION:
             invocation_args.update(
                 {
                     _CURRENT_SESSION_ID_ARG: self._session.session_id,
-                    "__agent_friend_interaction_surface": str(self.run.surface or ""),
+                    "__agent_friend_interaction_surface": origin.surface,
                 }
             )
-            if self.run.destination:
-                invocation_args["__agent_friend_interaction_destination_id"] = self.run.destination
+            if origin.destination:
+                invocation_args["__agent_friend_interaction_destination_id"] = origin.destination
+            else:
+                invocation_args.pop("__agent_friend_interaction_destination_id", None)
         if name == "web_fetch" and tool_run_context is not None:
             url = args.get("url")
             authorization = (

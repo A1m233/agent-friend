@@ -73,6 +73,7 @@ class Model:
 
 
 class Work:
+    tool_access = "command"
     name: ClassVar[str] = "work"
     description: ClassVar[str] = "Test action"
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}

@@ -175,6 +175,7 @@ def test_conversation_uses_one_action_input_for_the_model_request(tmp_path: Path
             return {"status": "ready"}
 
     class Reply:
+        tool_access = "social_comment"
         name: ClassVar[str] = "bilibili_reply"
         description: ClassVar[str] = "Local test reply"
         parameters_schema: ClassVar[dict[str, object]] = {

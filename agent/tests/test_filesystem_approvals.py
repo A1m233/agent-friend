@@ -55,7 +55,7 @@ def _args(tmp_path: Path, ledger: FilesystemAuthorizationLedger) -> dict[str, ob
     }
 
 
-def test_non_desktop_surface_fails_closed(tmp_path: Path) -> None:
+def test_unregistered_qq_surface_fails_closed(tmp_path: Path) -> None:
     result = RequestFilesystemAccessTool(FilesystemApprovalBroker(), _policy(tmp_path)).invoke(
         {**_args(tmp_path, FilesystemAuthorizationLedger()), FILESYSTEM_SURFACE_ARG: "im:qq"}
     )
@@ -166,15 +166,21 @@ def test_stale_scope_error_requires_a_new_current_turn_scope(tmp_path: Path) -> 
     }
 
 
-def test_broker_grants_only_approved_subset_for_current_ledger(tmp_path: Path) -> None:
+@pytest.mark.parametrize("surface", ["desktop_chat", "im:qq"])
+def test_broker_grants_only_approved_subset_for_current_ledger(
+    tmp_path: Path, surface: str
+) -> None:
     broker = FilesystemApprovalBroker()
+    if surface == "im:qq":
+        broker.register_surface_run("session-1", "run-1", surface)
     lifecycle: list[dict[str, object]] = []
     broker.add_listener(lifecycle.append)
     ledger = FilesystemAuthorizationLedger()
     tool = RequestFilesystemAccessTool(broker, _policy(tmp_path))
     holder: list[ToolResult] = []
 
-    worker = threading.Thread(target=lambda: holder.append(tool.invoke(_args(tmp_path, ledger))))
+    args = {**_args(tmp_path, ledger), FILESYSTEM_SURFACE_ARG: surface}
+    worker = threading.Thread(target=lambda: holder.append(tool.invoke(args)))
     worker.start()
     deadline = time.monotonic() + 2
     pending: tuple[PendingFilesystemApproval, ...] = ()
@@ -210,6 +216,10 @@ def test_broker_grants_only_approved_subset_for_current_ledger(tmp_path: Path) -
     assert scope is not None
     assert scope.permissions == frozenset({"search_metadata"})
     assert FilesystemAuthorizationLedger().scope(scope.scope_id) is None
+    if surface == "im:qq":
+        broker.unregister_surface_run("session-1", "run-1")
+        broker.register_surface_run("session-1", "run-1", surface)
+        assert ledger.scope(scope.scope_id) is None
 
 
 def test_batch_file_operation_reports_partial_result(tmp_path: Path) -> None:
@@ -260,22 +270,27 @@ def test_batch_file_operation_reports_partial_result(tmp_path: Path) -> None:
     assert (destination / "copy.bin").read_bytes() == b"bytes"
 
 
-def test_run_cancellation_returns_cancelled_instead_of_user_denied(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outcome", ["cancelled", "denied"])
+def test_file_cancellation_and_denial_leave_no_scope(tmp_path: Path, outcome: str) -> None:
     broker = FilesystemApprovalBroker()
     tool = RequestFilesystemAccessTool(broker, _policy(tmp_path))
+    ledger = FilesystemAuthorizationLedger()
     holder: list[ToolResult] = []
-    worker = threading.Thread(
-        target=lambda: holder.append(tool.invoke(_args(tmp_path, FilesystemAuthorizationLedger())))
-    )
+    worker = threading.Thread(target=lambda: holder.append(tool.invoke(_args(tmp_path, ledger))))
     worker.start()
     deadline = time.monotonic() + 2
     while not broker.pending_for_session("session-1") and time.monotonic() < deadline:
         time.sleep(0.01)
 
-    broker.deny_session("session-1")
+    if outcome == "cancelled":
+        broker.deny_session("session-1")
+    else:
+        (pending,) = broker.pending_for_session("session-1")
+        assert broker.decide(pending.request_id, ApprovalDecision())
     worker.join(timeout=2)
 
-    assert json.loads(holder[0].text)["status"] == "cancelled"
+    assert json.loads(holder[0].text)["status"] == outcome
+    assert not ledger.scopes()
 
 
 async def test_broker_lifecycle_is_pushed_immediately_with_monotonic_version(

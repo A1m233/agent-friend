@@ -50,7 +50,7 @@ class ConversationInputs:
         self.turn.append_receipt(event)
         return event
 
-    def _publish(self, event: ConversationEvent) -> None:
+    def publish(self, event: ConversationEvent) -> None:
         callback = self.turn.control_event_callback
         if callback is None:
             self._events.append(event)
@@ -117,7 +117,7 @@ class ConversationInputs:
                 e for e in reversed(self.turn.session.events) if e.uuid == message.message_id
             )
             self._announced.add(message.message_id)
-            self._publish(
+            self.publish(
                 InputReceived(
                     event.uuid,
                     self.buffer.run_id,
@@ -161,14 +161,14 @@ class ConversationInputs:
         self.turn.commit_input_checkpoint(checkpoint)
         if from_buffer:
             self.buffer.mark_applied(message_ids)
-        self._publish(InputApplied(self.buffer.run_id, message_ids))
+        self.publish(InputApplied(self.buffer.run_id, message_ids))
         self.reply_to = message_ids[-1]
         self.segment_id = str(
             uuid5(NAMESPACE_URL, f"agent-friend/segment/{self.buffer.run_id}/{self.reply_to}")
         )
         latest = batch[-1]
         self.turn.select_destination(latest)
-        self._publish(
+        self.publish(
             AssistantSegmentStarted(
                 self.segment_id,
                 self.buffer.run_id,
@@ -179,7 +179,12 @@ class ConversationInputs:
         )
 
     def stamp(self, event: ConversationEvent) -> ConversationEvent:
-        if self.segment_id and isinstance(event, ConversationEventContext):
+        # A tool that outlives an interjection keeps its proposal's reply owner.
+        if (
+            self.segment_id
+            and isinstance(event, ConversationEventContext)
+            and not event.assistant_segment_id
+        ):
             return replace(
                 event, assistant_segment_id=self.segment_id, reply_to_user_message_id=self.reply_to
             )
@@ -199,11 +204,11 @@ class ConversationInputs:
             if callable(close):
                 close()
 
-    def dispatch(self, submit: Callable[[], _T]) -> _T | None:
-        if self.dispatch_revision is None:
+    def dispatch(self, revision: int | None, submit: Callable[[], _T]) -> _T | None:
+        if revision is None:
             raise RuntimeError("tool dispatch without an owning sampling revision")
         try:
-            return self.buffer.dispatch_if_current(self.dispatch_revision, submit)
+            return self.buffer.dispatch_if_current(revision, submit)
         except SamplingPreempted:
             if self.stop is not None:
                 self.stop()

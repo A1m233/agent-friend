@@ -108,7 +108,8 @@ def test_cancelled_approval_never_writes() -> None:
     assert service.repository.detail("local", "fact")["state"] == "active"
 
 
-def test_full_access_still_requires_user_origin_and_frozen_session() -> None:
+@pytest.mark.parametrize("surface", ["desktop_chat", "im:qq"])
+def test_full_access_still_requires_user_origin_and_frozen_session(surface: str) -> None:
     service = memory()
     bid = batch(service)
     broker = ApprovalBroker()
@@ -124,8 +125,14 @@ def test_full_access_still_requires_user_origin_and_frozen_session() -> None:
     ):
         with pytest.raises(MaintenanceError):
             app.apply(bid, ctx, ToolInvocationControl())
+    context = replace(invocation(), surface=surface)
     with broker.run_mode("current", "run", "full_access"):
-        result = app.apply(bid, invocation(), ToolInvocationControl())
+        if surface == "im:qq":
+            refused = app.apply(bid, context, ToolInvocationControl())
+            assert refused["status"] == "not_committed"
+            assert service.repository.detail("local", "fact")["state"] == "active"
+            broker.register_surface_run("current", "run", surface)
+        result = app.apply(bid, context, ToolInvocationControl())
     assert result["authorization"]["decision_source"] == "full_access"
 
 

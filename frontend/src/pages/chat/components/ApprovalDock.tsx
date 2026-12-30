@@ -188,17 +188,13 @@ export function ApprovalDock({
 
   const decide = async (approved: boolean, lifetime: "once" | "turn" = "once") => {
     if (!current) return;
-    if (current.kind !== "filesystem") {
-      const result = await decideCommand(current.requestId, approved, current.computer
-        ? { expectedVersion: current.requestVersion, lifetime }
-        : undefined);
-      if (result.status === "failed") {
-        toast.error("暂时无法确认授权结果", { description: result.message });
-      } else if (result.status === "stale") {
-        toast.info(result.message);
-      }
-    } else {
-      await decideFilesystem(current.requestId, approved);
+    const result = current.kind === "filesystem"
+      ? await decideFilesystem(current, approved)
+      : await decideCommand(current, approved, lifetime);
+    if (result.status === "failed") {
+      toast.error("暂时无法确认授权结果", { description: result.message });
+    } else if (result.status === "stale") {
+      toast.info(result.message);
     }
   };
 

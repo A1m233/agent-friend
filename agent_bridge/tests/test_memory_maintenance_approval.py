@@ -53,9 +53,16 @@ def test_memory_approval_route_rejects_wrong_run_and_decides_once() -> None:
         register_routes(app, cast(Any, SimpleNamespace(approval_broker=broker)))
         with TestClient(app) as client:
             url = "/v1/approvals/memory-approval/memory-decision"
-            body = {"session_id": "session", "run_id": "wrong", "allow": True}
+            body = {
+                "session_id": "session",
+                "run_id": "wrong",
+                "allow": True,
+                "expected_version": pending.version,
+            }
             assert client.post(url, json=body).status_code == 409
             body["run_id"] = "run"
+            stale = {**body, "allow": False, "expected_version": pending.version + 1}
+            assert client.post(url, json=stale).status_code == 409
             response = client.post(url, json=body)
             assert response.status_code == 200
             assert response.json()["approval"]["details"] == pending.details

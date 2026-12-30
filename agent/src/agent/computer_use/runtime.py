@@ -27,7 +27,7 @@ from ..tool_runtime.control import (
     ToolInvocationControl,
 )
 from ..tools.protocol import IMAGE_INPUT_SUPPORTED_ARG, ToolResult
-from .approval import approval_current, request_approval
+from .approval import request_approval
 from .observation import DesktopState, Observation
 from .outcomes import BatchProgress, result
 from .transport import CuaTransport, DriverError
@@ -148,7 +148,7 @@ class ComputerRuntime:
             session_id=args[COMMAND_SESSION_ID_ARG],
             run_id=args[COMMAND_RUN_ID_ARG],
             tool_call_id=args[COMMAND_TOOL_CALL_ID_ARG],
-            surface=args[COMMAND_SURFACE_ARG],
+            surface=str(args.get(COMMAND_SURFACE_ARG) or ""),
             review_context=args.get(REVIEW_CONTEXT_ARG),
             reason=args["reason"],
             application_id=f"{window.pid}:{window.started}" if window else "",
@@ -164,7 +164,7 @@ class ComputerRuntime:
 
         def check() -> None:
             control.check_cancelled()
-            if state.closed or not approval_current(self._broker, request):
+            if state.closed or not self._broker.decision_current(request):
                 raise DriverError("approval_changed")
 
         check()

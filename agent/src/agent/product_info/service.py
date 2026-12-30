@@ -54,7 +54,7 @@ class ProductInfoService:
         self._clock = clock
         self._lock = threading.Lock()
 
-    def query(self, operation: str) -> dict[str, Any]:
+    def query(self, operation: str, *, timeout_seconds: float = 20) -> dict[str, Any]:
         facts = self._facts()
         result = {"operation": operation, **facts}
         if operation == "versions":
@@ -81,7 +81,11 @@ class ProductInfoService:
             return {**result, "changelog": _unavailable("previous_not_public_stable_build")}
         return {
             **result,
-            "changelog": self._changes(previous.get("version", ""), current.get("version", "")),
+            "changelog": self._changes(
+                previous.get("version", ""),
+                current.get("version", ""),
+                timeout_seconds=timeout_seconds,
+            ),
         }
 
     def available_changes(self, target_version: str) -> dict[str, Any]:
@@ -92,7 +96,7 @@ class ProductInfoService:
         return self._changes(current.get("version", ""), target_version, timeout_seconds=5)
 
     def _changes(
-        self, previous_version: str, target_version: str, *, timeout_seconds: float = 20
+        self, previous_version: str, target_version: str, *, timeout_seconds: float
     ) -> dict[str, Any]:
         start, end = stable_version(previous_version), stable_version(target_version)
         if start is None or end is None or start >= end:

@@ -39,6 +39,8 @@
 
 [普通回复记录][py:ReplyStore]在派发前登记尝试，按目标、执行、回复段和分项独立保存回执。[重连或重开][py:ReplyRecovery.resume]只按顺序续发准备完成后十分钟内、来源仍有效且从未尝试的独立内容。已发部分保留，前项未知不越过，不重建旧流，不重新调用模型改写。
 
+命令运行期间的追问有一条例外。[回复段消费逻辑][py:_consume_reply_segment]收到已落盘的 `CommandProgressReply` 后，核对目标和停止状态，按正文 ID 单独登记并立即发送原文。自然回复和流式回复均不把这段正文再拼进终答或交给润色模型。最终答复和菜单仍按原流程处理。见[两种模式下命令结束前的投递][py:test_qq_receives_command_replies_before_worker_finishes]。
+
 | 发送方式 | 确认与恢复 |
 | --- | --- |
 | 自然回复 | [回复风格处理][py:IMReplyStyle.prepare]可将最终答复改写成多个气泡，保留原会话正文和来源区间。校验失败沿用原文。[逐条发送][py:send_bubbles]遇未确认结果就停止，前面已有成功气泡时整体结果为 `unknown`。 |
@@ -117,6 +119,8 @@
 [aliases]: ../../../agent_bridge/src/agent_bridge/protocols/im/reference_aliases.py
 [py:validate_reference_sources]: ../../../agent/src/agent/message_references/validation.py
 [py:IMReplySegments.segment_target]: ../../../agent_bridge/src/agent_bridge/protocols/im/reply_segments.py
+[py:_consume_reply_segment]: ../../../agent_bridge/src/agent_bridge/protocols/im/router.py
+[py:test_qq_receives_command_replies_before_worker_finishes]: ../../../agent_bridge/tests/test_im_steering.py
 [py:IMReplyStyle.prepare]: ../../../agent_bridge/src/agent_bridge/protocols/im/reply_style.py
 [py:send_bubbles]: ../../../agent_bridge/src/agent_bridge/protocols/im/reply_style.py
 [stream]: ../../../agent_bridge/src/agent_bridge/protocols/im/adapters/qq_streaming.py

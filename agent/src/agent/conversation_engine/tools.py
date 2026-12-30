@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from memory import (
@@ -26,6 +27,7 @@ from ..sessions import (
     Event,
 )
 from ..sessions.errors import SessionError
+from ..sessions.tool_transactions import tool_reply_owner
 from ..tool_runtime import (
     ExecutedToolCall,
     ToolProgressTracker,
@@ -37,6 +39,7 @@ from .run import _interruption_reason_code
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
+    from ..tool_runtime.control import CommandWait
     from .calls import ToolProposals
     from .results import ToolResults
     from .run import RunScope
@@ -77,17 +80,18 @@ class ToolBatch:
         current_turn_start_idx: int,
         read_action_input: Callable[[], ConversationFragment] | None,
         cancel_check: Callable[[], None] | None,
+        on_command_wait: Callable[[CommandWait, str], None] | None = None,
     ) -> Iterator[ConversationEvent]:
         """Execute a model- or deterministic-router-emitted call list in stable order."""
         runtime.tool_call_items += len(tool_calls)
         recorded = 0
-        request_ids: list[str] = []
+        requests: dict[str, Event] = {}
         try:
             for index, tc in enumerate(tool_calls):
                 if not tc.get("bindable", True):
                     continue
                 self.run.check_cancel(cancel_check)
-                request_ids.append(self.results.append_tool_call_request_event(tc).uuid)
+                requests[tc["event_id"]] = self.results.append_tool_call_request_event(tc)
                 recorded = index + 1
                 yield ToolCallRequest(
                     tool_call_id=tc["id"],
@@ -106,8 +110,8 @@ class ToolBatch:
             # calls. No tool has been dispatched at this point.
             for tc in tool_calls[recorded:]:
                 if tc.get("bindable", True):
-                    request_ids.append(self.results.append_tool_call_request_event(tc).uuid)
-            publish_proposals(tuple(request_ids))
+                    requests[tc["event_id"]] = self.results.append_tool_call_request_event(tc)
+            publish_proposals(tuple(request.uuid for request in requests.values()))
             self.results.finalize_interrupted_tool_calls(
                 tool_calls,
                 allowed=[],
@@ -117,7 +121,7 @@ class ToolBatch:
             )
             raise
 
-        publish_proposals(tuple(request_ids))
+        publish_proposals(tuple(request.uuid for request in requests.values()))
 
         executable = [
             tc for tc in tool_calls if tc.get("execution_disposition", "execute") == "execute"
@@ -152,7 +156,17 @@ class ToolBatch:
             rejected=len(tool_calls) - len(executable),
         )
         collected: list[ExecutedToolCall] = []
+
+        # write_stdin waits on an existing process. Its proposal belongs to
+        # this batch, even though the process still identifies its start call.
+        def observe(wait: CommandWait, event_id: str) -> None:
+            if on_command_wait is not None:
+                on_command_wait(wait, requests[event_id].uuid)
+
         try:
+            # A later progress reply can adopt new input while workers are running.
+            # Bind the route, owner and review evidence before starting workers.
+            origin, review = self.calls.capture_batch(allowed, current_turn_start_idx)
             executed = (
                 self._tool_batch_executor.execute(
                     allowed,
@@ -166,6 +180,8 @@ class ToolBatch:
                             tool_run_context=context,
                             tool_call_id=tool_call_id,
                             read_action_input=read_action_input,
+                            origin=origin,
+                            review_context=review,
                         )
                     ),
                     cancel_check=(lambda: self.run.check_cancel(cancel_check)),
@@ -175,7 +191,12 @@ class ToolBatch:
                     if self.run.inputs is not None
                     else cancel_check,
                     collected=collected,
-                    dispatch=self.run.inputs.dispatch if self.run.inputs is not None else None,
+                    # A progress reply can sample newer input while the original
+                    # command is live. Its revision cannot authorize this batch.
+                    dispatch=partial(self.run.inputs.dispatch, self.run.inputs.dispatch_revision)
+                    if self.run.inputs is not None
+                    else None,
+                    on_command_wait=observe if on_command_wait is not None else None,
                     legacy_hook_invoker=legacy_hooks,
                     pre_hook=self._tool_pre_hook,
                     post_hook=self._tool_post_hook,
@@ -219,6 +240,7 @@ class ToolBatch:
             yield from self.persist_tool_call_results(
                 tool_calls,
                 executed,
+                requests=requests,
                 runtime=runtime,
                 context=context,
                 progress=progress,
@@ -254,6 +276,7 @@ class ToolBatch:
         tool_calls: list[dict[str, Any]],
         executed: list[ExecutedToolCall],
         *,
+        requests: dict[str, Event],
         runtime: ToolRunState,
         context: ToolRunContext,
         progress: ToolProgressTracker,
@@ -276,6 +299,7 @@ class ToolBatch:
                 )
                 continue
 
+            request = requests[tc["event_id"]]
             item = by_event_id.get(tc["event_id"])
             if tc.get("execution_disposition") == "rejected_before_execution":
                 result = self.calls.rejected_tool_result(tc)
@@ -322,17 +346,23 @@ class ToolBatch:
                 last_index = max((c.get("response_item_index") or 0 for c in tool_calls), default=0)
                 phase = self.run.model.phase if self.run.model else None
                 index = phase.reserve_image_index(last_index) if phase else last_index + 1
-                image = AssistantImage(mid, index, (result.generated_image,))
+                image = AssistantImage(
+                    mid,
+                    index,
+                    (result.generated_image,),
+                    assistant_segment_id=request.meta.get("assistant_segment_id"),
+                    reply_to_user_message_id=request.meta.get("reply_to_user_message_id"),
+                )
                 image_event = Event(
                     type="assistant_message",
                     uuid=mid,
                     ts=datetime.now(UTC),
-                    meta=self.run.event_meta(
-                        {
-                            "model": self.run.model_id(),
-                            "persona": self._session.current_persona_name,
-                        }
-                    ),
+                    meta={
+                        **self.run.event_meta(),
+                        "model": self.run.model_id(),
+                        "persona": self._session.current_persona_name,
+                        **tool_reply_owner(request),
+                    },
                     payload={
                         "content": result.text,
                         "partial": False,
@@ -343,8 +373,8 @@ class ToolBatch:
                         "imagegen_call_id": tc["event_id"],
                     },
                 )
-            self.results.append_tool_call_result_event(
-                tc, result, duration, image_event=image_event
+            result_event = self.results.append_tool_call_result_event(
+                tc, result, duration, request=request, image_event=image_event
             )
             log_run_latency(
                 logger,
@@ -358,6 +388,8 @@ class ToolBatch:
             )
             self.run.check_cancel(cancel_check)
             yield ToolCallResult(
+                assistant_segment_id=result_event.meta.get("assistant_segment_id"),
+                reply_to_user_message_id=result_event.meta.get("reply_to_user_message_id"),
                 tool_call_id=tc["id"],
                 event_tool_call_id=tc["event_id"],
                 tool_name=tc["name"],

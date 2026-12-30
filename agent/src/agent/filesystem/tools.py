@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, ClassVar, cast
 
+from ..approvals.dispatch import approval_available, request_approval
 from ..approvals.reviewer import review_failure_message
 from ..tools.protocol import Tool, ToolResult
 from .approvals import FilesystemApprovalBroker
@@ -117,6 +118,7 @@ def _permission_recovery_fields() -> dict[str, object]:
 
 class RequestFilesystemAccessTool:
     name: ClassVar[str] = "request_filesystem_access"
+    tool_access: ClassVar[str] = "filesystem"
     execution_kind: ClassVar[str] = "serial"
     timeout_seconds: ClassVar[float] = 310.0
     result_context_retention: ClassVar[str] = "pinned"
@@ -238,9 +240,7 @@ class RequestFilesystemAccessTool:
         self._policy = policy
 
     def approval_available(self, session_id: str, run_id: str, surface: str) -> bool:
-        return self._broker is not None and self._broker.surface_available(
-            session_id, run_id, surface
-        )
+        return approval_available(self._broker, session_id, run_id, surface)
 
     def invoke(self, args: dict[str, Any]) -> ToolResult:
         surface = str(args.get(FILESYSTEM_SURFACE_ARG) or "")
@@ -253,7 +253,7 @@ class RequestFilesystemAccessTool:
                 {
                     "status": "unavailable",
                     "error": "approval_surface_unavailable",
-                    "message": "当前入口不能展示本地文件授权，请在桌面聊天中继续。",
+                    "message": "当前运行没有可用的授权途径，未授予文件访问权限。",
                 },
                 error=True,
             )
@@ -288,7 +288,7 @@ class RequestFilesystemAccessTool:
             actions=actions,
         )
         request.review_context = args.get("__agent_friend_review_context")
-        decision = self._broker.request(request, timeout_seconds=300.0, surface=surface)
+        decision = request_approval(self._broker, request, surface=surface)
         if request.decision_source == "auto_review" and request.status != "approved":
             return _json_result(
                 {
@@ -336,12 +336,11 @@ class RequestFilesystemAccessTool:
                 error=True,
             )
         broker = self._broker
-        automated = request.approval_mode in {"auto_review", "full_access"}
 
-        def policy_is_current() -> bool:
-            return not automated or broker.policy_current(request)
+        def decision_is_current() -> bool:
+            return broker.decision_current(request)
 
-        if not policy_is_current():
+        if decision.approved and not decision_is_current():
             return _json_result(
                 {"status": "aborted", "error": "approval_policy_changed"}, error=True
             )
@@ -359,8 +358,7 @@ class RequestFilesystemAccessTool:
                     permissions=permissions,
                     allow_protected=item.allow_protected,
                 )
-                if automated:
-                    ledger.bind_grant_validator(scope.scope_id, policy_is_current)
+                ledger.bind_grant_validator(scope.scope_id, decision_is_current)
                 scopes.append(
                     {
                         "item_id": item.item_id,
@@ -381,8 +379,7 @@ class RequestFilesystemAccessTool:
                         else None
                     ),
                 )
-                if automated:
-                    ledger.bind_grant_validator(action.action_id, policy_is_current)
+                ledger.bind_grant_validator(action.action_id, decision_is_current)
                 granted_actions.append({"action_id": action.action_id, "item_id": action.action_id})
         status = (
             "granted"
@@ -509,6 +506,7 @@ def _approval_audit(request: PendingFilesystemApproval) -> dict[str, object]:
 
 
 class FilesystemOperationTool:
+    tool_access: ClassVar[str] = "scoped"
     execution_kind = "serial"
     timeout_seconds: ClassVar[float] = 60.0
 

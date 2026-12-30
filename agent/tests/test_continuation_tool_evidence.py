@@ -39,6 +39,7 @@ def test_continue_after_failed_edit_revokes_original_input_and_tool_evidence(
         return context
 
     class Search:
+        tool_access = "query"
         name: ClassVar[str] = "web_search"
         description: ClassVar[str] = "local search fixture"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}

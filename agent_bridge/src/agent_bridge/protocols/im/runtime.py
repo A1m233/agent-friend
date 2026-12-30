@@ -22,7 +22,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -335,6 +336,40 @@ class IMRuntime:
                 )
             )
         return tuple(result)
+
+    @contextmanager
+    def continuation_route(
+        self,
+        *,
+        session_id: str,
+        destination_id: str,
+        origin_binding: tuple[str, datetime],
+        run_id: str,
+        cancel: Callable[[], object],
+    ) -> Iterator[None]:
+        """Reopen approval delivery for a new run only on the original binding."""
+        parts = destination_id.split("|", 4)
+        if len(parts) != 5 or parts[4] != session_id:
+            raise InputTargetChanged()
+        key = IMBindingKey(*parts[:4])
+        binding = self._state.get_binding(key)
+        provider = self._providers.get((key.im_type, key.provider_bind_id))
+        loop = self._event_loop
+        if (
+            binding is None
+            or binding.session_id != session_id
+            or (binding.binding_id, binding.session_created_at) != origin_binding
+            or provider is None
+            or provider.status() != "active"
+            or loop is None
+            or self._approvals is None
+        ):
+            raise InputTargetChanged()
+        with self._approvals.continuation_route(provider, binding, run_id, loop) as active:
+            if not active:
+                raise InputTargetChanged()
+            self._approvals.attach_cancel(session_id, run_id, cancel)
+            yield
 
     def send_proactive(
         self,

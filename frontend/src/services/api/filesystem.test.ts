@@ -35,6 +35,7 @@ describe("filesystemApprovalDecisionPayload", () => {
     expect(filesystemApprovalDecisionPayload(request, true)).toEqual({
       session_id: "session-1",
       run_id: "run-1",
+      expected_version: 1,
       approved_permissions: {
         docs: ["search_metadata", "read_text", "edit"],
       },
@@ -46,6 +47,7 @@ describe("filesystemApprovalDecisionPayload", () => {
     expect(filesystemApprovalDecisionPayload(request, false)).toEqual({
       session_id: "session-1",
       run_id: "run-1",
+      expected_version: 1,
       approved_permissions: {},
       approved_action_ids: [],
     });

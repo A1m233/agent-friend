@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from agent.conversation_events import ConversationEvent, TextDelta
 from agent.runtime import AgentRuntime, RunOutcome, RunPriority, SystemTriggerEvent
+from agent.runtime.cancellation import CancelReason
 from agent.system_prompt import InteractionSurfaceId
 from agent.tools.builtin.social_platforms import (
     SocialAuthChallenge,
@@ -185,40 +187,55 @@ class SocialAuthOrchestrator:
 
     def _start_continuation(self, request: SocialAuthRequest) -> None:
         # An approval may arrive after a rebind, even when the visible ID is unchanged.
-        if request.origin_surface.startswith("im:") and (
-            not request.origin_destination_id
-            or not request.origin_binding
-            or self._auth_binding(request.session_id, request.origin_destination_id)
-            != request.origin_binding
-        ):
-            self._transition_if_current(
-                request.request_id,
-                expected={"authenticated"},
-                status="continuation_failed",
-                error_kind="binding_changed",
-            )
-            return
+        im_target = None
+        if request.origin_surface.startswith("im:"):
+            if (
+                self._im_runtime is None
+                or not request.origin_destination_id
+                or not request.origin_binding
+                or self._auth_binding(request.session_id, request.origin_destination_id)
+                != request.origin_binding
+            ):
+                self._transition_if_current(
+                    request.request_id,
+                    expected={"authenticated"},
+                    status="continuation_failed",
+                    error_kind="binding_changed",
+                )
+                return
+            im_target = (self._im_runtime, request.origin_destination_id, request.origin_binding)
         run_id = uuid4().hex
         prompt = _continuation_prompt(request)
-        presentation: Literal["conversation", "none"] = (
-            "none" if request.origin_surface.startswith("im:") else "conversation"
-        )
+        presentation: Literal["conversation", "none"] = "none" if im_target else "conversation"
 
         def runner(
             conv: Conversation,
             run_request: RunRequest,
             token: CancellationToken,
         ) -> Iterator[ConversationEvent]:
-            return conv.continue_after_external_action(
-                source_kind="social_auth_completed",
-                system_prompt_addendum=prompt,
-                presentation=presentation,
-                channel=run_request.channel,
-                surface=run_request.surface,
-                interaction_destination_id=request.origin_destination_id,
-                run_id=run_request.run_id,
-                cancel_check=token.raise_if_cancelled,
-            )
+            # The run may have queued behind another turn. Acquire its own route
+            # only when execution starts, and release it before final delivery.
+            route: AbstractContextManager[None] = nullcontext()
+            if im_target:
+                runtime, destination, binding = im_target
+                route = runtime.continuation_route(
+                    session_id=request.session_id,
+                    destination_id=destination,
+                    origin_binding=binding,
+                    run_id=run_request.run_id,
+                    cancel=lambda: token.cancel(CancelReason.SUPERSEDED_BY_USER),
+                )
+            with route:
+                yield from conv.continue_after_external_action(
+                    source_kind="social_auth_completed",
+                    system_prompt_addendum=prompt,
+                    presentation=presentation,
+                    channel=run_request.channel,
+                    surface=run_request.surface,
+                    interaction_destination_id=request.origin_destination_id,
+                    run_id=run_request.run_id,
+                    cancel_check=token.raise_if_cancelled,
+                )
 
         try:
             continuing = self._service.transition_auth_request(

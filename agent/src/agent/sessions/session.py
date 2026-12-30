@@ -951,7 +951,9 @@ class Session:
                             break
                         position -= 1
                 result.insert(position, msg)
-                last_assistant = result[-1]
+                # A progress answer belongs to an isolated observation. A
+                # following tool-only response needs its own container.
+                last_assistant = None if ev.payload.get("command_progress") else result[-1]
                 pending_reminder_fact = False
             elif ev.type == "provider_reasoning_state":
                 if include_model_only:
@@ -1297,7 +1299,10 @@ class Session:
             "todo_reminder",
         }
         for index, event in enumerate(events):
-            if event.type == "assistant_message":
+            if event.type == "assistant_message" and event.payload.get("command_progress"):
+                current_group = None
+                current_assistant_uuid = None
+            elif event.type == "assistant_message":
                 current_group = f"assistant:{event.uuid}"
                 current_assistant_uuid = event.uuid
             elif event.type == "provider_reasoning_state":

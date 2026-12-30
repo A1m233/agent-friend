@@ -408,6 +408,11 @@ def test_card_combination_resolves_current_and_remaining_requests(tmp_path: Path
     assert first.decision_source == "user_enable_session_auto"
     assert results[second.request_id].approved is True
     assert second.decision_source == "session_auto"
+    assert broker.decision_current(first)
+    assert broker.decision_current(second)
+    broker.set_session_mode("sid-1", mode="per_request", expected_version=state.version)
+    assert not broker.decision_current(first)
+    assert not broker.decision_current(second)
 
 
 def test_stale_card_request_does_not_change_mode(tmp_path: Path) -> None:

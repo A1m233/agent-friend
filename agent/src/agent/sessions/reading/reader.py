@@ -46,15 +46,17 @@ class SessionReader:
             raise SessionNotFoundError("会话文件已删除") from exc
         return device, inode, birth
 
-    def _read_creation(self, session_id: str, identity: tuple[int, int, int]) -> datetime:
+    def _read_creation(
+        self, session_id: str, identity: tuple[int, int, int]
+    ) -> tuple[datetime, str | None]:
         head = self._store.session_head(session_id)
         if head.session_id != session_id:
             raise SessionCorruptError("session identity mismatch")
         if self._file_identity(session_id) != identity:
             raise SessionHistoryChanged()
-        return head.created_at
+        return head.created_at, head.origin_kind
 
-    def created_at(self, session_id: str) -> datetime:
+    def _creation(self, session_id: str) -> tuple[datetime, str | None]:
         """Recheck file identity without rereading the immutable header on every output.
 
         A Windows writer may exclusively lock a journal *after* admission.
@@ -65,6 +67,13 @@ class SessionReader:
         if not identity[1]:
             return self._read_creation(session_id, identity)
         return self._cached_creation(session_id, identity)
+
+    def created_at(self, session_id: str) -> datetime:
+        return self._creation(session_id)[0]
+
+    def origin_kind(self, session_id: str) -> str | None:
+        """Use the same immutable creation event as a bound IM session check."""
+        return self._creation(session_id)[1]
 
     def raw_asset_marks(self, candidates: set[str] | None, check: Callable[[], None]) -> set[str]:
         from .asset_marks import collect

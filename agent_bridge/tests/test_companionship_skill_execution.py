@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from agent.approvals.reviewer import ReviewAssessment
 from agent.command_runtime import CommandApprovalDecision, CommandRuntime, ExecCommandTool
 from agent.companionship.snapshot import capture_changes
 from agent.scheduling import OnceSchedule
@@ -95,13 +96,29 @@ def test_skill_script_binding_through_chat_and_due_wake(
     monkeypatch.setattr(tool, "_execution_environment_manager", None)
     monkeypatch.setattr(tool, "_native_tools", None)
     monkeypatch.setattr(tool, "_base_env", {})
+    broker = runtime.approval_broker
+    assert broker and broker.automatic
     approvals: list[Any] = []
     starts: list[tuple[str, ...]] = []
     original_start = commands.start_process
 
-    def approve(request: Any, **kwargs: Any) -> CommandApprovalDecision:
+    def review(request: Any, *_: object) -> ReviewAssessment:
         approvals.append(request)
-        return CommandApprovalDecision(allow=allow)
+        return ReviewAssessment("allow" if allow else "deny", "low", "high", "fixture")
+
+    def answer_card(event: dict[str, object]) -> None:
+        if event.get("status") != "pending" or event.get("kind") != "command":
+            return
+        (request,) = broker.pending(kind="command")
+        approvals.append(request)
+        broker.decide(
+            request.request_id,
+            CommandApprovalDecision(allow=allow),
+            session_id=request.session_id,
+            run_id=request.run_id,
+            expected_kind=request.kind,
+            expected_version=request.version,
+        )
 
     def start(**kwargs: Any) -> Any:
         entry = Path(kwargs["argv"][1])
@@ -113,8 +130,9 @@ def test_skill_script_binding_through_chat_and_due_wake(
         starts.append(kwargs["argv"])
         return original_start(**kwargs)
 
-    assert runtime.approval_broker
-    monkeypatch.setattr(runtime.approval_broker, "request", approve)
+    monkeypatch.setattr(broker.automatic, "review", review)
+    if not autonomous:
+        broker.add_listener(answer_card)
     monkeypatch.setattr(commands, "start_process", start)
     try:
         package = runtime.skill_service.personal_root / skill_name
@@ -189,6 +207,7 @@ def test_skill_script_binding_through_chat_and_due_wake(
         assert len(model.requests) == 4
         assert len(approvals) == 1
         assert approvals[0].details.skill.skill_id == model.skill_id
+        assert approvals[0].decision_source == ("auto_review" if autonomous else "user_once")
         assert len(starts) == int(allow)
         assert scheduler.get(scheduled.id) == scheduled
         result = next(e for e in reversed(events) if e.type == "tool_call_result")

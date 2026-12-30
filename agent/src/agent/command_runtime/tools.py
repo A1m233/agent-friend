@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import uuid4
 
 from ..approvals import ApprovalBroker
+from ..approvals.dispatch import approval_available, request_approval
 from ..approvals.reviewer import review_failure_message
 from ..attachments import AttachmentError, AttachmentRef
 from ..execution_environment import (
@@ -470,6 +471,7 @@ def _process_diagnostic_meta(snapshot: CommandProcessSnapshot) -> dict[str, obje
 
 class ExecCommandTool:
     name: ClassVar[str] = "exec_command"
+    tool_access: ClassVar[str] = "command"
     execution_kind: ClassVar[str] = "serial"
     timeout_seconds: ClassVar[float] = MAX_TIMEOUT_SECONDS + 30
     result_context_retention: ClassVar[str] = "recoverable"
@@ -806,7 +808,8 @@ class ExecCommandTool:
 
     def _invoke(self, args: dict[str, Any], *, execution: CommandExecution) -> ToolResult:
         surface = str(args.get(COMMAND_SURFACE_ARG) or "")
-        if self._broker is None or not self._broker.surface_available(
+        if self._broker is None or not approval_available(
+            self._broker,
             str(args.get(COMMAND_SESSION_ID_ARG) or ""),
             str(args.get(COMMAND_RUN_ID_ARG) or ""),
             surface,
@@ -815,7 +818,7 @@ class ExecCommandTool:
                 {
                     "status": "unavailable",
                     "error": "approval_surface_unavailable",
-                    "message": "当前入口不能展示命令授权，请在桌面聊天中继续。",
+                    "message": "当前运行没有可用的授权途径，未执行命令。",
                 },
                 error=True,
             )
@@ -895,7 +898,15 @@ class ExecCommandTool:
         )
         approval_started = time.monotonic()
         request.review_context = args.get("__agent_friend_review_context")
-        decision = self._broker.request(request, timeout_seconds=300.0, surface=surface)
+        control = args.get(TOOL_INVOCATION_CONTROL_ARG)
+        recovery_control = (
+            control
+            if isinstance(control, ToolInvocationControl)
+            else ToolInvocationControl.current() or ToolInvocationControl()
+        )
+        decision = request_approval(
+            self._broker, request, surface=surface, control=recovery_control
+        )
         approval_wait_seconds = time.monotonic() - approval_started
         if request.decision_source == "auto_review" and request.status != "approved":
             return _result(
@@ -960,10 +971,6 @@ class ExecCommandTool:
                 executed=False,
                 authorization_requested=True,
             )
-        control = args.get(TOOL_INVOCATION_CONTROL_ARG)
-        recovery_control = (
-            control if isinstance(control, ToolInvocationControl) else ToolInvocationControl()
-        )
         recovery_control.check_cancelled()
         current_assessment = self._broker.reassess(request)
         if (
@@ -1079,15 +1086,13 @@ class ExecCommandTool:
                 raise CommandRuntimeError(
                     "approval_target_changed", "授权目标发生变化，未继续执行。"
                 )
-            if request.decision_source in ("session_auto", "request_auto"):
-                current_mode = self._broker.mode_state(session_id, request.run_id)
-                if (
-                    current_mode.mode != "session_auto"
-                    or current_mode.version != request.approval_mode_version
-                ):
-                    raise CommandRuntimeError(
-                        "approval_target_changed", "会话自动授权已变化，未继续执行。"
-                    )
+            if not self._broker.decision_current(request):
+                raise CommandRuntimeError(
+                    "approval_target_changed",
+                    "会话自动授权已变化，未继续执行。"
+                    if request.decision_source in ("session_auto", "request_auto")
+                    else "授权目标发生变化，未继续执行。",
+                )
 
         process_id = f"proc_{uuid4().hex}"
         operation_id = process_id
@@ -1197,7 +1202,7 @@ class ExecCommandTool:
                         operation_id=process_id,
                         check_cancelled=check_preparation_cancelled,
                     )
-                recovery_control.check_cancelled()
+                validate_resume()
                 if pending_update is not None:
                     details.environment_overrides.update(
                         {
@@ -1282,7 +1287,6 @@ class ExecCommandTool:
                     )
 
         context.register_command_handle(snapshot.process_id, terminate)
-        control = args.get(TOOL_INVOCATION_CONTROL_ARG)
         callback_token = (
             control.add_cancel_callback(terminate)
             if isinstance(control, ToolInvocationControl)
@@ -1311,6 +1315,7 @@ class ExecCommandTool:
                 session_id=session_id,
                 run_id=run_id,
                 timeout_seconds=details.timeout_seconds,
+                control=ToolInvocationControl.current(),
             )
             if not snapshot.terminal():
                 snapshot = self._runtime.terminate(
@@ -2592,6 +2597,7 @@ class HostProcessStartTool(ExecCommandTool):
 
 class WriteStdinTool:
     name: ClassVar[str] = "write_stdin"
+    tool_access: ClassVar[str] = "scoped"
     execution_kind: ClassVar[str] = "serial"
     timeout_seconds: ClassVar[float] = 65.0
     result_context_retention: ClassVar[str] = "recoverable"
@@ -2671,6 +2677,7 @@ class WriteStdinTool:
                 timeout_seconds=float(timeout),
                 wait_for=wait_for,
                 after_seq=args.get("after_seq") if isinstance(args.get("after_seq"), int) else None,
+                control=ToolInvocationControl.current() if wait_for != "none" else None,
             )
             if snapshot.terminal():
                 context.release_command_handle(process_id)
@@ -2694,6 +2701,7 @@ class WriteStdinTool:
 
 class TerminateCommandTool:
     name: ClassVar[str] = "terminate_command"
+    tool_access: ClassVar[str] = "scoped"
     execution_kind: ClassVar[str] = "serial"
     timeout_seconds: ClassVar[float] = TERMINATION_CONFIRMATION_TIMEOUT_SECONDS + 5
     result_context_retention: ClassVar[str] = "recoverable"

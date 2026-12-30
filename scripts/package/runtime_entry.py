@@ -688,6 +688,7 @@ def _smoke_tool_schema_validation() -> dict[str, Any]:
     from agent.tools import ToolRegistry, ToolResult
 
     class _SchemaSmokeTool:
+        tool_access = "query"
         name = "schema_smoke"
         description = "Frozen runtime schema validation smoke."
         parameters_schema: ClassVar[dict[str, Any]] = {

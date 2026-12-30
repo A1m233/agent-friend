@@ -8,6 +8,7 @@ from memory.maintenance.models import MaintenanceAuthorization, MaintenanceError
 from memory.maintenance.service import SemanticMaintenance
 
 from ..approvals.broker import ApprovalBroker
+from ..approvals.dispatch import request_approval
 from ..tool_runtime.control import ToolInvocationControl
 from .approval import PendingMemoryApproval
 
@@ -55,15 +56,9 @@ class MaintenanceApplication:
             details={"batch_id": batch_id, "digest": batch["digest"], **batch["payload"]},
             review_context=invocation.review_context,
         )
-        broker = self.broker
-        token = control.add_cancel_callback(
-            lambda _: broker.cancel_run(invocation.session_id, invocation.run_id)
+        decision = request_approval(
+            self.broker, request, surface=invocation.surface, control=control
         )
-        try:
-            control.check_cancelled()
-            decision = broker.request(request, timeout_seconds=300, surface=invocation.surface)
-        finally:
-            control.remove_cancel_callback(token)
         if decision is None or not decision.approved:
             return {
                 "status": "not_committed",
@@ -71,10 +66,6 @@ class MaintenanceApplication:
                 "batch_id": batch_id,
             }
         control.check_cancelled()
-        if request.approval_mode in {"auto_review", "full_access"} and not broker.policy_current(
-            request
-        ):
-            raise MaintenanceError("approval_policy_changed")
         return self.memory.commit(
             MaintenanceAuthorization(
                 batch_id=batch_id,

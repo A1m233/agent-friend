@@ -227,6 +227,27 @@ def test_stop_or_change_never_replays_prefix(desktop: Desktop, reason: str) -> N
     assert len(desktop.inputs) == 1
 
 
+def test_qq_unbound_between_inputs_stops_remaining_actions(desktop: Desktop) -> None:
+    obs = desktop.start()
+    bound = True
+    desktop.broker.register_surface_run(
+        "session", desktop.context.run_id, "im:qq", binding_current=lambda: bound
+    )
+
+    def unbind() -> None:
+        nonlocal bound
+        bound = False
+
+    desktop.after_input = unbind
+    response = desktop.call(
+        observation_id=obs, actions=[WRITE, CLICK], **{COMMAND_SURFACE_ARG: "im:qq"}
+    )
+    body = json.loads(response.text)
+    assert response.is_error and body["status"] == "interrupted"
+    assert body["sent_count"] == 1 and body["unattempted_count"] == 1
+    assert len(desktop.inputs) == 1
+
+
 def test_failed_final_read_does_not_erase_sent_count(desktop: Desktop) -> None:
     obs = desktop.start()
     desktop.after_input = lambda: setattr(desktop, "fail_read", True)

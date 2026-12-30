@@ -11,14 +11,54 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from .models import APPROVAL_KINDS
 from .reviewer import ReviewAssessment
 
 
 def action_payload(request: Any) -> dict[str, Any]:
+    if getattr(request, "kind", None) not in APPROVAL_KINDS:
+        raise ValueError("unsupported approval kind")
     value = request.to_dict()
-    return {
-        key: value[key] for key in ("kind", "reason", "details", "items", "actions") if key in value
-    }
+    if value.get("kind") != request.kind or not isinstance(value.get("reason"), str):
+        raise ValueError("invalid approval payload")
+    fields = ("items", "actions") if request.kind == "filesystem" else ("details",)
+    expected = list if request.kind == "filesystem" else dict
+    if not all(isinstance(value.get(field), expected) for field in fields):
+        raise ValueError("missing approval target")
+    return {key: value[key] for key in ("kind", "reason", *fields)}
+
+
+def request_fingerprint(request: Any) -> str:
+    """Bind one decision to the exact request, including IDs omitted by the review cache."""
+    # Host-only target data must stay out of the public card and review prompt.
+    target: object = None
+    if request.kind == "filesystem":
+        target = (
+            [item.allow_protected for item in request.items],
+            [action.expected_identity for action in request.actions],
+        )
+    elif request.kind in {"command", "desktop_application"}:
+        target = (
+            request.details.launch_argv,
+            request.details.launch_workdir,
+            request.details.environment_overrides,
+        )
+    elif request.kind == "computer_use" and request.turn_scope is not None:
+        target = request.turn_scope.target
+    identity = (
+        request.request_id,
+        request.session_id,
+        request.run_id,
+        request.tool_call_id,
+        action_payload(request),
+        target,
+    )
+    return _fingerprint(identity)
+
+
+def _fingerprint(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def action_fingerprint(action: dict[str, Any]) -> str:
@@ -33,9 +73,7 @@ def action_fingerprint(action: dict[str, Any]) -> str:
             return [normalize(item) for item in value]
         return value
 
-    return hashlib.sha256(
-        json.dumps(normalize(action), sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
+    return _fingerprint(normalize(action))
 
 
 class AutomaticApprovals:
@@ -82,6 +120,8 @@ class AutomaticApprovals:
                 raise ValueError("review request is stale")
             action = action_payload(request)
             fingerprint = action_fingerprint(action)
+            if request_fingerprint(request) != request._approval.fingerprint:
+                raise ValueError("review request is stale")
             self._reauthorizations[(session_id, fingerprint)] = {
                 "action": action,
                 "previous_review": request.review_assessment,
@@ -100,7 +140,17 @@ class AutomaticApprovals:
         policy_current: Callable[[], bool],
         manual_fallback: Callable[[str, ReviewAssessment | None], bool] | None = None,
     ) -> Any:
+        from ..tool_runtime.control import ToolInvocationCancelled, ToolInvocationControl
+
+        control = ToolInvocationControl.current()
+
         def finish(state: str, assessment: ReviewAssessment | None) -> Any:
+            # A cached denial skips the review worker and its cancellation checks.
+            if control is not None:
+                try:
+                    control.check_cancelled()
+                except ToolInvocationCancelled:
+                    state = "aborted"
             if request._event.is_set() or not policy_current():
                 state = "aborted"
             if (
@@ -143,19 +193,17 @@ class AutomaticApprovals:
             extra = self._reauthorizations.pop((request.session_id, fingerprint), None)
         if closed:
             return self._finish(request, "denied", None, publish, remember=False)
+        # Even a cached denial may need a manual decision on the original route.
+        request.status = "reviewing"
+        request.version += 1
+        publish()
         if extra is not None and extra.pop("expires_at") > time.monotonic():
             action["host_user_reauthorization"] = extra
         elif cached is not None:
             return finish("denied", cached)
-        request.status = "reviewing"
-        request.version += 1
-        publish()
         deadline = time.monotonic() + min(timeout, 60.0)
         result: queue.Queue[ReviewAssessment | Exception] = queue.Queue(maxsize=1)
         stopped = threading.Event()
-        from ..tool_runtime.control import ToolInvocationCancelled, ToolInvocationControl
-
-        control = ToolInvocationControl.current()
 
         def check() -> None:
             if stopped.is_set() or request._event.is_set():

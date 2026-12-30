@@ -11,7 +11,12 @@ from typing import Any
 
 from ..tools.protocol import ToolResult
 from ..tools.registry import ToolRegistry
-from .control import TOOL_INVOCATION_CONTROL_ARG, ToolInvocationCancelled, ToolInvocationControl
+from .control import (
+    TOOL_INVOCATION_CONTROL_ARG,
+    CommandWait,
+    ToolInvocationCancelled,
+    ToolInvocationControl,
+)
 
 ToolHookInvoker = Callable[[str, dict[str, Any], Callable[[], ToolResult]], ToolResult]
 PreToolHook = Callable[[str, dict[str, Any]], ToolResult | None]
@@ -77,6 +82,7 @@ class ToolBatchExecutor:
         invocation_args: Callable[[str, dict[str, Any], str], dict[str, Any]],
         cancel_check: Callable[[], None] | None = None,
         worker_check: Callable[[], None] | None = None,
+        on_command_wait: Callable[[CommandWait, str], None] | None = None,
         collected: list[ExecutedToolCall] | None = None,
         legacy_hook_invoker: ToolHookInvoker | None = None,
         pre_hook: PreToolHook | None = None,
@@ -130,7 +136,7 @@ class ToolBatchExecutor:
                             )
                         item.invoke = None
                 for item in pending:
-                    result = self._finish(item, cancel_check)
+                    result = self._finish(item, cancel_check, on_command_wait)
                     if result_transform is not None:
                         result = replace(result, result=result_transform(result.result))
                     results.append(result)
@@ -237,7 +243,10 @@ class ToolBatchExecutor:
         )
 
     def _finish(
-        self, pending: _Pending, cancel_check: Callable[[], None] | None
+        self,
+        pending: _Pending,
+        cancel_check: Callable[[], None] | None,
+        on_command_wait: Callable[[CommandWait, str], None] | None = None,
     ) -> ExecutedToolCall:
         if pending.immediate_result is not None:
             return ExecutedToolCall(
@@ -252,6 +261,16 @@ class ToolBatchExecutor:
             )
             if cancel_check is not None:
                 cancel_check()
+            if (
+                on_command_wait is not None
+                and pending.control is not None
+                and (wait := pending.control.command_wait) is not None
+                and not pending.future.done()
+                and time.monotonic() < deadline
+            ):
+                # The owner has just pumped input. The worker still owns the command
+                # and may finish (or time out) while the owner responds.
+                on_command_wait(wait, pending.call.get("event_id") or pending.call["id"])
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if pending.future.done():

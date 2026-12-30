@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 import agent_bridge.assembly as assembly
 import pytest
+from agent.runtime import AgentRuntime, RunOutcome
 from agent_bridge.app import create_app_with_runtime
 from agent_bridge.assembly import BridgeRuntime
+from agent_bridge.protocols.openai.routes import register_routes
 from agent_bridge.settings import BridgeSettings
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agent import (
@@ -29,6 +32,7 @@ from llm_providers import (
     LanguageModelFactory,
     LLMStreamEvent,
     LLMTextDelta,
+    LLMToolCallDelta,
     LLMTurnDone,
     ModelRequest,
     ModelResponse,
@@ -135,6 +139,66 @@ def _openai_payload(user_text: str) -> dict[str, Any]:
         "stream": False,
         "messages": [{"role": "user", "content": user_text}],
     }
+
+
+@pytest.mark.parametrize("entry", ["text", "voice_headers", "guarded_voice"])
+def test_openai_preserves_runtime_identity_without_inventing_an_owner(
+    tmp_path: Path, entry: str
+) -> None:
+    runtime, _ = _build_runtime(
+        tmp_path,
+        llm_script=[
+            [
+                LLMToolCallDelta(
+                    index=0,
+                    tool_call_id="request",
+                    tool_name="request_social_auth",
+                    args_json_delta=(
+                        '{"platform":"xiaohongshu","missing_capabilities":["note_body"],'
+                        '"reason":"login"}'
+                    ),
+                ),
+                LLMTurnDone(stop_reason="tool_use"),
+            ],
+            [LLMTextDelta(text="ok"), LLMTurnDone(stop_reason="end_turn")],
+        ],
+    )
+    manager = runtime.persistent_session_manager
+    session = manager.create("default", runtime.default_model, session_id="room")
+    engine = AgentRuntime(
+        conversation_factory=lambda sid: manager.start_conversation(manager.open(sid))
+    )
+    app = FastAPI()
+    register_routes(app, replace(runtime, agent_runtime=engine))
+    path = "/v1/chat/completions"
+    headers = {"X-Agent-Friend-Session-Id": session.session_id}
+    if entry != "text":
+        headers.update(
+            {
+                "X-Agent-Friend-Voice-Trace-Id": "trace",
+                "X-Agent-Friend-Voice-Call-Id": "call",
+                "X-Agent-Friend-Voice-Round-Seq": "1",
+                "X-Agent-Friend-Session-Created-At": session.created_at.isoformat(),
+            }
+        )
+    if entry == "guarded_voice":
+        runtime.voice_calls.bind(session.session_id, session.created_at, "call")
+        path = "/v1/voice/chat/completions"
+    engine.start()
+    try:
+        response = TestClient(app).post(path, json=_openai_payload("hello"), headers=headers)
+        assert response.status_code == 200, response.text
+        (run,) = engine.list_run_snapshots()
+        assert run.outcome is RunOutcome.COMPLETED
+        events = manager.open(session.session_id).events
+        (user,) = (e for e in events if e.type == "user_message")
+        assert user.meta["run_id"] == run.run_id
+        messages = _ScriptedLLMClient.seen_messages[-1]
+        (result,) = (m for m in messages if m.get("role") == "tool")
+        assert "approval_surface_unavailable" in result["content"]
+    finally:
+        engine.stop()
+        manager.close()
 
 
 def test_structured_skill_selection_reaches_openai_model_context(

@@ -172,7 +172,8 @@ class ReplyStore:
                 """SELECT ready, slot, state, accepted_chars FROM replies r
                    JOIN reply_parts p ON p.reply_id=r.id
                    WHERE run_id=? AND user_id=? AND segment_id=?
-                     AND session=? AND binding=? AND bound_at=?""",
+                     AND session=? AND binding=? AND bound_at=?
+                     AND slot NOT LIKE 'progress:%'""",
                 (
                     run_id,
                     message_id,

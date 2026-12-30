@@ -16,6 +16,7 @@ from ...protocol import ToolResult
 
 
 class ReadInnerActivityTool:
+    tool_access = "query"
     name: ClassVar[str] = "read_inner_activity"
     execution_kind: ClassVar[str] = "parallel_read"
     supports_invocation_control: ClassVar[bool] = True

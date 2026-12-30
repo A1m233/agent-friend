@@ -17,6 +17,15 @@ from .tool_pairing import stable_tool_key
 logger = logging.getLogger(__name__)
 
 
+def tool_reply_owner(request: Event) -> dict[str, str]:
+    """The result belongs to the proposal, even across command interjections or restart."""
+    return {
+        key: value
+        for key in ("assistant_segment_id", "reply_to_user_message_id")
+        if isinstance((value := request.meta.get(key)), str)
+    }
+
+
 def tool_transaction_key(event: Event) -> tuple[str, str] | None:
     """Prefer the event ID. Old records and checkpoints can carry just tool_call_id."""
     stable = stable_tool_key(event)

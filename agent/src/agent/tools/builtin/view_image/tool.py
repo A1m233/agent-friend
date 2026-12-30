@@ -16,6 +16,7 @@ from ...protocol import IMAGE_INPUT_SUPPORTED_ARG, ToolResult
 
 
 class ViewImageTool:
+    tool_access = "scoped"
     name: ClassVar[str] = "view_image"
     execution_kind: ClassVar[str] = "serial"
     result_context_retention: ClassVar[str] = "recoverable"

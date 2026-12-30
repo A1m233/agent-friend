@@ -11,7 +11,7 @@
 | 搜索网页、读指定原文 | 配置 Tavily 后提供 `web_search` 和远端正文提取。即使没有搜索服务，`web_fetch` 仍可在本机读取公开静态页和带文本层的 PDF。 |
 | 附近地点、天气 | `nearby_place_search` 与 `weather_query` 始终注册。高德或和风天气配置缺失时，相应工具在调用时返回配置提示。 |
 | 小红书和 B 站 | [平台服务工厂][py:make_default_social_platform_service]组装搜索、读取与登录服务，小红书连接器按需启动。另有 B 站互动服务时注册互动查询、视频评论和公开回复。平台能否读取某项内容由当次结果确认。 |
-| 当前版本和上次升级 | `get_product_info` 始终注册。[版本服务][py:ProductInfoService.query]离线读取本机版本，仅查询上次升级的变化时才可能访问公开发布记录。 |
+| 当前版本和上次升级 | `get_product_info` 始终注册。[版本服务][py:ProductInfoService.query]离线读取本机版本。用户查询上次升级的变化、宿主后台补齐设置页的升级说明时，共用同一份缓存。缺少有效缓存时才查询 GitHub 公开发布记录。 |
 | 检查新版和控制更新 | 有会话存储时注册 [`manage_app_update`][py:ManageAppUpdateTool.invoke]。操作交给本机桌面宿主，宿主不可用时返回错误。 |
 
 首次安装或升级历史不明确时，不能根据最新发布说明推断本机上次升级的变化。用户仍可在支持更新的安装版查询新版。`status` 读取本机状态，`check` 主动检查发布源。有目标版本时，还会查询从当前版到目标版的变化。清单摘要仅代表目标版，资料不足时须说明缺口。签名校验、跳版和缓存见[安装历史与更新说明][packaging]。
@@ -45,9 +45,9 @@
 
 [平台读取][py:SocialReadTool.invoke]可从候选、受支持的直链或公开证据进入。读取结果列出取得的材料、缺失项和截断情况。UP 主资料和投稿列表分别读取，作品区分本人投稿与合作，精选子集不能当作完整列表。
 
-1. **提出登录请求。** 当登录可以补齐影响目标的关键材料，或用户明确要求登录且已有相应线索时，[登录请求工具][py:RequestSocialAuthTool.invoke]创建待确认请求。仅支持桌面聊天和有可信回传目标的 QQ。[请求表][py:SocialAuthRequestStore.create]按会话和平台复用活动请求，保留最初的来源和回传目标。
+1. **提出登录请求。** 当登录可以补齐影响目标的关键材料，或用户明确要求登录且已有相应线索时，[登录请求工具][py:RequestSocialAuthTool.invoke]可从桌面聊天或有可信回传目标的 QQ 提出申请。缺少可用入口或回传目标时返回 `approval_surface_unavailable`，不创建请求。[请求表][py:SocialAuthRequestStore.create]按会话和平台复用活动请求，保留最初的来源和回传目标。
 2. **用户在电脑端决定。** [聊天授权卡][auth-card]展示原因和状态。用户同意后才启动登录。B 站在卡片内显示扫码确认界面，小红书使用独立登录窗口。拒绝、待确认过期、取消或登录失败均不会发起后续执行。
-3. **原会话重新判断任务。** 登录成功后，[Bridge 协调器][py:SocialAuthOrchestrator._start_continuation]按请求身份提交一次系统触发的后续执行，由模型重新选择所需工具。桌面结果留在会话，QQ 在发起授权时冻结绑定和会话创建身份，继续与外发分别核实，切走再切回也不能恢复原资格。[完成状态][py:SocialAuthOrchestrator._watch_continuation]还要看执行终态和适用的投递结果。登录成功后仍可能继续执行失败。
+3. **原会话重新判断任务。** 登录成功后，[Bridge 协调器][py:SocialAuthOrchestrator._start_continuation]按请求身份提交一次系统触发的后续执行，由模型重新选择所需工具。桌面结果留在会话。QQ 在申请时冻结绑定和会话创建身份。实际开始执行时，[IM 服务][py:IMRuntime.continuation_route]复核原绑定，为新运行登记审批通道，结束时释放。外发前另行核对原绑定，切走再切回也不能恢复原资格。[完成状态][py:SocialAuthOrchestrator._watch_continuation]还要看执行终态和适用的投递结果。登录成功后仍可能继续执行失败。
 
 ## B 站回复发出去了吗
 
@@ -95,6 +95,7 @@
 [py:SocialAuthRequestStore.create]: ../../../agent/src/agent/tools/builtin/social_platforms/auth_requests.py
 [auth-card]: ../../../frontend/src/pages/chat/components/SocialAuthCard.tsx
 [py:SocialAuthOrchestrator._start_continuation]: ../../../agent_bridge/src/agent_bridge/social_auth.py
+[py:IMRuntime.continuation_route]: ../../../agent_bridge/src/agent_bridge/protocols/im/runtime.py
 [py:SocialAuthOrchestrator._watch_continuation]: ../../../agent_bridge/src/agent_bridge/social_auth.py
 [account-panel]: ../../../frontend/src/pages/settings/components/PlatformAccountsPanel.tsx
 [py:BilibiliInteractionService.read]: ../../../agent/src/agent/tools/builtin/social_platforms/bilibili_interactions/service.py

@@ -56,6 +56,7 @@ def image_request_already_handled(
 
 
 class ImagegenTool:
+    tool_access = "service"
     name: ClassVar[str] = "imagegen"
     execution_kind: ClassVar[str] = "serial"
     supports_invocation_control = True

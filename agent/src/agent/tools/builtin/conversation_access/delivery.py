@@ -11,6 +11,7 @@ from ...protocol import ToolResult
 
 
 class SendConversationMessageTool:
+    tool_access = "service"
     name: ClassVar[str] = "send_conversation_message"
     description: ClassVar[str] = (
         "把已准备好的最终内容发到另一个用户会话，可同时通知一个已绑定的用户本人IM。"

@@ -549,6 +549,9 @@ class SessionManager:
         return self._store.exists(session_id)
 
     def is_inner(self, session_id: str) -> bool:
+        reader = getattr(self._store, "reader", None)
+        if isinstance(reader, SessionReader):
+            return reader.origin_kind(session_id) == "inner_world"
         head = getattr(self._store, "session_head", None)
         if callable(head):
             return bool(head(session_id).origin_kind == "inner_world")

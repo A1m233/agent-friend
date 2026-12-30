@@ -29,6 +29,8 @@ Windows 上，[工作区占用登记][py:WorkspaceRecoveryService.track_process]
 - **等待完成的命令**使用 `buffered`。过程输出可先到界面，原调用等待终态，超时会请求终止。退出码为零仍要核对返回内容。例如图片收集失败时命令已执行，后续只需核对产物和读取权限。模型收到的是有长度上限的输出尾部，`dropped_bytes` 记录省略量。
 - **交互式命令**使用 `streaming`。首次返回的是启动回执和本次运行的句柄。[继续交互][py:WriteStdinTool.invoke]与[请求终止][py:TerminateCommandTool.invoke]都核对当前运行持有的句柄。读取快照成功时仍需检查进程状态及退出码。运行收尾时[工具上下文][py:ToolRunContext.close_commands]请求终止遗留进程，后续运行不能沿用旧句柄。
 
+[等待中的命令][py:CommandRuntime._command_wait]只在启动已确认、进程仍在运行且未到原截止时间时开放观察。交互式调用还要等输入写完，取得所等输出或结束等待后立即失效。命令准备、审批和启动结果未知时均不开放。插话不重置超时，也不重发输入。请求停止时再次核对会话、执行、进程和本次等待，最终状态由原调用确认。见[沙箱与宿主命令结束竞争][py:test_observing_buffered_wait_preserves_original_completion]和[交互输入只写一次][py:test_stdin_wait_only_observable_after_write_until_requested_output]。
+
 | 问题 | 依据与局限 |
 | --- | --- |
 | 用户点停止后已经停了吗 | [终止处理][py:CommandRuntime.terminate]区分请求已受理、停止中和终态。等待到期可能返回 `process_termination_unconfirmed`，继续核对原进程。已确认的自然退出保留原结果。 |
@@ -52,6 +54,9 @@ Windows 上，[执行器分配][py:ExecutorPool.acquire]分别限制宿主和沙
 
 [approval]: tools-approvals.md
 [py:CommandProcessSnapshot]: ../../../agent/src/agent/command_runtime/models.py
+[py:CommandRuntime._command_wait]: ../../../agent/src/agent/command_runtime/runtime.py
+[py:test_observing_buffered_wait_preserves_original_completion]: ../../../agent/tests/test_command_runtime.py
+[py:test_stdin_wait_only_observable_after_write_until_requested_output]: ../../../agent/tests/test_command_runtime.py
 [py:LifecycleRecord]: ../../../agent/src/agent/command_runtime/lifecycle/store.py
 [dev-win]: ../../../scripts/dev/run.ps1
 [dev-sh]: ../../../scripts/dev/run.sh

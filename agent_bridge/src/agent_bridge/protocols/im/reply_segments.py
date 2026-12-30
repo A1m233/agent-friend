@@ -148,6 +148,10 @@ class IMReplySegments:
             target = self._targets.get((session_id, message_id))
             if event.type == "assistant_segment_started":
                 target = self.segment_target(session_id, event)
+            if event.type == "command_progress_reply" and (
+                target is None or target.run_id != run_id
+            ):
+                return
             if target is not None:
                 target.run_id = run_id
                 self._loops[run_id] = target.loop
@@ -208,6 +212,8 @@ class IMReplySegments:
             current is not None
             and getattr(event, "assistant_segment_id", None) == current.segment_id
         ):
+            if event.type == "command_progress_reply" and target is not current.target:
+                return
             current.events.put_nowait(event)
 
     def _finish(self, run_id: str, interrupted: bool, error: Exception | None = None) -> None:

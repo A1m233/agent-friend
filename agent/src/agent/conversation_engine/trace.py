@@ -320,17 +320,7 @@ class ModelTrace:
         self._session = owner._session
         self._session_model_history = owner._session_model_history
 
-    def observe(
-        self,
-        request: AssembledRequest,
-        *,
-        call_kind: str,
-        turn_idx: int,
-        user_turn: bool = True,
-        cancel_check: Callable[[], None] | None = None,
-    ) -> Iterator[Any]:
-        """Wrap every provider stream with run-correlated, content-free timings."""
-        tools = request.source.tool_specs
+    def start_call(self, call_kind: str, turn_idx: int, user_turn: bool) -> _CallTrace:
         context = self._run_latency_context
         if context is not None:
             call_index = context.next_llm_call_index()
@@ -338,7 +328,7 @@ class ModelTrace:
             # Direct callers can reuse the Conversation across separate executions.
             self.measurements.unscoped_llm_call_index += 1
             call_index = self.measurements.unscoped_llm_call_index
-        call = _CallTrace(
+        return _CallTrace(
             context=context,
             index=call_index,
             kind=call_kind,
@@ -350,6 +340,19 @@ class ModelTrace:
             or f"unscoped-call-{call_index}",
             user_turn=user_turn,
         )
+
+    def observe(
+        self,
+        request: AssembledRequest,
+        *,
+        call_kind: str,
+        turn_idx: int,
+        user_turn: bool = True,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> Iterator[Any]:
+        """Wrap every provider stream with run-correlated, content-free timings."""
+        tools = request.source.tool_specs
+        call = self.start_call(call_kind, turn_idx, user_turn)
         done: LLMTurnDone | None = None
         call.log(
             "llm_stream_start",

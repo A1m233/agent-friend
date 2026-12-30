@@ -14,7 +14,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from agent.conversation_events import AssistantSegmentStarted
+from agent.conversation_events import AssistantSegmentStarted, CommandProgressReply, InputReceived
 from agent.runtime import RunOutcome
 from agent_bridge.protocols.im.adapters.qq_streaming import QQC2CStreamSession
 from agent_bridge.protocols.im.content import OutboundContent
@@ -86,7 +86,7 @@ def _bridge(target: IMSessionBinding) -> MagicMock:
     return bridge
 
 
-def _start(router: IMRouter, provider: MagicMock, binding: IMSessionBinding) -> None:
+def _start(router: IMRouter, provider: MagicMock, binding: IMSessionBinding) -> IMReplyTarget:
     event = InboundEvent(
         event_type="C2C_MESSAGE_CREATE",
         chat_id="chat",
@@ -114,6 +114,7 @@ def _start(router: IMRouter, provider: MagicMock, binding: IMSessionBinding) -> 
         "run",
         AssistantSegmentStarted("segment", "run", "input", "im:qq", target.destination_id),
     )
+    return target
 
 
 def _delta(router: IMRouter, text: str) -> None:
@@ -133,6 +134,107 @@ async def _join(router: IMRouter) -> None:
     await asyncio.sleep(0)
     async with asyncio.timeout(5):
         await asyncio.gather(*tuple(router._replies._tasks.values()))
+
+
+def _progress(router: IMRouter, uid: str, *, owner: str = "input") -> None:
+    router.on_runtime_event(
+        "room",
+        "run",
+        CommandProgressReply(
+            message_id=uid,
+            text=f"progress {uid}",
+            assistant_segment_id="segment",
+            reply_to_user_message_id=owner,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["delivered", "unknown"])
+async def test_command_reply_is_not_a_final_or_resumable_body(
+    tmp_path: Path,
+    state: IMStateStore,
+    target: IMSessionBinding,
+    outcome: str,
+) -> None:
+    path = tmp_path / "reply.db"
+    aliases = MagicMock()
+    provider = _provider()
+    bridge = _bridge(target)
+    router = IMRouter(bridge, "p", "m", reply_db=path, reference_aliases=aliases)
+    progress = asyncio.Event()
+
+    async def send(content: OutboundContent) -> OutboundSendResult:
+        if content.text == "progress first":
+            progress.set()
+            if outcome == "unknown":
+                raise TimeoutError
+            return OutboundSendResult("delivered", "sent-progress")
+        return OutboundSendResult("delivered", "sent-body")
+
+    provider.send.side_effect = send
+    _start(router, provider, target)
+    _progress(router, "wrong", owner="desktop")
+    _progress(router, "first")
+    _progress(router, "first")
+    await asyncio.wait_for(progress.wait(), 4)
+    assert not router.update_reply_confirmed(target, "run", "input", "segment")
+    _delta(router, "one. two.")
+    router.on_runtime_terminal("room", "run", RunOutcome.COMPLETED)
+    await _join(router)
+    assert router.update_reply_confirmed(target, "run", "input", "segment")
+    with ReplyStore(path).connection() as db:
+        rows = db.execute("SELECT slot,state FROM reply_parts ORDER BY rowid").fetchall()
+    assert [tuple(row) for row in rows] == [("progress:first", outcome), ("body:0", "delivered")]
+    assert [call.kwargs["event_uuid"] for call in aliases.put.call_args_list] == (
+        ["first", "input", "answer"] if outcome == "delivered" else ["input", "answer"]
+    )
+    restarted = IMRouter(bridge, "p", "m", reply_db=path)
+    await restarted.recover_replies(provider, state.matches_binding)
+    _start(restarted, provider, target)
+    _progress(restarted, "first")
+    restarted.on_runtime_terminal("room", "run", RunOutcome.COMPLETED)
+    await _join(restarted)
+    sent = [call.args[0] for call in provider.send.await_args_list]
+    assert [item.text for item in sent] == ["progress first", "one. two."]
+    assert sent[0].reply_to_message_id == "incoming" and sent[0].controls is None
+    assert sent[1].controls is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["cancel", "rebind", "desktop"])
+async def test_command_reply_tail_obeys_target_and_stop(
+    tmp_path: Path, state: IMStateStore, target: IMSessionBinding, end: str
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    provider = _provider()
+
+    async def send(content: OutboundContent) -> OutboundSendResult:
+        started.set()
+        await release.wait()
+        return OutboundSendResult("delivered", "ack")
+
+    provider.send.side_effect = send
+    router = IMRouter(_bridge(target), "p", "m", reply_db=tmp_path / "reply.db")
+    target_ref = _start(router, provider, target)
+    target_ref.current = lambda: state.matches_binding(target)
+    _progress(router, "first")
+    await asyncio.wait_for(started.wait(), 4)
+    if end == "rebind":
+        state.set_binding(target.key, "other")
+        state.set_binding(target.key, "room")
+    if end == "desktop":
+        router.on_runtime_event("room", "run", InputReceived("desktop", "run", None, "switch"))
+    _progress(router, "second")
+    router.on_runtime_terminal(
+        "room", "run", RunOutcome.CANCELLED if end == "cancel" else RunOutcome.COMPLETED
+    )
+    release.set()
+    await _join(router)
+    assert [call.args[0].text for call in provider.send.await_args_list] == (
+        ["progress first", "本轮已取消。"] if end == "cancel" else ["progress first"]
+    )
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ from agent import ToolId
 
 
 class _ExternalEchoTool:
+    tool_access = "query"
     name: ClassVar[str] = "echo"
     description: ClassVar[str] = "echo"
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}
@@ -34,6 +35,7 @@ class _InvalidRetentionTool(_ExternalEchoTool):
 
 
 class _StrictEchoTool:
+    tool_access = "query"
     name: ClassVar[str] = "strict_echo"
     description: ClassVar[str] = "Echo one declared string."
     parameters_schema: ClassVar[dict[str, Any]] = {

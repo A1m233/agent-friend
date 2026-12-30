@@ -12,7 +12,11 @@ from agent.command_runtime.models import CommandApprovalDecision
 from agent.memory_feed import project_post_turn_observation
 from agent.memory_maintenance.dispatch import INVOCATION_ARG, MaintenanceDispatch
 from agent.memory_maintenance.service import MaintenanceInvocation
-from agent.system_prompt.surfaces import DESKTOP_CHAT_SURFACE
+from agent.system_prompt.surfaces import (
+    DESKTOP_CHAT_SURFACE,
+    VOICE_CALL_SURFACE,
+    InteractionSurfaceId,
+)
 from agent.tools.builtin.semantic_memory.definitions import DEFINITIONS
 from agent.tools.builtin.semantic_memory.tools import SemanticMemoryChangesTool
 from memory.maintenance.service import SemanticMaintenance
@@ -259,7 +263,10 @@ def test_default_factory_real_conversation_audit_and_apply(tmp_path: Path, apply
     reopened.close()
 
 
-def test_scheduled_turn_cannot_forge_user_maintenance_context(tmp_path: Path) -> None:
+@pytest.mark.parametrize("surface", [DESKTOP_CHAT_SURFACE, VOICE_CALL_SURFACE, None])
+def test_untrusted_turn_cannot_forge_user_maintenance_context(
+    tmp_path: Path, surface: InteractionSurfaceId | None
+) -> None:
     store = SqliteMemoryStore(":memory:")
     model = PlanModel(forged=True)
     sessions = JsonlSessionStore(tmp_path / "sessions")
@@ -279,8 +286,12 @@ def test_scheduled_turn_cannot_forge_user_maintenance_context(tmp_path: Path) ->
         manager.start_conversation(session).stream(
             "检查记忆",
             run_id="run",
-            surface=DESKTOP_CHAT_SURFACE,
-            request_source={"kind": "scheduled_task", "task_id": "task", "task_name": "scheduled"},
+            surface=surface,
+            request_source=(
+                {"kind": "scheduled_task", "task_id": "task", "task_name": "scheduled"}
+                if surface == DESKTOP_CHAT_SURFACE
+                else None
+            ),
         )
     )
     assert model.results[0]["error"] == "user_initiated_maintenance_required"

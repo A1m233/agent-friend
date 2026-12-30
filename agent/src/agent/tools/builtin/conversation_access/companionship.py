@@ -8,6 +8,13 @@ from ...protocol import ToolResult
 
 
 class ManageCompanionshipTool:
+    tool_access: ClassVar[str | dict[str, str]] = {
+        "status": "query",
+        "pause_activity": "owner",
+        "pause_contact": "owner",
+        "resume_activity": "owner",
+        "resume_contact": "owner",
+    }
     name: ClassVar[str] = "manage_companionship"
     execution_kind = "serial"
     description: ClassVar[str] = (
@@ -72,6 +79,7 @@ class ManageCompanionshipTool:
 
 
 class ScheduleNextWakeTool(ManageCompanionshipTool):
+    tool_access = "scoped"
     name: ClassVar[str] = "schedule_next_wake"
     description: ClassVar[str] = (
         "仅在当前内心活动中安排下一次唤醒机会，不是向用户承诺执行某个任务。wake_at 使用带时区的 ISO 时间，"

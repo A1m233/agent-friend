@@ -17,7 +17,12 @@ from ..sessions import (
 from ..sessions.errors import HistoryRecoveryError
 from ..sessions.interruption import scope_interruption
 from ..sessions.mutations import append_to_session, serialized_session
-from ..sessions.tool_transactions import interrupted_evidence, tool_call_ids, tool_transaction_key
+from ..sessions.tool_transactions import (
+    interrupted_evidence,
+    tool_call_ids,
+    tool_reply_owner,
+    tool_transaction_key,
+)
 from ..tool_runtime import (
     ExecutedToolCall,
     ToolInvocationControl,
@@ -280,7 +285,7 @@ class ToolResults:
             item = confirmed_by_id.get(event_id)
             if item is not None:
                 self.append_tool_call_result_event(
-                    tool_call, item.result, item.duration_seconds, run_id=run_id
+                    tool_call, item.result, item.duration_seconds, run_id=run_id, request=request
                 )
                 continue
             checkpoint = self.tool_checkpoint_for_request(request)
@@ -297,6 +302,7 @@ class ToolResults:
                 result,
                 duration_seconds,
                 run_id=run_id,
+                request=request,
             )
 
     def repair_incomplete_model_tool_transactions(self) -> None:
@@ -370,6 +376,7 @@ class ToolResults:
                     result,
                     0.0,
                     run_id=stable_run_id,
+                    request=request,
                     history_insert_after_call=True,
                     source_event_uuid=source_id,
                 )
@@ -451,6 +458,7 @@ class ToolResults:
         duration: float,
         *,
         run_id: str | None = None,
+        request: Event | None = None,
         history_insert_after_call: bool = False,
         source_event_uuid: str | None = None,
         image_event: Event | None = None,
@@ -464,6 +472,17 @@ class ToolResults:
         )
         if run_id is not None:
             meta["run_id"] = run_id
+        if request is not None:
+            # Business events stay in time order. The provider requires the
+            # original response group and all its results to remain adjacent.
+            if not history_insert_after_call and (
+                request.meta.get("assistant_segment_id") != meta.get("assistant_segment_id")
+            ):
+                history_insert_after_call = True
+                source_event_uuid = request.uuid
+            meta.pop("assistant_segment_id", None)
+            meta.pop("reply_to_user_message_id", None)
+            meta.update(tool_reply_owner(request))
         context_retention = "pinned"
         recovery_available = False
         if self._tool_registry is not None and tc["name"] in self._tool_registry:

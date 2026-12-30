@@ -53,6 +53,7 @@ def test_first_send_keeps_accepted_user_identity_in_durable_model_history(tmp_pa
 
 
 class _RecordingAction:
+    tool_access = "service"
     name: ClassVar[str] = "record_action"
     description: ClassVar[str] = "Execute one numbered local fixture action and return its result."
     result_context_retention: ClassVar[str] = "pinned"

@@ -59,7 +59,11 @@ def select_result_text(
             if before_tool:
                 break
             continue
-        if before_tool or event.type != "assistant_message":
+        if (
+            before_tool
+            or event.type != "assistant_message"
+            or event.payload.get("command_progress")
+        ):
             continue
         if scope is None:
             scope = event

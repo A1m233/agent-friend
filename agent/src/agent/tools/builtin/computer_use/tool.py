@@ -8,6 +8,7 @@ from .contract import ACT_DESCRIPTION, ACT_SCHEMA, OBSERVE_DESCRIPTION, OBSERVE_
 
 
 class _ComputerTool:
+    tool_access = "computer_use"
     supports_invocation_control: ClassVar[bool] = True
     timeout_seconds: ClassVar[float] = 330
     name: ClassVar[str]

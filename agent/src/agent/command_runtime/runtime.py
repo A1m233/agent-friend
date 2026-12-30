@@ -18,7 +18,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,7 +26,7 @@ from typing import Any, cast
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
-from ..tool_runtime.control import ToolInvocationCancelled, ToolInvocationControl
+from ..tool_runtime.control import CommandWait, ToolInvocationCancelled, ToolInvocationControl
 from .diagnostics import CommandDiagnostics, classify_setup_error
 from .elevation import sanitize_elevation_result
 from .exec_server import ExecServerClient, ExecServerError, ExecServerRequest, ExecServerResponse
@@ -2407,10 +2407,11 @@ class CommandRuntime:
         timeout_seconds: float,
         wait_for: str = "exit",
         after_seq: int | None = None,
+        control: ToolInvocationControl | None = None,
     ) -> CommandProcessSnapshot:
         state = self._owned_state(process_id, session_id=session_id, run_id=run_id)
         deadline = time.monotonic() + timeout_seconds
-        with state.condition:
+        with state.condition, ExitStack() as waiting:
             baseline = state.snapshot.output_seq if after_seq is None else after_seq
             while True:
                 if state.snapshot.terminal():
@@ -2420,7 +2421,62 @@ class CommandRuntime:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return self._copy_snapshot(state.snapshot)
+                if control is not None and state.snapshot.status == "running":
+                    wait = self._command_wait(
+                        state, control, deadline, baseline if wait_for == "output" else None
+                    )
+                    waiting.enter_context(control.waiting_for_command(wait))
+                    control = None
                 state.condition.wait(remaining)
+
+    def _command_wait(
+        self,
+        state: _ProcessState,
+        control: ToolInvocationControl,
+        deadline: float,
+        after_seq: int | None,
+    ) -> CommandWait:
+        process_id = state.snapshot.process_id
+        session_id = state.snapshot.session_id
+        run_id = state.snapshot.run_id
+
+        def active() -> bool:
+            # Called under the runtime lock and process condition. Output, exit or
+            # timeout can win before the worker wakes up and withdraws this wait.
+            current = state.snapshot
+            return (
+                self._processes.get(process_id) is state
+                and current.session_id == session_id
+                and current.run_id == run_id
+                and current.status == "running"
+                and current.exit_code is None
+                and not state.finalizing
+                and not state.root_closed
+                and (after_seq is None or current.output_seq <= after_seq)
+                and time.monotonic() < deadline
+                and control.command_wait is wait
+            )
+
+        def snapshot() -> CommandProcessSnapshot | None:
+            with self._lock, state.condition:
+                return self._copy_snapshot(state.snapshot) if active() else None
+
+        def stop() -> CommandProcessSnapshot | None:
+            try:
+                return self.terminate(
+                    process_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    reason="agent_requested",
+                    wait_for_terminal_seconds=0,
+                    _if_waiting=active,
+                )
+            except (CommandRuntimeError, LifecycleUnavailable):
+                # An expired wait or an unconfirmed stop is never proof of success.
+                return None
+
+        wait = CommandWait(snapshot=snapshot, stop=stop)
+        return wait
 
     def write(
         self,
@@ -2462,6 +2518,7 @@ class CommandRuntime:
         run_id: str,
         reason: str = "cancelled",
         wait_for_terminal_seconds: float = 5.0,
+        _if_waiting: Callable[[], bool] | None = None,
     ) -> CommandProcessSnapshot:
         if wait_for_terminal_seconds < 0:
             raise CommandRuntimeError(
@@ -2473,6 +2530,10 @@ class CommandRuntime:
         # Claim stopping in the same order, without overwriting a concurrent natural exit.
         should_request = False
         with self._lock, state.condition:
+            if _if_waiting is not None and not _if_waiting():
+                raise CommandRuntimeError(
+                    "process_wait_expired", "command wait is no longer active"
+                )
             self._network_grants.discard(process_id)
             if state.snapshot.terminal():
                 return self._copy_snapshot(state.snapshot)

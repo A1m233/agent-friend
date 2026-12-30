@@ -29,6 +29,7 @@ class CommandApprovalDecisionBody(BaseModel):
 
     session_id: str = Field(min_length=1)
     run_id: str = Field(min_length=1)
+    expected_version: int = Field(ge=1, strict=True)
     allow: bool
     lifetime: Literal["once", "turn", "session", "persistent"] = "once"
 
@@ -232,14 +233,15 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             raise HTTPException(status_code=503, detail="approval mode unavailable") from exc
         return {"accepted": True, "session_id": body.session_id, **state.to_dict()}
 
-    @router.post("/approvals/{request_id}/command-decision")
-    def decide_command_approval(
-        request_id: str, body: CommandApprovalDecisionBody
+    def decide_approval(
+        request_id: str,
+        body: CommandApprovalDecisionBody | ComputerApprovalDecisionBody,
+        kind: str,
     ) -> dict[str, object]:
         broker = runtime.approval_broker
         if broker is None:
             raise HTTPException(status_code=503, detail="approval unavailable")
-        if body.lifetime != "once":
+        if body.lifetime != "once" and not (kind == "computer_use" and body.allow):
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -251,95 +253,64 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             "error": "approval_request_stale",
             "message": "这项授权已处理或已失效，请查看当前任务状态。",
         }
+        stale_status = 404 if kind == "command" else 409
         pending_request = next(
             (
                 item
                 for item in broker.pending(
                     session_id=body.session_id,
                     run_id=body.run_id,
-                    kind="command",
+                    kind=kind,
                 )
-                if item.request_id == request_id
+                if item.request_id == request_id and item.version == body.expected_version
             ),
             None,
         )
         if pending_request is None:
-            raise HTTPException(status_code=404, detail=stale_detail)
-        if body.allow:
+            raise HTTPException(status_code=stale_status, detail=stale_detail)
+        if kind == "command" and body.allow:
             _ensure_command_request_ready(runtime, pending_request)
-        decision = CommandApprovalDecision(allow=body.allow, lifetime=body.lifetime)
         if not broker.decide(
             request_id,
-            decision,
+            CommandApprovalDecision(allow=body.allow),
             session_id=body.session_id,
             run_id=body.run_id,
-            expected_kind="command",
+            expected_kind=kind,
+            expected_version=body.expected_version,
             lifetime=body.lifetime,
         ):
-            raise HTTPException(status_code=404, detail=stale_detail)
+            raise HTTPException(status_code=stale_status, detail=stale_detail)
         return {"accepted": True, "approval": pending_request.to_dict()}
+
+    @router.post("/approvals/{request_id}/command-decision")
+    def decide_command_approval(
+        request_id: str, body: CommandApprovalDecisionBody
+    ) -> dict[str, object]:
+        return decide_approval(request_id, body, "command")
 
     @router.post("/approvals/{request_id}/computer-decision")
     def decide_computer_approval(
         request_id: str, body: ComputerApprovalDecisionBody
     ) -> dict[str, object]:
-        broker = runtime.approval_broker
-        if broker is None:
-            raise HTTPException(status_code=503, detail="approval unavailable")
-        if not body.allow and body.lifetime != "once":
-            raise HTTPException(status_code=422, detail={"error": "approval_lifetime_not_enabled"})
-        pending = next(
-            (
-                item
-                for item in broker.pending(
-                    session_id=body.session_id, run_id=body.run_id, kind="computer_use"
-                )
-                if item.request_id == request_id
-            ),
-            None,
-        )
-        if pending is None or not broker.decide(
-            request_id,
-            CommandApprovalDecision(allow=body.allow),
-            session_id=body.session_id,
-            run_id=body.run_id,
-            expected_kind="computer_use",
-            lifetime=body.lifetime,
-            expected_version=body.expected_version,
-        ):
-            raise HTTPException(status_code=409, detail={"error": "approval_request_stale"})
-        return {"accepted": True, "approval": pending.to_dict()}
+        return decide_approval(request_id, body, "computer_use")
 
     @router.post("/approvals/{request_id}/application-decision")
-    @router.post("/approvals/{request_id}/social-decision")
-    @router.post("/approvals/{request_id}/memory-decision")
     def decide_application_approval(
         request_id: str, body: CommandApprovalDecisionBody
     ) -> dict[str, object]:
-        broker = runtime.approval_broker
-        if broker is None:
-            raise HTTPException(status_code=503, detail="approval unavailable")
-        if body.lifetime != "once":
-            raise HTTPException(status_code=422, detail={"error": "approval_lifetime_not_enabled"})
-        pending = next(
-            (
-                item
-                for item in broker.pending(session_id=body.session_id, run_id=body.run_id)
-                if item.request_id == request_id
-                and item.kind in {"desktop_application", "social_comment", "memory_maintenance"}
-            ),
-            None,
-        )
-        if pending is None or not broker.decide(
-            request_id,
-            CommandApprovalDecision(allow=body.allow),
-            session_id=body.session_id,
-            run_id=body.run_id,
-            expected_kind=pending.kind,
-            lifetime=body.lifetime,
-        ):
-            raise HTTPException(status_code=409, detail={"error": "approval_request_stale"})
-        return {"accepted": True, "approval": pending.to_dict()}
+        return decide_approval(request_id, body, "desktop_application")
+
+    @router.post("/approvals/{request_id}/social-decision")
+    def decide_social_approval(
+        request_id: str, body: CommandApprovalDecisionBody
+    ) -> dict[str, object]:
+        return decide_approval(request_id, body, "social_comment")
+
+    @router.post("/approvals/{request_id}/memory-decision")
+    def decide_memory_approval(
+        request_id: str, body: CommandApprovalDecisionBody
+    ) -> dict[str, object]:
+        return decide_approval(request_id, body, "memory_maintenance")
 
     @router.get("/command-processes")
     def command_processes(

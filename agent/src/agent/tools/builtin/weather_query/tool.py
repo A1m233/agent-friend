@@ -57,6 +57,7 @@ _ADMIN_DIVISION_MARKERS = (
 class WeatherQueryTool:
     """解析地点并按用户意图查询天气和官方天气预警。"""
 
+    tool_access = "query"
     name: ClassVar[str] = "weather_query"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds: ClassVar[float] = 30.0

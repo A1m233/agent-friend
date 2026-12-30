@@ -74,30 +74,47 @@ class _MemoryTool:
 
 
 class SemanticMemoryQueryTool(_MemoryTool):
+    tool_access = "query"
     name = "semantic_memory_query"
     description = DEFINITIONS[name]["description"]
     parameters_schema = DEFINITIONS[name]["parameters"]
 
 
 class SemanticMemoryDetailTool(_MemoryTool):
+    tool_access = "query"
     name = "semantic_memory_detail"
     description = DEFINITIONS[name]["description"]
     parameters_schema = DEFINITIONS[name]["parameters"]
 
 
 class SemanticMemorySourcesTool(_MemoryTool):
+    tool_access = "query"
     name = "semantic_memory_sources"
     description = DEFINITIONS[name]["description"]
     parameters_schema = DEFINITIONS[name]["parameters"]
 
 
 class SemanticMemoryAuditTool(_MemoryTool):
+    tool_access: ClassVar[dict[str, str]] = {
+        "list": "query",
+        "status": "query",
+        "page": "query",
+        "start": "owner",
+        "record": "owner",
+        "refresh": "owner",
+    }
     name = "semantic_memory_audit"
     description = DEFINITIONS[name]["description"]
     parameters_schema = DEFINITIONS[name]["parameters"]
 
 
 class SemanticMemoryChangesTool(_MemoryTool):
+    tool_access: ClassVar[dict[str, str]] = {
+        "list": "query",
+        "status": "query",
+        "prepare": "owner",
+        "apply": "memory_maintenance",
+    }
     name = "semantic_memory_changes"
     description = DEFINITIONS[name]["description"]
     parameters_schema = DEFINITIONS[name]["parameters"]

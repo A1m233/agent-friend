@@ -152,6 +152,7 @@ def _render(value: Decimal) -> str:
 class CalculateTool:
     """Exact decimal calculations without arbitrary code execution."""
 
+    tool_access = "query"
     name: ClassVar[str] = "calculate"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds: ClassVar[float] = 5.0
