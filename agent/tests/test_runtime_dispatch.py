@@ -123,6 +123,7 @@ class _CancelAwareBlockingLanguageModel:
 
 
 class _BlockingTool:
+    tool_access = "query"
     name: ClassVar[str] = "blocking_tool"
     description: ClassVar[str] = "Block until the test releases the invocation."
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -146,6 +147,7 @@ class _BlockingTool:
 
 
 class _BlockingCommandEvidenceTool:
+    tool_access = "command"
     name: ClassVar[str] = "exec_command"
     description: ClassVar[str] = "Emit persisted partial output and block until cancelled."
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -597,6 +599,7 @@ def test_submit_runs_conversation_and_correlates_session_events(
 
 def test_repeated_malformed_tool_call_recovers_in_same_runtime_run(tmp_path: Path) -> None:
     class RequiredTool:
+        tool_access = "query"
         name: ClassVar[str] = "required_tool"
         description: ClassVar[str] = "需要完整参数。"
         parameters_schema: ClassVar[dict[str, Any]] = {
@@ -684,6 +687,7 @@ def test_submit_forwards_surface_to_default_user_runner(tmp_path: Path) -> None:
 
 def test_submit_forwards_normal_system_turn_tool_context(tmp_path: Path) -> None:
     class EchoTool:
+        tool_access = "query"
         name: ClassVar[str] = "echo"
         description: ClassVar[str] = "echo"
         parameters_schema: ClassVar[dict[str, Any]] = {
@@ -925,6 +929,7 @@ def test_runtime_retains_counts_after_partial_run_and_resets_next_run(
     entered, release = threading.Event(), threading.Event()
 
     class Tool:
+        tool_access = "query"
         name: ClassVar[str] = "counted_tool"
         description: ClassVar[str] = "Return once"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}

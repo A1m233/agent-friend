@@ -221,6 +221,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
                 metadata={"protocol": "openai", "persistent": bool(session_id_hint)},
                 conversation_runner=lambda active_conv, run_request, token: active_conv.stream(
                     decoded.latest_user_input,
+                    run_id=run_request.run_id,
                     channel=run_request.channel,
                     surface=run_request.surface,
                     cancel_check=token.raise_if_cancelled,

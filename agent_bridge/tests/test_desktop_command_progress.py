@@ -43,6 +43,7 @@ from llm_providers import (
 class WaitingCommand:
     """A shared, controllable download for desktop and QQ transport tests."""
 
+    tool_access = "command"
     name: ClassVar[str] = "exec_command"
     description: ClassVar[str] = "Exercise a gated local command"
     parameters_schema: ClassVar[dict[str, Any]] = {

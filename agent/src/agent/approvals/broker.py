@@ -8,8 +8,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
+from weakref import WeakValueDictionary
 
-from .automatic import AutomaticApprovals
+from .automatic import AutomaticApprovals, request_fingerprint
 from .models import (
     ENABLED_APPROVAL_LIFETIMES,
     ApprovalDecisionLike,
@@ -21,6 +22,31 @@ from .reviewer import ReviewAssessment
 from .risk import CatastrophicActionPolicy
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _SurfaceBinding:
+    surface: str
+    binding_current: Callable[[], bool] | None
+    route_id: str | None
+
+    def current(self) -> bool:
+        # The host may take its own route lock. Never call it under a broker lock.
+        return self.binding_current is None or self.binding_current()
+
+
+@dataclass(frozen=True)
+class _RequestBinding:
+    fingerprint: str
+    override: SessionApprovalModeState | None
+    surface: _SurfaceBinding | None
+    run_ended: threading.Event
+
+    def matches(self, request: Any) -> bool:
+        try:
+            return not self.run_ended.is_set() and self.fingerprint == request_fingerprint(request)
+        except (AttributeError, TypeError, ValueError):
+            return False
 
 
 @dataclass(frozen=True)
@@ -95,7 +121,9 @@ class ApprovalBroker:
         self._pending: dict[str, Any] = {}
         self._turn_grants: dict[tuple[str, str], set[_TurnGrant]] = {}
         self._run_modes: dict[tuple[str, str], SessionApprovalModeState] = {}
-        self._run_surfaces: dict[tuple[str, str], str] = {}
+        self._run_surfaces: dict[tuple[str, str], _SurfaceBinding] = {}
+        # A run can end after a decision was issued but before its first side effect.
+        self._live_runs = WeakValueDictionary[tuple[str, str], threading.Event]()
         self._listeners: list[Callable[[dict[str, object]], None]] = []
         self._session_locks: dict[str, threading.RLock] = {}
         self._mode_store = mode_store
@@ -109,7 +137,15 @@ class ApprovalBroker:
         with self._lock:
             self._listeners.append(listener)
 
-    def register_surface_run(self, session_id: str, run_id: str, surface: str) -> None:
+    def register_surface_run(
+        self,
+        session_id: str,
+        run_id: str,
+        surface: str,
+        *,
+        binding_current: Callable[[], bool] | None = None,
+        route_id: str | None = None,
+    ) -> None:
         """Register a host-owned approval route, never a model-supplied capability."""
         if not session_id or not run_id or surface != "im:qq":
             raise ValueError("invalid approval surface registration")
@@ -117,7 +153,7 @@ class ApprovalBroker:
             key = (session_id, run_id)
             if key in self._run_surfaces:
                 raise ValueError("duplicate approval surface registration")
-            self._run_surfaces[key] = surface
+            self._run_surfaces[key] = _SurfaceBinding(surface, binding_current, route_id)
 
     def unregister_surface_run(
         self, session_id: str, run_id: str, *, cancel_pending: bool = True
@@ -127,35 +163,52 @@ class ApprovalBroker:
             with self._lock:
                 self._run_surfaces.pop((session_id, run_id), None)
                 if cancel_pending:
-                    self._turn_grants.pop((session_id, run_id), None)
+                    self._retire_run_locked((session_id, run_id))
             if cancel_pending:
                 self._cancel_session_requests(session_id, lambda item: item.run_id == run_id)
+
+    def _binding(self, session_id: str, run_id: str, surface: str) -> _SurfaceBinding | None:
+        with self._lock:
+            binding = self._run_surfaces.get((session_id, run_id))
+        if binding is not None and binding.surface == surface and binding.current():
+            return binding
+        return None
+
+    def trusted_route(self, session_id: str, run_id: str, surface: str) -> bool:
+        if not session_id or not run_id:
+            return False
+        if surface in {"", "inner_world"}:
+            return self.automatic is not None and self.is_companionship(session_id)
+        return surface == "desktop_chat" or self._binding(session_id, run_id, surface) is not None
 
     def surface_available(self, session_id: str, run_id: str, surface: str) -> bool:
         if self.mode_state(session_id, run_id).mode in {"auto_review", "full_access"}:
             return True
-        if surface == "desktop_chat":
-            return True
-        with self._lock:
-            return bool(surface) and self._run_surfaces.get((session_id, run_id)) == surface
+        return surface == "desktop_chat" or self._binding(session_id, run_id, surface) is not None
 
     def mode_state(self, session_id: str, run_id: str | None = None) -> SessionApprovalModeState:
+        return self._effective_policy(session_id, run_id)[0]
+
+    def _effective_policy(
+        self, session_id: str, run_id: str | None
+    ) -> tuple[SessionApprovalModeState, str]:
         if self.automatic is not None and self.is_companionship(session_id):
             mode, version = self.automatic.mode()
-            return SessionApprovalModeState(cast(SessionApprovalMode, mode), version)
+            return SessionApprovalModeState(cast(SessionApprovalMode, mode), version), "global"
         if run_id is not None:
             with self._lock:
                 override = self._run_modes.get((session_id, run_id))
             if override is not None:
-                return override
+                return override, "request"
         store = self._mode_store
         if store is None:
-            return SessionApprovalModeState()
+            return SessionApprovalModeState(), "session"
         metadata = store.get(session_id)
-        return SessionApprovalModeState(
+        state = SessionApprovalModeState(
             getattr(metadata, "approval_mode", "per_request"),
             getattr(metadata, "approval_mode_version", 0),
         )
+        return state, "session"
 
     @contextmanager
     def run_mode(
@@ -165,7 +218,7 @@ class ApprovalBroker:
         if mode is None:
             yield
             return
-        with self._lock:
+        with self._session_lock(session_id), self._lock:
             key = (session_id, run_id)
             if key in self._run_modes:
                 raise ValueError("duplicate run approval binding")
@@ -173,7 +226,7 @@ class ApprovalBroker:
         try:
             yield
         finally:
-            with self._lock:
+            with self._session_lock(session_id), self._lock:
                 self._run_modes.pop(key, None)
                 self._turn_grants.pop(key, None)
 
@@ -200,11 +253,37 @@ class ApprovalBroker:
         return request.status == "pending" and _TurnGrant.for_request(request) is not None
 
     def policy_current(self, request: Any) -> bool:
-        current = self.mode_state(request.session_id, request.run_id)
-        return (current.mode, current.version) == (
-            request.approval_mode,
-            request.approval_mode_version,
+        current, source = self._effective_policy(request.session_id, request.run_id)
+        mode = request.approval_mode
+        if mode == "per_request" and request.review_fallback:
+            # Manual fallback changes the card, not the underlying approval setting.
+            mode = "auto_review"
+        return (
+            source == request.approval_mode_source
+            and current.mode == mode
+            and current.version == request.approval_mode_version
+            and (source != "request" or current is request._approval.override)
         )
+
+    def decision_current(self, request: Any) -> bool:
+        """Revalidate the original action and authority immediately before use."""
+        if (
+            request.status != "approved"
+            or request._decision is None
+            or not request._decision.approved
+            or not isinstance(getattr(request, "_approval", None), _RequestBinding)
+            or not request._approval.matches(request)
+        ):
+            return False
+        binding = request._approval.surface
+        if binding is not None and not binding.current():
+            return False
+        with self._session_lock(request.session_id):
+            if request._approval.run_ended.is_set() or not self.policy_current(request):
+                return False
+            if request.decision_source == "user_turn":
+                return self._has_turn_grant(request)
+            return self._session_exists is None or self._session_exists(request.session_id)
 
     def reassess(self, request: Any) -> Any | None:
         """Re-run the deterministic policy immediately before a side effect."""
@@ -274,11 +353,21 @@ class ApprovalBroker:
 
         if request.requested_lifetime not in ENABLED_APPROVAL_LIFETIMES:
             raise ValueError(f"approval lifetime is not enabled: {request.requested_lifetime}")
+        binding = (
+            self._binding(request.session_id, request.run_id, surface)
+            if surface == "im:qq"
+            else None
+        )
+        fingerprint = request_fingerprint(request)
         assessment = self._risk_policy.assess(request) if self._risk_policy is not None else None
         lock = self._session_lock(request.session_id)
         immediate = False
         with lock:
-            mode_state = self.mode_state(request.session_id, request.run_id)
+            if request.status != "pending" or request._event.is_set():
+                raise ApprovalRequestStaleError("approval request is no longer pending")
+            if getattr(request, "_approval", None) is not None:
+                raise ValueError(f"duplicate approval request: {request.request_id}")
+            mode_state, source = self._effective_policy(request.session_id, request.run_id)
             # Serialize registration with cancel_run. It may have drained the pending
             # set while this worker was assessing risk or resolving the current mode.
             control = ToolInvocationControl.current()
@@ -286,24 +375,28 @@ class ApprovalBroker:
                 control.check_cancelled()
             request.approval_mode = mode_state.mode
             request.approval_mode_version = mode_state.version
-            request.approval_mode_source = (
-                "request" if (request.session_id, request.run_id) in self._run_modes else "session"
-            )
+            request.approval_mode_source = source
+            key = (request.session_id, request.run_id)
+            with self._lock:
+                request._approval = _RequestBinding(
+                    fingerprint,
+                    mode_state if source == "request" else None,
+                    binding,
+                    self._live_runs.setdefault(key, threading.Event()),
+                )
             request.risk_assessment = assessment
             automatic = (
                 self.automatic if mode_state.mode in {"auto_review", "full_access"} else None
             )
-            if automatic is not None:
-                if self.is_companionship(request.session_id):
-                    request.approval_mode_source = "global"
-                with self._lock:
-                    if request.request_id in self._pending:
-                        raise ValueError(f"duplicate approval request: {request.request_id}")
-                    self._pending[request.request_id] = request
-                    listeners = tuple(self._listeners)
-            elif surface is not None and not self.surface_available(
-                request.session_id, request.run_id, surface
+            manual_surface = surface
+            # A new reply segment cannot acquire an existing proposal. Check
+            # registration again under the session lock after preparing it.
+            if surface not in {None, "desktop_chat"} and (
+                binding is None or self._run_surfaces.get(key) is not binding
             ):
+                manual_surface = ""
+            if manual_surface == "" and (automatic is None or surface == "im:qq"):
+                automatic = None
                 immediate = True
                 request._decision = request.cancelled_decision()
                 request.status = "cancelled"
@@ -311,7 +404,9 @@ class ApprovalBroker:
                 request._event.set()
                 with self._lock:
                     listeners = tuple(self._listeners)
-            elif mode_state.mode == "session_auto" or self._has_turn_grant(request):
+            elif automatic is None and (
+                mode_state.mode == "session_auto" or self._has_turn_grant(request)
+            ):
                 immediate = True
                 if assessment is not None and assessment.catastrophic:
                     decision = request.cancelled_decision()
@@ -343,13 +438,13 @@ class ApprovalBroker:
                 return automatic.decide(
                     request,
                     timeout=timeout_seconds,
-                    publish=lambda: self._notify(listeners, request),
+                    publish=lambda: self._notify(listeners, request, surface=manual_surface),
                     policy_current=lambda: self.policy_current(request),
                     manual_fallback=lambda status, review: self._manual_fallback(
                         request,
                         status,
                         review,
-                        surface=surface,
+                        surface=manual_surface,
                         timeout_seconds=timeout_seconds,
                         listeners=listeners,
                     ),
@@ -357,7 +452,7 @@ class ApprovalBroker:
             finally:
                 with self._lock:
                     self._pending.pop(request.request_id, None)
-        self._notify(listeners, request)
+        self._notify(listeners, request, surface=manual_surface)
         if immediate:
             return request._decision
 
@@ -374,6 +469,9 @@ class ApprovalBroker:
         listeners: tuple[Callable[[dict[str, object]], None], ...],
     ) -> bool:
         """Hand the same action to the existing human flow, without a terminal gap."""
+        binding = request._approval.surface
+        if surface == "" or (binding is not None and not binding.current()):
+            return False
         with self._session_lock(request.session_id):
             if (
                 self.is_companionship(request.session_id)
@@ -386,13 +484,6 @@ class ApprovalBroker:
                 if self._pending.get(request.request_id) is not request:
                     return False
                 assert request is not None
-                # Auto review itself needs no surface. A fallback must have the
-                # same real human route as ordinary manual approval.
-                if (
-                    surface not in {None, "desktop_chat"}
-                    and self._run_surfaces.get((request.session_id, request.run_id)) != surface
-                ):
-                    return False
                 request.approval_mode = "per_request"
                 request.decision_source = None
                 request.review_fallback = status
@@ -400,7 +491,7 @@ class ApprovalBroker:
                 request.review_context = None
                 request.status = "pending"
                 request.version += 1
-        self._notify(listeners, request)
+        self._notify(listeners, request, surface=surface)
         self._wait_for_decision(request, timeout_seconds=timeout_seconds)
         return True
 
@@ -473,6 +564,7 @@ class ApprovalBroker:
                 if (
                     request is None
                     or (expected_version is not None and request.version != expected_version)
+                    or (decision.approved and not request._approval.matches(request))
                     or not self._matches_pending(
                         request,
                         session_id=session_id,
@@ -490,6 +582,10 @@ class ApprovalBroker:
                         or current.mode != "per_request"
                         or current.version != grant.mode_version
                         or (key in self._run_modes) != (grant.mode_source == "request")
+                        or (
+                            grant.mode_source == "request"
+                            and current is not request._approval.override
+                        )
                     ):
                         return False
                     self._turn_grants.setdefault(key, set()).add(grant)
@@ -530,10 +626,11 @@ class ApprovalBroker:
                         lifetime="once",
                     )
                     or request.version != expected_request_version
+                    or not request._approval.matches(request)
                 ):
                     raise ApprovalRequestStaleError("approval request is no longer pending")
             assert request is not None
-            if (session_id, run_id) in self._run_modes:
+            if request.approval_mode_source != "session" or (session_id, run_id) in self._run_modes:
                 raise ApprovalRequestStaleError("本次请求使用独立权限配置，请选择仅本次允许。")
             pending_request = cast(Any, request)
             if precondition is not None:
@@ -572,20 +669,17 @@ class ApprovalBroker:
         return state
 
     def cancel_run(self, session_id: str, run_id: str) -> None:
-        with self._session_lock(session_id):
-            with self._lock:
-                self._run_surfaces.pop((session_id, run_id), None)
-                self._turn_grants.pop((session_id, run_id), None)
-            self._cancel_session_requests(session_id, lambda item: item.run_id == run_id)
+        self.unregister_surface_run(session_id, run_id)
+
+    def _retire_run_locked(self, key: tuple[str, str]) -> None:
+        self._turn_grants.pop(key, None)
+        ended = self._live_runs.pop(key, None)
+        if ended is not None:
+            ended.set()
 
     def finish_run(self, session_id: str, run_id: str) -> None:
         """Retire grants even when the run completed without cancellation."""
-        with self._session_lock(session_id):
-            with self._lock:
-                self._turn_grants.pop((session_id, run_id), None)
-            self._cancel_session_requests(
-                session_id, lambda item: item.run_id == run_id and hasattr(item, "turn_scope")
-            )
+        self.cancel_run(session_id, run_id)
         if self.automatic is not None:
             self.automatic.finish_run(session_id, run_id)
 
@@ -600,9 +694,9 @@ class ApprovalBroker:
 
         with self._session_lock(session_id):
             with self._lock:
-                for key in list(self._turn_grants):
+                for key in set(self._turn_grants).union(self._live_runs):
                     if key[0] == session_id:
-                        self._turn_grants.pop(key)
+                        self._retire_run_locked(key)
             self._cancel_session_requests(session_id, lambda _item: True)
 
     def _cancel_session_requests(
@@ -673,7 +767,8 @@ class ApprovalBroker:
             request
             for request in self._pending.values()
             if request.session_id == session_id
-            and (session_id, request.run_id) not in getattr(self, "_run_modes", {})
+            and request.approval_mode_source == "session"
+            and (session_id, request.run_id) not in self._run_modes
             and request.approval_mode == "per_request"
             and request.request_id != exclude_request_id
             and not request._event.is_set()
@@ -743,8 +838,15 @@ class ApprovalBroker:
     def _notify(
         listeners: tuple[Callable[[dict[str, object]], None], ...],
         request: Any,
+        *,
+        surface: str | None = None,
     ) -> None:
         payload = request.to_dict()
+        if surface is not None:
+            payload["approval_surface"] = surface
+            binding = request._approval.surface
+            if binding is not None and binding.route_id is not None:
+                payload["approval_route_id"] = binding.route_id
         for listener in listeners:
             try:
                 listener(payload)

@@ -7,9 +7,12 @@
 | 核对的问题 | 事实来源与边界 |
 | --- | --- |
 | 这次能看到哪些工具 | [工厂][py:make_default_registry]按已接入的服务组装工具。[注册表][py:ToolRegistry]拒绝重名，检查参数定义。[对话层][py:ContextBuilder.current_tool_specs]再按入口和模型能力筛选，例如禁用工具的语音请求、缺少图片能力的请求。[能力目录][py:ToolRegistry.render_capability_catalog]按本次公开集合分组，调用仍用扁平工具名。 |
+| 新工具怎样接入 | 每个工具用 `tool_access` [声明权限][py:access_policy]。同一策略覆盖整个工具时只声明一次。只有操作之间的权限要求有差异时，才按 `action` 或 `operation` 分组并覆盖全部枚举值。漏声明、未知策略或分组不全时拒绝注册。普通查询无需审批。 |
 | 哪项请求能进入审批 | [对话层逐项校验][py:ToolProposals.finalize_tool_calls]身份、参数对象和公开字段。缺少身份或同批重复 ID 的项记为模型输出拒绝。身份齐全但参数非法的项保留请求与拒绝结果，跳过执行和审批。其他合法项可继续。 |
-| 谁提供执行身份 | [宿主注入][py:ToolProposals.tool_args_with_invocation_context]会话、运行、入口及工具所需的授权账本等上下文，忽略模型自填的保留字段。[注册表调用][py:ToolRegistry.invoke]在工具入口再按 Draft 7 校验公开参数，路径、归属和权限由对应能力核实。 |
+| 谁提供执行身份 | [宿主注入][py:ToolProposals.tool_args_with_invocation_context]会话、运行、入口及工具所需的授权账本等上下文，忽略模型自填的保留字段。[注册表调用][py:ToolRegistry.invoke]再按 Draft 7 校验公开参数，按声明绑定审批类型。路径、归属和权限由对应能力核实。 |
 | 是否已派发 | [对话层][py:ToolBatch.execute]先记录可配对的请求，再按预算选出可执行项。[派发前复核][py:ConversationInputs.dispatch]可因新插话撤下尚未派发的调用。已派发的工作可能继续生效。[批执行器][py:ToolBatchExecutor.execute]只合并相邻、明确声明可并行的读取，按请求顺序收集结果。 |
+
+交给工作线程前，宿主按本次运行最新采纳的输入[固定这批调用的来源][py:InvocationOrigin.capture]。产品更新、记忆维护和陪伴控制需要本人请求时，不向前借用更早的真人发言。定时任务能在桌面展示、提醒能发到 QQ，都不能证明由本人发起。后续采纳的插话只影响新调用。见[待采纳与跨端插话回归][origin-tests]。
 
 同一会话内，`tool_call_request` 和 `tool_call_result` 用 `run_id` 与宿主生成的 `event_tool_call_id` 配对。模型协议使用 `tool_call_id`，旧记录可能只有这项，跨运行可重名。命令审批明细里的 `tool_call_id` 接收宿主生成的调用标识。审批的 `request_id` 标识一次决定，[命令进程][commands]另有 `process_id`。同一轮里的多项操作分别核对。
 
@@ -17,7 +20,9 @@
 
 ## 谁在等谁批准
 
-[审批中心][py:ApprovalBroker.request]保存当前实例的待处理请求。文件、命令、桌面应用、社交评论和记忆维护使用各自的操作明细。[有效模式][py:ApprovalBroker.mode_state]在普通会话优先取受信的本次运行设置，再读会话设置。自主陪伴单独读取全局策略。请求默认只批准这一次。只有显示可复用范围的电脑操作请求才提供本次任务选项。
+文件、命令、桌面应用、电脑操作、社交评论和记忆维护各自准备操作明细，经[公共审批入口][py:request_approval]核对类型与可信途径，交给[审批中心][py:ApprovalBroker.request]。桌面聊天与已绑定本人的 QQ 私聊适用相同策略。执行前[复核原决定][py:ApprovalBroker.decision_current]，动作、策略归属或版本改变，运行结束或原绑定失效，都不能沿用旧批准。见[目标与授权变更回归][approval-tests]。
+
+[有效模式][py:ApprovalBroker.mode_state]在普通会话优先取受信的本次运行设置，再读会话设置。自主陪伴单独读取全局策略。请求默认只批准这一次。只有显示可复用范围的电脑操作请求才提供本次任务选项。
 
 | 模式 | 如何决定 |
 | --- | --- |
@@ -26,7 +31,7 @@
 | 自动审查 `auto_review` | 基于[按实际采纳时点整理的记录][py:visible_review_transcript]审查具体动作。普通会话有人工入口且策略仍有效时，非最高风险的拒绝、审查失败或超时可以[转回同一请求][py:ApprovalBroker._manual_fallback]，保留审查原因。自主陪伴不转人工。 |
 | 自主陪伴完全访问 `full_access` | [自动决策][py:AutomaticApprovals.decide]仍核对策略版本并拦截灾难性风险。普通会话的模式设置接口不提供这一档。 |
 
-[桌面审批区][dock]按当前会话、活动运行和待决状态选卡片。`reviewing` 表示正在审查，人工操作针对 `pending`。[QQ 交互][py:IMApprovalService.handle]还核对原绑定、请求版本并消费一次性操作。两端操作[同一个待决请求][py:ApprovalBroker.decide]，先完成的一方生效。过期按钮无法再次批准。[同时批准并切换模式][py:ApprovalBroker.decide_and_enable_session_auto]还校验请求和会话模式两个版本。
+[桌面审批区][dock]按当前会话、活动运行和待决状态选卡片。`reviewing` 表示正在审查，人工操作针对 `pending`。桌面和 QQ 都按会话、运行、请求、类型及展示时的请求版本提交决定。[QQ 交互][py:IMApprovalService.handle]还核对原绑定并消费一次性操作。审查转人工时仍用原请求的去向，插话不会转移旧卡。两端操作[同一个待决请求][py:ApprovalBroker.decide]，先完成的一方生效。旧卡不能批准新版本。[同时批准并切换模式][py:ApprovalBroker.decide_and_enable_session_auto]另查会话模式版本。
 
 重连时从[运行快照][runs]核对当前实例的审批和进程。[停止执行][lifecycle]会分别取消待决审批、请求终止受管命令，已经产生的外部变化仍需逐项核实。对符合条件的自动审查结果，[重新审查授权][py:AutomaticApprovals.reauthorize]只允许同一动作再审一次，原操作不会随之执行。电脑操作的观察不能跨运行复用，新运行先观察再申请，不提供按旧动作重新审查的入口。
 
@@ -51,6 +56,9 @@
 
 [py:make_default_registry]: ../../../agent/src/agent/tools/factory.py
 [py:ToolRegistry]: ../../../agent/src/agent/tools/registry.py
+[py:access_policy]: ../../../agent/src/agent/tools/access.py
+[py:InvocationOrigin.capture]: ../../../agent/src/agent/approvals/origin.py
+[origin-tests]: ../../../agent/tests/test_tool_invocation_origin.py
 [py:ContextBuilder.current_tool_specs]: ../../../agent/src/agent/conversation_engine/context.py
 [py:ToolRegistry.render_capability_catalog]: ../../../agent/src/agent/tools/registry.py
 [py:ToolProposals.finalize_tool_calls]: ../../../agent/src/agent/conversation_engine/calls.py
@@ -65,6 +73,9 @@
 [py:test_followup_changes_active_sampling_or_prevents_dispatch]: ../../../agent/tests/test_conversation_steering.py
 [batch-tests]: ../../../agent/tests/test_tool_batch_executor.py
 [py:ApprovalBroker.request]: ../../../agent/src/agent/approvals/broker.py
+[py:request_approval]: ../../../agent/src/agent/approvals/dispatch.py
+[py:ApprovalBroker.decision_current]: ../../../agent/src/agent/approvals/broker.py
+[approval-tests]: ../../../agent/tests/test_approval_contract.py
 [py:ApprovalBroker.mode_state]: ../../../agent/src/agent/approvals/broker.py
 [py:visible_review_transcript]: ../../../agent/src/agent/approvals/reviewer.py
 [py:ApprovalBroker._manual_fallback]: ../../../agent/src/agent/approvals/broker.py

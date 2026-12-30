@@ -127,6 +127,7 @@ class BoundedModel:
 
 
 class FixtureTool:
+    tool_access = "query"
     name: ClassVar[str] = "checkpoint_fixture"
     description: ClassVar[str] = (
         "Read the synthetic status fixture once when explicitly requested. "

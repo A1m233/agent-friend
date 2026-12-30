@@ -104,6 +104,7 @@ from memory import ConversationFragment, MemoryContext
 class EchoTool:
     """简单回声 tool：原样返回输入文本。"""
 
+    tool_access = "query"
     name: ClassVar[str] = "echo"
     description: ClassVar[str] = "回声工具：原样返回输入文本，便于测试。"
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -123,6 +124,7 @@ class EchoTool:
 class FailingTool:
     """总是抛异常的 tool。"""
 
+    tool_access = "query"
     name: ClassVar[str] = "fail_tool"
     description: ClassVar[str] = "总是失败的工具，测试错误兜底路径。"
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -135,6 +137,7 @@ class FailingTool:
 
 
 class UserActionRequiredTool:
+    tool_access = "service"
     name: ClassVar[str] = "user_action_required"
     description: ClassVar[str] = "需要用户先完成外部动作。"
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
@@ -148,6 +151,7 @@ class UserActionRequiredTool:
 
 
 class ApprovalDeniedTool:
+    tool_access = "service"
     name: ClassVar[str] = "approval_denied"
     description: ClassVar[str] = "模拟用户拒绝后未执行的工具。"
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
@@ -167,6 +171,7 @@ class ApprovalDeniedTool:
 class SpyRecallTool:
     """记录 ``recall_past_chats`` 的真实 invoke 入参，验证隐藏上下文注入。"""
 
+    tool_access = "query"
     name: ClassVar[str] = "recall_past_chats"
     description: ClassVar[str] = "回忆过去和这位用户聊过的事。"
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -185,6 +190,7 @@ class SpyRecallTool:
 class SpySocialSearchTool:
     """记录 social_search 的真实入参，验证 session id 只在执行期注入。"""
 
+    tool_access = "query"
     name: ClassVar[str] = "social_search"
     description: ClassVar[str] = "搜索平台内容。"
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -251,6 +257,7 @@ class _DirectBilibiliConnector:
 class SpySocialAuthRequestTool:
     """记录授权请求的可信 origin 注入，不执行任何登录动作。"""
 
+    tool_access = "interaction"
     name: ClassVar[str] = "request_social_auth"
     description: ClassVar[str] = "创建等待电脑端确认的登录请求。"
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -272,6 +279,7 @@ class SpySocialAuthRequestTool:
 
 
 class SwitchModelTool:
+    tool_access = "service"
     name: ClassVar[str] = "switch_model_for_test"
     description: ClassVar[str] = "切换测试会话模型。"
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
@@ -1905,12 +1913,12 @@ def test_reused_provider_tool_call_id_gets_unique_event_ids(tmp_path: Path) -> N
     ]
 
 
-@pytest.mark.parametrize("source", ["desktop", "qq", "system", "scheduled", "unknown"])
+@pytest.mark.parametrize("source", ["desktop", "qq", "system", "scheduled", "unknown", "voice"])
 def test_app_update_binds_real_user_surface_and_keeps_context_private(
     tmp_path: Path, source: str
 ) -> None:
     from agent.product_info import ProductInfoService
-    from agent.system_prompt import DESKTOP_CHAT_SURFACE
+    from agent.system_prompt import DESKTOP_CHAT_SURFACE, VOICE_CALL_SURFACE
     from agent.tools.builtin.product_info.update import ManageAppUpdateTool
 
     tool = ManageAppUpdateTool(ProductInfoService(cache_path=tmp_path / "releases.json"))
@@ -1944,6 +1952,8 @@ def test_app_update_binds_real_user_surface_and_keeps_context_private(
     )
     conv = _make_conversation(tmp_path, fake_llm=fake, registry=ToolRegistry([tool]))
     surface = IM_QQ_SURFACE if source == "qq" else DESKTOP_CHAT_SURFACE
+    if source == "voice":
+        surface = VOICE_CALL_SURFACE
     destination = "qq|bind|c2c|owner|session" if source == "qq" else None
     if source == "system":
         stream = conv.dispatch_system_turn(
@@ -2038,6 +2048,7 @@ def test_recovery_tool_receives_hidden_current_session_without_persisting_it(
     tmp_path: Path,
 ) -> None:
     class SpyRecoveryTool:
+        tool_access = "query"
         name: ClassVar[str] = "recover_tool_result"
         description: ClassVar[str] = "recover a prior result"
         parameters_schema: ClassVar[dict[str, Any]] = {
@@ -2126,6 +2137,7 @@ def test_mid_tool_compaction_failure_keeps_completed_call_without_replay(tmp_pat
             raise LLMTransientProviderError("summary unavailable")
 
     class LargeResultTool:
+        tool_access = "query"
         name: ClassVar[str] = "large_result"
         description: ClassVar[str] = "Produce a deterministic result"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
@@ -2173,6 +2185,7 @@ def test_recoverable_result_is_pinned_unless_recovery_tool_is_registered(
     tmp_path: Path,
 ) -> None:
     class ReadTool:
+        tool_access = "query"
         name: ClassVar[str] = "read_test"
         description: ClassVar[str] = "read"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}
@@ -2181,6 +2194,7 @@ def test_recoverable_result_is_pinned_unless_recovery_tool_is_registered(
             return ToolResult("large read result")
 
     class RecoverySurface:
+        tool_access = "query"
         name: ClassVar[str] = "recover_tool_result"
         description: ClassVar[str] = "recover"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}
@@ -2633,6 +2647,7 @@ def test_web_search_result_authorizes_web_fetch_only_within_same_turn(tmp_path: 
     )
 
     class SearchTool:
+        tool_access = "query"
         name: ClassVar[str] = "web_search"
         description: ClassVar[str] = "test search"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}
@@ -2711,6 +2726,7 @@ def test_public_evidence_survives_conversation_restart_for_next_open(tmp_path: P
     evidence = make_public_evidence(target, source="web_search_result", label="source")
 
     class SearchTool:
+        tool_access = "query"
         name: ClassVar[str] = "web_search"
         description: ClassVar[str] = "test search"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}
@@ -2793,6 +2809,7 @@ def test_edit_resend_does_not_restore_evidence_from_rewritten_branch(tmp_path: P
     evidence = make_public_evidence(target, source="web_search_result")
 
     class SearchTool:
+        tool_access = "query"
         name: ClassVar[str] = "web_search"
         description: ClassVar[str] = "test search"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}
@@ -2891,6 +2908,7 @@ def test_each_time_sensitive_tool_reads_fresh_action_time_without_prompt_clock(
     seen_args: list[dict[str, Any]] = []
 
     class CaptureTodoTool:
+        tool_access = "service"
         name: ClassVar[str] = "todo_manage"
         description: ClassVar[str] = "capture runtime"
         parameters_schema: ClassVar[dict[str, Any]] = {"type": "object"}
@@ -3137,13 +3155,16 @@ def test_unavailable_filesystem_approval_only_advises_after_changed_requests(
             tmp_path,
             fake_llm=fake,
             registry=ToolRegistry([tool]),
-        ).stream("检查本地安装包")
+        ).stream("检查本地安装包", run_id="no-filesystem-broker")
     )
 
     results = [event for event in events if isinstance(event, ToolCallResult)]
     done = next(event for event in events if isinstance(event, TurnDone))
     assert len(results) == 3
     assert all(event.is_error for event in results)
+    assert all(
+        json.loads(event.text)["error"] == "approval_surface_unavailable" for event in results
+    )
     assert done.stop_reason == "end_turn"
     assert done.total_tool_calls == 3
     assert any(

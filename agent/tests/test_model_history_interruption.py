@@ -84,6 +84,7 @@ class _CrashStore(JsonlSessionStore):
 
 
 class _Probe:
+    tool_access = "query"
     name: ClassVar[str] = "read_probe"
     description: ClassVar[str] = "Read a named probe."
     execution_kind: ClassVar[str] = "parallel_read"

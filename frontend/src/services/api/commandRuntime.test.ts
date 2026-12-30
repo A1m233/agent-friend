@@ -28,7 +28,7 @@ describe("command approval decision API", () => {
     post.mockResolvedValue({ accepted: true, approval: decided });
     await expect(commandRuntimeApi.decide(request, allow)).resolves.toEqual(decided);
     expect(post).toHaveBeenCalledExactlyOnceWith("/v1/approvals/approval%2Fa/command-decision", {
-      session_id: "session-a", run_id: "run-a", allow, lifetime: "once",
+      session_id: "session-a", run_id: "run-a", allow, lifetime: "once", expected_version: 1,
     });
   });
 
@@ -46,7 +46,17 @@ describe("command approval decision API", () => {
     post.mockResolvedValue({ accepted: true, approval: { ...application, status: "approved" } });
     await commandRuntimeApi.decide(application, true);
     expect(post).toHaveBeenCalledExactlyOnceWith("/v1/approvals/approval%2Fa/application-decision", {
-      session_id: "session-a", run_id: "run-a", allow: true, lifetime: "once",
+      session_id: "session-a", run_id: "run-a", allow: true, lifetime: "once", expected_version: 1,
+    });
+  });
+
+  it("binds a social rejection to the displayed version", async () => {
+    const social = { ...request, kind: "social_comment" as const, version: 3,
+      details: { account_uid: "1", bvid: "BV1", text: "test", parent_id: null, mentions: [] } };
+    post.mockResolvedValue({ accepted: true, approval: { ...social, status: "denied", version: 4 } });
+    await commandRuntimeApi.decide(social, false);
+    expect(post).toHaveBeenCalledExactlyOnceWith("/v1/approvals/approval%2Fa/social-decision", {
+      session_id: "session-a", run_id: "run-a", allow: false, lifetime: "once", expected_version: 3,
     });
   });
 
@@ -83,7 +93,7 @@ describe("command approval decision API", () => {
     post.mockResolvedValue({ accepted: true, approval: { ...memory, status: "approved" } });
     await commandRuntimeApi.decide(memory, true);
     expect(post).toHaveBeenCalledExactlyOnceWith("/v1/approvals/approval%2Fa/memory-decision", {
-      session_id: "session-a", run_id: "run-a", allow: true, lifetime: "once",
+      session_id: "session-a", run_id: "run-a", allow: true, lifetime: "once", expected_version: 1,
     });
   });
 });

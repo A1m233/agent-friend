@@ -127,6 +127,18 @@ _REMINDER_SCHEDULE_SCHEMA: dict[str, Any] = {
 
 
 class TodoManageTool:
+    tool_access: ClassVar[dict[str, str]] = {
+        "list": "query",
+        "get": "query",
+        "create": "service",
+        "update": "service",
+        "complete": "service",
+        "cancel": "service",
+        "reopen": "service",
+        "add_reminder": "service",
+        "update_reminder": "service",
+        "remove_reminder": "service",
+    }
     name: ClassVar[str] = "todo_manage"
     execution_kind: ClassVar[str] = "serial"
     timeout_seconds: ClassVar[float] = 10.0

@@ -1,0 +1,19 @@
+launch_desktop_application · description ×4
+- 启动受现有审批模式约束且不受命令沙箱限制。
++ 启动按当前运行的授权策略审批，不受命令沙箱限制。桌面聊天和已绑定本人的 QQ 私聊都可申请，是否允许以本次审批结果为准。
+
+launch_desktop_application · approval_surface_unavailable
+- 本次未确认打开成功；检查目标、平台或授权状态，不要绕过该限制。
++ 当前运行没有可用的授权途径，未发出启动请求。请说明限制，不要绕过审批。
+
+exec_command · approval_surface_unavailable
+- 当前入口不能展示命令授权，请在桌面聊天中继续。
++ 当前运行没有可用的授权途径，未执行命令。
+
+request_filesystem_access · approval_surface_unavailable
+- 当前入口不能展示本地文件授权，请在桌面聊天中继续。
++ 当前运行没有可用的授权途径，未授予文件访问权限。
+
+request_social_auth · status ×2，缺少可信回传目标或缺少来源，登录提示原文保留
+- invalid_arguments
++ approval_surface_unavailable

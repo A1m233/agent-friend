@@ -18,6 +18,7 @@ class FilesystemApprovalDecisionBody(BaseModel):
 
     session_id: str = Field(min_length=1)
     run_id: str = Field(min_length=1)
+    expected_version: int = Field(ge=1, strict=True)
     approved_permissions: dict[str, list[PermissionName]] = Field(default_factory=dict)
     approved_action_ids: list[str] = Field(default_factory=list)
 
@@ -57,6 +58,13 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             session_id=body.session_id,
             run_id=body.run_id,
             expected_kind="filesystem",
+            expected_version=body.expected_version,
         ):
-            raise HTTPException(status_code=404, detail="approval request not pending")
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": "approval_request_stale",
+                    "message": "这项授权已处理或已失效，请查看当前任务状态。",
+                },
+            )
         return {"accepted": True}

@@ -16,6 +16,7 @@ from typing import Any
 from jsonschema import Draft7Validator, FormatChecker
 from jsonschema.exceptions import ValidationError
 
+from .access import AccessPolicy, ToolAccess, access_policy
 from .errors import ToolDuplicateError, ToolNotFoundError
 from .identity import ToolId, tool_id_from_implementation
 from .protocol import Tool, ToolResult
@@ -59,6 +60,7 @@ class ToolRegistry:
 
     def __init__(self, tools: list[Tool]) -> None:
         self._tools: dict[str, Tool] = {}
+        self._access: dict[str, AccessPolicy] = {}
         self._tool_ids: dict[str, ToolId] = {}
         self._validators: dict[str, Draft7Validator] = {}
         for t in tools:
@@ -66,12 +68,23 @@ class ToolRegistry:
                 raise ToolDuplicateError(f"工具名重复: {t.name!r}")
             Draft7Validator.check_schema(t.parameters_schema)
             tool_id = tool_id_from_implementation(t)
+            self._access[t.name] = access_policy(t)
             self._tools[t.name] = t
             self._tool_ids[t.name] = tool_id
             self._validators[t.name] = Draft7Validator(
                 t.parameters_schema,
                 format_checker=FormatChecker(),
             )
+
+    def access_for(self, name: str, args: dict[str, Any]) -> ToolAccess:
+        """Resolve access for a validated call without consulting model-supplied metadata."""
+        if name not in self._access:
+            raise ToolNotFoundError(f"未注册的工具: {name!r}")
+        policy = self._access[name]
+        if isinstance(policy, ToolAccess):
+            return policy
+        key, choices = policy
+        return choices[args[key]]
 
     def all_tools(self) -> list[Tool]:
         """返回所有已注册工具的列表（按构造时的插入顺序）。"""
@@ -167,12 +180,22 @@ class ToolRegistry:
         validation_error = self.validate(name, args)
         if validation_error is not None:
             return validation_error
+        from ..approvals.dispatch import approval_scope
         from ..tool_runtime.control import ToolInvocationControl
 
         control = ToolInvocationControl.current()
         if control is not None:
             control.check_cancelled()
-        return tool.invoke(args)
+        with approval_scope(self.access_for(name, args).approval_kind, args) as ready:
+            if not ready:
+                return ToolResult(
+                    text=json.dumps(
+                        {"status": "failed", "error_code": "missing_execution_identity"}
+                    ),
+                    is_error=True,
+                    meta={"executed": False},
+                )
+            return tool.invoke(args)
 
     def validate(self, name: str, args: dict[str, Any]) -> ToolResult | None:
         """Validate model-visible arguments without invoking the tool.

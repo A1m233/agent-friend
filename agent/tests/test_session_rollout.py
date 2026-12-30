@@ -116,6 +116,7 @@ class _ToolLoopLLM:
 
 
 class _CountingEcho:
+    tool_access = "query"
     name: ClassVar[str] = "counting_echo"
     description: ClassVar[str] = "Echo once."
     parameters_schema: ClassVar[dict[str, Any]] = {

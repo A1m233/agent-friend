@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from agent.sessions.errors import SessionNotFoundError
+from agent.sessions.manager import SessionManager
 from agent.sessions.reading import EventFilter, session_reader
 
 from agent import Event, JsonlSessionStore, Session
@@ -32,19 +33,33 @@ def test_creation_read_reuses_only_the_original_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = history(tmp_path, count=1)
+    manager = SessionManager(store)
     original = store.reader.created_at("one")
     with monkeypatch.context() as patch:
         if store._path("one").stat().st_ino:
             patch.setattr(store, "session_head", forbidden)
         assert store.reader.created_at("one") == original
+        assert not manager.is_inner("one")
     store.append_events("one", [Event("user_message", "u1", datetime.now(UTC), {"content": "y"})])
     assert store.reader.created_at("one") == original
     store.delete("one")
     with pytest.raises(SessionNotFoundError):
         store.reader.created_at("one")
+    with pytest.raises(SessionNotFoundError):
+        manager.is_inner("one")
     later = original + timedelta(seconds=1)
-    store.create(Session.new("New", "default", "test/model", session_id="one", created_at=later))
+    store.create(
+        Session.new(
+            "New",
+            "default",
+            "test/model",
+            session_id="one",
+            created_at=later,
+            origin_kind="inner_world",
+        )
+    )
     assert store.reader.created_at("one") == later
+    assert manager.is_inner("one")
 
 
 def test_cold_bootstrap_streams_once_and_warm_points_deserialize_only_targets(

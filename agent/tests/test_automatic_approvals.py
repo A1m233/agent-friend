@@ -252,6 +252,17 @@ def test_policy_change_during_review_aborts(tmp_path: Path) -> None:
     assert item.status == "aborted"
 
 
+def test_reauthorization_rejects_a_mutated_action(tmp_path: Path) -> None:
+    broker = ApprovalBroker()
+    broker.is_companionship = lambda _: True
+    broker.automatic = AutomaticApprovals(policy=lambda: ("auto_review", 1), review=deny)
+    item = request(tmp_path / "note")
+    assert not broker.request(item, timeout_seconds=1).approved
+    item.items = request(tmp_path / "other").items
+    with pytest.raises(ValueError, match="stale"):
+        broker.automatic.reauthorize(item.request_id, "session", expected_version=item.version)
+
+
 def test_reviewer_uses_only_security_context_and_bounded_inspection(tmp_path: Path) -> None:
     seen = []
 

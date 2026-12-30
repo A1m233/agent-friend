@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
 import pytest
 from agent.runtime import AgentRuntime, RunOutcome, UserEvent
+from agent.session_requests.errors import InputTargetChanged
 from agent.system_prompt import DESKTOP_CHAT_SURFACE, IM_QQ_SURFACE, InteractionSurfaceId
 from agent.tools.builtin.social_platforms import (
     RequestSocialAuthTool,
@@ -34,11 +37,12 @@ from agent.tools.builtin.social_platforms import (
     SocialSearchTool,
 )
 from agent_bridge.assembly import BridgeRuntime
-from agent_bridge.protocols.im.provider import OutboundSendResult
+from agent_bridge.protocols.im.runtime import IMRuntime
 from agent_bridge.routes.social_auth import register_routes
 from agent_bridge.social_auth import SocialAuthOrchestrator
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from test_im_approvals import Harness
 
 from agent import (
     BUILTIN_DEFAULT_PERSONA_ID,
@@ -78,11 +82,14 @@ class _Connector:
         self.authenticated = False
         self.search_calls = 0
         self.read_calls = 0
+        self.on_resume: Callable[[], None] | None = None
 
     def search(self, request: SocialSearchRequest) -> SocialSearchResponse:
         self.search_calls += 1
         if not self.authenticated:
             raise SocialAuthRequiredError("fixture credential is absent")
+        if self.on_resume:
+            self.on_resume()
         return SocialSearchResponse(
             candidates=(
                 SocialSearchCandidate(
@@ -171,33 +178,48 @@ class _ScriptedLLM:
         yield from events
 
 
-class _IMRuntime:
-    def __init__(self) -> None:
-        self.sent: list[tuple[str, str]] = []
-        self.created_at = datetime.now(UTC)
+@pytest.fixture
+async def qq_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Harness, IMRuntime]:
+    harness = Harness(tmp_path)
+    monkeypatch.setattr(harness.provider, "status", lambda: "active", raising=False)
+    im = IMRuntime(
+        router=cast(Any, None),
+        credentials=cast(Any, None),
+        resume_base_dir=tmp_path,
+        state_store=harness.state,
+        approvals=harness.service,
+    )
+    im._event_loop = asyncio.get_running_loop()
+    im._providers[("qq", "owner")] = harness.typed_provider
+    return harness, im
 
-    def presence_snapshots(self) -> tuple[SimpleNamespace, ...]:
-        return (
-            SimpleNamespace(
-                session_id="im:qq:chat",
-                destination_id="qq|bind|c2c|chat|im:qq:chat",
-                binding_id="original",
-                session_created_at=self.created_at,
-            ),
+
+async def test_continuation_route_is_cancelled_on_rebind_and_cannot_be_reopened(
+    qq_runtime: tuple[Harness, IMRuntime],
+) -> None:
+    harness, im = qq_runtime
+    binding = harness.state.get_binding(harness.key)
+    assert binding is not None
+    cancelled = threading.Event()
+
+    def route(run_id: str) -> AbstractContextManager[None]:
+        return im.continuation_route(
+            session_id="session",
+            destination_id="qq|owner|c2c|owner|session",
+            origin_binding=(binding.binding_id, harness.created_at),
+            run_id=run_id,
+            cancel=cancelled.set,
         )
 
-    def send_proactive(
-        self,
-        destination_id: str,
-        text: str,
-        *,
-        expected_binding_id: str,
-        expected_created_at: datetime,
-    ) -> OutboundSendResult:
-        assert expected_binding_id == "original"
-        assert expected_created_at == self.created_at
-        self.sent.append((destination_id, text))
-        return OutboundSendResult("delivered")
+    with route("interrupted"):
+        assert harness.broker.trusted_route("session", "interrupted", "im:qq")
+        harness.state.set_binding(harness.key, "other")
+        assert cancelled.is_set()
+        assert not harness.broker.trusted_route("session", "interrupted", "im:qq")
+    harness.state.set_binding(harness.key, "session")
+    with pytest.raises(InputTargetChanged), route("queued"):
+        pytest.fail("a queued continuation must not follow a replacement binding")
+    assert not harness.broker.trusted_route("session", "queued", "im:qq")
 
 
 def _tool_call(call_id: str, name: str, args: dict[str, Any]) -> list[LLMStreamEvent]:
@@ -271,14 +293,15 @@ def _approval_client(orchestrator: SocialAuthOrchestrator) -> TestClient:
         ),
         (
             IM_QQ_SURFACE,
-            "qq|bind|c2c|chat|im:qq:chat",
+            "qq|owner|c2c|owner|session",
             "需要登录；请回运行 agent-friend 的电脑端确认，不能在 QQ 内授权。",
             '<surface type="im" provider="qq" />',
         ),
     ],
 )
-def test_controlled_auth_e2e_reaches_original_goal_without_user_continue(
+async def test_controlled_auth_e2e_reaches_original_goal_without_user_continue(
     tmp_path: Path,
+    qq_runtime: tuple[Harness, IMRuntime],
     surface: InteractionSurfaceId,
     destination: str | None,
     initial_notice: str,
@@ -329,7 +352,7 @@ def test_controlled_auth_e2e_reaches_original_goal_without_user_continue(
             ],
         ]
     )
-    session_id = "desktop-session" if destination is None else "im:qq:chat"
+    session_id = "desktop-session" if destination is None else "session"
     conv = _conversation(
         tmp_path,
         llm=llm,
@@ -337,11 +360,14 @@ def test_controlled_auth_e2e_reaches_original_goal_without_user_continue(
         session_id=session_id,
     )
     runtime = AgentRuntime(conversation_factory=lambda _session_id: conv, memory=None)
-    im_runtime = _IMRuntime()
+    harness, im_runtime = qq_runtime
+    if destination:
+        harness.created_at = conv.session.created_at
+        harness.state.set_binding(harness.key, session_id)
     orchestrator = SocialAuthOrchestrator(
         service=service,
         agent_runtime=runtime,
-        im_runtime=cast(Any, im_runtime),
+        im_runtime=im_runtime,
     )
     runtime.start()
     try:
@@ -364,6 +390,14 @@ def test_controlled_auth_e2e_reaches_original_goal_without_user_continue(
         assert len(pending) == 1
         assert pending[0].status == "pending"
 
+        routes: list[bool] = []
+
+        def observe_route() -> None:
+            run_id = service.auth_request(pending[0].request_id).continuation_run_id
+            assert run_id and run_id != initial.run_id
+            routes.append(harness.broker.trusted_route(session_id, run_id, "im:qq"))
+
+        connector.on_resume = observe_route
         client = _approval_client(orchestrator)
         endpoint = f"/v1/social-auth/requests/{pending[0].request_id}/approve"
         assert client.post(endpoint).status_code == 422
@@ -375,7 +409,7 @@ def test_controlled_auth_e2e_reaches_original_goal_without_user_continue(
             completed = service.auth_request(pending[0].request_id)
             if completed.status in {"completed", "continuation_failed", "login_failed"}:
                 break
-            time.sleep(0.01)
+            await asyncio.sleep(0.01)
 
         assert completed.status == "completed"
         assert auth_handler.login_calls == 1
@@ -388,15 +422,20 @@ def test_controlled_auth_e2e_reaches_original_goal_without_user_continue(
             "social_auth_completed" in str(message.get("content", ""))
             for message in llm.received[3]
         )
+        assert routes == [destination is not None]
+        assert completed.continuation_run_id
+        assert not harness.broker.trusted_route(session_id, completed.continuation_run_id, "im:qq")
         if destination is None:
-            assert im_runtime.sent == []
+            assert harness.provider.sent == []
             assert any(
                 event.type == "assistant_message"
                 and event.payload["content"] == "已根据授权后取得的正文完成原目标。"
                 for event in conv.session.events
             )
         else:
-            assert im_runtime.sent == [(destination, "已根据授权后取得的正文完成原目标。")]
+            (reply,) = harness.provider.sent
+            assert reply.chat_id == "owner" and reply.reply_to_message_id is None
+            assert reply.text == "已根据授权后取得的正文完成原目标。"
     finally:
         orchestrator.close()
         runtime.stop()

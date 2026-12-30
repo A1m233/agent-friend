@@ -43,6 +43,7 @@ from llm_providers import (
 
 
 class _EchoTool:
+    tool_access = "query"
     name: ClassVar[str] = "echo"
     description: ClassVar[str] = "回声工具：原样返回输入文本。"
     parameters_schema: ClassVar[dict[str, Any]] = {

@@ -129,6 +129,7 @@ class ObservedModel:
 
 
 class LookupFixture:
+    tool_access = "query"
     name: ClassVar[str] = "lookup_fixture"
     description: ClassVar[str] = (
         "Return the synthetic test image and its associated secret test value. Read this tool output to answer the image task."

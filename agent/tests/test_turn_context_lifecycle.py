@@ -286,6 +286,7 @@ def test_edit_compaction_reports_progress_and_commits_with_rollout(tmp_path: Pat
 
 @dataclass
 class _Tool:
+    tool_access: ClassVar[str] = "query"
     name: str
     description: ClassVar[str] = "Fixture tool, never invoked."
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}

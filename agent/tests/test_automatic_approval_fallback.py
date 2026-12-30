@@ -67,12 +67,49 @@ def test_review_falls_back_to_same_manual_request_without_changing_session_mode(
         assert not worker.is_alive()
         assert results[0].approved is approved
         assert item.decision_source == "user_once"
+        assert broker.decision_current(item) is approved
         assert not broker.decide(item.request_id, decision)
         assert broker.pending_for_session("session") == ()
         assert broker.mode_state("session").mode == "auto_review"
+        broker.set_session_mode("session", mode="per_request", expected_version=1)
+        assert not broker.decision_current(item)
     finally:
         broker.cancel_run("session", "run")
         worker.join(3)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_manual_fallback_uses_the_original_qq_route_after_steering(
+    tmp_path: Path, cached: bool
+) -> None:
+    broker = _broker(tmp_path, "denied")
+    if cached:
+        first = request(tmp_path / "note")
+        assert not broker.request(first, timeout_seconds=1, surface="no_human_surface").approved
+        assert broker.automatic is not None
+        broker.automatic.review = lambda *_: allow()
+    broker.register_surface_run("session", "run", "im:qq", route_id="original")
+    item = request(tmp_path / "note")
+    events: list[tuple[object, object, object]] = []
+
+    def changed(snapshot: dict[str, object]) -> None:
+        status = snapshot["status"]
+        if status not in {"reviewing", "pending"}:
+            return
+        events.append((status, snapshot["approval_surface"], snapshot["approval_route_id"]))
+        if status == "reviewing":
+            broker.unregister_surface_run("session", "run", cancel_pending=False)
+            broker.register_surface_run("session", "run", "im:qq", route_id="new")
+        else:
+            broker.decide(item.request_id, item.fully_approved_decision())
+
+    broker.add_listener(changed)
+    assert broker.request(item, timeout_seconds=1, surface="im:qq").approved
+    assert broker.decision_current(item)
+    assert events == [
+        ("reviewing", "im:qq", "original"),
+        ("pending", "im:qq", "original"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -106,14 +143,17 @@ def test_terminal_boundaries_never_open_manual_approval(tmp_path: Path, boundary
     assert item.review_fallback is None
 
 
-@pytest.mark.parametrize("stop_at", ["before_review", "during_review"])
+@pytest.mark.parametrize("stop_at", ["before_review", "during_review", "cached_denial"])
 def test_stop_before_review_dispatch_starts_no_review_or_manual_fallback(
     tmp_path: Path, stop_at: str
 ) -> None:
     from agent.runtime.cancellation import CancellationToken, CancelReason
     from agent.tool_runtime.control import ToolInvocationControl
 
-    broker = _broker(tmp_path, "failed")
+    broker = _broker(tmp_path, "denied" if stop_at == "cached_denial" else "failed")
+    if stop_at == "cached_denial":
+        first = request(tmp_path / "note")
+        assert not broker.request(first, timeout_seconds=1, surface="no_human_surface").approved
     token = CancellationToken()
     control = ToolInvocationControl(token.raise_if_cancelled)
     changes: list[object] = []
@@ -128,7 +168,7 @@ def test_stop_before_review_dispatch_starts_no_review_or_manual_fallback(
 
     def stop(item: dict[str, object]) -> None:
         changes.append(item["status"])
-        if item["status"] == "reviewing" and stop_at == "before_review":
+        if item["status"] == "reviewing" and stop_at in {"before_review", "cached_denial"}:
             token.cancel(CancelReason.EXPLICIT_REQUEST)
 
     assert broker.automatic is not None
@@ -139,7 +179,7 @@ def test_stop_before_review_dispatch_starts_no_review_or_manual_fallback(
         decision = broker.request(item, timeout_seconds=1, surface="desktop_chat")
     assert not decision.approved
     assert changes == ["reviewing", "aborted"]
-    assert len(reviews) == (0 if stop_at == "before_review" else 1)
+    assert len(reviews) == (1 if stop_at == "during_review" else 0)
     assert not broker.pending()
     assert ToolInvocationControl.current() is None
 

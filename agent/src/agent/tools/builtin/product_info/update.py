@@ -39,6 +39,7 @@ def _error(code: str, *, dispatched: bool = False) -> ToolResult:
 
 
 class ManageAppUpdateTool:
+    tool_access = "owner"
     name: ClassVar[str] = "manage_app_update"
     execution_kind: ClassVar[str] = "serial"
     timeout_seconds: ClassVar[float] = 30.0

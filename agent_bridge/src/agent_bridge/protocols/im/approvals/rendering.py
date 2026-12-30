@@ -11,7 +11,7 @@ RISK_TEXT = (
     "开启后，本会话（包括桌面端）后续普通请求将不再逐项询问。\n"
     "Agent 可以读取、创建、修改、覆盖、移动和删除本地文件，运行命令，"
     "使用所申请的网络能力，并执行显式申请的 host_user 非沙箱命令。\n"
-    "也可以查看应用窗口、截图、操作键鼠并占用前台。\n"
+    "也可以在沙箱外启动桌面应用、查看窗口、截图、操作键鼠并占用前台。任务结束时应用不会自动关闭。\n"
     "现有普通待审批请求也会自动允许；灾难性高危请求仍会拒绝。\n"
     "推荐继续使用“每次授权”。只有理解上述风险才确认。"
 )
@@ -181,12 +181,46 @@ def _computer_details(details: object) -> str:
     return "\n".join(lines)
 
 
+def _application_details(details: object) -> str:
+    if not isinstance(details, dict) or set(details) != {
+        "executable_path",
+        "working_directory",
+        "arguments",
+        "lifecycle",
+        "sandboxed",
+    }:
+        raise ValueError("incomplete application approval details")
+    executable = details["executable_path"]
+    workdir = details["working_directory"]
+    arguments = details["arguments"]
+    if (
+        not all(
+            isinstance(p, str) and p.strip() and "\n" not in p and "\t" not in p
+            for p in (executable, workdir)
+        )
+        or not isinstance(arguments, list)
+        or not all(isinstance(arg, str) for arg in arguments)
+        or details["lifecycle"] != "user_desktop"
+        or details["sandboxed"] is not False
+    ):
+        raise ValueError("unsupported application approval details")
+    lines = [f"程序：{executable}", f"工作目录：{workdir}"]
+    if not arguments:
+        lines.append("参数：无")
+    for index, argument in enumerate(arguments, 1):
+        lines.append(f"参数 {index}：{json.dumps(plain_literal(argument), ensure_ascii=False)}")
+    lines.append("使用宿主用户权限（非沙箱），由你的桌面管理，任务结束时不会自动关闭。")
+    return "\n".join(lines)
+
+
 def approval_text(snapshot: dict[str, object], title: str) -> str:
     kind = snapshot.get("kind")
     if kind == "filesystem":
         body = "\n".join(_fields({key: snapshot[key] for key in ("items", "actions")}))
     elif kind == "computer_use":
         body = _computer_details(snapshot["details"])
+    elif kind == "desktop_application":
+        body = _application_details(snapshot["details"])
     elif kind in {"command", "social_comment", "memory_maintenance"}:
         body = "\n".join(_fields(snapshot["details"]))
     else:
@@ -194,7 +228,9 @@ def approval_text(snapshot: dict[str, object], title: str) -> str:
     risk = snapshot.get("risk")
     risk_text = ""
     if isinstance(risk, dict) and risk.get("level") == "catastrophic":
-        risk_text = "\n高危请求：请仔细检查；免授权模式不会自动允许此项。"
+        risk_text = (
+            f"\n高危请求：{risk.get('message') or '请仔细检查。'}免授权模式不会自动允许此项。"
+        )
     fallback = {
         "failed": "自动审批出错，请你确认本次操作",
         "timed_out": "自动审批超时，请你确认本次操作",
@@ -208,16 +244,14 @@ def approval_text(snapshot: dict[str, object], title: str) -> str:
         if kind == "computer_use" and snapshot.get("can_allow_turn") is True
         else "仅允许本次完整范围。"
     )
+    action = {
+        "computer_use": "电脑操作",
+        "desktop_application": "启动桌面应用",
+        "memory_maintenance": "普通记忆修改",
+        "social_comment": "B 站公开评论",
+    }.get(str(kind), "本地操作")
     text = (
-        (
-            "电脑操作等待授权\n"
-            if kind == "computer_use"
-            else "普通记忆修改等待授权\n"
-            if kind == "memory_maintenance"
-            else "B 站公开评论等待授权\n"
-            if kind == "social_comment"
-            else "本地操作等待授权\n"
-        )
+        f"{action}等待授权\n"
         + plain_literal(f"会话：{title}\n")
         + (fallback or mode_label(str(snapshot.get("approval_mode"))))
         + "\n"

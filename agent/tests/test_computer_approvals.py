@@ -7,11 +7,7 @@ import pytest
 from agent.approvals import ApprovalBroker, CatastrophicActionPolicy, SessionApprovalMode
 from agent.approvals.automatic import AutomaticApprovals
 from agent.approvals.reviewer import ReviewAssessment
-from agent.computer_use.approval import (
-    PendingComputerApproval,
-    approval_current,
-    request_approval,
-)
+from agent.computer_use.approval import PendingComputerApproval, request_approval
 from agent.memory_maintenance.approval import PendingMemoryApproval
 from agent.sessions.metadata import SessionMetadataStore
 from agent.tool_runtime.control import ToolInvocationCancelled, ToolInvocationControl
@@ -70,13 +66,13 @@ def manual_broker(tmp_path: Path, lifetime: str = "turn", allow_count: int = 1) 
 def test_turn_is_explicit_and_scoped_to_application_and_action_classes(tmp_path: Path) -> None:
     broker = manual_broker(tmp_path)
     first = propose(broker)
-    assert approval_current(broker, first)
+    assert broker.decision_current(first)
     assert first.decision_source == "user_turn"
     assert not first.to_dict()["can_allow_turn"]
     assert "pid-start-time" not in str(first.to_dict())
 
     second = propose(broker, window_title="Second", actions=[{"type": "click", "target": "save"}])
-    assert approval_current(broker, second)
+    assert broker.decision_current(second)
     assert second.decision_source == "user_turn"
     assert second.request_id != first.request_id
     assert second.risk_assessment != first.risk_assessment
@@ -94,7 +90,7 @@ def test_turn_is_explicit_and_scoped_to_application_and_action_classes(tmp_path:
     ):
         rejected = propose(broker, **change)
         assert rejected.status == "denied"
-        assert not approval_current(broker, rejected)
+        assert not broker.decision_current(rejected)
 
 
 def test_once_does_not_create_a_grant(tmp_path: Path) -> None:
@@ -122,8 +118,8 @@ def test_turn_grants_never_merge_separate_batches(tmp_path: Path) -> None:
     broker = manual_broker(tmp_path, allow_count=2)
     click = {"type": "click", "target": "note"}
     text = {"type": "type_text", "text": "春天"}
-    assert approval_current(broker, propose(broker, actions=[click]))
-    assert approval_current(broker, propose(broker, actions=[text]))
+    assert broker.decision_current(propose(broker, actions=[click]))
+    assert broker.decision_current(propose(broker, actions=[text]))
     assert propose(broker, actions=[click, text]).status == "denied"
 
 
@@ -131,7 +127,7 @@ def test_turn_grants_never_merge_separate_batches(tmp_path: Path) -> None:
 def test_turn_invalidated_before_next_action(tmp_path: Path, close: str) -> None:
     broker = manual_broker(tmp_path)
     first = propose(broker)
-    assert approval_current(broker, first)
+    assert broker.decision_current(first)
     if close == "policy":
         broker.set_session_mode("chat", mode="session_auto", expected_version=0)
         broker.set_session_mode("chat", mode="per_request", expected_version=1)
@@ -139,7 +135,7 @@ def test_turn_invalidated_before_next_action(tmp_path: Path, close: str) -> None
         broker.deny_session("chat")
     else:
         getattr(broker, close)("chat", "one")
-    assert not approval_current(broker, first)
+    assert not broker.decision_current(first)
     assert propose(broker).status == "denied"
 
 
@@ -157,11 +153,11 @@ def test_automatic_modes_review_whole_action_without_manual_grant() -> None:
     for mode in modes:
         with broker.run_mode("chat", "one", mode):
             request = propose(broker, review_context="trusted transcript")
-            assert approval_current(broker, request)
+            assert broker.decision_current(request)
             assert not broker.turn_grant_current(request)
             assert request.review_context is None
             assert request.decision_source == ("request_auto" if mode == "session_auto" else mode)
-        assert not approval_current(broker, request)
+        assert not broker.decision_current(request)
     assert len(reviewed) == 1
     assert reviewed[0]["details"]["actions"] == request.details["actions"]
 
@@ -197,12 +193,17 @@ def test_manual_fallback_cannot_create_a_turn_grant() -> None:
         first = propose(broker)
         assert first.review_fallback == "denied"
         assert first.decision_source == "user_once"
-        assert approval_current(broker, first)
+        assert broker.decision_current(first)
         assert answers == [False, False, True]
-        denied = propose(broker, surface="no_human_surface")
-        assert denied.status == "denied"
-        with pytest.raises(ValueError, match="stale"):
-            broker.automatic.reauthorize(denied.request_id, "chat", expected_version=denied.version)
+        unknown = propose(broker, surface="no_human_surface", review_context="private context")
+        assert unknown.status == "cancelled" and unknown.review_assessment is None
+        assert unknown.review_context is None
+
+    broker.is_companionship = lambda _: True
+    denied = propose(broker, surface="inner_world")
+    assert denied.status == "denied"
+    with pytest.raises(ValueError, match="stale"):
+        broker.automatic.reauthorize(denied.request_id, "chat", expected_version=denied.version)
 
 
 def test_stop_retires_pending_request_and_missing_surface_fails_closed() -> None:

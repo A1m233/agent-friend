@@ -28,6 +28,7 @@ def _output(value: dict[str, Any], *, error: bool = False) -> ToolResult:
 
 
 class InspectToolCallsTool:
+    tool_access = "query"
     name: ClassVar[str] = "inspect_tool_calls"
     execution_kind: ClassVar[str] = "parallel_read"
     supports_invocation_control: ClassVar[bool] = True

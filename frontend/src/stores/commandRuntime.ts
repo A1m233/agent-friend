@@ -3,6 +3,7 @@ import { create } from "zustand";
 import {
   commandRuntimeApi,
   isActiveCommandProcess,
+  type ApprovalTarget,
   type ComputerApprovalRequest,
   type ExecutionApprovalRequest,
   type MemoryApprovalRequest,
@@ -23,7 +24,7 @@ import {
   type SnapshotFenceState,
 } from "./snapshotFence";
 
-type CommandApprovalResult =
+export type ApprovalDecisionResult =
   | { status: "applied" | "ignored" }
   | { status: "failed" | "stale"; message: string };
 
@@ -42,10 +43,10 @@ interface CommandRuntimeState {
   handlePush: (envelope: PushEnvelope) => void;
   finishRun: (runId: string) => void;
   decide: (
-    requestId: string,
+    target: ApprovalTarget,
     allow: boolean,
-    computer?: { expectedVersion: number; lifetime: "once" | "turn" },
-  ) => Promise<CommandApprovalResult>;
+    lifetime?: "once" | "turn",
+  ) => Promise<ApprovalDecisionResult>;
   cancel: (processId: string) => Promise<void>;
   setupWindowsSandbox: (recheck?: boolean) => Promise<CommandRuntimeStatus | null>;
   cancelSandboxRecovery: () => Promise<void>;
@@ -364,19 +365,19 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
       return { approvals, processes, approvalFence, processFence };
     });
   },
-  async decide(requestId, allow, computer) {
+  async decide(target, allow, lifetime = "once") {
+    const { requestId } = target;
     const request = get().approvals[requestId];
     if (!request || request.status !== "pending" || get().submitting.has(requestId) || !actionable(request)) {
       return { status: "ignored" };
     }
     // A newer push can replace the rendered card before its click is handled.
-    if (request.kind === "computer_use" || computer) {
-      if (request.kind !== "computer_use" || request.version !== computer?.expectedVersion) {
-        return { status: "stale", message: "电脑操作请求已更新，请核对最新内容。" };
-      }
-      if (computer.lifetime === "turn" && (!allow || !request.can_allow_turn)) {
-        return { status: "ignored" };
-      }
+    if (request.kind !== target.kind || request.version !== target.requestVersion
+      || request.session_id !== target.sessionId || request.run_id !== target.runId) {
+      return { status: "stale", message: "授权请求已更新，请核对最新内容。" };
+    }
+    if (lifetime === "turn" && (!allow || request.kind !== "computer_use" || !request.can_allow_turn)) {
+      return { status: "ignored" };
     }
     const started = authority;
     set((state) => ({
@@ -385,8 +386,8 @@ export const useCommandRuntimeStore = create<CommandRuntimeState>((set, get) => 
     }));
     const decidedStatus = allow ? "approved" : "denied";
     try {
-      const decided = computer
-        ? await commandRuntimeApi.decide(request, allow, computer.lifetime)
+      const decided = request.kind === "computer_use"
+        ? await commandRuntimeApi.decide(request, allow, lifetime)
         : await commandRuntimeApi.decide(request, allow);
       if (started !== authority) return { status: "ignored" };
       if (

@@ -10,6 +10,7 @@ from ...protocol import ToolResult
 
 
 class GetProductInfoTool:
+    tool_access = "query"
     name: ClassVar[str] = "get_product_info"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds: ClassVar[float] = 30.0

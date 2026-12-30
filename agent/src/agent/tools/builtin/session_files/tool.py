@@ -12,6 +12,10 @@ from ...protocol import ToolResult
 
 
 class SessionFilesTool:
+    tool_access: ClassVar[dict[str, str]] = {
+        "list": "query",
+        "prepare": "scoped",
+    }
     name: ClassVar[str] = "session_files"
     execution_kind: ClassVar[str] = "serial"
     description: ClassVar[str] = (

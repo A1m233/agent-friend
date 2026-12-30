@@ -18,6 +18,7 @@ from agent.tools import Tool, ToolRegistry, ToolResult
 
 @dataclass
 class _SleepTool:
+    tool_access: ClassVar[str] = "query"
     name: str
     delay: float
     execution_kind: str = "parallel_read"
@@ -35,6 +36,7 @@ class _SleepTool:
 
 @dataclass
 class _ControlledTool:
+    tool_access: ClassVar[str] = "service"
     cancelled: threading.Event
     name: str = "controlled"
     execution_kind: str = "serial"

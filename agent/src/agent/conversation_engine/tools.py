@@ -164,6 +164,9 @@ class ToolBatch:
                 on_command_wait(wait, requests[event_id].uuid)
 
         try:
+            # A later progress reply can adopt new input while workers are running.
+            # Bind the route, owner and review evidence before starting workers.
+            origin, review = self.calls.capture_batch(allowed, current_turn_start_idx)
             executed = (
                 self._tool_batch_executor.execute(
                     allowed,
@@ -177,6 +180,8 @@ class ToolBatch:
                             tool_run_context=context,
                             tool_call_id=tool_call_id,
                             read_action_input=read_action_input,
+                            origin=origin,
+                            review_context=review,
                         )
                     ),
                     cancel_check=(lambda: self.run.check_cancel(cancel_check)),

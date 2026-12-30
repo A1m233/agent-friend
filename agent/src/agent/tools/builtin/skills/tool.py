@@ -23,6 +23,7 @@ SKILL_RUN_CONTEXT_ARG = "__agent_friend_skill_run_context"
 class SkillReadTool:
     """Turn-scoped, ID-only reader for full Skill entry instructions."""
 
+    tool_access = "scoped"
     name: ClassVar[str] = SKILL_READ_TOOL_NAME
     result_context_retention: ClassVar[str] = "pinned"
     execution_kind: ClassVar[str] = "serial"
