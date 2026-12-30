@@ -1,4 +1,5 @@
 import type {
+  ApprovalTarget,
   CommandApprovalRequest,
   ComputerApprovalRequest,
   ExecutionApprovalRequest,
@@ -8,14 +9,9 @@ import type {
 import { isActiveCommandProcess } from "@/services/api/commandRuntime";
 import type { FilesystemApprovalEntry } from "@/stores/filesystemApprovals";
 
-export type PendingApproval = {
-  kind: ExecutionApprovalRequest["kind"] | "filesystem";
-  requestId: string;
-  requestVersion: number;
+export type PendingApproval = ApprovalTarget & {
   modeSource?: "session" | "request" | "global";
   reviewFallback?: string | null;
-  sessionId: string;
-  runId: string;
   reason: string;
   command: string | null;
   detailLines: string[];

@@ -448,31 +448,31 @@ def test_auth_request_tool_freezes_im_destination_and_deduplicates_request() -> 
 
 
 @pytest.mark.parametrize(
-    "args",
+    ("capability", "surface", "expected"),
     [
-        {
-            "platform": "xiaohongshu",
-            "missing_capabilities": ["video_subtitle"],
-            "reason": "能力属于错误平台",
-            CURRENT_SESSION_ID_ARG: "session-a",
-            CURRENT_SURFACE_ARG: "desktop_chat",
-        },
-        {
-            "platform": "xiaohongshu",
-            "missing_capabilities": ["note_body"],
-            "reason": "IM 缺少可信回传目标",
-            CURRENT_SESSION_ID_ARG: "session-a",
-            CURRENT_SURFACE_ARG: "im:qq",
-        },
+        ("video_subtitle", "desktop_chat", "invalid_arguments"),
+        ("note_body", None, "approval_surface_unavailable"),
+        ("note_body", "voice_call", "approval_surface_unavailable"),
+        ("note_body", "im:qq", "approval_surface_unavailable"),
     ],
 )
-def test_auth_request_tool_fails_closed_on_invalid_capability_or_im_origin(
-    args: dict[str, object],
+def test_auth_request_distinguishes_invalid_capability_from_unavailable_route(
+    capability: str, surface: str | None, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result = RequestSocialAuthTool(_service(_XhsConnector())).invoke(args)
+    service = _service(_XhsConnector())
+    monkeypatch.setattr(service, "request_auth", lambda **_: pytest.fail("unexpected request"))
+    result = RequestSocialAuthTool(service).invoke(
+        {
+            "platform": "xiaohongshu",
+            "missing_capabilities": [capability],
+            "reason": "需要正文才能回答",
+            CURRENT_SESSION_ID_ARG: "session-a",
+            CURRENT_SURFACE_ARG: surface,
+        }
+    )
 
     assert result.is_error is True
-    assert json.loads(result.text)["status"] == "invalid_arguments"
+    assert json.loads(result.text)["status"] == expected
 
 
 def test_resource_store_reports_expiry_and_hides_cross_session_tombstone() -> None:

@@ -155,6 +155,14 @@ export type ExecutionApprovalRequest =
   | SocialApprovalRequest
   | MemoryApprovalRequest;
 
+export interface ApprovalTarget {
+  kind: ExecutionApprovalRequest["kind"] | "filesystem";
+  requestId: string;
+  requestVersion: number;
+  sessionId: string;
+  runId: string;
+}
+
 const decisionRoutes: Record<ExecutionApprovalRequest["kind"], string> = {
   command: "command",
   desktop_application: "application",
@@ -267,7 +275,7 @@ export const commandRuntimeApi = {
         run_id: request.run_id,
         allow,
         lifetime,
-        ...(request.kind === "computer_use" && { expected_version: request.version }),
+        expected_version: request.version,
       },
     ) as { accepted: true; approval: ExecutionApprovalRequest };
     return payload.approval;

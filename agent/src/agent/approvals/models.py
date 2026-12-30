@@ -21,6 +21,16 @@ ApprovalLifetime = Literal["once", "turn", "session", "persistent"]
 # A tool request is always one-shot. Only an explicit human decision can
 # extend it, and only for a capability that supplies a trusted turn scope.
 ENABLED_APPROVAL_LIFETIMES: frozenset[ApprovalLifetime] = frozenset({"once"})
+APPROVAL_KINDS = frozenset(
+    {
+        "filesystem",
+        "command",
+        "desktop_application",
+        "computer_use",
+        "social_comment",
+        "memory_maintenance",
+    }
+)
 SessionApprovalMode = Literal["per_request", "session_auto", "auto_review", "full_access"]
 ApprovalDecisionSource = Literal[
     "user_once",

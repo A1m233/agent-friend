@@ -56,7 +56,7 @@ class CatastrophicActionPolicy:
             return self._assess_filesystem(request)
         if getattr(request, "kind", None) in {"command", "desktop_application"}:
             return self._assess_command(request)
-        return self._normal({"kind": str(getattr(request, "kind", "unknown"))})
+        raise ValueError("unsupported approval kind")
 
     def _assess_filesystem(self, request: Any) -> RiskAssessment:
         actions = []
@@ -80,7 +80,13 @@ class CatastrophicActionPolicy:
                     ("structured filesystem delete targets a critical root",),
                     {"kind": "filesystem", "actions": actions},
                 )
-        return self._normal({"kind": "filesystem", "actions": actions})
+        return self._normal(
+            {
+                "kind": "filesystem",
+                "items": [item.to_dict() for item in request.items],
+                "actions": actions,
+            }
+        )
 
     def _assess_command(self, request: Any) -> RiskAssessment:
         details = request.details
@@ -127,7 +133,7 @@ class CatastrophicActionPolicy:
         details = request.details
         skill = details.skill
         return {
-            "kind": "command",
+            "kind": request.kind,
             "session_id": request.session_id,
             "run_id": request.run_id,
             "tool_call_id": request.tool_call_id,

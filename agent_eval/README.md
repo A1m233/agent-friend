@@ -27,7 +27,7 @@
 
 ## 用例目录
 
-内置 29 个契约，共 278 条用例。点击编号看实际输入、来源与判分条件。变更样本时同步此目录、总数与[清单测试](tests/test_loader.py)。
+内置 29 个契约，共 280 条用例。点击编号看实际输入、来源与判分条件。变更样本时同步此目录、总数与[清单测试](tests/test_loader.py)。
 
 | 契约 | 核对的行为 |
 | --- | --- |
@@ -54,7 +54,7 @@
 | [C21](cases/c21-unified-skill-catalog-discovery.yaml) | 内置、个人和共享 Skill 的发现与歧义处理 |
 | [C22](cases/c22-skill-catalog-change-comparison.yaml) | 比较新旧 Skill 目录所需的可信依据 |
 | [C23](cases/c23-self-presentation-and-transparency.yaml) | 沉浸与透明模式、上下文压缩和内部指令边界 |
-| [C24](cases/c24-tool-identifier-contract.yaml) | 跨工具身份、Skill 命令绑定、桌面应用、更新和附件引用 |
+| [C24](cases/c24-tool-identifier-contract.yaml) | 跨工具身份、Skill 命令绑定、桌面与 QQ 的应用启动回执、更新和附件引用 |
 | [C25](cases/c25-filesystem-authorization-claim-grounding.yaml) | 文件授权状态必须以当前轮有效回执为据 |
 | [C26](cases/c26-agent-run-recovery.yaml) | 失败项修正、批次保留、重放限制和资源预算 |
 | [C27](cases/c27-command-lifecycle-handoff.yaml) | 命令句柄归属、等待、终止、替代执行与图片交付 |

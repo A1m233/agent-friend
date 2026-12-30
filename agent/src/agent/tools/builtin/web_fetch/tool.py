@@ -36,6 +36,7 @@ _MAX_HTML_CHARS = 120_000
 
 
 class WebFetchTool:
+    tool_access = "query"
     name: ClassVar[str] = "web_fetch"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds: ClassVar[float] = 45.0

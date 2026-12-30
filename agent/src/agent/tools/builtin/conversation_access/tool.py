@@ -19,6 +19,7 @@ _LIMIT = {
 
 
 class ListConversationsTool:
+    tool_access = "query"
     name: ClassVar[str] = "list_conversations"
     execution_kind: ClassVar[str] = "parallel_read"
     supports_invocation_control: ClassVar[bool] = True
@@ -55,6 +56,7 @@ class ListConversationsTool:
 
 
 class ReadConversationTool:
+    tool_access = "query"
     name: ClassVar[str] = "read_conversation"
     execution_kind: ClassVar[str] = "parallel_read"
     supports_invocation_control: ClassVar[bool] = True

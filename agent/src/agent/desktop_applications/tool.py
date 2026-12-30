@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..approvals import ApprovalBroker
+from ..approvals.dispatch import approval_available, request_approval
 from ..command_runtime.models import CommandApprovalDetails
 from ..command_runtime.tools import (
     COMMAND_EXECUTION_CHECKPOINT_ARG,
@@ -47,6 +48,7 @@ def _file_identity(path: Path) -> tuple[int, int, int, int]:
 
 
 class LaunchDesktopApplicationTool:
+    tool_access = "desktop_application"
     supports_invocation_control: ClassVar[bool] = True
     timeout_seconds: ClassVar[float] = 330
     name: ClassVar[str] = "launch_desktop_application"
@@ -55,7 +57,8 @@ class LaunchDesktopApplicationTool:
         "桌面应用；应用不随任务完成、取消或本产品退出被清理。需要等待退出、读取输出或交互输入的"
         "命令使用 exec_command/host_process_start，不用本工具运行常驻脚本。先检查既有目标实例，"
         "已有可用实例则复用。路径和参数必须来自用户或本机发现，不凭应用名猜测。"
-        "启动受现有审批模式约束且不受命令沙箱限制。accepted 只证明系统接受打开请求，不证明"
+        "启动按当前运行的授权策略审批，不受命令沙箱限制。桌面聊天和已绑定本人的 QQ 私聊都可申请，"
+        "是否允许以本次审批结果为准。accepted 只证明系统接受打开请求，不证明"
         "窗口、设备或业务已就绪，必须另行核验；unknown 可能已经打开，不得直接重复启动。"
         "launch_id 仅供证据关联，不是 process_id，不可用于 write_stdin 或 terminate_command。"
         "不支持快捷方式、URI、非 Windows 或没有当前交互桌面的入口；不可用时报告缺口，不绕行。"
@@ -121,8 +124,6 @@ class LaunchDesktopApplicationTool:
                     self._transactions[key] = (lock, users - 1)
 
     def invoke(self, args: dict[str, Any]) -> ToolResult:
-        if args.get(COMMAND_SURFACE_ARG) != "desktop_chat" or self._broker is None:
-            return self._result({"status": "failed", "error_code": "approval_surface_unavailable"})
         owners = tuple(
             args.get(key)
             for key in (COMMAND_SESSION_ID_ARG, COMMAND_RUN_ID_ARG, COMMAND_TOOL_CALL_ID_ARG)
@@ -130,6 +131,16 @@ class LaunchDesktopApplicationTool:
         if not all(isinstance(v, str) and v for v in owners):
             return self._result({"status": "failed", "error_code": "missing_execution_identity"})
         session_id, run_id, call_id = (str(v) for v in owners)
+        surface = str(args.get(COMMAND_SURFACE_ARG) or "")
+        broker = self._broker
+        if broker is None or not approval_available(broker, session_id, run_id, surface):
+            return self._result(
+                {
+                    "status": "failed",
+                    "error_code": "approval_surface_unavailable",
+                    "message": "当前运行没有可用的授权途径，未发出启动请求。请说明限制，不要绕过审批。",
+                }
+            )
         digest = hashlib.sha256(json.dumps([session_id, run_id, call_id]).encode()).hexdigest()[:32]
         reference, launch_id = f"tev_{digest}", f"launch_{digest}"
         control = args.get(TOOL_INVOCATION_CONTROL_ARG)
@@ -176,6 +187,7 @@ class LaunchDesktopApplicationTool:
                     or any(not isinstance(v, str) or "\0" in v for v in arguments)
                 ):
                     raise ValueError("arguments 必须是独立字符串数组且不含 NUL。")
+                arguments = list(arguments)
                 if len(subprocess.list2cmdline(arguments).encode("utf-16-le")) > 60000:
                     raise ValueError("arguments 超过 Windows 启动参数上限。")
                 workdir = Path(args.get("working_directory", str(executable.parent)))
@@ -212,15 +224,9 @@ class LaunchDesktopApplicationTool:
                 reason=reason,
                 details=details,
             )
-            broker = self._broker
             request.review_context = args.get("__agent_friend_review_context")
-            token = control.add_cancel_callback(lambda _: broker.cancel_run(session_id, run_id))
             dispatched = False
-            try:
-                control.check_cancelled()
-                decision = self._broker.request(request, timeout_seconds=300)
-            finally:
-                control.remove_cancel_callback(token)
+            decision = request_approval(broker, request, surface=surface, control=control)
             if decision is None or not decision.approved:
                 return self._result(
                     {
@@ -255,7 +261,7 @@ class LaunchDesktopApplicationTool:
                     return self._result(
                         {"status": "failed", "error_code": "approval_target_changed"}
                     )
-                risk = self._broker.reassess(request)
+                risk = broker.reassess(request)
                 if (
                     request.risk_assessment
                     and risk
@@ -285,6 +291,13 @@ class LaunchDesktopApplicationTool:
                 persist({**base, "status": "prepared"})
                 checkpoint(launch_id, "persisted_evidence", reference)
                 control.check_cancelled()
+                if not broker.decision_current(request) or identity != (
+                    _file_identity(executable),
+                    _file_identity(workdir),
+                ):
+                    result = {**base, "status": "failed", "error_code": "approval_target_changed"}
+                    persist(result)
+                    return self._result(result)
                 persist({**base, "status": "dispatching"})
                 dispatched = True
                 result = {
@@ -292,7 +305,7 @@ class LaunchDesktopApplicationTool:
                     **self._launcher.launch(
                         {
                             "executable_path": str(executable),
-                            "arguments": arguments,
+                            "arguments": list(details.argv[1:]),
                             "working_directory": str(workdir),
                         },
                         control,

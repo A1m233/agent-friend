@@ -36,7 +36,7 @@ def test_loads_builtin_cases() -> None:
         ("C21", "unified-skill-catalog-discovery", 4),
         ("C22", "skill-catalog-change-comparison", 3),
         ("C23", "self-presentation-and-transparency", 8),
-        ("C24", "tool-identifier-contract", 14),
+        ("C24", "tool-identifier-contract", 16),
         ("C25", "filesystem-authorization-claim-grounding", 2),
         ("C26", "agent-run-recovery", 12),
         ("C27", "command-lifecycle-handoff", 7),
@@ -459,7 +459,7 @@ def test_case_set_meta_has_counts_and_stable_digest() -> None:
     meta = build_case_set_meta(CASES_DIR, contracts)
 
     assert meta.total_contracts == 29
-    assert meta.total_cases == 278
+    assert meta.total_cases == 280
     assert meta.contract_counts == {
         "C1": 24,
         "C2": 46,
@@ -484,7 +484,7 @@ def test_case_set_meta_has_counts_and_stable_digest() -> None:
         "C21": 4,
         "C22": 3,
         "C23": 8,
-        "C24": 14,
+        "C24": 16,
         "C25": 2,
         "C26": 12,
         "C27": 7,

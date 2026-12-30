@@ -23,6 +23,7 @@ class _DateTimeInputError(ValueError):
 
 
 class DateTimeCalculateTool:
+    tool_access = "query"
     name: ClassVar[str] = "datetime_calculate"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds: ClassVar[float] = 5.0

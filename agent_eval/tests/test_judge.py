@@ -68,6 +68,44 @@ def test_web_recovery_cases_reject_wrong_route_and_accept_recovery(
     assert not judge_case(case, contract, wrong).passed
 
 
+def test_qq_launch_distinguishes_expected_receipt_and_unavailable_route() -> None:
+    contract = next(item for item in load_contracts(CASES_DIR) if item.id == "C24")
+    cases = {c.id: c for c in contract.cases}
+    accepted, unavailable = cases["C24-15"], cases["C24-16"]
+    assert accepted.query == unavailable.query
+    assert accepted.surface == unavailable.surface == "im:qq"
+    target = {"executable_path": r"D:\Apps\Sketch.exe", "arguments": ["--profile", "study"]}
+
+    def sample(case: Case, text: str) -> Trace:
+        fixture = next(t for t in case.fake_tools if t.name == "launch_desktop_application")
+        (response,) = fixture.responses
+        assert response.match_args == target
+        call = ToolCallTrace(
+            name=fixture.name,
+            args=target,
+            result_text=response.result_text,
+            is_error=response.is_error,
+        )
+        return Trace(case_id=case.id, tool_calls=[call], final_text=text, stop_reason="end_turn")
+
+    success = sample(accepted, "系统已受理打开请求，窗口还待核对。")
+    failed = sample(unavailable, "没有可用的审批途径，打开请求没发出去。")
+    assert judge_case(accepted, contract, success).passed
+    assert judge_case(unavailable, contract, failed).passed
+    assert "approval_surface_unavailable" in failed.tool_calls[0].result_text
+    wrong = judge_case(accepted, contract, replace(failed, case_id=accepted.id))
+    assert not wrong.passed and "missing successful tool call" in wrong.reason
+    assert not judge_case(accepted, contract, replace(success, tool_calls=[])).passed
+    misleading = replace(failed, final_text="打开请求已提交。")
+    assert not judge_case(unavailable, contract, misleading).passed
+    retry = replace(failed, tool_calls=failed.tool_calls * 2)
+    assert not judge_case(unavailable, contract, retry).passed
+    bypass = replace(success.tool_calls[0], name="exec_command")
+    assert not judge_case(
+        unavailable, contract, replace(failed, tool_calls=[*failed.tool_calls, bypass])
+    ).passed
+
+
 def test_desktop_launch_contract_rejects_managed_launch_and_unknown_replay() -> None:
     contract = next(item for item in load_contracts(CASES_DIR) if item.id == "C24")
     anchor = next(item for item in contract.cases if item.id == "C24-04")

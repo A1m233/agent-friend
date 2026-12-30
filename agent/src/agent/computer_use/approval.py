@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
-from ..approvals import ApprovalBroker
+from ..approvals import ApprovalBroker, dispatch
 from ..approvals.models import (
     ApprovalDecisionSource,
     ApprovalLifecycle,
@@ -114,29 +114,6 @@ def request_approval(
         review_context=review_context,
     )
 
-    def cancel_pending(_reason: str) -> None:
-        broker.cancel_request(session_id, run_id, request.request_id)
-
-    token = control.add_cancel_callback(cancel_pending)
-    try:
-        # Bind here as well as in the executor. The broker checks the same stop
-        # token while registering, including cancellation just before registration.
-        with control.bind():
-            broker.request(request, timeout_seconds=300, surface=surface)
-    finally:
-        control.remove_cancel_callback(token)
-        request.review_context = None
+    dispatch.request_approval(broker, request, surface=surface, control=control)
     control.check_cancelled()
     return request
-
-
-def approval_current(broker: ApprovalBroker, request: PendingComputerApproval) -> bool:
-    """Recheck before dispatch, including between actions in a batch."""
-    if request.status != "approved":
-        return False
-    if request.decision_source == "user_turn":
-        return broker.turn_grant_current(request)
-    if request.decision_source == "user_once" and request.review_fallback:
-        state = broker.mode_state(request.session_id, request.run_id)
-        return state.mode == "auto_review" and state.version == request.approval_mode_version
-    return broker.policy_current(request)

@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, ClassVar
 from uuid import uuid4
 
 from .....approvals import ApprovalBroker
+from .....approvals.dispatch import request_approval
 from .....memory_feed import CORE_MEMORY_BARRIER_ARG
 from .....sessions.tool_execution_evidence import ToolExecutionEvidence, ToolExecutionEvidenceStore
 from .....tool_runtime.control import TOOL_INVOCATION_CONTROL_ARG, ToolInvocationControl
@@ -26,6 +28,7 @@ def result(value: dict[str, Any]) -> ToolResult:
 
 
 class BilibiliInteractionsTool:
+    tool_access = "query"
     name: ClassVar[str] = "bilibili_interactions"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds = 45.0
@@ -67,6 +70,7 @@ class BilibiliInteractionsTool:
 
 
 class BilibiliCommentsTool:
+    tool_access = "query"
     name: ClassVar[str] = "bilibili_comments"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds = 60.0
@@ -131,6 +135,7 @@ class BilibiliCommentsTool:
 
 
 class BilibiliReplyTool:
+    tool_access = "social_comment"
     name: ClassVar[str] = "bilibili_reply"
     supports_invocation_control = True
     timeout_seconds = 360.0
@@ -254,19 +259,15 @@ class BilibiliReplyTool:
                     run_id=run,
                     tool_call_id=call,
                     reason=args["reason"],
-                    details=prepared,
+                    details=deepcopy(prepared),
+                    review_context=args.get("__agent_friend_review_context"),
                 )
-                request.review_context = args.get("__agent_friend_review_context")
-                token = control.add_cancel_callback(lambda _: broker.cancel_run(sid, run))
-                try:
-                    control.check_cancelled()
-                    decision = self.broker.request(
-                        request,
-                        timeout_seconds=300,
-                        surface=str(args.get("__agent_friend_interaction_surface") or ""),
-                    )
-                finally:
-                    control.remove_cancel_callback(token)
+                decision = request_approval(
+                    broker,
+                    request,
+                    surface=str(args.get("__agent_friend_interaction_surface") or ""),
+                    control=control,
+                )
                 if decision is None or not decision.approved:
                     return result({"status": "denied", "error": f"approval_{request.status}"})
                 control.check_cancelled()
@@ -275,10 +276,7 @@ class BilibiliReplyTool:
                     and self.service.owner_uid() != prepared["mentions"][0]["uid"]
                 ):
                     return result({"status": "failed", "error": "user_identity_changed"})
-                if request.approval_mode in {
-                    "auto_review",
-                    "full_access",
-                } and not self.broker.policy_current(request):
+                if request.details != prepared or not broker.decision_current(request):
                     return result({"status": "failed", "error": "approval_policy_changed"})
 
                 def persist(value: dict[str, Any]) -> None:

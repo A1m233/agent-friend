@@ -63,21 +63,19 @@ class FakeApi(BilibiliSocialApi):
         return {"status": self.outcome, "comment_id": "13"}
 
 
-class Broker:
+class Broker(ApprovalBroker):
     def __init__(self, allow: bool) -> None:
-        self.allow = allow
+        super().__init__()
         self.requests: list[PendingSocialApproval] = []
 
-    def request(self, request: PendingSocialApproval, **kwargs: Any) -> CommandApprovalDecision:
-        self.requests.append(request)
-        request.status = "approved" if self.allow else "denied"
-        return CommandApprovalDecision(allow=self.allow)
+        def answer(state: dict[str, object]) -> None:
+            if state["status"] != "pending":
+                return
+            request = self.pending()[0]
+            self.requests.append(request)
+            self.decide(request.request_id, CommandApprovalDecision(allow=allow))
 
-    def policy_current(self, request: object) -> bool:
-        return True
-
-    def cancel_run(self, *args: str) -> None:
-        pass
+        self.add_listener(answer)
 
 
 def service() -> tuple[BilibiliInteractionService, FakeApi]:
@@ -106,13 +104,12 @@ def test_reply_is_approved_exactly_once_and_not_replayed(tmp_path: Path, outcome
     value, api = service()
     api.outcome = outcome
     broker = Broker(True)
-    tool = BilibiliReplyTool(
-        value, cast(ApprovalBroker, broker), ToolExecutionEvidenceStore(tmp_path)
-    )
+    tool = BilibiliReplyTool(value, broker, ToolExecutionEvidenceStore(tmp_path))
     args = {
         "__agent_friend_current_session_id": "s",
         "__agent_friend_run_id": "r",
         "__agent_friend_tool_call_id": "c",
+        "__agent_friend_interaction_surface": "desktop_chat",
         "video_id": "BV1234567890",
         "text": "一起看看",
         "mention_user": True,
@@ -120,9 +117,7 @@ def test_reply_is_approved_exactly_once_and_not_replayed(tmp_path: Path, outcome
     }
     first = json.loads(tool.invoke(args).text)
     api.generation += 1
-    tool = BilibiliReplyTool(
-        value, cast(ApprovalBroker, broker), ToolExecutionEvidenceStore(tmp_path)
-    )
+    tool = BilibiliReplyTool(value, broker, ToolExecutionEvidenceStore(tmp_path))
     second = json.loads(tool.invoke({**args, "__agent_friend_tool_call_id": "retry"}).text)
     assert first == second
     assert len(api.calls) == len(broker.requests) == 1
@@ -130,16 +125,23 @@ def test_reply_is_approved_exactly_once_and_not_replayed(tmp_path: Path, outcome
     assert broker.requests[0].details["account_uid"] == "42"
 
 
-def test_denied_approval_never_posts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("approve_then_change", [False, True])
+def test_denied_or_changed_approval_never_posts(tmp_path: Path, approve_then_change: bool) -> None:
     value, api = service()
-    tool = BilibiliReplyTool(
-        value, cast(ApprovalBroker, Broker(False)), ToolExecutionEvidenceStore(tmp_path)
-    )
+    broker = Broker(approve_then_change)
+
+    def change_after_approval(state: dict[str, object]) -> None:
+        if state["status"] == "approved":
+            broker.requests[0].details["text"] = "new text"
+
+    broker.add_listener(change_after_approval)
+    tool = BilibiliReplyTool(value, broker, ToolExecutionEvidenceStore(tmp_path))
     response = tool.invoke(
         {
             "__agent_friend_current_session_id": "s",
             "__agent_friend_run_id": "r",
             "__agent_friend_tool_call_id": "c",
+            "__agent_friend_interaction_surface": "desktop_chat",
             "video_id": "BV1234567890",
             "text": "看看",
             "mention_user": True,
@@ -147,6 +149,7 @@ def test_denied_approval_never_posts(tmp_path: Path) -> None:
         }
     )
     assert response.is_error
+    assert len(broker.requests) == 1
     assert not api.calls
 
 
@@ -154,9 +157,7 @@ def test_prepare_failure_explicitly_reports_no_publication(tmp_path: Path) -> No
     value, api = service()
     value.owner_uid = lambda: None
     broker = Broker(True)
-    tool = BilibiliReplyTool(
-        value, cast(ApprovalBroker, broker), ToolExecutionEvidenceStore(tmp_path)
-    )
+    tool = BilibiliReplyTool(value, broker, ToolExecutionEvidenceStore(tmp_path))
     response = tool.invoke(
         {
             "__agent_friend_current_session_id": "s",
@@ -180,9 +181,7 @@ def test_identity_barrier_failure_prevents_approval_and_post(tmp_path: Path, sta
 
     value, api = service()
     broker = Broker(True)
-    tool = BilibiliReplyTool(
-        value, cast(ApprovalBroker, broker), ToolExecutionEvidenceStore(tmp_path)
-    )
+    tool = BilibiliReplyTool(value, broker, ToolExecutionEvidenceStore(tmp_path))
     response = tool.invoke(
         {
             "__agent_friend_current_session_id": "s",

@@ -76,6 +76,7 @@ class _RecordingLLM:
 
 
 class _EchoTool:
+    tool_access = "query"
     name: ClassVar[str] = "echo"
     description: ClassVar[str] = "Return the supplied message."
     parameters_schema: ClassVar[dict[str, Any]] = {

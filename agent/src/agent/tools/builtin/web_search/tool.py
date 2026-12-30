@@ -218,6 +218,7 @@ class WebSearchTool:
         max_results: 期望返回的最大结果数，默认 5。
     """
 
+    tool_access = "query"
     name: ClassVar[str] = "web_search"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds: ClassVar[float] = 30.0

@@ -61,6 +61,7 @@ export function filesystemApprovalDecisionPayload(
   return {
     session_id: request.session_id,
     run_id: request.run_id,
+    expected_version: request.version,
     approved_permissions: approved
       ? Object.fromEntries(request.items.map((item) => [item.item_id, item.permissions]))
       : {},

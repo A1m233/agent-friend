@@ -100,6 +100,17 @@ _SCHEDULE_SCHEMA: dict[str, Any] = {
 
 
 class ScheduledTaskManageTool:
+    tool_access: ClassVar[dict[str, str]] = {
+        "list": "query",
+        "get": "query",
+        "history": "query",
+        "create": "service",
+        "update": "service",
+        "pause": "service",
+        "resume": "service",
+        "delete": "service",
+        "run_now": "service",
+    }
     name: ClassVar[str] = "scheduled_task_manage"
     execution_kind: ClassVar[str] = "serial"
     timeout_seconds: ClassVar[float] = 10.0

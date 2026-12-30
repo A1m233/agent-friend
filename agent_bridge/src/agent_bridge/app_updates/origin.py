@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from agent.approvals.origin import has_owner_route, matches_owner_receipt
 from agent.runtime.models import RunOutcome, RunStatus, TurnStatus
 
 from ..session_requests import SessionRequestService
@@ -24,6 +25,7 @@ class UpdateOrigin:
     run_id: str
     call_id: str
     message_id: str
+    surface: str
     binding: IMSessionBinding | None = None
     destination: str = ""
 
@@ -40,21 +42,24 @@ class UpdateOrigin:
         session_id = required("current_session_id")
         message_id = required("user_event_id")
         surface = required("interaction_surface")
-        destination = args.get("__agent_friend_interaction_destination_id") or ""
-        binding = None
-        if surface == "im:qq" and runtime.im_runtime is not None:
-            binding = runtime.im_runtime.router.update_binding(session_id, message_id, destination)
-            if binding is None or binding.key.im_type != "qq":
-                raise ValueError("app_update_not_authorized")
-        elif surface != "desktop_chat" or destination:
+        destination = args.get("__agent_friend_interaction_destination_id")
+        if not has_owner_route(surface, destination):
             raise ValueError("app_update_not_authorized")
+        binding = None
+        if destination:
+            if runtime.im_runtime is None:
+                raise ValueError("app_update_not_authorized")
+            binding = runtime.im_runtime.router.update_binding(session_id, message_id, destination)
+            if binding is None or f"im:{binding.key.im_type}" != surface:
+                raise ValueError("app_update_not_authorized")
         return cls(
             session_id,
             required("run_id"),
             required("tool_call_id"),
             message_id,
+            surface,
             binding,
-            destination,
+            destination or "",
         )
 
     def state(self, runtime: BridgeRuntime, *, previously_ready: bool = False) -> OriginState:
@@ -96,25 +101,14 @@ class UpdateOrigin:
             if (
                 read.diagnostics.unhandled_tail_corruption
                 or receipt is None
-                or receipt.type != "user_input_received"
                 or receipt.uuid != self.message_id
-                or receipt.meta.get("run_id") != self.run_id
-                or receipt.payload.get("request_source")
-                or not str(receipt.payload.get("content") or "").strip()
-            ):
-                return "cancelled"
-            route = receipt.meta.get("input_route") or {}
-            source = receipt.meta.get("input_source") or {}
-            if (route.get("interaction_destination_id") or "") != self.destination:
-                return "cancelled"
-            if self.binding is None:
-                if route.get("surface") != "desktop_chat" or source.get("kind"):
-                    return "cancelled"
-            elif (
-                route.get("surface") != "im:qq"
-                or source.get("kind") != "im"
-                or source.get("platform") != "qq"
-                or source.get("binding_version") != self.binding.updated_at.isoformat()
+                or not matches_owner_receipt(
+                    receipt,
+                    run_id=self.run_id,
+                    surface=self.surface,
+                    destination=self.destination,
+                    binding_version=self.binding.updated_at.isoformat() if self.binding else None,
+                )
             ):
                 return "cancelled"
             checkpoint = read.applied_checkpoint_id(self.message_id)

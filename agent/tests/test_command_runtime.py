@@ -453,7 +453,12 @@ def test_command_runtime_unavailable_requires_new_runtime_instead_of_retry(
     )
     try:
         result = ExecCommandTool(unavailable_runtime, ApprovalBroker()).invoke(
-            {COMMAND_SURFACE_ARG: "desktop_chat"}
+            {
+                COMMAND_SESSION_ID_ARG: "session-a",
+                COMMAND_RUN_ID_ARG: "run-a",
+                COMMAND_TOOL_CALL_ID_ARG: "call-a",
+                COMMAND_SURFACE_ARG: "desktop_chat",
+            }
         )
     finally:
         unavailable_runtime.close()
@@ -1559,6 +1564,57 @@ def test_command_tool_uses_shared_approval_and_buffered_semantics(
             "sandbox_absence_proves_host_absence": False,
         }
         assert "不能证明宿主机" in payload["sandbox_observation_note"]
+
+
+def test_command_rejects_desktop_surface_without_run_id(runtime: CommandRuntime) -> None:
+    broker = ApprovalBroker()
+    result = ExecCommandTool(runtime, broker).invoke(
+        {COMMAND_SESSION_ID_ARG: "session-a", COMMAND_SURFACE_ARG: "desktop_chat"}
+    )
+    assert result.is_error
+    assert json.loads(result.text)["error"] == "approval_surface_unavailable"
+    assert not broker.pending()
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_qq_command_never_starts_after_denial_or_binding_revocation(
+    runtime: CommandRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow: bool
+) -> None:
+    from unittest.mock import Mock
+
+    broker = ApprovalBroker()
+    broker.register_surface_run("session-a", "run-a", "im:qq")
+    start = Mock()
+    monkeypatch.setattr(runtime, "start_process", start)
+
+    def decide(event: dict[str, object]) -> None:
+        if event["status"] == "pending":
+            broker.decide(str(event["request_id"]), CommandApprovalDecision(allow=allow))
+
+    broker.add_listener(decide)
+    context = ToolRunContext.create("")
+    try:
+        result = ExecCommandTool(runtime, broker).invoke(
+            {
+                "cmd": "fake:buffered",
+                "workdir": str(tmp_path.resolve()),
+                COMMAND_SESSION_ID_ARG: "session-a",
+                COMMAND_RUN_ID_ARG: "run-a",
+                COMMAND_TOOL_CALL_ID_ARG: "call-a",
+                COMMAND_SURFACE_ARG: "im:qq",
+                COMMAND_RUN_CONTEXT_ARG: context,
+                COMMAND_EXECUTION_CHECKPOINT_ARG: lambda *_: broker.unregister_surface_run(
+                    "session-a", "run-a"
+                ),
+            }
+        )
+        assert result.is_error
+        assert json.loads(result.text)["error"] == (
+            "approval_target_changed" if allow else "approval_denied"
+        )
+        start.assert_not_called()
+    finally:
+        context.close_commands()
 
 
 @pytest.mark.parametrize("present", [True, False])

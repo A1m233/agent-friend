@@ -39,7 +39,7 @@
 
 ## 打开应用后，能确认窗口已就绪吗？
 
-[打开桌面应用][py:LaunchDesktopApplicationTool.invoke]要求从 Windows 桌面聊天发起，且[当前用户的交互桌面][launcher]可用。审批针对已有本地 `.exe` 文件、独立参数和工作目录。省略工作目录时使用程序所在目录。分派前复核目标并保存执行证据。[原生启动器][py:NativeApplicationLauncher.launch]不可用时停止。应用交给用户桌面管理，任务取消或结束不会关闭它。
+桌面聊天和已绑定本人的 QQ 私聊都可申请[打开桌面应用][py:LaunchDesktopApplicationTool.invoke]，按[本次运行的授权策略][approvals]审批。执行机器须有[当前 Windows 用户的交互桌面][launcher]。审批针对已有本地 `.exe` 文件、独立参数和工作目录。省略工作目录时使用程序所在目录。分派前保存执行证据，复核授权和目标。[原生启动器][py:NativeApplicationLauncher.launch]不可用时停止。应用交给用户桌面管理，任务取消或结束不会关闭它。
 
 [启动卡][launch-card]将 `accepted` 显示为已提交打开请求，窗口和业务就绪仍需另查。同一会话、执行和工具调用已有启动证据时复用原记录。只留下准备或分派记录、启动器回执丢失等情况保留 `unknown`，先检查现有实例，不能自动重复启动。`launch_id` 仅关联证据，不能用于命令输入或终止。
 

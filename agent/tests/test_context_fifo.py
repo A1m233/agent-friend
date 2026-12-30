@@ -377,6 +377,7 @@ class _RecordingFifo(FifoContextManager):
 
 
 class _LoopTool:
+    tool_access = "query"
     name: ClassVar[str] = "loop"
     description: ClassVar[str] = "总是被调用，制造工具循环。"
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}

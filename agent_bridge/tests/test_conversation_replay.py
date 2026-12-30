@@ -33,6 +33,7 @@ from llm_providers import (
 
 
 class CountTool:
+    tool_access = "query"
     name: ClassVar[str] = "work"
     description: ClassVar[str] = "count calls"
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}

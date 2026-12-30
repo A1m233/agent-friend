@@ -33,6 +33,7 @@ from llm_providers import (
 
 
 class _Probe:
+    tool_access = "query"
     name: ClassVar[str] = "probe"
     description: ClassVar[str] = "Record a dispatch."
     parameters_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}

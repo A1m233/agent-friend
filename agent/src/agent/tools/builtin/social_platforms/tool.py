@@ -8,6 +8,7 @@ import time
 from datetime import date
 from typing import Any, ClassVar, cast
 
+from ....approvals.origin import has_owner_route, supports_owner_surface
 from ....tool_runtime.evidence import evidence_result_meta, make_public_evidence
 from ...protocol import ToolResult
 from .auth_requests import SocialMissingCapability
@@ -57,6 +58,7 @@ _MISSING_CAPABILITIES: dict[SocialPlatform, frozenset[SocialMissingCapability]] 
 
 
 class SocialSearchTool:
+    tool_access = "query"
     name: ClassVar[str] = "social_search"
     execution_kind: ClassVar[str] = "parallel_read"
     # Xiaohongshu performs a login preflight before its independently bounded search call.
@@ -135,6 +137,7 @@ class SocialSearchTool:
 
 
 class SocialReadTool:
+    tool_access = "query"
     name: ClassVar[str] = "social_read"
     execution_kind: ClassVar[str] = "parallel_read"
     timeout_seconds: ClassVar[float] = 45.0
@@ -264,6 +267,7 @@ class SocialReadTool:
 
 
 class RequestSocialAuthTool:
+    tool_access = "interaction"
     name: ClassVar[str] = "request_social_auth"
     execution_kind: ClassVar[str] = "serial"
     description: ClassVar[str] = (
@@ -312,21 +316,26 @@ class RequestSocialAuthTool:
 
     def invoke(self, args: dict[str, Any]) -> ToolResult:
         try:
-            (
-                session_id,
-                platform,
-                capabilities,
-                reason,
-                origin_surface,
-                origin_destination_id,
-            ) = _parse_auth_request_args(args)
+            session_id, platform, capabilities, reason = _parse_auth_request_args(args)
+            surface = args.get(CURRENT_SURFACE_ARG)
+            destination = args.get(CURRENT_DESTINATION_ID_ARG)
+            if not isinstance(surface, str) or not supports_owner_surface(surface):
+                return _failure(
+                    "approval_surface_unavailable",
+                    "当前交互端不支持发起平台登录，请回到电脑端重试。",
+                )
+            if not has_owner_route(surface, destination):
+                return _failure(
+                    "approval_surface_unavailable",
+                    "当前 IM 请求缺少可信回传目标，请回到电脑端重试。",
+                )
             request = self._service.request_auth(
                 session_id=session_id,
                 platform=platform,
                 missing_capabilities=capabilities,
                 reason=reason,
-                origin_surface=origin_surface,
-                origin_destination_id=origin_destination_id,
+                origin_surface=surface,
+                origin_destination_id=destination or None,
             )
         except ValueError as exc:
             return _failure("invalid_arguments", str(exc))
@@ -479,14 +488,7 @@ def _parse_read_args(
 
 def _parse_auth_request_args(
     args: dict[str, Any],
-) -> tuple[
-    str,
-    SocialPlatform,
-    tuple[SocialMissingCapability, ...],
-    str,
-    str,
-    str | None,
-]:
+) -> tuple[str, SocialPlatform, tuple[SocialMissingCapability, ...], str]:
     allowed = {
         "platform",
         "missing_capabilities",
@@ -515,24 +517,7 @@ def _parse_auth_request_args(
     reason = args.get("reason")
     if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 300:
         raise ValueError("授权原因无效。")
-    origin_surface = args.get(CURRENT_SURFACE_ARG)
-    if origin_surface not in {"desktop_chat", "im:qq"}:
-        raise ValueError("当前交互端不支持发起平台登录，请回到电脑端重试。")
-    destination = args.get(CURRENT_DESTINATION_ID_ARG)
-    if origin_surface == "im:qq":
-        if not isinstance(destination, str) or not destination:
-            raise ValueError("当前 IM 请求缺少可信回传目标，请回到电脑端重试。")
-        origin_destination_id: str | None = destination
-    else:
-        origin_destination_id = None
-    return (
-        session_id,
-        platform,
-        tuple(capabilities),
-        reason.strip(),
-        origin_surface,
-        origin_destination_id,
-    )
+    return session_id, platform, tuple(capabilities), reason.strip()
 
 
 def _session_id(args: dict[str, Any]) -> str:

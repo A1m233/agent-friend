@@ -57,21 +57,33 @@ def test_desktop_can_list_and_decide_pending_approval(tmp_path: Path) -> None:
         json={
             "session_id": "another-session",
             "run_id": "run-1",
+            "expected_version": request.version,
             "approved_permissions": {},
             "approved_action_ids": [],
         },
     )
     assert mismatched.status_code == 404
 
-    decided = client.post(
-        f"/v1/filesystem/approvals/{request.request_id}/decision",
-        json={
-            "session_id": "session-1",
-            "run_id": "run-1",
-            "approved_permissions": {"docs": ["search_metadata"]},
-            "approved_action_ids": [],
-        },
-    )
+    endpoint = f"/v1/filesystem/approvals/{request.request_id}/decision"
+    body = {
+        "session_id": "session-1",
+        "run_id": "run-1",
+        "approved_permissions": {"docs": ["search_metadata"]},
+        "approved_action_ids": [],
+    }
+    assert client.post(endpoint, json=body).status_code == 422
+    for permissions in ({}, body["approved_permissions"]):
+        stale = {
+            **body,
+            "approved_permissions": permissions,
+            "expected_version": request.version + 1,
+        }
+        response = client.post(endpoint, json=stale)
+        assert response.status_code == 404
+        assert response.json()["detail"]["error"] == "approval_request_stale"
+    assert broker.pending_for_session("session-1")
+    body["expected_version"] = pending.json()["requests"][0]["version"]
+    decided = client.post(endpoint, json=body)
     assert decided.status_code == 200
     worker.join(timeout=2)
     assert decisions[0] is not None
@@ -88,6 +100,7 @@ def test_expired_approval_cannot_be_decided() -> None:
         json={
             "session_id": "session-1",
             "run_id": "run-1",
+            "expected_version": 1,
             "approved_permissions": {},
             "approved_action_ids": [],
         },

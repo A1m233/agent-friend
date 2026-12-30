@@ -1,11 +1,14 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { create } from "zustand";
+import type { ApprovalTarget } from "@/services/api/commandRuntime";
 import {
   filesystemApprovalsApi,
   type FilesystemApprovalRequest,
 } from "@/services/api/filesystem";
+import { friendlyErrorMessage } from "@/services/http";
 import type { PushEnvelope } from "@/types/push";
 import { isTauri } from "@/utils/tauri";
+import type { ApprovalDecisionResult } from "./commandRuntime";
 import { useConversationStore } from "./conversation";
 import { currentBridgeOwner } from "./sessionSync/bridgeOwner";
 import {
@@ -52,7 +55,7 @@ interface FilesystemApprovalState {
   refresh: () => Promise<void>;
   merge: (request: FilesystemApprovalRequest) => void;
   finishRun: (runId: string) => void;
-  decide: (requestId: string, approved: boolean) => Promise<void>;
+  decide: (target: ApprovalTarget, approved: boolean) => Promise<ApprovalDecisionResult>;
   markDisconnected: () => void;
   clear: () => void;
 }
@@ -78,7 +81,7 @@ function mergeRequest(
     return entries;
   }
   const status =
-    request.status === "pending" && existing?.status === "submitting"
+    request.status === "pending" && existing?.status === "submitting" && existing.version === request.version
       ? "submitting"
       : lifecycleStatus(request);
   return {
@@ -88,7 +91,7 @@ function mergeRequest(
       status,
       version: request.version,
       recoverable: false,
-      error: existing?.error,
+      error: existing?.version === request.version ? existing.error : undefined,
     },
   };
 }
@@ -172,9 +175,14 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
       return { entries, fence };
     });
   },
-  async decide(requestId, approved) {
+  async decide(target, approved) {
+    const { requestId } = target;
     const entry = get().entries[requestId];
-    if (!entry || entry.status !== "pending" || !actionable(entry.request)) return;
+    if (!entry || entry.status !== "pending" || !actionable(entry.request)) return { status: "ignored" };
+    if (target.kind !== "filesystem" || entry.version !== target.requestVersion
+      || entry.request.session_id !== target.sessionId || entry.request.run_id !== target.runId) {
+      return { status: "stale", message: "授权请求已更新，请核对最新内容。" };
+    }
     const started = authority;
     const currentSubmission = () => {
       const current = get().entries[requestId];
@@ -190,7 +198,7 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
     }));
     try {
       await filesystemApprovalsApi.decide(entry.request, approved);
-      if (!currentSubmission()) return;
+      if (!currentSubmission()) return { status: "ignored" };
       set((state) => {
         const current = state.entries[requestId];
         if (!current || current.version > entry.version) return state;
@@ -209,8 +217,9 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
           fence: touchSnapshotKey(state.fence, requestId),
         };
       });
+      return { status: "applied" };
     } catch (error) {
-      if (!currentSubmission()) return;
+      if (!currentSubmission()) return { status: "ignored" };
       set((state) => ({
         entries: {
           ...state.entries,
@@ -223,6 +232,13 @@ export const useFilesystemApprovalsStore = create<FilesystemApprovalState>((set,
         },
         fence: touchSnapshotKey(state.fence, requestId),
       }));
+      if (typeof error === "object" && error !== null
+        && "code" in error && error.code === "approval_request_stale") {
+        await get().refresh().catch(() => undefined);
+        if (started !== authority) return { status: "ignored" };
+        return { status: "stale", message: "这项授权已处理或已失效，请查看当前任务状态。" };
+      }
+      return { status: "failed", message: friendlyErrorMessage(error) };
     }
   },
   markDisconnected() {

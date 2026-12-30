@@ -127,6 +127,7 @@ class _FrozenPersonaEditorPromptBuilder:
 class ProposePersonaTool:
     """把模型提出的完整候选稿收敛成可被客户端识别的结构化结果。"""
 
+    tool_access = "service"
     name: ClassVar[str] = "propose_persona"
     execution_kind: ClassVar[str] = "serial"
     result_context_retention: ClassVar[str] = "pinned"

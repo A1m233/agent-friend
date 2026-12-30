@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from agent.approvals import ApprovalBroker
+from agent.approvals.automatic import AutomaticApprovals
 from agent.approvals.risk import CatastrophicActionPolicy
 from agent.command_runtime.models import CommandApprovalDecision
 from agent.command_runtime.tools import (
@@ -22,6 +23,8 @@ from agent.sessions.tool_execution_evidence import (
 )
 from agent.tool_runtime.control import TOOL_INVOCATION_CONTROL_ARG, ToolInvocationControl
 from agent.tools.registry import ToolRegistry
+
+from .test_automatic_approvals import allow, deny
 
 
 class FakeLauncher:
@@ -131,11 +134,88 @@ def test_target_changed_after_approval_is_not_launched(harness: tuple[Any, ...])
     assert not launcher.calls
 
 
-@pytest.mark.parametrize("surface", ["im", "cli", ""])
-def test_non_desktop_surface_fails_without_approval(harness: tuple[Any, ...], surface: str) -> None:
+@pytest.mark.parametrize("surface", ["im", "im:qq", "cli", "", "voice_call", "inner_world"])
+def test_untrusted_surface_fails_without_approval(harness: tuple[Any, ...], surface: str) -> None:
     tool, launcher, _, _, args, _ = harness
     args[COMMAND_SURFACE_ARG] = surface
     assert json.loads(tool.invoke(args).text)["error_code"] == "approval_surface_unavailable"
+    assert not launcher.calls
+
+
+@pytest.mark.parametrize("surface", ["desktop_chat", "im:qq"])
+@pytest.mark.parametrize(
+    ("mode", "accept", "expected"),
+    [
+        ("per_request", True, ["pending", "approved"]),
+        ("per_request", False, ["pending", "denied"]),
+        ("session_auto", True, ["approved"]),
+        ("auto_review", True, ["reviewing", "approved"]),
+        ("fallback", True, ["reviewing", "pending", "approved"]),
+        ("fallback", False, ["reviewing", "pending", "denied"]),
+    ],
+)
+def test_same_application_same_approval_on_desktop_and_qq(
+    harness: tuple[Any, ...], surface: str, mode: str, accept: bool, expected: list[str]
+) -> None:
+    tool, launcher, broker, _, args, checkpoints = harness
+    args[COMMAND_SURFACE_ARG] = surface
+    if surface == "im:qq":
+        broker.register_surface_run("session", "run", surface)
+    broker.automatic = AutomaticApprovals(
+        policy=lambda: ("auto_review", 0), review=deny if mode == "fallback" else allow
+    )
+    observed: list[dict[str, Any]] = []
+
+    def on_change(event: dict[str, Any]) -> None:
+        observed.append(event)
+        if event["status"] == "pending":
+            broker.decide(event["request_id"], CommandApprovalDecision(accept))
+
+    broker.add_listener(on_change)
+    registry = ToolRegistry([tool])
+    with broker.run_mode("session", "run", "auto_review" if mode == "fallback" else mode):
+        result = registry.invoke(tool.name, args)
+        assert [event["status"] for event in observed] == expected
+        assert len({event["request_id"] for event in observed}) == 1
+        assert observed[0]["details"]["executable_path"] == args["executable_path"]
+        assert json.loads(result.text)["status"] == ("accepted" if accept else "denied")
+        if accept:
+            assert registry.invoke(tool.name, args).text == result.text
+        assert len(launcher.calls) == len(checkpoints) == int(accept)
+        assert len(observed) == len(expected)
+
+
+@pytest.mark.parametrize("mode", ["auto_review", "full_access"])
+def test_autonomous_launch_requires_host_authority(harness: tuple[Any, ...], mode: str) -> None:
+    tool, launcher, broker, _, args, _ = harness
+    args[COMMAND_SURFACE_ARG] = "inner_world"
+    broker.automatic = AutomaticApprovals(policy=lambda: (mode, 9), review=allow)
+    assert tool.invoke(args).is_error
+    assert not launcher.calls
+    broker.is_companionship = lambda sid: sid == "session"
+    assert json.loads(tool.invoke(args).text)["approval_source"] == mode
+    assert len(launcher.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["target", "binding"])
+def test_launch_revalidates_after_checkpoint(harness: tuple[Any, ...], change: str) -> None:
+    tool, launcher, broker, store, args, _ = harness
+    args[COMMAND_SURFACE_ARG] = "im:qq"
+    bound = True
+    broker.register_surface_run("session", "run", "im:qq", binding_current=lambda: bound)
+
+    def checkpoint(*_: object) -> None:
+        nonlocal bound
+        if change == "target":
+            Path(args["executable_path"]).write_bytes(b"replacement")
+        else:
+            bound = False
+
+    args[COMMAND_EXECUTION_CHECKPOINT_ARG] = checkpoint
+    approve(broker)
+    value = json.loads(tool.invoke(args).text)
+    assert value["error_code"] == "approval_target_changed"
+    assert store.load("session", value["evidence_ref"]).process_status == "failed"
     assert not launcher.calls
 
 

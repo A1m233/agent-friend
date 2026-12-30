@@ -24,6 +24,7 @@ _MAX_MAX_CHARS = 12_000
 class ToolResultRecoveryTool:
     """只允许按已暴露引用读取当前会话的 active tool result。"""
 
+    tool_access = "query"
     name: ClassVar[str] = "recover_tool_result"
     execution_kind: ClassVar[str] = "parallel_read"
     description: ClassVar[str] = (

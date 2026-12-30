@@ -22,6 +22,7 @@ OBSERVATION = {
 
 
 class PokemonObserve:
+    tool_access = "scoped"
     name: ClassVar[str] = "pokemon_observe"
     execution_kind = "serial"
     timeout_seconds = 25.0
@@ -106,6 +107,7 @@ class PokemonAct(PokemonObserve):
 
 
 class PokemonNotes:
+    tool_access = "scoped"
     name: ClassVar[str] = "pokemon_notes"
     execution_kind = "serial"
     description: ClassVar[str] = (
@@ -136,6 +138,7 @@ class PokemonNotes:
 
 
 class PokemonFinish:
+    tool_access = "scoped"
     name: ClassVar[str] = "pokemon_finish"
     execution_kind = "serial"
     description: ClassVar[str] = (

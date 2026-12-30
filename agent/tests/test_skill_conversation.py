@@ -254,6 +254,7 @@ def test_update_result_applies_before_next_serial_tool_in_same_model_batch(tmp_p
     seen: list[str] = []
 
     class UpdateAndRead:
+        tool_access = "command"
         name: ClassVar[str] = "exec_command"
         description: ClassVar[str] = "Fixture command"
         parameters_schema: ClassVar[dict[str, Any]] = {
@@ -299,7 +300,11 @@ def test_update_result_applies_before_next_serial_tool_in_same_model_batch(tmp_p
     llm = UpdateLLM()
     conversation._llm_client = llm
     conversation._tool_registry = ToolRegistry([UpdateAndRead(), SkillReadTool(service)])
-    list(conversation.stream("update and continue", skill_selections=(selection,)))
+    list(
+        conversation.stream(
+            "update and continue", run_id="skill-update", skill_selections=(selection,)
+        )
+    )
     assert len(seen) == 1 and "SECOND VERSION" in seen[0]
     messages = llm.received[-1]
     assert messages[: len(llm.received[0])] == llm.received[0]

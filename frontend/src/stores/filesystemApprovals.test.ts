@@ -44,6 +44,10 @@ function deferred<T>() {
 }
 
 describe("filesystem approvals store", () => {
+  const card = {
+    requestId: "one", kind: "filesystem", sessionId: "session-a", runId: "run-session-a", requestVersion: 1,
+  } as const;
+
   beforeEach(() => {
     vi.clearAllMocks();
     useFilesystemApprovalsStore.getState().clear();
@@ -133,10 +137,39 @@ describe("filesystem approvals store", () => {
     vi.mocked(filesystemApprovalsApi.decide).mockResolvedValue();
     await useFilesystemApprovalsStore.getState().refresh();
 
-    await useFilesystemApprovalsStore.getState().decide("one", true);
+    await useFilesystemApprovalsStore.getState().decide(card, true);
 
     expect(filesystemApprovalsApi.decide).toHaveBeenCalledWith(pending, true);
     expect(useFilesystemApprovalsStore.getState().entries.one.status).toBe("approved");
+  });
+
+  it.each([true, false])("does not apply a previous card to a newer version (%s)", async (allow) => {
+    const store = useFilesystemApprovalsStore.getState();
+    store.merge(request("one", "session-a", { version: 2 }));
+    await expect(store.decide(card, allow)).resolves.toMatchObject({ status: "stale" });
+    expect(filesystemApprovalsApi.decide).not.toHaveBeenCalled();
+  });
+
+  it("refreshes a stale decision without submitting the updated request", async () => {
+    const store = useFilesystemApprovalsStore.getState();
+    store.merge(request("one", "session-a"));
+    vi.mocked(filesystemApprovalsApi.decide).mockRejectedValueOnce({ code: "approval_request_stale" });
+    vi.mocked(filesystemApprovalsApi.pending).mockResolvedValueOnce([request("one", "session-a", { version: 2 })]);
+    await expect(store.decide(card, false)).resolves.toMatchObject({ status: "stale" });
+    expect(filesystemApprovalsApi.decide).toHaveBeenCalledTimes(1);
+    expect(useFilesystemApprovalsStore.getState().entries.one).toMatchObject({ status: "pending", version: 2 });
+  });
+
+  it("a newer pending request remains actionable after an older submission", async () => {
+    const store = useFilesystemApprovalsStore.getState();
+    store.merge(request("one", "session-a"));
+    const gate = deferred<void>();
+    vi.mocked(filesystemApprovalsApi.decide).mockReturnValueOnce(gate.promise);
+    const decision = store.decide(card, true);
+    store.merge(request("one", "session-a", { version: 2 }));
+    gate.resolve();
+    await decision;
+    expect(useFilesystemApprovalsStore.getState().entries.one).toMatchObject({ status: "pending", version: 2 });
   });
 
   it("makes pending approvals non-actionable as soon as the bridge disconnects", async () => {
@@ -166,7 +199,7 @@ describe("filesystem approvals store", () => {
     const store = useFilesystemApprovalsStore.getState();
     store.merge(request("one", "a"));
     vi.mocked(filesystemApprovalsApi.decide).mockRejectedValueOnce(new Error("network"));
-    const decision = store.decide("one", true);
+    const decision = store.decide({ ...card, sessionId: "a", runId: "run-a" }, true);
     store.merge(request("one", "a", { version: 2, status: "approved" }));
     await decision;
     expect(useFilesystemApprovalsStore.getState().entries.one.status).toBe("approved");

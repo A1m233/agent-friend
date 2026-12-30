@@ -7,7 +7,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -35,8 +35,9 @@ class _Route:
     binding: IMSessionBinding
     provider: IMProvider
     run_id: str
-    reply_id: str
+    reply_id: str | None
     loop: asyncio.AbstractEventLoop
+    route_id: str = field(default_factory=lambda: uuid4().hex)
     cancel: Callable[[], object] | None = None
     reply_event_id: str | None = None
 
@@ -60,6 +61,7 @@ class IMApprovalService:
         self._routes: dict[tuple[str, str], _Route] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._pending_deliveries = 0
+        self._reviewing: dict[str, _Route] = {}
         self._announced: dict[str, _Route] = {}
         self._shared_routes: set[tuple[str, str]] = set()
         self._local_decisions: set[str] = set()
@@ -68,7 +70,9 @@ class IMApprovalService:
 
     def pending_for_update(self) -> bool:
         with self._lock:
-            return bool(self._routes or self._announced or self._pending_deliveries)
+            return bool(
+                self._routes or self._reviewing or self._announced or self._pending_deliveries
+            )
 
     def activate(self, provider: IMProvider) -> None:
         key = (provider.type, provider.bind_id)
@@ -106,7 +110,8 @@ class IMApprovalService:
         with self._lock:
             proposals = [
                 (request_id, route)
-                for request_id, route in self._announced.items()
+                for owners in (self._reviewing, self._announced)
+                for request_id, route in owners.items()
                 if matches(route)
             ]
         for request_id, route in proposals:
@@ -124,19 +129,35 @@ class IMApprovalService:
             and self._active(provider)
             and target.event.chat_scope == "c2c"
             and target.event.user_id == target.event.chat_id == provider.bind_id
+            and target.binding.key == IMBindingKey("qq", provider.bind_id, "c2c", provider.bind_id)
             and target.binding.session_id == session_id
         )
         if not valid or target is None or provider is None:
             self.finish_shared_run(session_id, run_id)
             return
         with self._state.binding_guard(target.binding) as matches, self._lock:
-            if matches and self._active(provider):
-                if key not in self._shared_routes:
-                    self.broker.register_surface_run(session_id, run_id, "im:qq")
-                    self._shared_routes.add(key)
-                self._routes[key] = _Route(
-                    target.binding, provider, run_id, target.event.message_id, target.loop
-                )
+            if not matches or not self._active(provider):
+                self.finish_shared_run(session_id, run_id)
+                return
+            self.finish_shared_run(session_id, run_id)
+            route = _Route(target.binding, provider, run_id, target.event.message_id, target.loop)
+            self._register_surface(route)
+            self._shared_routes.add(key)
+            self._routes[key] = route
+
+    def _register_surface(self, route: _Route) -> None:
+        binding = route.binding
+        self.broker.register_surface_run(
+            binding.session_id,
+            route.run_id,
+            "im:qq",
+            route_id=route.route_id,
+            binding_current=lambda: (
+                self._active(route.provider)
+                and self._state.matches_binding(binding)
+                and self._exists(binding.session_id)
+            ),
+        )
 
     def finish_shared_run(self, session_id: str, run_id: str) -> None:
         key = (session_id, run_id)
@@ -153,32 +174,51 @@ class IMApprovalService:
     ) -> Iterator[bool]:
         key = IMBindingKey(provider.type, provider.bind_id, event.chat_scope, event.chat_id)
         binding = self._state.get_binding(key)
-        route: _Route | None = None
-        if (
-            provider.type == "qq"
-            and event.chat_scope == "c2c"
-            and event.user_id == event.chat_id == provider.bind_id
-            and binding is not None
-            and binding.session_id == session_id
-            and run_id
-        ):
-            with self._state.binding_guard(binding) as matches:
-                if matches and self._active(provider) and self._exists(session_id):
-                    route = _Route(
-                        binding, provider, run_id, event.message_id, asyncio.get_running_loop()
-                    )
-                    with self._lock:
-                        self.broker.register_surface_run(session_id, run_id, "im:qq")
-                        self._routes[(session_id, run_id)] = route
+        if binding is None or binding.session_id != session_id or event.user_id != provider.bind_id:
+            yield False
+            return
+        route = _Route(binding, provider, run_id, event.message_id, asyncio.get_running_loop())
+        with self._bound_route(route) as active:
+            yield active
+
+    @contextmanager
+    def continuation_route(
+        self,
+        provider: IMProvider,
+        binding: IMSessionBinding,
+        run_id: str,
+        loop: asyncio.AbstractEventLoop,
+    ) -> Iterator[bool]:
+        """A resumed run can send proactively, never as a reply to the old message."""
+        with self._bound_route(_Route(binding, provider, run_id, None, loop)) as active:
+            yield active
+
+    @contextmanager
+    def _bound_route(self, route: _Route) -> Iterator[bool]:
+        binding, provider = route.binding, route.provider
+        key = (binding.session_id, route.run_id)
+        with self._state.binding_guard(binding) as matches, self._lock:
+            active = (
+                matches
+                and provider.type == "qq"
+                and binding.key == IMBindingKey("qq", provider.bind_id, "c2c", provider.bind_id)
+                and bool(route.run_id)
+                and key not in self._routes
+                and route.loop.is_running()
+                and self._active(provider)
+                and self._exists(binding.session_id)
+            )
+            if active:
+                self._register_surface(route)
+                self._routes[key] = route
         try:
-            yield route is not None
+            yield active
         except BaseException:
-            if route is not None:
+            if active:
                 self._close_route(route, cancel=True)
             raise
-        finally:
-            if route is not None:
-                self._close_route(route, cancel=False)
+        if active:
+            self._close_route(route, cancel=False)
 
     def attach_cancel(self, session_id: str, run_id: str, cancel: Callable[[], object]) -> None:
         with self._lock:
@@ -202,11 +242,10 @@ class IMApprovalService:
         self.broker.unregister_surface_run(session_id, route.run_id)
         self._tokens.invalidate(lambda action: action.run_id == route.run_id)
         with self._lock:
-            self._announced = {
-                request_id: owner
-                for request_id, owner in self._announced.items()
-                if owner is not route
-            }
+            for owners in (self._reviewing, self._announced):
+                for request_id, owner in list(owners.items()):
+                    if owner is route:
+                        del owners[request_id]
 
     def mode_summary(self, session_id: str) -> str:
         return mode_label(self.broker.mode_state(session_id).mode)
@@ -241,9 +280,13 @@ class IMApprovalService:
             ):
                 consumed = self._tokens.consume(event.payload)
                 if consumed is not None:
-                    for route in self._routes.values():
-                        if route.binding.key == key and route.provider is provider:
-                            route.reply_event_id = event.reply_event_id
+                    route = self._announced.get(action.request_id)
+                    if (
+                        route is not None
+                        and route.provider is provider
+                        and route.binding.key == key
+                    ):
+                        route.reply_event_id = event.reply_event_id
                     if action.kind in {"page", "enable"}:
                         next_page = action.kind
                     elif action.kind == "cancel":
@@ -452,12 +495,23 @@ class IMApprovalService:
     def _on_approval(self, snapshot: dict[str, object]) -> None:
         key = (str(snapshot["session_id"]), str(snapshot["run_id"]))
         request_id = str(snapshot["request_id"])
-        if snapshot.get("status") != "pending":
+        status = snapshot.get("status")
+        proposal = status in {"reviewing", "pending"}
+        if proposal and snapshot.get("approval_surface") != "im:qq":
+            return
+        if status != "pending":
             self._tokens.invalidate(lambda action: action.request_id == request_id)
         with self._lock:
-            if snapshot.get("status") == "pending":
-                route = self._announced.get(request_id) or self._routes.get(key)
-                if route is not None:
+            route = self._reviewing.pop(request_id, None)
+            if proposal:
+                route = route or self._announced.get(request_id) or self._routes.get(key)
+                if route is None or route.route_id != snapshot.get("approval_route_id"):
+                    route = None
+                elif status == "reviewing":
+                    # Only a manual fallback should send a card, using the original target.
+                    self._reviewing[request_id] = route
+                    return
+                else:
                     self._announced[request_id] = route
             else:
                 route = self._announced.pop(request_id, None)
@@ -465,6 +519,9 @@ class IMApprovalService:
             if route is not None and not local:
                 self._pending_deliveries += 1
         if route is None:
+            if proposal:
+                # The reply segment changed before the first notification reached us.
+                self.broker.cancel_request(*key, request_id)
             return
         logger.info(
             "IM approval state session_id=%s run_id=%s request_id=%s tool_call_id=%s "

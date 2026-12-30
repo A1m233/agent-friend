@@ -322,6 +322,8 @@ class _CatalogGuardedLanguageModel:
 class _FixtureTool:
     """agent_eval case 专用固定结果工具。"""
 
+    tool_access = "service"
+
     def __init__(
         self,
         fixture: FakeTool,

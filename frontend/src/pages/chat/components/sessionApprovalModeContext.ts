@@ -1,12 +1,7 @@
 import { createContext, useContext } from "react";
-import type { ExecutionApprovalRequest } from "@/services/api/commandRuntime";
+import type { ApprovalTarget } from "@/services/api/commandRuntime";
 
-export interface SessionAutoApprovalTarget {
-  kind: ExecutionApprovalRequest["kind"] | "filesystem";
-  requestId: string;
-  sessionId: string;
-  runId: string;
-  requestVersion: number;
+export interface SessionAutoApprovalTarget extends ApprovalTarget {
   riskCode?: string | null;
 }
 

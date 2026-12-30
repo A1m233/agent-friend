@@ -265,6 +265,7 @@ def test_persona_is_frozen_for_tool_loop_and_refreshes_next_turn(tmp_path: Path)
             yield LLMTurnDone(stop_reason="end_turn")
 
     class EchoTool:
+        tool_access = "query"
         name: ClassVar[str] = "echo"
         description: ClassVar[str] = "echo"
         parameters_schema: ClassVar[dict[str, Any]] = {
@@ -359,6 +360,7 @@ def test_self_presentation_is_frozen_for_tool_loop_and_refreshes_next_turn(
             yield LLMTurnDone(stop_reason="end_turn")
 
     class EchoTool:
+        tool_access = "query"
         name: ClassVar[str] = "echo"
         description: ClassVar[str] = "echo"
         parameters_schema: ClassVar[dict[str, Any]] = {

@@ -45,9 +45,9 @@
 
 [平台读取][py:SocialReadTool.invoke]可从候选、受支持的直链或公开证据进入。读取结果列出取得的材料、缺失项和截断情况。UP 主资料和投稿列表分别读取，作品区分本人投稿与合作，精选子集不能当作完整列表。
 
-1. **提出登录请求。** 当登录可以补齐影响目标的关键材料，或用户明确要求登录且已有相应线索时，[登录请求工具][py:RequestSocialAuthTool.invoke]创建待确认请求。仅支持桌面聊天和有可信回传目标的 QQ。[请求表][py:SocialAuthRequestStore.create]按会话和平台复用活动请求，保留最初的来源和回传目标。
+1. **提出登录请求。** 当登录可以补齐影响目标的关键材料，或用户明确要求登录且已有相应线索时，[登录请求工具][py:RequestSocialAuthTool.invoke]可从桌面聊天或有可信回传目标的 QQ 提出申请。缺少可用入口或回传目标时返回 `approval_surface_unavailable`，不创建请求。[请求表][py:SocialAuthRequestStore.create]按会话和平台复用活动请求，保留最初的来源和回传目标。
 2. **用户在电脑端决定。** [聊天授权卡][auth-card]展示原因和状态。用户同意后才启动登录。B 站在卡片内显示扫码确认界面，小红书使用独立登录窗口。拒绝、待确认过期、取消或登录失败均不会发起后续执行。
-3. **原会话重新判断任务。** 登录成功后，[Bridge 协调器][py:SocialAuthOrchestrator._start_continuation]按请求身份提交一次系统触发的后续执行，由模型重新选择所需工具。桌面结果留在会话，QQ 在发起授权时冻结绑定和会话创建身份，继续与外发分别核实，切走再切回也不能恢复原资格。[完成状态][py:SocialAuthOrchestrator._watch_continuation]还要看执行终态和适用的投递结果。登录成功后仍可能继续执行失败。
+3. **原会话重新判断任务。** 登录成功后，[Bridge 协调器][py:SocialAuthOrchestrator._start_continuation]按请求身份提交一次系统触发的后续执行，由模型重新选择所需工具。桌面结果留在会话。QQ 在申请时冻结绑定和会话创建身份。实际开始执行时，[IM 服务][py:IMRuntime.continuation_route]复核原绑定，为新运行登记审批通道，结束时释放。外发前另行核对原绑定，切走再切回也不能恢复原资格。[完成状态][py:SocialAuthOrchestrator._watch_continuation]还要看执行终态和适用的投递结果。登录成功后仍可能继续执行失败。
 
 ## B 站回复发出去了吗
 
@@ -95,6 +95,7 @@
 [py:SocialAuthRequestStore.create]: ../../../agent/src/agent/tools/builtin/social_platforms/auth_requests.py
 [auth-card]: ../../../frontend/src/pages/chat/components/SocialAuthCard.tsx
 [py:SocialAuthOrchestrator._start_continuation]: ../../../agent_bridge/src/agent_bridge/social_auth.py
+[py:IMRuntime.continuation_route]: ../../../agent_bridge/src/agent_bridge/protocols/im/runtime.py
 [py:SocialAuthOrchestrator._watch_continuation]: ../../../agent_bridge/src/agent_bridge/social_auth.py
 [account-panel]: ../../../frontend/src/pages/settings/components/PlatformAccountsPanel.tsx
 [py:BilibiliInteractionService.read]: ../../../agent/src/agent/tools/builtin/social_platforms/bilibili_interactions/service.py

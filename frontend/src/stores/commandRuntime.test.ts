@@ -80,6 +80,10 @@ describe("sandbox background recovery", () => {
   });
 });
 
+const card = {
+  requestId: "approval-a", kind: "command", sessionId: "session-a", runId: "run-a", requestVersion: 1,
+} as const;
+
 function approval(version = 1): CommandApprovalRequest {
   return {
     request_id: "approval-a",
@@ -248,7 +252,7 @@ describe("command runtime global sandbox capability", () => {
     expect(useCommandRuntimeStore.getState().approvals).toEqual({});
     push(request);
     expect(useCommandRuntimeStore.getState().approvals[request.request_id]).toEqual(request);
-    await expect(store.decide(request.request_id, true, { lifetime: "turn", expectedVersion: 2 }))
+    await expect(store.decide({ ...card, kind: "computer_use", requestVersion: 2 }, true, "turn"))
       .resolves.toMatchObject({ status: "stale" });
     expect(commandRuntimeApi.decide).not.toHaveBeenCalled();
     store.markDisconnected();
@@ -256,7 +260,7 @@ describe("command runtime global sandbox capability", () => {
     await store.refresh();
     expect(useCommandRuntimeStore.getState().approvals[request.request_id]).toEqual(request);
     store.finishRun(request.run_id);
-    await expect(store.decide(request.request_id, true, { lifetime: "turn", expectedVersion: 3 }))
+    await expect(store.decide({ ...card, kind: "computer_use", requestVersion: 3 }, true, "turn"))
       .resolves.toMatchObject({ status: "ignored" });
     expect(commandRuntimeApi.decide).not.toHaveBeenCalled();
   });
@@ -416,13 +420,22 @@ describe("command approval decisions", () => {
     vi.mocked(commandRuntimeApi.decide).mockResolvedValue(decided());
   });
 
+  it.each([true, false])("cannot submit a previous card after a new push (%s)", async (allow) => {
+    const store = useCommandRuntimeStore.getState();
+    push(approval(2));
+    await expect(store.decide(card, allow)).resolves.toMatchObject({ status: "stale" });
+    await expect(store.decide({ ...card, requestVersion: 2, runId: "old" }, allow))
+      .resolves.toMatchObject({ status: "stale" });
+    expect(commandRuntimeApi.decide).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("applies the server decision without a push and prevents another submission (%s)", async (allow) => {
     vi.mocked(commandRuntimeApi.decide).mockResolvedValue(decided(allow));
-    const result = await useCommandRuntimeStore.getState().decide("approval-a", allow);
+    const result = await useCommandRuntimeStore.getState().decide(card, allow);
     expect(result).toEqual({ status: "applied" });
     expect(useCommandRuntimeStore.getState().approvals["approval-a"]).toEqual(decided(allow));
     expect(useCommandRuntimeStore.getState().submitting.size).toBe(0);
-    await expect(useCommandRuntimeStore.getState().decide("approval-a", allow))
+    await expect(useCommandRuntimeStore.getState().decide(card, allow))
       .resolves.toEqual({ status: "ignored" });
     expect(commandRuntimeApi.decide).toHaveBeenCalledTimes(1);
   });
@@ -430,9 +443,9 @@ describe("command approval decisions", () => {
   it("blocks a second click while the first decision is in flight", async () => {
     const gate = deferred<CommandApprovalRequest>();
     vi.mocked(commandRuntimeApi.decide).mockReturnValue(gate.promise);
-    const first = useCommandRuntimeStore.getState().decide("approval-a", true);
+    const first = useCommandRuntimeStore.getState().decide(card, true);
     expect(useCommandRuntimeStore.getState().submitting.has("approval-a")).toBe(true);
-    await expect(useCommandRuntimeStore.getState().decide("approval-a", false))
+    await expect(useCommandRuntimeStore.getState().decide(card, false))
       .resolves.toEqual({ status: "ignored" });
     gate.resolve(decided());
     await first;
@@ -442,7 +455,7 @@ describe("command approval decisions", () => {
   it("keeps a newer push when an older decision response arrives", async () => {
     const gate = deferred<CommandApprovalRequest>();
     vi.mocked(commandRuntimeApi.decide).mockReturnValue(gate.promise);
-    const first = useCommandRuntimeStore.getState().decide("approval-a", true);
+    const first = useCommandRuntimeStore.getState().decide(card, true);
     const newer = { ...decided(true, 3), decision_source: "session_auto" as const };
     push(newer);
     gate.resolve(decided());
@@ -454,7 +467,7 @@ describe("command approval decisions", () => {
     const gate = deferred<CommandApprovalRequest[]>();
     vi.mocked(commandRuntimeApi.pending).mockReturnValueOnce(gate.promise);
     const refresh = useCommandRuntimeStore.getState().refresh();
-    await useCommandRuntimeStore.getState().decide("approval-a", true);
+    await useCommandRuntimeStore.getState().decide(card, true);
     gate.resolve([pending()]);
     await refresh;
     expect(useCommandRuntimeStore.getState().approvals["approval-a"]).toEqual(decided());
@@ -463,7 +476,7 @@ describe("command approval decisions", () => {
   it("does not restore a cleared store when the decision response arrives", async () => {
     const gate = deferred<CommandApprovalRequest>();
     vi.mocked(commandRuntimeApi.decide).mockReturnValue(gate.promise);
-    const first = useCommandRuntimeStore.getState().decide("approval-a", true);
+    const first = useCommandRuntimeStore.getState().decide(card, true);
     useCommandRuntimeStore.getState().clear();
     gate.resolve(decided());
     await first;
@@ -473,13 +486,13 @@ describe("command approval decisions", () => {
 
   it("reconciles a failed decision and returns its error for the UI before allowing a manual retry", async () => {
     vi.mocked(commandRuntimeApi.decide).mockRejectedValueOnce({ friendly: "服务暂时不可用", code: "network" });
-    await expect(useCommandRuntimeStore.getState().decide("approval-a", true))
+    await expect(useCommandRuntimeStore.getState().decide(card, true))
       .resolves.toEqual({ status: "failed", message: "服务暂时不可用" });
     expect(commandRuntimeApi.pending).toHaveBeenCalledTimes(1);
     expect(commandRuntimeApi.decide).toHaveBeenCalledTimes(1);
     expect(useCommandRuntimeStore.getState().approvals["approval-a"].status).toBe("pending");
     expect(useCommandRuntimeStore.getState().submitting.size).toBe(0);
-    await useCommandRuntimeStore.getState().decide("approval-a", true);
+    await useCommandRuntimeStore.getState().decide(card, true);
     expect(commandRuntimeApi.decide).toHaveBeenCalledTimes(2);
     expect(useCommandRuntimeStore.getState().approvals["approval-a"].status).toBe("approved");
   });
@@ -488,9 +501,9 @@ describe("command approval decisions", () => {
     const gate = deferred<CommandApprovalRequest[]>();
     vi.mocked(commandRuntimeApi.pending).mockReturnValue(gate.promise);
     vi.mocked(commandRuntimeApi.decide).mockRejectedValueOnce({ friendly: "连接断开", code: "network" });
-    const first = useCommandRuntimeStore.getState().decide("approval-a", true);
+    const first = useCommandRuntimeStore.getState().decide(card, true);
     await vi.waitFor(() => expect(commandRuntimeApi.pending).toHaveBeenCalledTimes(1));
-    await expect(useCommandRuntimeStore.getState().decide("approval-a", true))
+    await expect(useCommandRuntimeStore.getState().decide(card, true))
       .resolves.toEqual({ status: "ignored" });
     gate.resolve([pending()]);
     await first;
@@ -501,7 +514,7 @@ describe("command approval decisions", () => {
     const gate = deferred<CommandApprovalRequest>();
     vi.mocked(commandRuntimeApi.decide).mockReturnValue(gate.promise);
     vi.mocked(commandRuntimeApi.pending).mockResolvedValue([]);
-    const first = useCommandRuntimeStore.getState().decide("approval-a", true);
+    const first = useCommandRuntimeStore.getState().decide(card, true);
     push(decided());
     gate.reject({ friendly: "连接断开", code: "network" });
     await expect(first).resolves.toEqual({ status: "applied" });
@@ -513,9 +526,9 @@ describe("command approval decisions", () => {
       friendly: "这项授权已处理或已失效，请查看当前任务状态。", code: "approval_request_stale",
     });
     vi.mocked(commandRuntimeApi.pending).mockRejectedValueOnce(new Error("offline"));
-    const result = await useCommandRuntimeStore.getState().decide("approval-a", true);
+    const result = await useCommandRuntimeStore.getState().decide(card, true);
     expect(result.status).toBe("stale");
-    await expect(useCommandRuntimeStore.getState().decide("approval-a", true))
+    await expect(useCommandRuntimeStore.getState().decide(card, true))
       .resolves.toEqual({ status: "ignored" });
     expect(commandRuntimeApi.decide).toHaveBeenCalledTimes(1);
     push(decided());
@@ -527,7 +540,7 @@ describe("command approval decisions", () => {
     vi.mocked(commandRuntimeApi.pending).mockReturnValueOnce(gate.promise).mockResolvedValueOnce([]);
     const refresh = useCommandRuntimeStore.getState().refresh();
     vi.mocked(commandRuntimeApi.decide).mockRejectedValueOnce({ code: "approval_request_stale" });
-    await useCommandRuntimeStore.getState().decide("approval-a", true);
+    await useCommandRuntimeStore.getState().decide(card, true);
     gate.resolve([pending()]);
     await refresh;
     expect(useCommandRuntimeStore.getState().approvals["approval-a"].status).not.toBe("pending");
@@ -541,7 +554,7 @@ describe("command approval decisions", () => {
     { ...decided(), status: "pending" },
   ])("does not claim approval from an invalid decision response (%j)", async (response) => {
     vi.mocked(commandRuntimeApi.decide).mockResolvedValue(response as CommandApprovalRequest);
-    const result = await useCommandRuntimeStore.getState().decide("approval-a", true);
+    const result = await useCommandRuntimeStore.getState().decide(card, true);
     expect(result.status).toBe("failed");
     expect(useCommandRuntimeStore.getState().approvals["approval-a"].status).toBe("pending");
   });

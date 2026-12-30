@@ -54,6 +54,7 @@ class ConversationHistoryTool:
         clock: 注入"现在"，便于单测；默认系统本地时区 ``datetime.now().astimezone()``。
     """
 
+    tool_access = "query"
     name: ClassVar[str] = "recall_past_chats"
     execution_kind: ClassVar[str] = "parallel_read"
     supports_invocation_control: ClassVar[bool] = True

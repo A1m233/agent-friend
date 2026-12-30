@@ -112,16 +112,62 @@ def test_application_approval_is_owned_and_does_not_require_command_runtime(tmp_
         with TestClient(app) as client:
             response = client.get("/v1/approvals", params={"kind": "desktop_application"})
             assert response.json()["requests"][0]["details"]["lifecycle"] == "user_desktop"
-            body = {"session_id": "app-session", "run_id": "wrong", "allow": True}
+            body = {
+                "session_id": "app-session",
+                "run_id": "wrong",
+                "allow": True,
+                "expected_version": response.json()["requests"][0]["version"],
+            }
             endpoint = f"/v1/approvals/{request.request_id}/application-decision"
             assert client.post(endpoint, json=body).status_code == 409
             body["run_id"] = "app-run"
+            for other in ("social", "memory"):
+                wrong_kind = f"/v1/approvals/{request.request_id}/{other}-decision"
+                assert client.post(wrong_kind, json=body).status_code == 409
+            for allow in (True, False):
+                stale = {**body, "allow": allow, "expected_version": request.version + 1}
+                assert client.post(endpoint, json=stale).status_code == 409
             assert client.post(endpoint, json={**body, "lifetime": "session"}).status_code == 422
             response = client.post(endpoint, json=body)
             assert response.status_code == 200
             assert response.json()["approval"]["status"] == "approved"
     finally:
         broker.cancel_run("app-session", "app-run")
+        worker.join(5)
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_social_approval_requires_the_displayed_version(allow: bool) -> None:
+    from agent.tools.builtin.social_platforms.bilibili_interactions.approval import (
+        PendingSocialApproval,
+    )
+
+    broker = ApprovalBroker()
+    request = PendingSocialApproval(
+        request_id="comment",
+        kind="social_comment",
+        session_id="session",
+        run_id="run",
+        tool_call_id="call",
+        version=3,
+    )
+    ready = threading.Event()
+    broker.add_listener(lambda row: ready.set() if row["status"] == "pending" else None)
+    worker = threading.Thread(target=broker.request, args=(request,), kwargs={"timeout_seconds": 5})
+    worker.start()
+    try:
+        assert ready.wait(2)
+        app = FastAPI()
+        register_routes(app, cast(Any, SimpleNamespace(approval_broker=broker)))
+        with TestClient(app) as client:
+            endpoint = "/v1/approvals/comment/social-decision"
+            body = {"session_id": "session", "run_id": "run", "allow": allow}
+            assert client.post(endpoint, json={**body, "expected_version": 1}).status_code == 409
+            response = client.post(endpoint, json={**body, "expected_version": 3})
+            assert response.status_code == 200
+            assert response.json()["approval"]["status"] == ("approved" if allow else "denied")
+    finally:
+        broker.cancel_run("session", "run")
         worker.join(5)
 
 
@@ -341,6 +387,7 @@ def test_command_approval_is_listed_and_decided_on_common_control_plane(
             "run_id": "run-1",
             "allow": True,
             "lifetime": "session",
+            "expected_version": request.version,
         },
     )
     assert unsupported.status_code == 422
@@ -354,10 +401,16 @@ def test_command_approval_is_listed_and_decided_on_common_control_plane(
         "allow": allow,
         "lifetime": "once",
     }
-    decided = client.post(
-        f"/v1/approvals/{request.request_id}/command-decision",
-        json=body,
-    )
+    url = f"/v1/approvals/{request.request_id}/command-decision"
+    assert client.post(url, json=body).status_code == 422
+    for invalid in (0, True, "1"):
+        assert client.post(url, json={**body, "expected_version": invalid}).status_code == 422
+    stale = client.post(url, json={**body, "expected_version": request.version + 1})
+    assert stale.status_code == 404
+    assert stale.json()["detail"]["error"] == "approval_request_stale"
+    assert broker.pending(kind="command")
+    body["expected_version"] = pending.json()["requests"][0]["version"]
+    decided = client.post(url, json=body)
     assert decided.status_code == 200
     worker.join(timeout=2)
     assert not worker.is_alive()
@@ -390,7 +443,7 @@ def test_command_approval_is_listed_and_decided_on_common_control_plane(
 
 def test_command_decision_reports_stale_when_broker_rejects_after_pending_lookup() -> None:
     broker = SimpleNamespace(
-        pending=Mock(return_value=(SimpleNamespace(request_id="request-1"),)),
+        pending=Mock(return_value=(SimpleNamespace(request_id="request-1", version=3),)),
         decide=Mock(return_value=False),
     )
     app = FastAPI()
@@ -401,7 +454,7 @@ def test_command_decision_reports_stale_when_broker_rejects_after_pending_lookup
 
     response = TestClient(app).post(
         "/v1/approvals/request-1/command-decision",
-        json={"session_id": "session-1", "run_id": "run-1", "allow": False},
+        json={"session_id": "session-1", "run_id": "run-1", "allow": False, "expected_version": 3},
     )
 
     assert response.status_code == 404
@@ -410,6 +463,7 @@ def test_command_decision_reports_stale_when_broker_rejects_after_pending_lookup
         "message": "这项授权已处理或已失效，请查看当前任务状态。",
     }
     broker.decide.assert_called_once()
+    assert broker.decide.call_args.kwargs["expected_version"] == 3
 
 
 def test_windows_sandbox_setup_requires_explicit_endpoint_call() -> None:
@@ -517,6 +571,7 @@ def test_command_allow_can_authorize_before_sandbox_recovery() -> None:
             "run_id": "run-1",
             "allow": True,
             "lifetime": "once",
+            "expected_version": request.version,
         },
     )
     assert response.status_code == 200
@@ -576,6 +631,7 @@ def test_host_user_command_approval_does_not_require_windows_sandbox() -> None:
             "run_id": "run-1",
             "allow": True,
             "lifetime": "once",
+            "expected_version": request.version,
         },
     )
 
