@@ -361,8 +361,14 @@ class SessionRead:
         return replace(target, user_event=Event.from_jsonl(boundary[1]))
 
     def search_events(self) -> Iterator[Event]:
+        # Drive the lookup from the text projection, including on older indexes
+        # without active_position. Order integer keys before fetching bodies so
+        # SQLite need not sort the contents of the entire conversation.
         for (body,) in self._db.execute(
-            "SELECT v.body FROM events e JOIN text_views v ON e.uuid=v.uuid WHERE e.active=1 ORDER BY e.position"
+            "SELECT v.body FROM events e CROSS JOIN text_views v ON v.uuid=e.uuid "
+            "WHERE e.position IN ("
+            "SELECT a.position FROM text_views t CROSS JOIN events a ON a.uuid=t.uuid "
+            "WHERE a.active=1) ORDER BY e.position"
         ):
             check_cancel(self._cancel)
             self.cost.rows += 1
@@ -372,7 +378,8 @@ class SessionRead:
     def conversation_ids(self) -> tuple[str, ...]:
         result = []
         for (uid,) in self._db.execute(
-            "SELECT e.uuid FROM events e JOIN text_views v ON e.uuid=v.uuid WHERE e.active=1 AND v.recall=1 ORDER BY e.position"
+            "SELECT v.uuid FROM text_views v CROSS JOIN events e ON e.uuid=v.uuid "
+            "WHERE v.recall=1 AND e.active=1 ORDER BY e.position"
         ):
             check_cancel(self._cancel)
             self.cost.rows += 1

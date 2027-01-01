@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sessionsApi, type SessionComposerState } from "@/services/api/sessions";
-import { openComposerSession, resetComposerSession, retryComposerPreparation, useComposerSessionStore } from "./composerSession";
+import { canSubmitToComposer, openComposerSession, resetComposerSession, retryComposerPreparation, useComposerSessionStore } from "./composerSession";
 
 vi.mock("@/services/api/sessions", () => ({ sessionsApi: {
   composer: vi.fn(), prepare: vi.fn(), preparation: vi.fn(),
@@ -20,7 +20,30 @@ describe("independent composer lifecycle", () => {
   });
   afterEach(() => { resetComposerSession(); vi.useRealTimers(); });
 
-  it("loads configuration and prepares without issuing any history read", async () => {
+  it("accepts a verified ordinary target without loading or refreshing an execution session", async () => {
+    const target = { ...config("one"), created_at: "created", supports_ordinary_input_target: true };
+    vi.mocked(sessionsApi.composer).mockResolvedValue(target);
+    const apply = vi.fn();
+    openComposerSession("one", apply);
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(useComposerSessionStore.getState()).toMatchObject({ phase: "configured", configuration: target });
+    expect(apply).toHaveBeenCalledExactlyOnceWith(target);
+    expect(sessionsApi.composer).toHaveBeenCalledOnce();
+    expect(sessionsApi.prepare).not.toHaveBeenCalled();
+    expect(sessionsApi.preparation).not.toHaveBeenCalled();
+    await resetComposerSession();
+    expect(sessionsApi.cancelPreparation).not.toHaveBeenCalled();
+  });
+
+  it("rejects a claimed ordinary target missing its creation identity before publishing it", () => {
+    const apply = vi.fn();
+    openComposerSession("one", apply, { ...config("one"), supports_ordinary_input_target: true });
+    expect(apply).not.toHaveBeenCalled();
+    expect(useComposerSessionStore.getState()).toMatchObject({ phase: "failed", configuration: null });
+    expect(sessionsApi.prepare).not.toHaveBeenCalled();
+  });
+
+  it("prepares for an older bridge without issuing any history read", async () => {
     vi.mocked(sessionsApi.composer).mockResolvedValue(config("one"));
     const apply = vi.fn();
     openComposerSession("one", apply);
@@ -66,6 +89,8 @@ describe("independent composer lifecycle", () => {
     openComposerSession("one", vi.fn());
     await vi.advanceTimersByTimeAsync(0);
     expect(sessionsApi.prepare).not.toHaveBeenCalled();
+    expect(useComposerSessionStore.getState().phase).toBe("configured");
+    expect(canSubmitToComposer(useComposerSessionStore.getState())).toBe(false);
   });
 
   it("recovers from a history conflict silently and only applies the successful read", async () => {
@@ -98,15 +123,28 @@ describe("independent composer lifecycle", () => {
     expect(sessionsApi.composer).toHaveBeenCalledTimes(1);
   });
 
-  it("retries a failed background status check without restarting the prepared session", async () => {
+  it("retries transient legacy status failures only until ready, then stops polling", async () => {
     vi.mocked(sessionsApi.composer).mockResolvedValue(config("one"));
-    openComposerSession("one", vi.fn());
-    await vi.advanceTimersByTimeAsync(200);
     vi.mocked(sessionsApi.preparation).mockRejectedValueOnce({ code: "network" });
-    await vi.advanceTimersByTimeAsync(10300);
+    openComposerSession("one", vi.fn());
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
     expect(useComposerSessionStore.getState()).toMatchObject({ phase: "ready" });
-    expect(sessionsApi.prepare).toHaveBeenCalledTimes(1);
-    expect(sessionsApi.composer).toHaveBeenCalledTimes(1);
+    expect(sessionsApi.prepare).toHaveBeenCalledOnce();
+    expect(sessionsApi.preparation).toHaveBeenCalledTimes(2);
+    expect(sessionsApi.composer).toHaveBeenCalledOnce();
+  });
+
+  it("never reloads an expired legacy warm-up without explicit retry", async () => {
+    vi.mocked(sessionsApi.preparation).mockResolvedValueOnce({ session_id: "one", state: "idle" });
+    openComposerSession("one", vi.fn(), config("one"));
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(useComposerSessionStore.getState()).toMatchObject({ phase: "failed", canRetry: true });
+    expect(sessionsApi.prepare).toHaveBeenCalledOnce();
+    expect(sessionsApi.preparation).toHaveBeenCalledOnce();
+    retryComposerPreparation("one");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sessionsApi.prepare).toHaveBeenCalledTimes(2);
+    expect(useComposerSessionStore.getState().phase).toBe("ready");
   });
 
   it("drops pending retries when switching to a different session", async () => {

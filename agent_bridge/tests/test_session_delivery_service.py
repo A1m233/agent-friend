@@ -407,9 +407,11 @@ def test_outbox_cannot_send_a_message_missing_from_the_session(
     service.runtime.im_runtime.send_proactive.assert_not_called()  # type: ignore[union-attr]
 
 
-def test_real_receipt_takes_over_a_continuously_renewed_preparation(
+@pytest.mark.parametrize("editing", [False, True])
+def test_receipt_after_status_polls_with_or_without_real_editing(
     service: SessionDeliveryService,
     monkeypatch: pytest.MonkeyPatch,
+    editing: bool,
 ) -> None:
     from agent.sessions import preparation
 
@@ -422,9 +424,11 @@ def test_real_receipt_takes_over_a_continuously_renewed_preparation(
             threading.Event().wait(0.005)
         clock = monotonic()
         monkeypatch.setattr(preparation, "monotonic", lambda: clock)
-        for _ in range(396):
+        for i in range(396):
             clock += 10
-            assert manager.preparation_status("target") == "ready"
+            if editing and i % 3 == 2:
+                assert manager.prepare_execution("target") == "ready"
+            assert manager.preparation_status("target") == ("ready" if editing or i < 5 else "idle")
         row = submit(service)
         started = monotonic()
         service.deliver_pending()

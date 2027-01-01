@@ -39,11 +39,12 @@ from llm_providers import (
 from ..file_fingerprint import file_fingerprint
 from ..message_exposure import content_version
 from . import edit_journal
-from .business_index import BusinessIndex
+from .business_index import BusinessIndex, admission
 from .business_index.builds import BuildTail, BusinessBuilds
 from .business_index.cancellation import sticky_cancellation
 from .business_index.reads import is_index_busy, is_index_corrupt, retry_index_read
 from .changes import SessionChangeBroker
+from .cold_history import AppendProjection, ColdHistory, needs_row_digest
 from .context_publication import committed_context_events
 from .deletion_journal import DeletionJournal, creation_identity, file_identity
 from .errors import (
@@ -56,6 +57,7 @@ from .errors import (
 )
 from .events import ROLLOUT_EVENT_TYPES, Event
 from .execution_cache import ExecutionSnapshotCache, SourceDigestTracker, SourceHasher
+from .execution_cache.revision import Revision, revision
 from .file_observation import observe_session_file
 from .message_access import MessagePage
 from .query import (
@@ -96,6 +98,49 @@ if TYPE_CHECKING:
 
 _LOCK_TIMEOUT_SECONDS = 10.0
 """Maximum wait for a session file lock; timeout alone does not identify its owner."""
+
+
+@dataclass
+class _JournalGaps:
+    """Only the first valid row after a malformed run can fence that gap."""
+
+    has_commit: bool = False
+    pending: bool = False
+    count: int = 0
+    malformed_bytes: int = 0
+    last_line: int | None = None
+    failure: str | None = None
+
+    def broken(self, lineno: int, size: int) -> None:
+        self.count += 1
+        self.malformed_bytes += size
+        self.last_line = lineno
+        self.pending = True
+        if not self.has_commit:
+            self.failure = "在任何 rollout commit 之前损坏，无法安全恢复"
+
+    def parsed(self, event: Event) -> None:
+        if self.pending:
+            if self.failure is None and (
+                event.type != "rollout_segment"
+                or event.payload.get("starts_after_corruption") is not True
+            ):
+                self.failure = "committed chain 中间损坏，且没有恢复 segment"
+            self.pending = False
+        if event.type == "rollout_commit":
+            self.has_commit = True
+
+    def finish(self, path: Path) -> SessionLoadDiagnostics:
+        # Keep validation at EOF. Readers may stop early or be preempted, and
+        # only a fully consumed stream is allowed to publish diagnostics.
+        if self.failure is not None:
+            raise SessionCorruptError(f"会话文件 {path} {self.failure}")
+        return SessionLoadDiagnostics(
+            parse_error_count=self.count,
+            malformed_bytes=self.malformed_bytes,
+            last_error_line=self.last_line,
+            unhandled_tail_corruption=self.pending,
+        )
 
 
 class SessionWriterLease(Protocol):
@@ -346,6 +391,7 @@ class JsonlSessionStore:
         self._summary_lock = Lock()
         # Each lease also remembers whether its current tail has been checked.
         self._writer_versions: dict[str, tuple[SourceVersion, bool]] = {}
+        self._append_projection: AppendProjection | None = None
         self._uncertain_writes: dict[str, tuple[SourceVersion, str | None]] = {}
         try:
             self._base_dir.mkdir(parents=True, exist_ok=True)
@@ -356,6 +402,12 @@ class JsonlSessionStore:
     def base_dir(self) -> Path:
         """会话文件根目录（只读视图）。"""
         return self._base_dir
+
+    def trim_query_cache(self, budget: int) -> int:
+        return self._query_cache.trim(budget)
+
+    def discard_query_cache(self, session_id: str) -> None:
+        self._query_cache.discard(session_id)
 
     def _path(self, session_id: str) -> Path:
         return self._base_dir / f"{_session_filename_stem(session_id)}.jsonl"
@@ -486,9 +538,17 @@ class JsonlSessionStore:
     def append_prepared_event(
         self, session_id: str, event: Event, expected: SourceVersion
     ) -> tuple[SourceVersion, str] | None:
-        """Carry forward the byte proof of the exact prefix extended by this fsync."""
+        """Carry forward only the revision extended by this successful fsync."""
         before, after = self._append_events(session_id, [event])
-        digest = self._source_digests.digest(session_id, after) if before == expected else None
+        if before != expected:
+            return None
+        digest = self._source_digests.digest(session_id, after)
+        if digest is None:
+            try:
+                digest = self._journal_revision(self._path(session_id), after).token
+            except Exception as exc:
+                # The append is already durable. Only invalidate the preparation.
+                observe_query_maintenance_failure(session_id, exc)
         return (after, digest) if digest is not None else None
 
     @contextmanager
@@ -574,7 +634,13 @@ class JsonlSessionStore:
         chunks: list[bytes],
         is_edit: bool,
     ) -> None:
-        self._execution_cache.receipts.discard(session_id)
+        # Newly visible rows are not a confirmed append after a failed flush.
+        # This holds across lease release and subsequent process restarts.
+        # Invalidation runs under the same maintenance guard as publication.
+        try:
+            self._execution_cache.delete(session_id)
+        except OSError as exc:
+            observe_query_maintenance_failure(session_id, exc)
         if session_id not in self._writer_versions:
             return
         with suppress(OSError):
@@ -748,6 +814,18 @@ class JsonlSessionStore:
                 observe_query_maintenance_deferred(session_id, projection_kind="recall")
             except Exception as exc:
                 # The old persisted version remains distinguishable from `after`.
+                observe_query_maintenance_failure(session_id, exc)
+        if self._append_projection is not None:
+            try:
+                self._append_projection.record(
+                    session_id,
+                    ColdHistory(path, after),
+                    before[2] + int(not clean_boundary),
+                    events,
+                    encoded,
+                )
+            except Exception as exc:
+                # A projection failure must never retry an already durable write.
                 observe_query_maintenance_failure(session_id, exc)
         return before, after
 
@@ -926,7 +1004,8 @@ class JsonlSessionStore:
             session_id,
             source_version=version,
             read_source=lambda: self._hash_source(path, cancel_check),
-            read_with_suffix=lambda size: self._hash_prefix(path, cancel_check, size),
+            read_revision=lambda end: self._snapshot_revision(path, cancel_check, end),
+            history=ColdHistory(path, version),
             is_current=lambda: self._source_version(path) == version,
             cancel_check=cancel_check,
         )
@@ -934,11 +1013,15 @@ class JsonlSessionStore:
             self.bind_execution_projection(cached)
             return cached
         session = load_execution_session(
-            lambda state: self.iter_events(session_id, state, cancel_check=cancel_check),
+            lambda state: self._iter_with_recall(session_id, state, cancel_check=cancel_check),
             cancel_check=cancel_check,
+            source_path=path,
         )
         self.bind_execution_projection(session)
-        if session.restored_rollout is not None and session.restored_rollout.disposition == "exact":
+        if session.restored_rollout is not None and (
+            session.restored_rollout.disposition == "exact"
+            or session.restored_rollout.reason == "business_history_changed"
+        ):
             self.publish_execution_snapshot(session, session.restored_rollout.commit)
         return session
 
@@ -1095,31 +1178,41 @@ class JsonlSessionStore:
                 raise ValueError("History changed; reload the latest page")
         return result
 
+    def _journal_revision(self, path: Path, expected: SourceVersion) -> Revision:
+        with self._read_lock(path, None) as source:
+            actual = self._handle_version(source, path)
+            if actual != expected:
+                raise ValueError("history_changed")
+            return revision(source, actual, actual[2])
+
+    @contextmanager
+    def _snapshot_revision(
+        self, path: Path, cancel_check: CancelCheck, end: int
+    ) -> Iterator[tuple[Revision, Revision, Iterator[bytes]]]:
+        with self._read_lock(path, cancel_check) as locked:
+            version = self._handle_version(locked, path)
+            base = revision(locked, version, end)
+            current = base if end == version[2] else revision(locked, version, version[2])
+            descriptor = os.dup(locked.fileno())
+        with os.fdopen(descriptor, "rb") as source:
+            check_cancel(cancel_check)
+            source.seek(end)
+            chunks = self._read_snapshot_bytes(source, version[2] - end, cancel_check)
+            yield base, current, self._snapshot_lines(chunks)
+        check_cancel(cancel_check)
+
     def _hash_source(
         self, path: Path, cancel_check: CancelCheck
     ) -> tuple[SourceVersion, SourceHasher]:
-        with self._hash_prefix(path, cancel_check, 0) as (version, digest, _):
-            return version, digest
-
-    @contextmanager
-    def _hash_prefix(
-        self, path: Path, cancel_check: CancelCheck, suffix_size: int
-    ) -> Iterator[tuple[SourceVersion, SourceHasher, Iterator[bytes]]]:
         with self._read_lock(path, cancel_check) as locked:
             version = self._handle_version(locked, path)
             descriptor = os.dup(locked.fileno())
         digest = sha256()
         with os.fdopen(descriptor, "rb") as source:
-            # The cache rejects a raced version. Never read beyond the pinned file.
-            suffix_size = min(suffix_size, version[2])
-            for chunk in self._read_snapshot_bytes(source, version[2] - suffix_size, cancel_check):
+            for chunk in self._read_snapshot_bytes(source, version[2], cancel_check):
                 digest.update(chunk)
-            check_cancel(cancel_check)
-            # Stream into the disposable recovery candidate from this very
-            # handle. The reader must finish verification before adopting it.
-            chunks = self._read_snapshot_bytes(source, suffix_size, cancel_check)
-            yield version, digest, self._snapshot_lines(chunks)
         check_cancel(cancel_check)
+        return version, digest
 
     def publish_execution_snapshot(
         self, session: Session, commit: RolloutCommitState | None
@@ -1134,6 +1227,7 @@ class JsonlSessionStore:
                 session,
                 commit,
                 source_version=version,
+                revision=lambda: self._journal_revision(path, version),
                 is_current=lambda: self._source_version(path) == version,
             )
         except Exception as exc:
@@ -1153,6 +1247,30 @@ class JsonlSessionStore:
         if path is None:
             return False
         started = perf_counter()
+        if expected.startswith("edges-v1:"):
+            read_bytes = 0
+            try:
+                with self._read_lock(path, cancel_check) as source:
+                    version = self._handle_version(source, path)
+                    current = revision(source, version, version[2])
+                    read_bytes = current.bytes_read
+                    valid = (
+                        version == session.loaded_source_version
+                        and current.token == expected
+                        and self._source_version(path) == version
+                    )
+            except (OSError, ValueError):
+                check_cancel(cancel_check)
+                valid = False
+            if not valid:
+                self._source_digests.discard(session.session_id)
+            self._execution_cache.note_lease_verification(
+                session.session_id,
+                (perf_counter() - started) * 1000,
+                read_bytes,
+                valid,
+            )
+            return valid
         version, digest = self._hash_source(path, cancel_check)
         valid = (
             version == session.loaded_source_version
@@ -1184,6 +1302,10 @@ class JsonlSessionStore:
             self._validate_writer_version(session_id, state.source_version)
 
         session.journal_reader = journal
+        if self._append_projection is None:
+            self._append_projection = AppendProjection()
+        projection = self._append_projection
+        session.project_append = lambda event: projection.take(session_id, event)
         session.events[:] = [
             event for event in session.events if event.type not in ROLLOUT_EVENT_TYPES
         ]
@@ -1310,6 +1432,14 @@ class JsonlSessionStore:
             # include abandoned rows too and never serves context to execution.
             yield from source
             return
+        if materialize_rollout and admission.requested(session_id):
+            source = self._business_index.prime_receipts(
+                session_id,
+                source,
+                state,
+                is_current=lambda: self.reader.version(session_id) == state.source_version,
+                cancel_check=cancel_check,
+            )
         count = 0
         try:
             for event in committed_context_events(source):
@@ -1333,8 +1463,7 @@ class JsonlSessionStore:
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
-        parsed_records: list[tuple[int, Event]] = []
-        parse_errors: list[tuple[int, int]] = []
+        gaps = _JournalGaps()
         event_count = 0
         decoder = RolloutDecoder()
         digest = sha256()
@@ -1376,6 +1505,7 @@ class JsonlSessionStore:
                         check_cancel(cancel_check)
                         state.record_offset = offset
                         state.record_size = len(line)
+                        state.record_sha256 = None
                         offset += len(line)
                         digest.update(line)
                         observation.byte_count += len(line)
@@ -1384,31 +1514,17 @@ class JsonlSessionStore:
                         try:
                             event = Event.from_jsonl(line.decode("utf-8"))
                         except (UnicodeDecodeError, SessionCorruptError):
-                            parse_errors.append((lineno, len(line)))
+                            gaps.broken(lineno, len(line))
                             continue
                         event = decoder.decode(event, materialize=materialize_rollout)
-                        parsed_records.append(
-                            (
-                                lineno,
-                                Event(
-                                    type=event.type,
-                                    uuid=event.uuid,
-                                    ts=event.ts,
-                                    payload={
-                                        "starts_after_corruption": event.payload.get(
-                                            "starts_after_corruption"
-                                        )
-                                    },
-                                ),
-                            )
-                        )
+                        if needs_row_digest(event.type, len(line)):
+                            state.record_sha256 = sha256(line).hexdigest()
+                        gaps.parsed(event)
                         if event_count == 0:
                             Session.from_events([event])
                         event_count += 1
                         yield event
-                    diagnostics = self._validate_recoverable_errors(
-                        path, parsed_records, parse_errors
-                    )
+                    diagnostics = gaps.finish(path)
                     if not event_count:
                         Session.from_events([])
         except LockException as e:
@@ -1486,6 +1602,38 @@ class JsonlSessionStore:
         with observe_session_query(session_id) as observation:
             return self._query_snapshot(session_id, sticky_cancellation(cancel_check), observation)
 
+    def _iter_with_recall(
+        self,
+        session_id: str,
+        state: SessionReadState,
+        *,
+        cancel_check: CancelCheck = None,
+        business_tail: BuildTail | None = None,
+    ) -> Generator[Event]:
+        """Share the committed stream and its offsets with execution or full history reads."""
+        from .execution_loading import close_iterator
+
+        cancel_check = sticky_cancellation(cancel_check)
+        source = self.iter_events(
+            session_id, state, cancel_check=cancel_check, materialize_rollout=business_tail is None
+        )
+        with close_iterator(source):
+            records = (
+                source
+                if business_tail is None
+                else chain(source, self._business_builds.stream_catch_up(business_tail, state))
+            )
+            if not self.reader.prepare_automatic_recall:
+                yield from records
+                return
+            yield from self._recall_index.prime(
+                session_id,
+                records,
+                state,
+                is_current=lambda: self.reader.version(session_id) == state.source_version,
+                cancel_check=cancel_check,
+            )
+
     def query_recall(
         self,
         session_id: str,
@@ -1545,6 +1693,8 @@ class JsonlSessionStore:
                     version=state.source_version,
                     diagnostics=state.diagnostics,
                 )
+                if snapshot.session_id != session_id:
+                    raise SessionCorruptError("session recall identity mismatch")
                 check_cancel(cancel_check)
                 try:
                     observation.published = self._recall_index.publish(
@@ -1774,19 +1924,14 @@ class JsonlSessionStore:
                 return version
             state = SessionReadState()
             with self._business_builds.capture(session_id) as tail:
-
-                def records() -> Iterator[Event]:
-                    yield from self.iter_events(
-                        session_id, state, cancel_check=cancel_check, materialize_rollout=False
-                    )
-                    yield from self._business_builds.stream_catch_up(tail, state)
-
                 observation.action = "rebuilt"
                 observation.cache_source = "journal"
                 observation.published = self._business_index.rebuild_stream(
                     session_id,
                     version,
-                    records(),
+                    self._iter_with_recall(
+                        session_id, state, cancel_check=cancel_check, business_tail=tail
+                    ),
                     state,
                     lambda: self._source_version(path) == state.source_version,
                     cancel_check,
@@ -1858,42 +2003,6 @@ class JsonlSessionStore:
         if self._source_version(path) != version:
             raise ValueError(changed)
         return result
-
-    @staticmethod
-    def _validate_recoverable_errors(
-        path: Path,
-        parsed_records: list[tuple[int, Event]],
-        parse_errors: list[tuple[int, int]],
-    ) -> SessionLoadDiagnostics:
-        if not parse_errors:
-            return SessionLoadDiagnostics()
-        records = iter(parsed_records)
-        following = next(records, None)
-        has_commit = False
-        for broken_line, _ in parse_errors:
-            while following is not None and following[0] < broken_line:
-                has_commit = has_commit or following[1].type == "rollout_commit"
-                following = next(records, None)
-            if not has_commit:
-                raise SessionCorruptError(
-                    f"会话文件 {path} 在任何 rollout commit 之前损坏，无法安全恢复"
-                )
-            if following is None:
-                break
-            event = following[1]
-            if (
-                event.type != "rollout_segment"
-                or event.payload.get("starts_after_corruption") is not True
-            ):
-                raise SessionCorruptError(
-                    f"会话文件 {path} committed chain 中间损坏，且没有恢复 segment"
-                )
-        return SessionLoadDiagnostics(
-            parse_error_count=len(parse_errors),
-            malformed_bytes=sum(size for _, size in parse_errors),
-            last_error_line=parse_errors[-1][0],
-            unhandled_tail_corruption=following is None,
-        )
 
     def list_navigation(self) -> list[SessionSummary]:
         return self._list_summaries(navigation=True)
@@ -2345,6 +2454,10 @@ class NotifyingSessionStore:
     @property
     def base_dir(self) -> Path | None:
         return getattr(self._inner, "base_dir", None)
+
+    def trim_query_cache(self, budget: int) -> int:
+        trim = getattr(self._inner, "trim_query_cache", None)
+        return int(trim(budget)) if callable(trim) else 0
 
     def has_unconfirmed_write(self, session_id: str) -> bool:
         check = getattr(self._inner, "has_unconfirmed_write", None)

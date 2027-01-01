@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
@@ -15,10 +15,14 @@ from typing import Any
 import portalocker
 from portalocker.exceptions import LockException
 
-from ..errors import SessionCorruptError
+from ..errors import SessionCorruptError, SessionError
 from ..events import ROLLOUT_EVENT_TYPES, Event
 from ..message_access import MessagePage, read_message_page
 from ..query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot, check_cancel
+from ..query_observation import (
+    observe_query_maintenance_deferred,
+    observe_query_maintenance_failure,
+)
 from ..read_views.checkpoint import PageCheckpoint
 from ..read_views.display import display_event
 from ..read_views.journal import HistoryWindow
@@ -26,6 +30,7 @@ from ..session import Session
 from ..steering import platform_message_keys
 from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion
 from . import admission, build, chat_tail, message_visibility, text_views
+from .cancellation import sticky_cancellation
 from .pages import page, recovery_body
 from .reads import is_index_busy, is_index_corrupt, read_database, retry_index_read
 from .recovery import PAGE_INDEXES, RecoveryCache
@@ -162,11 +167,17 @@ class BusinessIndex:
         finally:
             lock.release()
 
-    def building(self, session_id: str, cancel_check: CancelCheck = None) -> Any:
+    def building(
+        self,
+        session_id: str,
+        cancel_check: CancelCheck = None,
+        *,
+        timeout: float = _BOOTSTRAP_LOCK_TIMEOUT,
+    ) -> Any:
         return self._locked(
             self.path(session_id).with_suffix(".building.lock"),
             cancel_check,
-            timeout=_BOOTSTRAP_LOCK_TIMEOUT,
+            timeout=timeout,
         )
 
     @contextmanager
@@ -490,6 +501,76 @@ class BusinessIndex:
                 db.rollback()
                 return False
             return True
+
+    def prime_receipts(
+        self,
+        session_id: str,
+        events: Generator[Event],
+        state: SessionReadState,
+        is_current: Callable[[], bool],
+        cancel_check: CancelCheck,
+    ) -> Generator[Event]:
+        """Observe validated physical rows before execution filters abandoned candidates.
+
+        No shared lock spans parsing. The source remains responsible for journal
+        errors; unavailable derived storage must not invalidate execution.
+        """
+        check = sticky_cancellation(cancel_check)
+        with closing(events), ExitStack() as resources:
+            builder = None
+            for event in events:
+                try:
+                    if builder is None:
+                        version = state.source_version
+                        if version is not None and not self.matches(
+                            session_id, version, check, inputs_only=True
+                        ):
+                            staged = resources.enter_context(closing(sqlite3.connect("")))
+                            builder = admission.ReceiptStage(staged)
+                    if builder is not None:
+                        builder.add(event, state)
+                except (
+                    sqlite3.Error,
+                    OSError,
+                    LockException,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ) as exc:
+                    check_cancel(check)
+                    observe_query_maintenance_failure(session_id, exc)
+                    resources.close()
+                    builder = None
+                yield event
+                if builder is None:
+                    yield from events
+                    return
+            if builder is None or state.source_version is None:
+                return
+            check_cancel(check)
+            try:
+                builder.finish(session_id, state)
+                with self.building(session_id, check, timeout=0):
+                    if not is_current():
+                        return
+                    with self.database(session_id, check, timeout=0) as db:
+                        if (
+                            not is_current()
+                            or db.execute(
+                                "SELECT 1 FROM state WHERE version=?", (dump(state.source_version),)
+                            ).fetchone()
+                            or admission.matches(db, state.source_version)
+                        ):
+                            return
+                        admission.publish(db, builder.db)
+                        if not is_current():
+                            db.rollback()
+            except LockException:
+                check_cancel(check)
+                observe_query_maintenance_deferred(session_id, projection_kind="business")
+            except (sqlite3.Error, OSError, SessionError, KeyError, TypeError, ValueError) as exc:
+                check_cancel(check)
+                observe_query_maintenance_failure(session_id, exc)
 
     def rebuild_receipts(
         self,

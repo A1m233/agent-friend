@@ -33,6 +33,7 @@ class SessionReader:
     def __init__(self, store: JsonlSessionStore) -> None:
         self._store = store
         self._cached_creation = lru_cache(maxsize=128)(self._read_creation)
+        self.prepare_automatic_recall = False
 
     def _file_identity(self, session_id: str) -> tuple[int, int, int]:
         from ..errors import SessionNotFoundError
@@ -270,11 +271,29 @@ class SessionReader:
         self, session_id: str, *, cancel_check: CancelCheck = None, boundary_id: str | None = None
     ) -> SessionRecallSnapshot:
         """Explicit complete textual scope for recall ranking, without rollout payloads."""
-        return self._store.query_recall(
+        snapshot = self._store.query_recall(
             session_id,
             cancel_check=cancel_check,
             position_ids={boundary_id} if boundary_id else set(),
         )
+        check_cancel(cancel_check)
+        if snapshot.source_version != self.version(session_id):
+            raise SessionHistoryChanged()
+        return snapshot
+
+    def recall_ids(self, session_id: str, *, cancel_check: CancelCheck = None) -> tuple[str, ...]:
+        """Ordered active utterances without hydrating their text or building a second index."""
+        cancel_check = sticky_cancellation(cancel_check)
+        check_cancel(cancel_check)
+        version = self.version(session_id)
+        ids = self._store._recall_index.read_ids(session_id, version, cancel_check)
+        if ids is None:
+            snapshot = self.recall_text(session_id, cancel_check=cancel_check)
+            return tuple(event.uuid for event in snapshot.events)
+        check_cancel(cancel_check)
+        if self.version(session_id) != version:
+            raise SessionHistoryChanged()
+        return ids
 
     def event(self, session_id: str, event_id: str, *, active: bool = True) -> Event | None:
         with self.snapshot(session_id) as read:

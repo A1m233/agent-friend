@@ -29,7 +29,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     router = APIRouter(prefix="/v1", tags=["runs"])
 
     @router.get("/sessions/{session_id}/usage")
-    async def session_usage(session_id: str) -> StreamingResponse:
+    async def session_usage(session_id: str, draft: bool = False) -> StreamingResponse:
         # A hidden WebView can retain EventSource while the desktop is already
         # waiting for this service to exit. Wake the connection on its own loop.
         loop = asyncio.get_running_loop()
@@ -42,7 +42,10 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         async def events() -> AsyncGenerator[bytes, None]:
             # The connection itself owns this token. Late disconnects cannot
             # release a newer connection, and multiple windows hold separate tokens.
-            with runtime.session_residency.using(session_id):
+            # A frozen editor may leave its transport alive without user activity.
+            # Draft claims expire independently of keepalives. Voice owns a pin
+            # until the actual call disconnects.
+            with runtime.session_residency.using(session_id, draft=draft):
                 if not stopping.is_set():
                     yield b"data: ready\n\n"
                 while not stopping.is_set():

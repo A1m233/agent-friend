@@ -128,7 +128,8 @@ def test_old_snapshot_without_sources_then_upgrade_and_reopen(tmp_path: Path, ve
     path = store._execution_cache.path(sid)
     # Recreate a correctly checksummed pre-upgrade cache, not a damaged file.
     body = json.loads(path.read_bytes())["body"]
-    assert body["semantics"] == 3
+    assert body["semantics"] == 4
+    del body["source_anchor"]
     body["semantics"] = 2
     del body["state"]["commit"]["item_sources"]
     path.write_bytes(_encode({"body": body, "sha256": sha256(_encode(body)).hexdigest()}))

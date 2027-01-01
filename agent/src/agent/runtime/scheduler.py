@@ -609,6 +609,9 @@ class RunScheduler:
             else:
                 handle.publish_changes()
                 self._run_one(request, handle)
+            # The next wait can last indefinitely. Drop the worker's references
+            # to callbacks, buffered events and any terminal exception traceback.
+            del request, handle, actions
 
     def _run_one(self, request: RunRequest, handle: RunHandle) -> None:
         execution_started_ms = monotonic_ms()

@@ -497,7 +497,7 @@ def test_persistent_execution_hit_skips_jsonl_replay_and_keeps_exact_state(
     assert actual.history.items == expected.history.items
     observation = cold.execution_cache_observation(sid)
     assert observation is not None and observation.status == "hit"
-    assert observation.source_bytes == (store.base_dir / f"{sid}.jsonl").stat().st_size
+    assert observation.source_bytes == min(8192, (store.base_dir / f"{sid}.jsonl").stat().st_size)
 
 
 def test_cache_is_published_after_run_terminal_and_write_failure_cannot_fail_run(

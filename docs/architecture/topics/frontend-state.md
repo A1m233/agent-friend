@@ -33,7 +33,7 @@
 
 ## 气泡出现后，怎样知道收件和停止是否生效？
 
-[内容页][surface]分别观察连接、[输入配置和准备状态][composer-session]、历史加载及运行校准。打开已有会话时，`composer` 提供身份、模型、审批与只读状态，`prepare` 跟踪恢复进度，历史页独立加载。只读视图隐藏输入器，同会话通话处于阻断阶段时停用文字输入。
+[内容页][surface]分别观察连接、[输入配置和准备状态][composer-session]、历史加载及运行校准。打开已有会话时，`composer` 提供身份、模型、审批与只读状态。支持定向收件时，`configured` 表示满足配置条件，普通文字可在核实目标后提交。历史页独立加载，预热失败或被回收不影响收件。旧服务仍按原协议跟踪执行准备，结束后停止轮询。只读视图隐藏输入器，同会话通话处于阻断阶段时停用文字输入。
 
 1. [输入器][composer]使用[草稿 store][draft]区分首页、会话和按会话与消息 ID 隔离的编辑草稿。普通发送通过本地校验后，提交内容按消息 ID 暂存，用户可另写下一条。首次从首页发送会先把草稿转给新会话。切换会话会取消当前编辑。移除已上传的草稿附件会请求释放，原消息已有的附件不走此释放路径。
 2. [启动等待][startup]在原视图显示一条纯文字预览。目标与请求身份已固定，离开页面不会改投。切换视图后仍在当前窗口内存中等待。可提交的条件、计时和重启后的边界见[启动首发][cost]。
@@ -74,13 +74,15 @@
 
 ## 其他窗口如何知道当前会话？
 
-[当前会话广播][active]用 `chat://active-session` 报告选择。跨窗请求先完成订阅，按请求 ID 匹配回复。[拨号][voice-call]需要取得原会话 ID 与创建时间，或明确的新建意图。没收到回复不能推断用户选择了新建。在线主窗口另用[独立的 SSE 连接][usage]标记正在使用选中会话，切换或离线时只关闭自己的连接。判断消息是否在前台出现还要看[桌面在场与曝光采样][presence]，采样中切换会话就放弃该次结果。
+[当前会话广播][active]用 `chat://active-session` 报告选择。跨窗请求先完成订阅，按请求 ID 匹配回复。[拨号][voice-call]需要取得原会话 ID 与创建时间，或明确的新建意图。没收到回复不能推断用户选择了新建。判断消息是否在前台出现还要看[桌面在场与曝光采样][presence]，采样中切换会话就放弃该次结果。
+
+选中会话、重连和浏览不持续占用执行资源。用户[实际编辑草稿][draft-activity]时，窗口用[独立的 SSE 连接][usage]申请短期驻留，并可申请预热。持续输入时两次续期至少相隔 30 秒。静默 60 秒、失焦、隐藏、切换目标或离线时，只释放本窗口的凭据。语音沿用通话期间的使用凭据。
 
 注意区分 `sessions://changed` 和 `session://changed`。前者是客户端在改名、归档、绑定变更或通话结束等操作后发出的列表刷新提示，同来源事件会被忽略。后者来自 Bridge，携带会话修订信息。两者都不能将一个窗口的草稿、滚动位置或待确认请求同步到另一个窗口。
 
 ## 从哪些回归核对？
 
-- 首屏与跨窗检查[设置读取竞态][settings-test]、[侧栏缺项][sidebar-test]、[通话命令归属][voice-test]和[多窗口独立使用连接][usage-test]。
+- 首屏与跨窗检查[设置读取竞态][settings-test]、[侧栏缺项][sidebar-test]、[通话命令归属][voice-test]、[编辑和静默][activity-test]和[多窗口独立使用连接][usage-test]。
 - 发送与停止检查[启动目标切换][startup-test]、[推送先于回执与插话归属][input-test]、[发送和停止切换][composer-test]及[停止早于注册][stop-test]。
 - 重连与历史检查[实时增量与补读重叠][sync-test]、[过期响应及跨页定位][conversation-test]、[历史改写][page-test]和[滚动、引用、单轮计时与折叠][messages-test]。这些用例覆盖状态和组件行为，真实窗口间传递是否成功仍需结合相应运行实例核对。
 
@@ -138,6 +140,8 @@
 [sync]: ../../../frontend/src/stores/sessionSync.ts
 [owner]: ../../../frontend/src/stores/sessionSync/bridgeOwner.ts
 [queue]: ../../../frontend/src/stores/sessionSync/runEventQueue.ts
+[draft-activity]: ../../../frontend/src/pages/chat/components/composerActivity.ts
+[activity-test]: ../../../frontend/src/pages/chat/components/composerActivity.test.ts
 [activity]: ../../../frontend/src/pages/chat/components/activity/usePrimaryActivity.ts
 [commands]: ../../../frontend/src/stores/commandRuntime.ts
 [filesystem]: ../../../frontend/src/stores/filesystemApprovals.ts

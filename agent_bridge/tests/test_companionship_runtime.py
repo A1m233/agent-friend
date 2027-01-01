@@ -22,6 +22,7 @@ from agent.filesystem.tools import (
 )
 from agent_bridge.assembly import BridgeRuntime, build_runtime
 from agent_bridge.runtime_config import resolve_bridge_runtime_config
+from agent_bridge.session_residency import sweep
 from agent_bridge.settings import BridgeSettings
 
 from agent import AgentError, Event
@@ -218,8 +219,9 @@ def isolated_runtime(
     )
 
 
+@pytest.mark.parametrize("reclaim", [False, True])
 def test_existing_inner_uses_current_model_when_old_credentials_are_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reclaim: bool
 ) -> None:
     model = CompanionModel()
     runtime = isolated_runtime(tmp_path, monkeypatch, model)
@@ -245,7 +247,7 @@ def test_existing_inner_uses_current_model_when_old_credentials_are_missing(
         settings.write_text(json.dumps({"chatModel": {"model": selected}}), encoding="utf8")
         monkeypatch.setattr(service, "_loop", lambda: None)
         runtime.agent_runtime.start()
-        for _ in range(2):
+        for wake in range(2):
             service.store.update(lambda state: state.update(next_wake_at=None))
             assert service.tick()
             deadline = time.monotonic() + 10
@@ -253,6 +255,20 @@ def test_existing_inner_uses_current_model_when_old_credentials_are_missing(
                 time.sleep(0.05)
             assert requested and set(requested) == {selected}
             assert service.status()["last_outcome"] == "completed"
+            if reclaim:
+                # Even after the run is terminal, a wake being submitted or
+                # finalized must keep its session until the service lets go.
+                with service._submission_lock:
+                    assert inner not in sweep(runtime)
+                assert inner in manager.resident_states()
+                deadline = time.monotonic() + 5
+                while inner not in sweep(runtime):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                assert inner not in manager.resident_states()
+                assert service.ensure_inner() == inner
+                assert service.tick() is None
+                assert len(model.requests) == wake + 2
             session = manager.open(inner)
             assert session.current_model == selected
             assert [e.payload for e in session.events if e.type == "model_config_change"] == [

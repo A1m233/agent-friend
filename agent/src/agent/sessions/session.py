@@ -200,6 +200,9 @@ class Session:
     journal_reader: Callable[[], Iterator[Event]] | None = field(
         default=None, repr=False, compare=False
     )
+    project_append: Callable[[Event], Event] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     restored_rollout: RolloutRestoreResult | None = field(default=None, repr=False, compare=False)
     # Issued from the open file at creation. Never inferred later for an existing session.
     creation_identity: str | None = field(default=None, init=False, repr=False, compare=False)
@@ -250,7 +253,13 @@ class Session:
         elif event.type in {"assistant_message", "tool_call_request", "tool_call_result"}:
             # Pairing and memory projection read top-level IDs, reply text and
             # partial status. Opaque tool payloads can retain their representation.
-            payload = immutable_top(event.payload)
+            from .query import _ReadOnlyDict
+
+            payload = (
+                event.payload
+                if isinstance(event.payload, _ReadOnlyDict)
+                else immutable_top(event.payload)
+            )
         else:
             payload = event.payload
         meta = protect(event.meta)
@@ -1509,6 +1518,8 @@ class Session:
         :class:`Conversation` 负责——调用方应保证两边都更新（典型模式：先调
         ``store.append_event`` 成功后再调本方法）。
         """
+        if self.project_append is not None:
+            event = self.project_append(event)
         if isinstance(self.events, HistorySequence) and self.events.owned:
             self.events.extend_committed(
                 (self._committed_event(event),), rewrite=event.type == "turn_rewrite"

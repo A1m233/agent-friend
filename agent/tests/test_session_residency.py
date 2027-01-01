@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from threading import Event as Signal
 
 from agent.sessions.residency import SessionResidency
 
@@ -139,3 +142,98 @@ def test_backend_race_cancels_eviction_and_restarts_idle_interval() -> None:
     assert not sweep(True)
     now[0] = 23
     assert sweep(True) == ("a",)
+
+
+def test_draft_expiration_and_late_disconnect_do_not_cancel_another_window() -> None:
+    now = [0.0]
+    policy = SessionResidency(max_entries=0, clock=lambda: now[0])
+    state = object()
+
+    def sweep() -> tuple[str, ...]:
+        return policy.sweep(
+            {"s": state}, protected=lambda _: False, size=lambda _: 1, release=lambda *_: True
+        )
+
+    with ExitStack() as old:
+        old.enter_context(policy.using("s", draft=True))
+        now[0] = 60
+        with policy.using("s", draft=True):
+            now[0] = 90
+            assert not sweep()
+            old.close()
+            assert not sweep()
+            with policy.using("s"):
+                now[0] = 1_000
+                assert not sweep()
+            assert sweep() == ("s",)
+
+
+def test_charges_caches_and_drops_retired_first_without_pinning_deleted_states() -> None:
+    class State:
+        pass
+
+    policy = SessionResidency(max_bytes=10)
+    oldest, retired = State(), State()
+    states = {"old": oldest, "retired": retired}
+    assert policy.sweep(
+        states,
+        extra_bytes=5,
+        retire=lambda state: state is retired,
+        protected=lambda _: False,
+        size=lambda _: 5,
+        release=lambda *_: True,
+    ) == ("retired",)
+    weak = weakref.ref(oldest)
+    del oldest
+    states.clear()
+    assert weak() is None
+    assert policy.sweep(
+        {"new": State()},
+        extra_bytes=6,
+        protected=lambda _: False,
+        size=lambda _: 5,
+        release=lambda *_: True,
+    ) == ("new",)
+
+
+def test_revision_changing_while_estimating_cancels_reclamation() -> None:
+    policy = SessionResidency(max_entries=0)
+    generation = [1]
+
+    def measure(_: object) -> int:
+        generation[0] += 1
+        return 1
+
+    def unexpected_release(*_: object) -> bool:
+        raise AssertionError("state changed during sweep")
+
+    assert not policy.sweep(
+        {"s": object()},
+        protected=lambda _: False,
+        size=measure,
+        revision=lambda _: generation[0],
+        release=unexpected_release,
+    )
+
+
+def test_real_input_preempts_an_in_progress_size_estimate() -> None:
+    policy = SessionResidency(max_entries=0)
+    entered, resume = Signal(), Signal()
+
+    def measure(_: object) -> int:
+        entered.set()
+        assert resume.wait(4)
+        return 1
+
+    with ThreadPoolExecutor(1) as worker:
+        result = worker.submit(
+            policy.sweep,
+            {"s": object()},
+            protected=lambda _: False,
+            size=measure,
+            release=lambda *_: True,
+        )
+        assert entered.wait(3)
+        with policy.using("s", draft=True):
+            resume.set()
+        assert not result.result(timeout=2)

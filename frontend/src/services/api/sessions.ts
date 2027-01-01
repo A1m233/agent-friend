@@ -99,6 +99,11 @@ function hasArchivedOption(
   return options !== undefined && "archived" in options && options.archived !== undefined;
 }
 
+function preparationPath(sessionId: string, ownerId?: string): string {
+  const path = `/v1/sessions/${encodeURIComponent(sessionId)}/prepare`;
+  return ownerId ? `${path}?owner_id=${encodeURIComponent(ownerId)}` : path;
+}
+
 export const sessionsApi = {
   create(): Promise<{
     session_id: string;
@@ -166,16 +171,16 @@ export const sessionsApi = {
     return http.get<unknown, SessionComposerState>(`/v1/sessions/${encodeURIComponent(sessionId)}/composer`, { signal });
   },
 
-  prepare(sessionId: string, signal?: AbortSignal): Promise<SessionPreparation> {
-    return http.post<unknown, SessionPreparation>(`/v1/sessions/${encodeURIComponent(sessionId)}/prepare`, {}, { signal });
+  prepare(sessionId: string, signal?: AbortSignal, ownerId?: string): Promise<SessionPreparation> {
+    return http.post<unknown, SessionPreparation>(preparationPath(sessionId, ownerId), {}, { signal });
   },
 
   preparation(sessionId: string, signal?: AbortSignal): Promise<SessionPreparation> {
-    return http.get<unknown, SessionPreparation>(`/v1/sessions/${encodeURIComponent(sessionId)}/prepare`, { signal });
+    return http.get<unknown, SessionPreparation>(preparationPath(sessionId), { signal });
   },
 
-  cancelPreparation(sessionId: string): Promise<SessionPreparation> {
-    return http.delete<unknown, SessionPreparation>(`/v1/sessions/${encodeURIComponent(sessionId)}/prepare`);
+  cancelPreparation(sessionId: string, ownerId?: string): Promise<SessionPreparation> {
+    return http.delete<unknown, SessionPreparation>(preparationPath(sessionId, ownerId));
   },
 
   getApprovalMode(sessionId: string): Promise<SessionApprovalModeState> {

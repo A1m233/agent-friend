@@ -24,6 +24,41 @@ describe("session usage connection", () => {
     expect(closes[1]).toHaveBeenCalledOnce();
   });
 
+  it("only uses a bounded draft pin for chat and prevents passive EventSource reconnection", async () => {
+    const streams: { url: string; onerror?: () => void; close: ReturnType<typeof vi.fn> }[] = [];
+    vi.stubGlobal("EventSource", class {
+      close = vi.fn();
+      constructor(public url: string) { streams.push(this); }
+    });
+    ready.mockResolvedValue(undefined);
+    const closeDraft = retainSessionUsage("im/g:1", "draft");
+    const closeVoice = retainSessionUsage("im/g:1");
+    await Promise.resolve();
+    expect(streams.map(stream => stream.url)).toEqual([
+      expect.stringMatching(/\/sessions\/im%2Fg%3A1\/usage\?draft=true$/),
+      expect.stringMatching(/\/sessions\/im%2Fg%3A1\/usage$/),
+    ]);
+    streams[0].onerror!();
+    expect(streams[0].close).toHaveBeenCalledOnce();
+    expect(streams[1].onerror).toBeUndefined();
+    closeDraft();
+    expect(streams[0].close).toHaveBeenCalledOnce();
+    expect(streams[1].close).not.toHaveBeenCalled();
+    closeVoice();
+    expect(streams[1].close).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry an unavailable draft bridge on a timer", async () => {
+    vi.useFakeTimers();
+    try {
+      ready.mockRejectedValue(new Error("offline"));
+      const close = retainSessionUsage("draft", "draft");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ready).toHaveBeenCalledOnce();
+      close();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("does not resurrect a closed view after readiness finishes", async () => {
     let resolve!: () => void;
     ready.mockReturnValue(new Promise<void>((done) => { resolve = done; }));

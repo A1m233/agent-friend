@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 
 from ..errors import SessionCorruptError, SessionHistoryChanged
@@ -19,6 +21,7 @@ from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersio
 from .build import CONFIG_KINDS, dump
 
 _TABLES = ("positions", "inactive", "sources", "applications", "state")
+_preparing: ContextVar[str | None] = ContextVar("preparing_receipts", default=None)
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS receipt_state (id INTEGER PRIMARY KEY, sid TEXT, version TEXT, diagnostics TEXT)",
     "CREATE TABLE IF NOT EXISTS receipt_positions (pos INTEGER PRIMARY KEY, size INTEGER NOT NULL, uuid TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, run_id TEXT)",
@@ -27,6 +30,20 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS receipt_sources (source TEXT PRIMARY KEY, uuid TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS receipt_applications (message TEXT, checkpoint TEXT, PRIMARY KEY(message,checkpoint))",
 )
+
+
+@contextmanager
+def preparing(sid: str) -> Iterator[None]:
+    """Only a requested speculative load may share its physical scan with admission."""
+    token = _preparing.set(sid)
+    try:
+        yield
+    finally:
+        _preparing.reset(token)
+
+
+def requested(sid: str) -> bool:
+    return _preparing.get() == sid
 
 
 def matches(db: sqlite3.Connection, version: SourceVersion) -> bool:
@@ -84,28 +101,45 @@ def _insert(db: sqlite3.Connection, offset: int, size: int, event: Event) -> Non
         )
 
 
+class ReceiptStage:
+    """Build the same physical-row certificate for foreground and speculative reads."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self.db = db
+        self.config: list[Event] = []
+        for sql in _SCHEMA:
+            db.execute(sql)
+
+    def add(self, event: Event, state: SessionReadState) -> None:
+        _insert(self.db, state.record_offset, state.record_size, event)
+        if event.type in CONFIG_KINDS:
+            self.config.append(event)
+
+    def finish(self, sid: str, state: SessionReadState) -> None:
+        if state.source_version is None:
+            raise SessionHistoryChanged()
+        inactive = {row[0] for row in self.db.execute("SELECT uuid FROM receipt_inactive")}
+        if (
+            Session.from_events([e for e in self.config if e.uuid not in inactive]).session_id
+            != sid
+        ):
+            raise SessionCorruptError("receipt index identity mismatch")
+        self.db.execute(
+            "INSERT INTO receipt_state VALUES (1,?,?,?)",
+            (sid, dump(state.source_version), dump(asdict(state.diagnostics))),
+        )
+
+
 def stage(
     db: sqlite3.Connection,
     sid: str,
     events: Iterable[Event],
     state: SessionReadState,
 ) -> None:
-    for sql in _SCHEMA:
-        db.execute(sql)
-    config = []
+    builder = ReceiptStage(db)
     for event in events:
-        _insert(db, state.record_offset, state.record_size, event)
-        if event.type in CONFIG_KINDS:
-            config.append(event)
-    if state.source_version is None:
-        raise SessionHistoryChanged()
-    inactive = {row[0] for row in db.execute("SELECT uuid FROM receipt_inactive")}
-    if Session.from_events([e for e in config if e.uuid not in inactive]).session_id != sid:
-        raise SessionCorruptError("receipt index identity mismatch")
-    db.execute(
-        "INSERT INTO receipt_state VALUES (1,?,?,?)",
-        (sid, dump(state.source_version), dump(asdict(state.diagnostics))),
-    )
+        builder.add(event, state)
+    builder.finish(sid, state)
 
 
 def publish(db: sqlite3.Connection, staged: sqlite3.Connection) -> None:

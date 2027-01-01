@@ -110,7 +110,7 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 | 导航和输入条件 | `/v1/sessions?navigation=true` 省略执行配置。`/composer` 读取创建时间、模型、审批模式、导航可见性与只读标记。内部会话可供查看，拒绝普通执行预热。 |
 | 对话内容 | `/history` 返回活动历史窗口、修订号、历史游标与世代。[向前翻页][history]时带回 `before` 和 `history_epoch`。命中[历史已变化][py:read_session]的 409 时重开窗口。详情的 `view=active` 也支持分页，默认 `full` 同时返回历史事件和活动事件。 |
 | 哪些内容能显示 | [聊天展示投影][py:display_event]把收件转换为用户消息，去除上下文计量信息。即使读取完整详情，[供应商推理续接数据][py:public_reasoning_payload]也只保留允许公开的元信息与计数。诊断导出另走 `/diagnostics` 或有界的 [NDJSON 流][py:stream_session_records]。 |
-| 预热和驻留 | `/prepare` 管理执行准备。`/usage` 的 SSE 连接各持一个使用凭据，断开只释放本连接的凭据。 |
+| 预热和驻留 | `/prepare` 用可选的 `owner_id` 区分各窗口的申请和撤销。查询准备状态不续期。`/usage` 的 SSE 连接各持一个使用凭据，断开只释放本连接的凭据。`draft=true` 表示草稿活动，单次最多保护 90 秒，心跳不续期。 |
 | 仍在执行或等审批吗 | [运行路由][runs]的 `/v1/runs` 即使列表为空也返回当前实例。`/runtime-snapshot` 汇集当前实例、会话驻留状态、执行、待审批与命令进程，正文另查历史。`/requests` 查请求账本，普通输入的逐条收件查上面的消息接口。审批、通知各有[审批查询][approvals]和[通知快照][notifications]。 |
 
 编辑重发与显式继续由会话路由校验原目标，随后返回 AG-UI 流。改名、归档、删除和配置变更各自交给会话管理器等对应服务，变更通过[会话修订通知][py:SessionChangeBroker.record_change]使[已有视图][frontend]失效。修订分配或发布失败会记录日志，漏收通知时仍须核对持久记录。

@@ -375,7 +375,56 @@ describe("startup text consent and durable delivery", () => {
     expect(post.mock.calls.map(([, data]) => data)).toEqual([body, body, body]);
   });
 
+  it("submits a queued startup text once without requiring or scheduling a warm-up", async () => {
+    const submit = vi.spyOn(chatInputsApi, "submit").mockImplementation(async input => ({
+      ...receipt(input), sessionCreatedAt: original,
+    }));
+    const prepare = vi.spyOn(sessionsApi, "prepare").mockResolvedValue({ session_id: "original", state: "preparing" });
+    const poll = vi.spyOn(sessionsApi, "preparation").mockResolvedValue({ session_id: "original", state: "idle" });
+    expect(queueStartupText("准备中", "original")).toBe(true);
+    useConversationStore.getState().refreshComposer({ ...config, supports_ordinary_input_target: true });
+    expect(useComposerSessionStore.getState().phase).toBe("configured");
+    await Promise.all([advanceStartupText(), advanceStartupText()]);
+    await vi.waitFor(() => expect(useStartupTextStore.getState().entry).toBeNull());
+    expect(submit).toHaveBeenCalledOnce();
+    expect(submit.mock.calls[0]![0].inputTarget).toEqual({ kind: "existing", createdAt: original });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(poll).not.toHaveBeenCalled();
+  });
+
+  it("does not enable receipt for a recreated session even when ordinary input is supported", () => {
+    useConversationStore.getState().refreshComposer({ ...config, supports_ordinary_input_target: true,
+      created_at: original.replace("456", "457") });
+    expect(useComposerSessionStore.getState().phase).toBe("failed");
+    expect(useConversationStore.getState().send("原会话")).toEqual({ accepted: false, reason: "history-loading" });
+  });
+
+  it("keeps an explicitly opened archive writable after idle expiry, without making it a startup target", async () => {
+    vi.useFakeTimers();
+    try {
+      selectStartupChatTarget({ kind: "unresolved" });
+      const submit = vi.spyOn(chatInputsApi, "submit").mockImplementation(async input => ({
+        ...receipt(input), sessionCreatedAt: original,
+      }));
+      const prepare = vi.spyOn(sessionsApi, "prepare").mockResolvedValue({ session_id: "original", state: "failed" });
+      const poll = vi.spyOn(sessionsApi, "preparation").mockResolvedValue({ session_id: "original", state: "idle" });
+      useConversationStore.getState().refreshComposer({ ...config, navigation_visible: false, supports_ordinary_input_target: true });
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(queueStartupText("不能自动发送", "original")).toBe(false);
+      const result = useConversationStore.getState().send("继续聊");
+      if (!result.accepted) throw new Error("expected local acceptance");
+      await expect(result.completion).resolves.toBe("completed");
+      expect(submit).toHaveBeenCalledOnce();
+      expect(submit.mock.calls[0]![0]).toMatchObject({ text: "继续聊", threadId: "original",
+        inputTarget: { kind: "existing", purpose: "ordinary", createdAt: original } });
+      expect(prepare).not.toHaveBeenCalled();
+      expect(poll).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("keeps the complete ordinary request on the guarded route while a draft expires", async () => {
+    useConversationStore.getState().refreshComposer({ ...config, supports_ordinary_input_target: true });
+    expect(useComposerSessionStore.getState().phase).toBe("configured");
     const post = vi.spyOn(http, "post")
       .mockRejectedValueOnce({ status: 503 })
       .mockRejectedValueOnce({ status: 404, code: "input_not_found" })

@@ -8,7 +8,7 @@
 
 import { create } from "zustand";
 import { submissionsPaused } from "@/lib/app-updates/windowBlockers";
-import { openComposerSession, resetComposerSession, useComposerSessionStore } from "./composerSession";
+import { canSubmitToComposer, openComposerSession, resetComposerSession, useComposerSessionStore } from "./composerSession";
 import { logRunStop } from "@/services/runStop/diagnostics";
 import { EventType, type BaseEvent } from "@ag-ui/core";
 import { setLastChatSessionId } from "@/lib/persistence/chatUi";
@@ -1872,7 +1872,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     }
     const readiness = useComposerSessionStore.getState();
     if (get().currentSessionId && readiness.sessionId === get().currentSessionId
-      && readiness.phase !== "ready") return { accepted: false, reason: "history-loading" };
+      && !canSubmitToComposer(readiness)) return { accepted: false, reason: "history-loading" };
     if (get().modelSwitching) return { accepted: false, reason: "model-switching" };
     if (get().editingMessage) return { accepted: false, reason: "editing" };
 

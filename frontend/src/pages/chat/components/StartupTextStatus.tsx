@@ -4,7 +4,7 @@ import { Button } from "@/components/ui";
 import { ModelResponseStatus } from "./ModelResponseStatus";
 import { CopyMessageButton } from "./CopyMessageButton";
 import { useModelCatalogStore } from "@/lib/model-config";
-import { useComposerSessionStore } from "@/stores/composerSession";
+import { canSubmitToComposer, useComposerSessionStore } from "@/stores/composerSession";
 import { useConnectionStore } from "@/stores/connection";
 import { useConversationStore } from "@/stores/conversation";
 import { useStartupChatTargetStore } from "@/stores/startupChatTarget";
@@ -28,11 +28,11 @@ export function useStartupTextMode() {
   const resolved = target.kind === "new" ? current === null : target.kind === "existing" && target.sessionId === current;
   // A compatible older Bridge can still handle a freshly clicked normal input
   // after the original session has opened. A queued consent always stays guarded.
-  const openedLegacy = !restoringSessionId && !restoreRejected && current !== null && preparation.phase === "ready"
+  const openedLegacy = !restoringSessionId && !restoreRejected && current !== null && canSubmitToComposer(preparation)
     && preparation.configuration?.session_id === current && !preparation.configuration.read_only
     && !preparation.configuration.supports_input_target;
   const ready = (resolved || openedLegacy) && online && catalog && calibration === "ready" &&
-    (target.kind === "new" || (preparation.sessionId === current && preparation.phase === "ready"));
+    (target.kind === "new" || (preparation.sessionId === current && canSubmitToComposer(preparation)));
   useEffect(() => {
     if (available && !entry && ready) useStartupTextStore.setState({ available: false });
     else if (entry?.phase === "waiting") void advanceStartupText();

@@ -26,6 +26,7 @@ class SessionReadState:
     event_count: int = 0
     record_offset: int = 0
     record_size: int = 0
+    record_sha256: str | None = None
 
 
 __all__ = ["SessionLoadDiagnostics"]

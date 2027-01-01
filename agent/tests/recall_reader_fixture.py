@@ -26,6 +26,10 @@ class RecallReaderFixture:
             count=len(session.events), version=None, diagnostics=session.load_diagnostics
         )
 
+    def recall_ids(self, session_id: str, *, cancel_check: CancelCheck = None) -> tuple[str, ...]:
+        snapshot = self.recall_text(session_id, cancel_check=cancel_check)
+        return tuple(event.uuid for event in snapshot.events)
+
     @contextmanager
     def snapshot(
         self, session_id: str, *, cancel_check: CancelCheck = None

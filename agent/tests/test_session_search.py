@@ -118,6 +118,23 @@ def test_search_byte_budget_does_not_omit_results(tmp_path: Path) -> None:
     assert not service._cache
 
 
+def test_trim_shared_query_and_search_budget_preserves_results(tmp_path: Path) -> None:
+    service, store, _ = _make_service(tmp_path)
+    session = _create_session(store, "s", "needle")
+    store.append_event(session.session_id, _event("user_message", "u", 1, {"content": "needle"}))
+    before = service.search("needle")
+    notifying = store.inner
+    assert isinstance(notifying, NotifyingSessionStore)
+    notifying.query("s")
+    assert service.trim(1_000_000) > 0
+    assert notifying.trim_query_cache(1_000_000) > 0
+    assert notifying.trim_query_cache(0) == 0
+    assert service.trim(0) == 0
+    count = store.read_count
+    assert service.search("needle") == before
+    assert store.read_count > count
+
+
 def test_search_projects_only_user_visible_history_and_attachment_names(tmp_path: Path) -> None:
     service, store, _metadata = _make_service(tmp_path)
     session = _create_session(store, "s-visible", "Visible title")

@@ -80,6 +80,29 @@ def test_composer_is_independent_of_history_and_prepare_does_not_write_business_
         runtime.persistent_session_manager.close()
 
 
+def test_preparation_is_shared_but_delayed_close_only_drops_its_own_claim(tmp_path: Path) -> None:
+    store = JsonlSessionStore(tmp_path)
+    session = Session.new("two windows", "default", "test/model")
+    store.create(session)
+    client, runtime = history_client(store)
+    manager = runtime.persistent_session_manager
+    url = f"/v1/sessions/{session.session_id}/prepare"
+    try:
+        assert client.post(url, params={"owner_id": ""}).status_code == 422
+        assert client.post(url, params={"owner_id": "a"}).json()["state"] == "preparing"
+        manager._preparation._executor.submit(lambda: None).result(timeout=3)
+        assert client.post(url, params={"owner_id": "b"}).json()["state"] == "ready"
+        assert client.delete(url, params={"owner_id": "a"}).json()["state"] == "ready"
+        assert client.delete(url).json()["state"] == "ready"
+        assert client.post(url, params={"owner_id": "a-new"}).json()["state"] == "ready"
+        assert client.delete(url, params={"owner_id": "b"}).json()["state"] == "ready"
+        assert client.delete(url, params={"owner_id": "a"}).json()["state"] == "ready"
+        assert client.delete(url, params={"owner_id": "a-new"}).json()["state"] == "idle"
+        JsonlSessionStore(tmp_path).acquire_writer_lease(session.session_id).release()
+    finally:
+        manager.close()
+
+
 @pytest.mark.parametrize("turn_limit", [None, 1])
 def test_chat_history_omits_accounting_diagnostics_but_preserves_full_history(
     tmp_path: Path, turn_limit: int | None

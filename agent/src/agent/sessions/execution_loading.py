@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
+from .cold_history import ColdHistory
 from .events import ROLLOUT_EVENT_TYPES, Event
 from .query import CancelCheck, check_cancel
 from .rollout import RolloutRestoreResult, restore_rollout
@@ -26,17 +28,28 @@ def load_execution_session(
     reader: Callable[[SessionReadState], Iterator[Event]],
     *,
     cancel_check: CancelCheck = None,
+    source_path: Path | None = None,
 ) -> Session:
     state = SessionReadState()
     with close_iterator(reader(state)) as source:
         head = next(source, None)
         session = Session.from_events([head] if head is not None else [])
 
+        history = (
+            ColdHistory(source_path, state.source_version)
+            if source_path is not None and state.source_version is not None
+            else None
+        )
+
         def events() -> Iterator[Event]:
             yield session.events[0]
             for event in source:
                 check_cancel(cancel_check)
                 if event.type not in ROLLOUT_EVENT_TYPES:
+                    if history and state.record_sha256:
+                        event = history.project(
+                            event, state.record_offset, state.record_size, state.record_sha256
+                        )
                     session.append(event)
                 yield event
             session.load_diagnostics = state.diagnostics

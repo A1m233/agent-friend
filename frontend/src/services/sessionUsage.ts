@@ -1,8 +1,8 @@
 import { BRIDGE_BASE_URL } from "@/constants";
 import { ensureLocalServiceReady } from "@/services/runtime";
 
-/** A connection owns the current view's pin; every window has an independent pin. */
-export function retainSessionUsage(sessionId: string | null): () => void {
+/** Voice owns a connection for the call. Drafts renew only on actual edits. */
+export function retainSessionUsage(sessionId: string | null, owner: "voice" | "draft" = "voice"): () => void {
   let disposed = false;
   let source: EventSource | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -11,11 +11,16 @@ export function retainSessionUsage(sessionId: string | null): () => void {
     const connect = () => {
       void ensureLocalServiceReady("bridge").then(() => {
         if (disposed) return;
-        source = new EventSource(
-          `${BRIDGE_BASE_URL}/v1/sessions/${encodeURIComponent(sessionId)}/usage`,
-        );
+        const path = `${BRIDGE_BASE_URL}/v1/sessions/${encodeURIComponent(sessionId)}/usage`;
+        source = new EventSource(owner === "draft" ? `${path}?draft=true` : path);
+        if (owner === "draft") {
+          source.onerror = () => {
+            source?.close();
+            source = undefined;
+          };
+        }
       }).catch(() => {
-        if (!disposed) {
+        if (!disposed && owner === "voice") {
           retry = setTimeout(connect, delay);
           delay = Math.min(delay * 2, 10_000);
         }
