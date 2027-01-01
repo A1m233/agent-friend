@@ -13,9 +13,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-struct Directory(PathBuf);
+pub(super) struct Directory(pub(super) PathBuf);
 impl Directory {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(crate::pet_input_evidence::test_temp_dir().join(format!(
                 "agent-friend-pet-input-test-{}-{}",
                 std::process::id(),
@@ -31,15 +31,15 @@ impl Drop for Directory {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn identity() -> Value {
+pub(super) fn identity() -> Value {
     json!({"platform":"windows","buildMode":"debug","sourceCommit":"abcdef1234567","sourceDirty":false,"buildId":"20260905T000000Z-abcdef","webviewVersion":"152.0.1"})
 }
-fn event(session: &str, kind: &str, seq: u64, mono: u64) -> Value {
+pub(super) fn event(session: &str, kind: &str, seq: u64, mono: u64) -> Value {
     json!({"schemaVersion":1,"source":"frontend","kind":kind,"processSessionId":session,"recordSeq":seq,
         "recordedAt":Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"processMonotonicMs":mono,
         "pageInstanceId":"abcd-1234","frontendSeq":seq,"monotonicMs":mono,"displayRevision":1})
 }
-fn sample(session: &str, seq: u64, mono: u64, scale: f64) -> Value {
+pub(super) fn sample(session: &str, seq: u64, mono: u64, scale: f64) -> Value {
     let mut event = event(session, "cursor-observed", seq, mono);
     event["sampleId"] = json!(seq);
     event["dprRevision"] = json!(1);

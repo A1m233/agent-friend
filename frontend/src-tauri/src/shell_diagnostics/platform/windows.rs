@@ -378,7 +378,7 @@ pub(crate) fn capture_snapshot(app_windows: &BTreeMap<usize, String>) -> ShellSn
     ShellSnapshot {
         schema_version: SHELL_DIAGNOSTICS_SCHEMA_VERSION,
         captured_at,
-        capability: "supported",
+        capability: "supported".into(),
         foreground_hwnd: foreground_id.map(format_hwnd),
         windows,
         taskbar_auto_hide: taskbar_state.map(|state| state & ABS_AUTOHIDE != 0),

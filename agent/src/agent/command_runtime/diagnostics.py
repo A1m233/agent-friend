@@ -57,7 +57,8 @@ class CommandDiagnostics:
         self._events: deque[dict[str, Any]] = deque(maxlen=MAX_EVENTS)
         self._gaps: set[str] = set()
         self._repair_required = False
-        if path is not None and path.exists():
+        self._dirty = True
+        if path is not None:
             try:
                 with path.open("rb") as source:
                     raw = source.read(MAX_BYTES + 1)
@@ -78,6 +79,10 @@ class CommandDiagnostics:
                         self._events.append(item)
                     else:
                         self._gaps.add("invalid_record")
+                # A validated snapshot from the previous run is already on disk.
+                self._dirty = data != self.snapshot()
+            except FileNotFoundError:
+                pass
             except (OSError, ValueError, KeyError, TypeError):
                 self._gaps.add("history_unavailable")
 
@@ -137,6 +142,7 @@ class CommandDiagnostics:
             if len(self._events) == MAX_EVENTS:
                 self._gaps.add("evicted")
             self._events.append(item)
+            self._dirty = True
             if code in {"helper_launch_failed", "helper_incomplete", "helper_exit_failed"} or (
                 stage in {"setup", "probe"} and code == "failed"
             ):
@@ -166,13 +172,19 @@ class CommandDiagnostics:
         with self._lock:
             target = self._path.with_suffix(".tmp")
             try:
+                # Command completion and shutdown both flush. Only a successful replace
+                # covers the pending events, including deferred policy observations.
+                if not self._dirty and self._path.is_file():
+                    return
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 raw = json.dumps(self.snapshot(), ensure_ascii=True).encode()
                 if len(raw) > MAX_BYTES:
                     raise ValueError("diagnostics exceeds limit")
                 target.write_bytes(raw)
                 os.replace(target, self._path)
+                self._dirty = False
             except (OSError, ValueError):
+                self._dirty = True
                 self._gaps.add("write_failed")
 
 

@@ -8,6 +8,8 @@ export const INPUT_EVIDENCE_LIMITS = {
   batchBytes: 64 * 1024,
   flushIntervalMs: 250,
   stateIntervalMs: 250,
+  stableSampleMs: 5_000,
+  dprRecoveryMs: 2_000,
   coordinateIntervalMs: 1000,
   controlPerSecond: 32,
   controlBurst: 64,
@@ -57,9 +59,9 @@ export class PetInputEvidenceCollector {
   private queueBytes = 0;
   private inFlight = false;
   private lastFlush = -Infinity;
-  private lastState = -Infinity;
   private lastCoordinates = -Infinity;
-  private lastHitKey: string | undefined;
+  private lastHit: InputEvent | undefined;
+  private matchingSince: number | undefined;
   private controlTokens: number = INPUT_EVIDENCE_LIMITS.controlBurst;
   private controlAt: number;
   private summaryAt: number;
@@ -75,13 +77,17 @@ export class PetInputEvidenceCollector {
     this.control(this.event("page-start"));
   }
 
-  private event(kind: InputKind): InputEvent {
+  private nextSequence(): number {
     this.sequence = increment(this.sequence);
+    return this.sequence;
+  }
+
+  private event(kind: InputKind, frontendSeq = this.nextSequence()): InputEvent {
     return {
       source: "frontend",
       kind,
       pageInstanceId: this.options.pageInstanceId,
-      frontendSeq: this.sequence,
+      frontendSeq,
       monotonicMs: finite(this.options.now(), 0, 1e15) ?? 0,
       displayRevision: this.displayRevision,
       actualDpr: this.actualDpr,
@@ -95,6 +101,7 @@ export class PetInputEvidenceCollector {
       this.queue.length >= INPUT_EVIDENCE_LIMITS.bufferEntries ||
       this.queueBytes + bytes > INPUT_EVIDENCE_LIMITS.bufferBytes) {
       this.dropped = increment(this.dropped);
+      this.matchingSince = undefined;
       return;
     }
     this.queue.push({ event, bytes });
@@ -177,30 +184,47 @@ export class PetInputEvidenceCollector {
   observeHit(observation: HitObservation, actualDpr: number): void {
     this.actualDpr = finite(actualDpr, 0, 64);
     const now = this.options.now();
-    const key = `${observation.reason}:${observation.ignore}:${observation.dragging}`;
-    const changed = key !== this.lastHitKey;
-    const event = this.event(changed ? "hit-decision" : "cursor-observed");
+    // Even an aggregated sample owns a sequence number in the per-reason summary.
+    const seq = this.nextSequence();
     const summary = this.summaries.get(observation.reason);
     if (summary) {
       summary.count = increment(summary.count);
-      summary.lastSeq = event.frontendSeq;
+      summary.lastSeq = seq;
     } else {
       this.summaries.set(observation.reason, {
-        count: 1, firstSeq: event.frontendSeq, lastSeq: event.frontendSeq,
+        count: 1, firstSeq: seq, lastSeq: seq,
       });
     }
     // The cursor comparison and state transitions share one representative quota.
-    if (now - this.lastState < INPUT_EVIDENCE_LIMITS.stateIntervalMs) return;
-    this.lastState = now;
-    this.lastHitKey = key;
+    const prev = this.lastHit;
+    if (prev && now - prev.monotonicMs < INPUT_EVIDENCE_LIMITS.stateIntervalMs) return;
+    const changed = !prev || prev.reason !== observation.reason ||
+      prev.ignore !== observation.ignore || prev.dragging !== observation.dragging;
+    const cursor = observation.cursor;
+    const diagnostic = cursor?.diagnostic;
+    // The native incident detector counts distinct samples, both during mismatch
+    // and for the first two seconds of recovery. Never thin those comparisons.
+    if (!diagnostic || !this.actualDpr || diagnostic.scale !== this.actualDpr ||
+      integer(diagnostic.sampleId) === undefined || diagnostic.sampleId <= (prev?.sampleId ?? -1)) {
+      this.matchingSince = undefined;
+    } else if (this.matchingSince === undefined || prev?.displayRevision !== this.displayRevision) {
+      this.matchingSince = now;
+    } else if (!changed && !observation.commandSent &&
+      prev.monotonicMs - this.matchingSince >= INPUT_EVIDENCE_LIMITS.dprRecoveryMs &&
+      now - prev.monotonicMs < INPUT_EVIDENCE_LIMITS.stableSampleMs &&
+      prev.actualDpr === this.actualDpr && prev.displayDpr === this.displayDpr &&
+      prev.dprRevision === diagnostic.dprRevision && prev.scaleSource === diagnostic.scaleSource &&
+      prev.alphaTested === (observation.alphaTested === true) &&
+      prev.alphaHit === (observation.alphaTested ? observation.alphaHit : undefined)) {
+      return;
+    }
+    const event = this.event(changed ? "hit-decision" : "cursor-observed", seq);
     event.reason = observation.reason;
     event.ignore = observation.ignore;
     event.commandIssued = observation.commandSent;
     event.dragging = observation.dragging;
     event.alphaTested = observation.alphaTested === true;
     if (event.alphaTested && typeof observation.alphaHit === "boolean") event.alphaHit = observation.alphaHit;
-    const cursor = observation.cursor;
-    const diagnostic = cursor?.diagnostic;
     if (diagnostic) {
       event.sampleId = integer(diagnostic.sampleId);
       event.dprRevision = integer(diagnostic.dprRevision);
@@ -209,6 +233,8 @@ export class PetInputEvidenceCollector {
         event.scaleSource = diagnostic.scaleSource;
       }
     }
+    // Keep only the comparison metadata, never the transition's coordinates.
+    this.lastHit = { ...event };
     // Coordinates are selected only at actual transitions, never on a timer or stable drag/hover.
     if (changed && cursor && now - this.lastCoordinates >= INPUT_EVIDENCE_LIMITS.coordinateIntervalMs) {
       this.lastCoordinates = now;
@@ -267,12 +293,15 @@ export class PetInputEvidenceCollector {
     this.lastFlush = now;
     this.inFlight = true;
     const failed = () => {
+      this.matchingSince = undefined;
       this.dropped = increment(this.dropped, carriedDrops + events.length - Number(carriedDrops > 0));
     };
     try {
       // `false` means the native collector received the batch but could retain only part of it.
       // Exact rejection counts belong to native coverage; never fabricate an entire lost batch.
-      void this.options.send(events).then(undefined, failed).finally(() => { this.inFlight = false; });
+      void this.options.send(events).then((accepted) => {
+        if (accepted === false) this.matchingSince = undefined;
+      }, failed).finally(() => { this.inFlight = false; });
     } catch {
       failed();
       this.inFlight = false;

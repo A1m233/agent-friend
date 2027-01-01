@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import pytest
+from runtime_config.file_logging import RuntimeLogHandler
 from voice_bridge.app import _configure_logging
 
 
 @pytest.fixture(autouse=True)
-def _reset_logging() -> None:
+def _reset_logging() -> Iterator[None]:
     root = logging.getLogger()
-    for handler in list(root.handlers):
+    previous, level = root.handlers[:], root.level
+    for handler in previous:
         root.removeHandler(handler)
+    yield
+    for handler in list(root.handlers):
+        if isinstance(handler, RuntimeLogHandler) or type(handler) is logging.StreamHandler:
+            root.removeHandler(handler)
+            handler.close()
+    for handler in previous:
+        root.addHandler(handler)
+    root.setLevel(level)
 
 
 def test_file_log_uses_rotating_handler(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -60,3 +71,22 @@ def test_repeated_file_log_setup_does_not_duplicate_handler(
         sum(getattr(handler, "_agent_friend_voice_bridge_file", False) for handler in root.handlers)
         == 1
     )
+
+
+def test_voice_reconfigure_level_and_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AGENT_FRIEND_LOG_DIR", str(tmp_path))
+    _configure_logging("WARNING", file_log=True)
+    root = logging.getLogger()
+    first = next(h for h in root.handlers if isinstance(h, RuntimeLogHandler))
+    _configure_logging("INFO", file_log=True)
+    root.info("speech-start")
+    monkeypatch.setenv("AGENT_FRIEND_LOG_DIR", str(tmp_path / "second"))
+    _configure_logging("INFO", file_log=True)
+    assert first.stream is None
+    root.info("speech-end")
+    _configure_logging("INFO", file_log=False)
+    assert not any(isinstance(h, RuntimeLogHandler) for h in root.handlers)
+    assert "speech-start" in (tmp_path / "voice_bridge.log").read_text(encoding="utf-8")
+    assert "speech-end" in (tmp_path / "second/voice_bridge.log").read_text(encoding="utf-8")

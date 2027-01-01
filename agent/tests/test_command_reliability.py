@@ -332,6 +332,47 @@ def test_diagnostics_bound_history_and_never_store_operation_text(tmp_path: Path
     assert "evicted" in journal.snapshot()["gaps"]
 
 
+def test_diagnostics_skip_redundant_flush_and_retry_failed_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "diagnostics.json"
+    journal = CommandDiagnostics(path, "first")
+    original = os.replace
+    attempts = 0
+
+    def replace(source: Path, target: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise PermissionError("temporary failure")
+        original(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    journal.record("probe", "failed")
+    for _ in range(100):
+        journal.flush()
+    assert attempts == 1
+    old = CommandDiagnostics(path, "old")
+    assert old.needs_repair()
+    old.flush()
+    assert attempts == 1
+
+    journal.record("probe", "ok")
+    assert CommandDiagnostics(path, "failed-commit").needs_repair()
+    journal.flush()
+    restored = CommandDiagnostics(path, "retried")
+    assert not restored.needs_repair()
+    assert "write_failed" in restored.snapshot()["gaps"]
+    journal.record("policy", "allowed", persist=False)
+    assert attempts == 3
+    journal.flush()
+    assert attempts == 4
+    path.unlink()
+    journal.flush()
+    assert attempts == 5
+    assert CommandDiagnostics(path, "recovered").snapshot() == journal.snapshot()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows self-managed proxy")
 def test_self_managed_proxy_explicitly_enables_callback() -> None:
     assert managed_network_request(True, {})["networkProxy"]["policyDecisionTimeoutMs"] == 5000

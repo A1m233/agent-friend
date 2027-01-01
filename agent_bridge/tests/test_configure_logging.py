@@ -12,23 +12,36 @@ from __future__ import annotations
 
 import logging
 import typing
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from agent.paths import LOG_DIR_ENV
 from agent_bridge.app import IsoLocalFormatter, _configure_logging
+from runtime_config.file_logging import RuntimeLogHandler
 
 
 @pytest.fixture(autouse=True)
-def _reset_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+def _reset_logging() -> Iterator[None]:
     """每次测试前清理 memory / root handler，避免跨测试状态污染。"""
     root = logging.getLogger()
-    for h in list(root.handlers):
-        root.removeHandler(h)
     memory = logging.getLogger("memory")
-    for h in list(memory.handlers):
-        memory.removeHandler(h)
+    old_handlers = {logger: logger.handlers[:] for logger in (root, memory)}
+    old_level, old_propagate = root.level, memory.propagate
+    for logger, handlers in old_handlers.items():
+        for handler in handlers:
+            logger.removeHandler(handler)
     memory.propagate = True
+    yield
+    for logger, handlers in old_handlers.items():
+        for handler in list(logger.handlers):
+            if isinstance(handler, RuntimeLogHandler) or type(handler) is logging.StreamHandler:
+                logger.removeHandler(handler)
+                handler.close()
+        for handler in handlers:
+            logger.addHandler(handler)
+    root.setLevel(old_level)
+    memory.propagate = old_propagate
 
 
 def test_root_has_stream_and_file_handler(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -55,6 +68,8 @@ def test_packaged_logging_keeps_file_without_duplicate_console(
         isinstance(handler, logging.handlers.RotatingFileHandler) for handler in root.handlers
     )
     root.warning("single-file-record")
+    for handler in root.handlers:
+        handler.flush()
     assert (tmp_path / "agent_bridge.log").read_text(encoding="utf-8").count(
         "single-file-record"
     ) == 1
@@ -79,6 +94,7 @@ def test_memory_log_does_not_propagate_to_root_file(
 
     memory = logging.getLogger("memory")
     memory.info("memory-only-message")
+    memory.handlers[0].flush()
 
     bridge_log = tmp_path / "agent_bridge.log"
     memory_log = tmp_path / "memory.log"
@@ -113,8 +129,18 @@ def test_repeated_calls_do_not_duplicate_handlers(
 ) -> None:
     monkeypatch.setenv(LOG_DIR_ENV, str(tmp_path))
     _configure_logging("INFO")
+    previous = [
+        h
+        for logger in (logging.getLogger(), logging.getLogger("memory"))
+        for h in logger.handlers
+        if isinstance(h, RuntimeLogHandler)
+    ]
+    logging.getLogger("memory").info("before-reconfiguration")
     _configure_logging("INFO")
 
+    assert len(previous) == 2
+    assert all(h.stream is None for h in previous)
+    assert "before-reconfiguration" in (tmp_path / "memory.log").read_text(encoding="utf-8")
     root = logging.getLogger()
     assert len(root.handlers) == 2
     memory = logging.getLogger("memory")
@@ -135,5 +161,39 @@ def test_rotation_creates_backup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     for _ in range(50):
         memory.info("x" * 50)
 
+    handler.flush()
     backups = list(tmp_path.glob("memory.log*"))
     assert any(b.name == "memory.log.1" for b in backups)
+    assert len(backups) <= 3
+
+
+def test_unwritable_logs_do_not_block_startup_or_leak_memory_to_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "not-a-directory"
+    path.write_text("occupied", encoding="utf-8")
+    monkeypatch.setenv(LOG_DIR_ENV, str(path))
+    _configure_logging("INFO", console=False)
+    logging.getLogger("memory").error("private-memory")
+    logging.getLogger().warning("test-bridge-error")
+    stderr = capsys.readouterr().err
+    assert "file log unavailable" in stderr
+    assert "test-bridge-error" in stderr
+    assert "private-memory" not in stderr
+
+
+def test_media_privacy_filters_apply_before_background_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_bridge.protocols.im.adapters.qq_media_logging import private_media_transport
+
+    monkeypatch.setenv(LOG_DIR_ENV, str(tmp_path))
+    _configure_logging("INFO", console=False)
+    transport = logging.getLogger("httpx")
+    with private_media_transport():
+        transport.error("signed-url?token=private")
+    transport.error("ordinary-error")
+    logging.getLogger().handlers[0].flush()
+    written = (tmp_path / "agent_bridge.log").read_text(encoding="utf-8")
+    assert "ordinary-error" in written
+    assert "private" not in written

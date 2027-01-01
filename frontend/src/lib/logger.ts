@@ -6,7 +6,14 @@ const TAURI_STALE_CALLBACK_RE =
   /^\[TAURI\] Couldn't find callback id \d+\. This might happen when the app is reloaded while Rust is running an asynchronous operation\.$/;
 const TAURI_STALE_CALLBACK_THROTTLE_MS = 5_000;
 
-let lastTauriStaleCallbackForwardedAt = 0;
+// A module instance belongs to one WebView. Only the known reload warning
+// shares a bucket; never retain arbitrary message text, objects or stacks.
+let staleCallbacks: {
+  firstAt: number;
+  lastAt: number;
+  count: number;
+  timer?: ReturnType<typeof setTimeout>;
+} | undefined;
 
 function pickCaller(): string {
   const stack = new Error().stack ?? "";
@@ -26,29 +33,47 @@ function safeStringify(v: unknown): string {
   }
 }
 
-function shouldForward(level: "info" | "warn" | "error", message: string): boolean {
-  if (level !== "warn" || !TAURI_STALE_CALLBACK_RE.test(message)) return true;
+function finishStaleCallbacks() {
+  const batch = staleCallbacks;
+  staleCallbacks = undefined;
+  if (!batch || batch.count === 1) return;
+  clearTimeout(batch.timer);
+  globalThis.removeEventListener?.("pagehide", finishStaleCallbacks);
+  forward("warn", [
+    `[TAURI] Stale callbacks including first: count=${batch.count} firstAt=${batch.firstAt} lastAt=${batch.lastAt}`,
+  ]);
+}
 
+function repeatedStaleCallback(): boolean {
   const now = Date.now();
-  if (now - lastTauriStaleCallbackForwardedAt < TAURI_STALE_CALLBACK_THROTTLE_MS) {
+  if (staleCallbacks && (now < staleCallbacks.lastAt ||
+    now - staleCallbacks.firstAt >= TAURI_STALE_CALLBACK_THROTTLE_MS)) {
+    finishStaleCallbacks();
+  }
+  if (!staleCallbacks) {
+    staleCallbacks = { firstAt: now, lastAt: now, count: 1 };
     return false;
   }
-  lastTauriStaleCallbackForwardedAt = now;
+  staleCallbacks.count++;
+  staleCallbacks.lastAt = now;
+  if (staleCallbacks.timer === undefined) {
+    const delay = TAURI_STALE_CALLBACK_THROTTLE_MS - (now - staleCallbacks.firstAt);
+    staleCallbacks.timer = setTimeout(finishStaleCallbacks, delay);
+    globalThis.addEventListener?.("pagehide", finishStaleCallbacks);
+  }
   return true;
 }
 
 function forward(level: "info" | "warn" | "error", args: unknown[]) {
-  const message = args
-    .map((a) => (typeof a === "string" ? a : safeStringify(a)))
-    .join(" ");
-  if (!shouldForward(level, message)) return;
-
-  const file = pickCaller();
-  const opts = { file };
-  const fn = level === "info" ? info : level === "warn" ? warn : error;
-  fn(message, opts).catch(() => {
-    // 转发到 Tauri plugin 必须永不抛回业务代码。
-  });
+  try {
+    const plain = args.length === 1 && typeof args[0] === "string" ? args[0] : undefined;
+    if (level === "warn" && plain && TAURI_STALE_CALLBACK_RE.test(plain) && repeatedStaleCallback()) return;
+    const message = plain ?? args.map((a) => typeof a === "string" ? a : safeStringify(a)).join(" ");
+    const fn = level === "info" ? info : level === "warn" ? warn : error;
+    void fn(message, { file: pickCaller() }).catch(() => {});
+  } catch {
+    // Serialization and IPC failures must not interrupt the caller or log recursively.
+  }
 }
 
 function patch() {

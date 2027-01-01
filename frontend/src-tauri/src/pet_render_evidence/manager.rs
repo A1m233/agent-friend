@@ -5,7 +5,7 @@ use super::{
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
@@ -100,7 +100,7 @@ impl RenderEvidence {
         self.record(json!({"kind":"render-sample","sample":s}))
     }
     pub fn snapshot(&self) -> Value {
-        snapshot(&self.health, false)
+        json!(snapshot(&self.health, false))
     }
     pub fn shutdown(&self) {
         self.health.stop.store(true, Ordering::Release);
@@ -123,12 +123,60 @@ impl RenderEvidence {
             .map_err(|_| "record-writer-unavailable".to_string())?
     }
 }
-fn snapshot(h: &Health, end: bool) -> Value {
-    json!({"schemaVersion":1,"supported":cfg!(target_os="windows"),
-    "dropped":h.dropped.load(Ordering::Relaxed),"invalid":h.invalid.load(Ordering::Relaxed),
-    "writeFailed":h.failed.load(Ordering::Relaxed),"evicted":h.evicted.load(Ordering::Relaxed),
-    "writerStopped":h.done.load(Ordering::Relaxed),"normalEnd":end,"presentation":"unknown"})
+
+#[derive(PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    schema_version: u32,
+    supported: bool,
+    dropped: u64,
+    invalid: u64,
+    write_failed: u64,
+    evicted: u64,
+    writer_stopped: bool,
+    normal_end: bool,
+    presentation: &'static str,
 }
+
+fn snapshot(h: &Health, end: bool) -> Status {
+    Status {
+        schema_version: 1,
+        supported: cfg!(target_os = "windows"),
+        dropped: h.dropped.load(Ordering::Relaxed),
+        invalid: h.invalid.load(Ordering::Relaxed),
+        write_failed: h.failed.load(Ordering::Relaxed),
+        evicted: h.evicted.load(Ordering::Relaxed),
+        writer_stopped: h.done.load(Ordering::Relaxed),
+        normal_end: end,
+        presentation: "unknown",
+    }
+}
+
+/// Progress lives in the history. This file records changes in writer health only.
+/// Periodically check the bounded file so deletion or corruption is self-healing.
+fn persist_status(
+    directory: &Path,
+    saved: &mut Option<(Instant, Status)>,
+    current: Status,
+    now: Instant,
+) -> std::io::Result<bool> {
+    let unchanged_since = saved
+        .as_ref()
+        .and_then(|(checked, old)| (*old == current).then_some(*checked));
+    if unchanged_since.is_some_and(|checked| now.duration_since(checked) < Duration::from_secs(30))
+    {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec(&current)?;
+    let replace = unchanged_since.is_none()
+        || !journal::read_status(directory).is_ok_and(|stored| stored == bytes);
+    if replace {
+        journal::atomic_write(&directory.join("status.json"), &bytes)?;
+    }
+    *saved = Some((now, current));
+    Ok(replace)
+}
+
 fn worker(
     rx: mpsc::Receiver<Message>,
     h: &Health,
@@ -169,7 +217,9 @@ fn worker(
         .checked_sub(Duration::from_secs(60))
         .unwrap_or(start);
     let mut last_sync = start;
-    let mut last_status = start;
+    // Always clear a previous process's normalEnd marker on the first event.
+    let mut saved_status = None;
+    let mut next_status = start;
     let mut last_sample = start;
 
     let mut gap_reported = false;
@@ -314,14 +364,19 @@ fn worker(
             }
             last_sync = Instant::now();
         }
-        if last_status.elapsed() >= Duration::from_secs(1) || final_record {
+        if Instant::now() >= next_status || final_record {
             h.evicted.store(journal.evicted, Ordering::Relaxed);
-            if let Ok(b) = serde_json::to_vec(&snapshot(h, final_record)) {
-                if journal::atomic_write(&directory.join("status.json"), &b).is_err() {
-                    h.failed.fetch_add(1, Ordering::Relaxed);
-                }
+            if persist_status(
+                &directory,
+                &mut saved_status,
+                snapshot(h, final_record),
+                Instant::now(),
+            )
+            .is_err()
+            {
+                h.failed.fetch_add(1, Ordering::Relaxed);
             }
-            last_status = Instant::now();
+            next_status = Instant::now() + Duration::from_secs(1);
         }
         if final_record {
             break;
@@ -332,6 +387,71 @@ fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("render-status-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stable_minute_replaces_status_only_once_and_repairs_missing_or_damaged_files() {
+        let dir = status_dir();
+        let h = Health::default();
+        let start = Instant::now();
+        let mut saved = None;
+        let mut tick = |seconds| {
+            let now = start + Duration::from_secs(seconds);
+            persist_status(&dir, &mut saved, snapshot(&h, false), now).unwrap()
+        };
+        for second in 0..=60 {
+            assert_eq!(tick(second), second == 0);
+        }
+        let path = dir.join("status.json");
+        std::fs::remove_file(&path).unwrap();
+        assert!(tick(90));
+        assert!(!tick(91));
+        // Even equal-length damage is detected without relying on mtime.
+        std::fs::write(
+            &path,
+            vec![0; std::fs::metadata(&path).unwrap().len() as usize],
+        )
+        .unwrap();
+        assert!(tick(120));
+        assert_eq!(
+            journal::read_status(&dir).unwrap(),
+            serde_json::to_vec(&snapshot(&h, false)).unwrap()
+        );
+        fs_cleanup(&dir);
+    }
+
+    #[test]
+    fn failed_replacement_keeps_previous_status_and_retries_the_same_change() {
+        let dir = status_dir();
+        let h = Health::default();
+        let now = Instant::now();
+        let mut saved = None;
+        assert!(persist_status(&dir, &mut saved, snapshot(&h, false), now).unwrap());
+        let part = dir.join("status.part");
+        std::fs::create_dir(&part).unwrap();
+        h.dropped.store(3, Ordering::Relaxed);
+        assert!(persist_status(&dir, &mut saved, snapshot(&h, false), now).is_err());
+        assert_eq!(journal::export(&dir).coverage["dropped"], 0);
+        std::fs::remove_dir(&part).unwrap();
+        assert!(persist_status(&dir, &mut saved, snapshot(&h, false), now).unwrap());
+        assert_eq!(journal::export(&dir).coverage["dropped"], 3);
+        assert!(!persist_status(&dir, &mut saved, snapshot(&h, false), now).unwrap());
+        for counter in [&h.failed, &h.invalid, &h.evicted] {
+            counter.fetch_add(1, Ordering::Relaxed);
+            assert!(persist_status(&dir, &mut saved, snapshot(&h, false), now).unwrap());
+        }
+        assert!(persist_status(&dir, &mut saved, snapshot(&h, true), now).unwrap());
+        let out = journal::export(&dir);
+        assert_eq!(out.coverage["writeFailed"], 1);
+        assert_eq!(out.coverage["normalEnd"], true);
+        fs_cleanup(&dir);
+    }
+
     #[test]
     fn full_queue_is_nonblocking_and_counted() {
         let (tx, _rx) = mpsc::sync_channel(1);
@@ -386,12 +506,16 @@ mod tests {
             .iter()
             .any(|(n, b)| n.contains("incident-") && String::from_utf8_lossy(b).contains("first")));
         assert_eq!(exported.coverage["normalEnd"], true);
+        std::fs::write(p.join("status.part"), b"{").unwrap();
         let next = RenderEvidence::start(p.clone(), "second".into(), json!({"buildMode":"debug"}));
         let next_id = next.mark().await.unwrap();
+        assert_eq!(journal::export(&p).coverage["normalEnd"], false);
+        assert!(!p.join("status.part").exists());
         let retained = std::fs::read_to_string(p.join(format!("incident-{next_id}.json"))).unwrap();
         assert!(retained.contains("first") && retained.contains("second"));
         next.shutdown();
         assert!(next.wait_for_shutdown(Duration::from_secs(2)));
+        assert_eq!(journal::export(&p).coverage["normalEnd"], true);
         fs_cleanup(&p);
     }
     fn fs_cleanup(p: &std::path::Path) {
