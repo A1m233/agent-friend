@@ -6,13 +6,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .events import Event
+from .rollout_changes import Changes
 from .rollout_encoding import IdentityPrefix, fingerprint
 
 if TYPE_CHECKING:
     from .rollout import RolloutCommitState
     from .session import Session
 
-ROLLOUT_SCHEMA_VERSION = 2
+ROLLOUT_SCHEMA_VERSION = 3
 
 
 def session_identity(session: Session) -> str:
@@ -28,7 +29,7 @@ def valid_context_binding(commit: Event, context: list[Event]) -> bool:
     data = commit.payload
     return (
         commit.type == "rollout_commit"
-        and data.get("schema_version") == ROLLOUT_SCHEMA_VERSION
+        and data.get("schema_version") in (2, ROLLOUT_SCHEMA_VERSION)
         and data.get("commit_id") == commit.uuid
         and data.get("context_event_uuids") == [event.uuid for event in context]
         and all(
@@ -64,7 +65,7 @@ class CommitBindings:
     """Track only pending item proofs and the last committed segment during replay."""
 
     session_key: str
-    segments: dict[str, str] = field(default_factory=dict)
+    segments: dict[str, tuple[str, int]] = field(default_factory=dict)
     items: dict[str, tuple[str, int, str, tuple[str, ...]]] = field(default_factory=dict)
     contexts: dict[str, list[Event]] = field(default_factory=dict)
     seen_commits: set[str] = field(default_factory=set)
@@ -72,6 +73,8 @@ class CommitBindings:
     active_sources: set[str] = field(default_factory=set)
     schema_version: int = 1
     first_reason: str | None = None
+    prepared: Event | None = None
+    staged_refs: set[str] = field(default_factory=set)
 
     def committed(self, state: RolloutCommitState) -> None:
         self.seen_commits.add(state.commit_id)
@@ -79,8 +82,10 @@ class CommitBindings:
         self.items.clear()
         self.contexts.clear()
         self.schema_version = state.schema_version
-        if state.schema_version == ROLLOUT_SCHEMA_VERSION:
-            self.segments[state.segment_id] = state.rollout_id
+        self.prepared = None
+        self.staged_refs.clear()
+        if state.schema_version >= 2:
+            self.segments[state.segment_id] = (state.rollout_id, state.schema_version)
 
     def segment(self, event: Event, previous: RolloutCommitState | None) -> bool:
         payload = event.payload
@@ -95,8 +100,8 @@ class CommitBindings:
             or (previous is not None and rollout_id != previous.rollout_id)
         ):
             return False
-        self.segments[event.uuid] = rollout_id
-        self.schema_version = ROLLOUT_SCHEMA_VERSION
+        self.segments[event.uuid] = (rollout_id, payload["schema_version"])
+        self.schema_version = payload["schema_version"]
         if previous is None:
             self.first_reason = payload.get("reason")
         return True
@@ -105,8 +110,8 @@ class CommitBindings:
         segment = payload.get("segment_id")
         return (
             isinstance(segment, str)
-            and segment in self.segments
-            and self.segments[segment] == payload.get("rollout_id")
+            and self.schema_version == payload.get("schema_version")
+            and self.segments.get(segment) == (payload.get("rollout_id"), self.schema_version)
         )
 
     def remember_item(self, event: Event) -> bool:
@@ -132,7 +137,58 @@ class CommitBindings:
         )
         return True
 
-    def valid_commit(self, event: Event, first_ordinal: int, active: list[str]) -> bool:
+    def remember_prepared(self, event: Event, size: int) -> bool:
+        fields = event.payload.copy()
+        digest = fields.pop("prepared_sha256", None)
+        changes = Changes.read(fields, size)
+        if (
+            not event.uuid
+            or fields.get("session_identity") != self.session_key
+            or changes is None
+            or digest != fingerprint([event.uuid, fields])
+        ):
+            return False
+        bindings = []
+        for ordinal, ref in zip(changes.ordinals(), fields["item_event_uuids"], strict=True):
+            stored = self.items.get(ref)
+            if (
+                stored is None
+                or stored[:2] != (fields["segment_id"], ordinal)
+                or ref in self.staged_refs
+            ):
+                return False
+            bindings.append(stored[2])
+        if fields.get("item_bindings_sha256") != fingerprint(bindings):
+            return False
+        self.prepared = event
+        self.staged_refs.update(fields["item_event_uuids"])
+        return True
+
+    def _matches_prepared(self, payload: dict[str, Any]) -> bool:
+        prepared_id = payload.get("prepared_id")
+        if prepared_id is None:
+            return payload.get("prepared_sha256") is None and self.staged_refs.isdisjoint(
+                payload["item_event_uuids"]
+            )
+        if self.prepared is None or self.prepared.uuid != prepared_id:
+            return False
+        candidate = self.prepared.payload
+        return all(
+            candidate.get(key) == payload.get(key)
+            for key in (
+                "segment_id",
+                "base_commit_id",
+                "relation",
+                "edits",
+                "item_event_uuids",
+                "item_count",
+                "transcript_sha256",
+                "item_bindings_sha256",
+                "prepared_sha256",
+            )
+        )
+
+    def valid_commit(self, event: Event, changes: Changes, active: list[str]) -> bool:
         payload = event.payload
         manifest = payload.get("epoch_manifest")
         recovery_source = payload.get("recovery_source_commit_id")
@@ -144,8 +200,9 @@ class CommitBindings:
             or event.uuid in self.seen_commits
             or payload.get("session_identity") != self.session_key
             or not isinstance(manifest, dict)
-            or manifest.get("version") != ROLLOUT_SCHEMA_VERSION
-            or manifest.get("transcript_schema_version") != ROLLOUT_SCHEMA_VERSION
+            or manifest.get("version") != self.schema_version
+            or manifest.get("transcript_schema_version") != self.schema_version
+            or (self.schema_version >= 3 and not self._matches_prepared(payload))
             or manifest.get("history_generation") != payload.get("history_generation")
             or not isinstance(manifest.get("fingerprint"), str)
             or not isinstance(payload.get("model_context"), dict)
@@ -167,7 +224,7 @@ class CommitBindings:
             self.active_sources.clear()
         self.active_sources.update(active[self.active.keep :])
         bindings = []
-        for ordinal, ref in enumerate(payload["item_event_uuids"], first_ordinal):
+        for ordinal, ref in zip(changes.ordinals(), payload["item_event_uuids"], strict=True):
             stored = self.items.get(ref)
             if (
                 stored is None

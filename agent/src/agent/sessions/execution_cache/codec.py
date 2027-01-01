@@ -12,14 +12,20 @@ from ..session import Session
 if TYPE_CHECKING:
     from ..rollout import RolloutCommitState
 
-# Bump when rollout recovery, model-history or context semantics change.
-RECOVERY_SEMANTICS_VERSION = 2
+# Even an exact v2 parent may now cover uncommitted v3 records. Force older
+# binaries to check the journal, where they will reject the unknown format.
+RECOVERY_SEMANTICS_VERSION = 3
 SNAPSHOT_SCHEMA_VERSION = 2
 
 
 def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]:
     from ..rollout import serialize_epoch, serialize_model_context, serialize_witness
 
+    sources = commit.item_sources
+    if sources is None:
+        if commit.schema_version != 1:
+            raise ValueError("missing snapshot item sources")
+        sources = ((),) * len(commit.serialized_messages)
     compaction = session.latest_compaction()
     return {
         # Detach mutable fields before publishing, without a JSON round trip
@@ -36,6 +42,7 @@ def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]
             "segment_id": commit.segment_id,
             "commit_id": commit.commit_id,
             "messages": copy.deepcopy(list(commit.serialized_messages)),
+            "item_sources": [list(row) for row in sources],
             "active_event_uuids": list(commit.active_event_uuids),
             "history_generation": commit.history_generation,
             "provider_request_count": commit.provider_request_count,
@@ -86,12 +93,31 @@ def decode_state(value: object, session_id: str) -> Session:
     manifest = raw.get("epoch_manifest")
     if (
         type(version) is not int
-        or version not in (1, ROLLOUT_SCHEMA_VERSION)
+        or version not in (1, 2, ROLLOUT_SCHEMA_VERSION)
         or not isinstance(manifest, dict)
         or manifest.get("version") != version
         or manifest.get("transcript_schema_version") != version
     ):
         raise ValueError("invalid snapshot rollout version")
+    # A v1 transcript has no source bindings. A legacy v2 snapshot omitted
+    # them even though the journal contains them: rebuild it from that journal.
+    sources = raw.get("item_sources")
+    if version == 1 and "item_sources" not in raw:
+        item_sources = ((),) * len(messages)
+    else:
+        active_ids = set(active)
+        if (
+            not isinstance(sources, list)
+            or len(sources) != len(messages)
+            or any(
+                not isinstance(row, list)
+                or any(not isinstance(uid, str) or not uid or uid not in active_ids for uid in row)
+                or len(row) != len(set(row))
+                for row in sources
+            )
+        ):
+            raise ValueError("invalid snapshot item sources")
+        item_sources = tuple(tuple(row) for row in sources)
     reset = raw["usage_reset_through_event_uuid"]
     if reset is not None and (not isinstance(reset, str) or not reset):
         raise ValueError("invalid snapshot usage reset")
@@ -119,6 +145,7 @@ def decode_state(value: object, session_id: str) -> Session:
         commit_id=raw["commit_id"],
         messages=tuple(deserialize_message(item) for item in messages),
         serialized_messages=tuple(cast(list[dict[str, Any]], messages)),
+        item_sources=item_sources,
         active_event_uuids=tuple(active),
         history_generation=raw["history_generation"],
         provider_request_count=raw["provider_request_count"],

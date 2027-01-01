@@ -83,7 +83,7 @@ def _seed_v1(store: JsonlSessionStore) -> Session:
     return store.load(session.session_id)
 
 
-def test_read_v1_then_append_a_v2_segment_over_the_verified_parent(tmp_path: Path) -> None:
+def test_read_v1_then_append_a_v3_segment_over_the_verified_parent(tmp_path: Path) -> None:
     store = JsonlSessionStore(tmp_path)
     session = _seed_v1(store)
     path = store.base_dir / f"{session.session_id}.jsonl"
@@ -97,12 +97,12 @@ def test_read_v1_then_append_a_v2_segment_over_the_verified_parent(tmp_path: Pat
     _commit(recorder, previous.history)
     upgraded = store.load(session.session_id)
     segment, item, terminal = [
-        event for event in upgraded.events if event.payload.get("schema_version") == 2
+        event for event in upgraded.events if event.payload.get("schema_version") == 3
     ]
     assert segment.type == "rollout_segment"
     assert segment.payload["parent_commit_id"] == "parent"
     assert terminal.payload["base_commit_id"] == "parent"
-    assert terminal.payload["epoch_manifest"]["transcript_schema_version"] == 2
+    assert terminal.payload["epoch_manifest"]["transcript_schema_version"] == 3
     assert terminal.payload["relation"] == "append"
     assert item.payload["ordinal"] == 1
     assert path.read_bytes().startswith(original)
@@ -214,7 +214,9 @@ def test_only_suffix_is_serialized_and_a_mutated_private_source_invalidates_reus
     assert restore_rollout(store.load(session.session_id)).history.items == history.items
     history.items[0].meta["nested"]["number"] = True
     _commit(recorder, history)
-    assert session.events[-1].payload["relation"] == "rewrite"
+    assert session.events[-1].payload["relation"] == "splice"
+    assert session.events[-1].payload["edits"] == [[0, 1, 1]]
+    assert len(session.events[-1].payload["item_event_uuids"]) == 1
     restored = restore_rollout(store.load(session.session_id))
     assert restored.history.items[0].meta["nested"]["number"] is True
 

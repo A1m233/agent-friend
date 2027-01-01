@@ -74,6 +74,8 @@ class RequestCommit:
         self.compaction: CompactionRecord | None = None
         self.compaction_control = CompactionControl()
         self._control_basis: _RequestBasis | None = None
+        self._fingerprint_source: dict[str, object] | None = None
+        self._fingerprint = ""
         self._candidate_control: CompactionControl | None = None
         self.compaction_source = ""
         self.tool_context_edit: ToolContextEditRecord | None = None
@@ -120,14 +122,18 @@ class RequestCommit:
 
     def compaction_source_fingerprint(self, event_digest: str | None = None) -> str:
         """Bind a candidate to the active business branch and committed model view."""
-        return digest(
-            {
-                "generation": self._session_model_history.generation,
-                "messages": [m.uuid for m in self._session_model_history.items],
-                "events": event_digest or self._session.compaction_anchor()[0],
-                "input_scope": self.usage.usage_scope(None, compatibility_only=True),
-            }
-        )
+        # Recheck the ordered IDs even for the same list: Message is mutable.
+        # Only repeated encoding of identical inputs across validations is saved.
+        source: dict[str, object] = {
+            "generation": self._session_model_history.generation,
+            "messages": tuple(m.uuid for m in self._session_model_history.items),
+            "events": event_digest or self._session.compaction_anchor()[0],
+            "input_scope": self.usage.usage_scope(None, compatibility_only=True),
+        }
+        if source != self._fingerprint_source:
+            self._fingerprint = digest(source)
+            self._fingerprint_source = source
+        return self._fingerprint
 
     def _request_basis(self) -> _RequestBasis:
         context = self.run.tool_context
@@ -257,11 +263,19 @@ class RequestCommit:
         history.commit(prepared)
         history.note_active_events(self._session)
         context = SessionModelContext(self._session_model_context.snapshot)
-        built_uuids = {message.uuid for message in prepared.items}
         plan = self.model_context_plan
+        required = set(self.filesystem_scope_announcements)
+        if plan is not None:
+            required.update(message.uuid for message in plan.messages)
+        built_uuids = (
+            required.intersection(message.uuid for message in reversed(prepared.items))
+            if required
+            else set()
+        )
         if plan is not None and all(message.uuid in built_uuids for message in plan.messages):
             context.commit(plan)
-        epoch = copy.deepcopy(self._cache_epoch)
+        # The envelope is frozen and commit replaces it as a unit.
+        epoch = copy.copy(self._cache_epoch)
         prepared_epoch = self.cache_epoch
         if prepared_epoch is not None:
             epoch.commit(prepared_epoch)
@@ -314,10 +328,9 @@ class RequestCommit:
         if edit_events is None and prefix == history.items:
             history.append(suffix)
         else:
-            prepared = history.prepare(
+            history.adopt_prepared(
                 [*prefix, *suffix], stable_system_prompt="", reason="user_input_accepted"
             )
-            history.commit(prepared)
         history.note_active_events(candidate)
         if edit_events is not None and self._rollout_recorder is not None:
             boundary = history.active_event_uuids.index(user_id)

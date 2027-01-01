@@ -631,7 +631,15 @@ def test_warm_turn_maintains_source_hash_without_reading_history(
     source = (store.base_dir / f"{sid}.jsonl").read_bytes()
     cache_file = next((store.base_dir / ".execution").glob("*.json"))
     envelope = json.loads(cache_file.read_bytes())
-    assert envelope["body"]["source_sha256"] == sha256(source).hexdigest()
+    tail = cache_file.with_suffix(".tail")
+    if tail.exists():
+        proof = json.loads(tail.read_bytes())["body"]
+        prefix = envelope["body"]
+        assert prefix["source_sha256"] == sha256(source[: prefix["source_version"][2]]).hexdigest()
+        assert proof["state"]["base_sha256"] == prefix["source_sha256"]
+    else:
+        proof = envelope["body"]
+    assert proof["source_sha256"] == sha256(source).hexdigest()
     fresh = JsonlSessionStore(store.base_dir)
     loaded = fresh.load_execution(sid)
     assert loaded.restored_rollout is not None and loaded.restored_rollout.disposition == "exact"

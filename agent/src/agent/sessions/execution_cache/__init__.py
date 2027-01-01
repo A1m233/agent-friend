@@ -7,7 +7,7 @@ import logging
 import math
 import os
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -24,12 +24,24 @@ from ..store_types import SourceVersion
 from .codec import RECOVERY_SEMANTICS_VERSION, SNAPSHOT_SCHEMA_VERSION, decode_state, encode_state
 from .digests import SnapshotPrefix, SourceDigestTracker, SourceHasher
 from .receipts import ReceiptSuffixes
-from .suffix import TerminalSuffix
+from .suffix import TerminalSuffix, replay_suffix
 
 if TYPE_CHECKING:
     from ..rollout import RolloutCommitState
 
 logger = logging.getLogger(__name__)
+
+# Snapshot files may be discarded, whereas a failed read of the authoritative
+# journal must still surface. Only the snapshot reader also catches OSError.
+_INVALID_STATE = (
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    RecursionError,
+    SessionCorruptError,
+)
+_INVALID_SNAPSHOT = (OSError, *_INVALID_STATE)
 
 
 @dataclass(frozen=True)
@@ -54,6 +66,7 @@ class ExecutionCacheObservation:
     atomic_publish_ms: float = 0.0
     atomic_publish_cpu_ms: float = 0.0
     suffix_bytes: int = 0
+    suffix_rows: int = 0
 
 
 def _encode(value: object) -> bytes:
@@ -97,7 +110,7 @@ def _header(encoded: bytes, session_id: str) -> tuple[dict[str, Any], int]:
     version = header.get("source_version")
     if (
         header.get("schema") != SNAPSHOT_SCHEMA_VERSION
-        or header.get("semantics") != RECOVERY_SEMANTICS_VERSION
+        or header.get("semantics") not in (2, RECOVERY_SEMANTICS_VERSION)
         or header.get("session_id") != session_id
         or not isinstance(header.get("source_sha256"), str)
         or not isinstance(version, list)
@@ -210,7 +223,10 @@ class ExecutionSnapshotCache:
         read_source: Callable[[], tuple[SourceVersion, SourceHasher]],
         is_current: Callable[[], bool],
         cancel_check: CancelCheck = None,
-        read_with_suffix: Callable[[int], tuple[SourceVersion, SourceHasher, bytes]] | None = None,
+        read_with_suffix: Callable[
+            [int], AbstractContextManager[tuple[SourceVersion, SourceHasher, Iterator[bytes]]]
+        ]
+        | None = None,
     ) -> Session | None:
         # A foreground receipt can supersede a preload during any expensive
         # snapshot step. Never interpret a cancellation as cache corruption.
@@ -254,7 +270,7 @@ class ExecutionSnapshotCache:
             self._tracker.forget_snapshot(session_id)
             self._observe(session_id, ExecutionCacheObservation("absent"))
             return None
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, SessionCorruptError):
+        except _INVALID_SNAPSHOT:
             check_cancel(cancel_check)
             self._tracker.forget_snapshot(session_id)
             self._observe(session_id, ExecutionCacheObservation("invalid"))
@@ -264,33 +280,28 @@ class ExecutionSnapshotCache:
         # Always read the entire source for a cold restore, even if mtime and size
         # are unchanged. An early receipt can have invalidated a perfectly good
         # snapshot before speculative preparation finished. In that case hash
-        # the original prefix and read the small suffix from the same handle.
+        # the original prefix and stream the suffix from the same handle.
         suffix_size = source_version[2] - base_version[2]
         if suffix_size and read_with_suffix is not None:
-            verified_version, hasher, data = read_with_suffix(suffix_size)
+            with read_with_suffix(suffix_size) as (verified_version, hasher, lines):
+                valid = (
+                    verified_version == source_version
+                    and hasher.hexdigest() == prefix.source_sha256
+                )
+                if valid:
+                    try:
+                        rows = replay_suffix(
+                            session, lines, hasher, terminal, receipt, cancel_check
+                        )
+                        prefix = replace(prefix, suffix_rows=rows)
+                    except _INVALID_STATE:
+                        check_cancel(cancel_check)
+                        valid = False
         else:
             verified_version, hasher = read_source()
-            data = b""
-        valid = (
-            verified_version == source_version
-            and hasher.hexdigest() == prefix.source_sha256
-            and len(data) == suffix_size
-        )
-        if valid and suffix_size:
-            try:
-                if terminal is not None:
-                    journal, data = data[: terminal.size], data[terminal.size :]
-                    hasher.update(journal)
-                    if hasher.hexdigest() != terminal.source_sha256:
-                        raise ValueError("snapshot suffix source mismatch")
-                    terminal.replay(session, journal, cancel_check)
-                if receipt is not None:
-                    for event in receipt.decode(data):
-                        session.append(event)
-                    hasher.update(data)
-            except (ValueError, TypeError, KeyError, AttributeError, SessionCorruptError):
-                check_cancel(cancel_check)
-                valid = False
+            valid = (
+                verified_version == source_version and hasher.hexdigest() == prefix.source_sha256
+            )
         elapsed = (perf_counter() - started) * 1000
         if not valid or not is_current():
             self._tracker.discard(session_id)
@@ -308,7 +319,12 @@ class ExecutionSnapshotCache:
         self._observe(
             session_id,
             ExecutionCacheObservation(
-                "hit", elapsed, source_version[2], snapshot_bytes, suffix_bytes=suffix_size
+                "hit",
+                elapsed,
+                source_version[2],
+                snapshot_bytes,
+                suffix_bytes=suffix_size,
+                suffix_rows=prefix.suffix_rows,
             ),
         )
         return session
@@ -330,6 +346,7 @@ class ExecutionSnapshotCache:
         status = "ineligible"
         size = 0
         suffix_size = 0
+        suffix_rows = 0
         phases: dict[str, float] = {}
         try:
             if (
@@ -353,6 +370,7 @@ class ExecutionSnapshotCache:
                 and self.path(session_id).is_file()
             ):
                 suffix_size = source_version[2] - prefix.version[2]
+                suffix_rows = prefix.suffix_rows
                 state = {"base_sha256": prefix.source_sha256, "commit_id": commit.commit_id}
             else:
                 state = encode_state(session, commit)
@@ -416,6 +434,7 @@ class ExecutionSnapshotCache:
                     atomic_publish_ms=phases.get("atomic_publish_ms", 0.0),
                     atomic_publish_cpu_ms=phases.get("atomic_publish_cpu_ms", 0.0),
                     suffix_bytes=suffix_size,
+                    suffix_rows=suffix_rows,
                 ),
             )
 
