@@ -56,7 +56,7 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 
 每个活动分支从最后可验证的模型提交继续。收件、采纳、模型接受和工具执行各有独立证据。新增事实按采纳顺序补入，允许一次提醒产生不同标识的历史状态。已有摘要仍有效时，保留它和未受影响的模型项。校验失败时保护原始记录，不能用全量聊天消息替换已建立的模型历史。
 
-新写入的 v2 段可以接续[已核验的 v1 父提交][py:test_read_v1_then_append_a_v2_segment_over_the_verified_parent]。摘要和工具精简行带有所属提交，业务读取和执行恢复都只展示[绑定成功的内容][py:committed_context_events]。进程在提交前退出时，即使每行都能解析，候选也不生效。物理维护仍保留原行。见[中断后的冷热读取对照][publication-tests]。
+新写入的 v3 段可以接续[已核验的 v1 父提交][py:test_read_v1_then_append_a_v3_segment_over_the_verified_parent]或[旧版 v2 提交][mixed-history]。模型条目只从直接父提交按顺序保留，追加和[局部替换][local-edits]校验位置、来源及完整结果。准备阶段保存的条目须在同一父版本下由提交确认，未采纳的请求不会进入模型窗口。摘要和工具精简行带有所属提交，业务读取和执行恢复都只展示[绑定成功的内容][py:committed_context_events]。进程在提交前退出时，即使每行都能解析，候选也不生效。物理维护仍保留原行。见[中断后的冷热读取对照][publication-tests]。
 
 旧会话完全没有模型历史时可初始化一次。检测到[旧版主动投递使历史重新展开][py:is_expanded_delivery]时暂停执行。维护入口默认在隔离副本上核验，明确应用才备份并发布。证据不足时不改动原件。见[旧历史恢复与拒绝用例][expansion-tests]。
 
@@ -94,7 +94,9 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 [py:SessionManager.append_received_input]: ../../../agent/src/agent/sessions/manager.py
 [py:test_first_http_input_after_a_torn_write_recovers_and_completes]: ../../../agent_bridge/tests/test_human_input.py
 [py:test_new_torn_tail_cannot_hide_an_earlier_unrecovered_gap]: ../../../agent/tests/test_session_rollout.py
-[py:test_read_v1_then_append_a_v2_segment_over_the_verified_parent]: ../../../agent/tests/test_session_rollout_v2.py
+[mixed-history]: ../../../agent/tests/test_session_write_compatibility.py
+[local-edits]: ../../../agent/tests/test_rollout_changes.py
+[py:test_read_v1_then_append_a_v3_segment_over_the_verified_parent]: ../../../agent/tests/test_session_rollout_v2.py
 [py:committed_context_events]: ../../../agent/src/agent/sessions/context_publication.py
 [publication-tests]: ../../../agent/tests/test_context_publication.py
 [py:is_expanded_delivery]: ../../../agent/src/agent/sessions/delivery_expansion.py

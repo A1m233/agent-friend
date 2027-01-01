@@ -1098,12 +1098,13 @@ class JsonlSessionStore:
     def _hash_source(
         self, path: Path, cancel_check: CancelCheck
     ) -> tuple[SourceVersion, SourceHasher]:
-        version, digest, _ = self._hash_prefix(path, cancel_check, 0)
-        return version, digest
+        with self._hash_prefix(path, cancel_check, 0) as (version, digest, _):
+            return version, digest
 
+    @contextmanager
     def _hash_prefix(
         self, path: Path, cancel_check: CancelCheck, suffix_size: int
-    ) -> tuple[SourceVersion, SourceHasher, bytes]:
+    ) -> Iterator[tuple[SourceVersion, SourceHasher, Iterator[bytes]]]:
         with self._read_lock(path, cancel_check) as locked:
             version = self._handle_version(locked, path)
             descriptor = os.dup(locked.fileno())
@@ -1113,13 +1114,12 @@ class JsonlSessionStore:
             suffix_size = min(suffix_size, version[2])
             for chunk in self._read_snapshot_bytes(source, version[2] - suffix_size, cancel_check):
                 digest.update(chunk)
-            suffix = (
-                b"".join(self._read_snapshot_bytes(source, suffix_size, cancel_check))
-                if suffix_size
-                else b""
-            )
+            check_cancel(cancel_check)
+            # Stream into the disposable recovery candidate from this very
+            # handle. The reader must finish verification before adopting it.
+            chunks = self._read_snapshot_bytes(source, suffix_size, cancel_check)
+            yield version, digest, self._snapshot_lines(chunks)
         check_cancel(cancel_check)
-        return version, digest, suffix
 
     def publish_execution_snapshot(
         self, session: Session, commit: RolloutCommitState | None
@@ -1459,15 +1459,28 @@ class JsonlSessionStore:
     @staticmethod
     def _snapshot_lines(chunks: Iterable[bytes]) -> Iterator[bytes]:
         """Preserve splitlines semantics, including CRLF across chunk boundaries."""
-        pending = b""
+        # A single tool result can span many chunks. Join its parts just once
+        # instead of copying and scanning the entire unfinished row each time.
+        pending: list[bytes] = []
         for chunk in chunks:
-            lines = (pending + chunk).splitlines(keepends=True)
-            pending = b""
+            if not chunk:
+                continue
+            lines = chunk.splitlines(keepends=True)
+            if pending:
+                if pending[-1].endswith(b"\r") and not chunk.startswith(b"\n"):
+                    yield b"".join(pending)
+                elif len(lines) == 1 and not chunk.endswith(b"\n"):
+                    pending.append(chunk)
+                    continue
+                else:
+                    pending.append(lines[0])
+                    lines[0] = b"".join(pending)
+                pending.clear()
             if lines and (not lines[-1].endswith(b"\n")):
-                pending = lines.pop()
+                pending.append(lines.pop())
             yield from lines
         if pending:
-            yield pending
+            yield b"".join(pending)
 
     def query(self, session_id: str, *, cancel_check: CancelCheck = None) -> SessionQuerySnapshot:
         with observe_session_query(session_id) as observation:

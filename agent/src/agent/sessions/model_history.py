@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -28,6 +28,28 @@ from .history_sources import checked_suffix, message_source_uuids
 from .session import Session
 
 HistoryRelation = Literal["baseline", "append", "rewrite", "unchanged"]
+
+
+def _copy_messages(messages: Sequence[Message]) -> list[Message]:
+    """Isolate a whole view without reconstructing immutable fields per row."""
+    result: list[Message] = []
+    memo: dict[int, Any] = {id(messages): result} if isinstance(messages, list) else {}
+    for message in messages:
+        if type(message) is not Message or id(message) in memo:
+            result.append(copy.deepcopy(message, memo))
+            continue
+        clone = copy.copy(message)
+        # A single memo preserves shared metadata and backreferences. Keep
+        # extensions isolated too, including mutable tzinfo on a datetime.
+        memo[id(message)] = clone
+        for name, value in vars(message).items():
+            if type(value) is str or (
+                type(value) is datetime and (value.tzinfo is None or type(value.tzinfo) is timezone)
+            ):
+                continue
+            setattr(clone, name, copy.deepcopy(value, memo))
+        result.append(clone)
+    return result
 
 
 def model_relevant_event_uuids(session: Session) -> tuple[str, ...]:
@@ -129,7 +151,7 @@ class SessionModelHistory:
     ) -> None:
         # The caller's pre-turn snapshot already owns these messages. A cold
         # session, a later input or a changed set of surviving facts cannot hit.
-        self._edit_prefix = _EditPrefix(session, target, event_ids, tuple(copy.deepcopy(items)))
+        self._edit_prefix = _EditPrefix(session, target, event_ids, tuple(_copy_messages(items)))
 
     def edit_prefix(
         self, session: Session, target: str, event_ids: tuple[str, ...]
@@ -141,7 +163,7 @@ class SessionModelHistory:
             and cached.target == target
             and cached.event_ids == event_ids
         ):
-            return copy.deepcopy(list(cached.items))
+            return _copy_messages(cached.items)
         return None
 
     @classmethod
@@ -200,7 +222,7 @@ class SessionModelHistory:
         )
 
     def snapshot(self) -> list[Message]:
-        return copy.deepcopy(self.items)
+        return _copy_messages(self.items)
 
     def _check_origin(self, session: Session) -> None:
         origin = (session.session_id, session.created_at)
@@ -475,7 +497,9 @@ class SessionModelHistory:
             stable_system_prompt=stable_system_prompt,
             reason=reason,
         )
-        self.commit(prepared)
+        # This candidate never leaves this method, so the isolated replacement
+        # can be taken directly. Public commit() must detach from its caller.
+        self._commit(prepared, owned=True)
         return prepared.update
 
     def prepare(
@@ -485,14 +509,10 @@ class SessionModelHistory:
         stable_system_prompt: str,
         reason: str | None = None,
     ) -> PreparedModelHistory:
-        candidate = list(messages)
-        if (
-            candidate
-            and candidate[0].role == "system"
-            and candidate[0].content == stable_system_prompt
-        ):
-            candidate = candidate[1:]
-        candidate = copy.deepcopy(candidate)
+        rows = tuple(messages)
+        if rows and rows[0].role == "system" and rows[0].content == stable_system_prompt:
+            rows = rows[1:]
+        candidate = _copy_messages(rows)
         previous = len(self.items)
         if self._is_prefix(self.items, candidate):
             relation: HistoryRelation = "unchanged" if previous == len(candidate) else "append"
@@ -507,13 +527,17 @@ class SessionModelHistory:
         return PreparedModelHistory(tuple(candidate), update, self._revision)
 
     def commit(self, prepared: PreparedModelHistory) -> None:
+        self._commit(prepared, owned=False)
+
+    def _commit(self, prepared: PreparedModelHistory, *, owned: bool) -> None:
         if prepared.base_revision is not self._revision:
             raise HistoryRecoveryError("stale_history")
         count = prepared.update.previous_items
         if prepared.update.relation != "rewrite" and self.items == list(prepared.items[:count]):
-            self.items = [*self.items, *copy.deepcopy(prepared.items[count:])]
+            tail = prepared.items[count:]
+            self.items = [*self.items, *(tail if owned else _copy_messages(tail))]
         else:
-            self.items = copy.deepcopy(list(prepared.items))
+            self.items = list(prepared.items) if owned else _copy_messages(prepared.items)
         self._revision = object()
         if prepared.update.relation == "rewrite":
             self.generation += 1

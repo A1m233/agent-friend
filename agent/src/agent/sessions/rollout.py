@@ -33,6 +33,7 @@ from .model_history import (
 )
 from .mutations import serialized_session
 from .query import CancelCheck, check_cancel
+from .rollout_changes import Changes, changes_between
 from .rollout_encoding import IdentityPrefix, RolloutEncoder, fingerprint
 from .rollout_integrity import (
     ROLLOUT_SCHEMA_VERSION,
@@ -332,7 +333,7 @@ def _replay_manifest_snapshot(value: object) -> dict[str, Any] | None:
 
 
 def deserialize_epoch(value: object) -> SessionCacheEpoch:
-    if not isinstance(value, dict) or value.get("version") not in (1, ROLLOUT_SCHEMA_VERSION):
+    if not isinstance(value, dict) or value.get("version") not in (1, 2, ROLLOUT_SCHEMA_VERSION):
         raise ValueError("unsupported epoch manifest")
     fingerprint = value.get("fingerprint")
     unsigned = dict(value)
@@ -449,6 +450,7 @@ class RolloutCommitState:
     exact_ineligibility_reason: str | None
     schema_version: int = 1
     usage_reset_through_event_uuid: str | None = None
+    item_sources: tuple[tuple[str, ...], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -580,13 +582,35 @@ def restore_rollout(
         )
 
 
-def _transcript_seed(messages: Sequence[dict[str, Any]]) -> SourceHasher:
-    prefix = sha256(b"agent-friend:model-transcript:v1\0[")
-    for index, raw in enumerate(messages):
-        if index:
-            prefix.update(b",")
-        prefix.update(_canonical(raw).encode("utf-8"))
-    return prefix
+def _transcript_hashes(
+    messages: tuple[dict[str, Any], ...],
+    previous: tuple[SourceHasher, ...] = (),
+    start: int = 0,
+    canonical: dict[int, bytes] | None = None,
+    cancel_check: CancelCheck = None,
+) -> tuple[SourceHasher, ...]:
+    """Retain the v1 canonical digest at each boundary of the live window only."""
+    if start == len(messages) == len(previous):
+        return previous
+    states = list(previous[:start])
+    for index in range(start, len(messages)):
+        check_cancel(cancel_check)
+        digest: SourceHasher
+        if states:
+            digest = states[-1].copy()
+            digest.update(b",")
+        else:
+            digest = sha256(b"agent-friend:model-transcript:v1\0[")
+        raw = canonical.get(index) if canonical else None
+        digest.update(raw if raw is not None else _canonical(messages[index]).encode("utf-8"))
+        states.append(digest)
+    return tuple(states)
+
+
+def _transcript_digest(states: tuple[SourceHasher, ...]) -> str:
+    digest = states[-1].copy() if states else sha256(b"agent-friend:model-transcript:v1\0[")
+    digest.update(b"]")
+    return digest.hexdigest()
 
 
 def _restore_rollout(
@@ -606,11 +630,13 @@ def _restore_rollout(
         proofs.committed(committed)
     saw_rollout = False
     verified_manifest: dict[str, Any] | None = None
-    # Same v1 canonical JSON digest, retained before the list's closing bracket.
-    # Appends extend that prefix; rewrites start a new one. Every commit is still checked.
     seed = committed.serialized_messages if committed is not None else ()
-    transcript_prefix = _transcript_seed(seed)
-    transcript_items = len(seed)
+    transcript = _transcript_hashes(seed)
+    item_sources = committed.item_sources if committed is not None else ()
+    if item_sources is None:
+        if committed and committed.schema_version >= 2:
+            return _degraded_restore(session, committed, "missing_item_sources")
+        item_sources = ((),) * len(seed)
     for event in session.events if events is None else events:
         check_cancel(cancel_check)
         if event.type in {"compaction", "tool_context_edit"}:
@@ -623,20 +649,27 @@ def _restore_rollout(
         if event.type == "rollout_value":
             continue
         version = event.payload.get("schema_version")
-        if type(version) is not int or version not in (1, ROLLOUT_SCHEMA_VERSION):
+        if type(version) is not int or version not in (1, 2, ROLLOUT_SCHEMA_VERSION):
             return _degraded_restore(session, committed, "incompatible_rollout_schema")
         if version < proofs.schema_version:
             return _degraded_restore(session, committed, "corrupt_committed_history")
         if event.type == "rollout_segment":
-            if version == 2 and not proofs.segment(event, committed):
+            if version >= 2 and not proofs.segment(event, committed):
                 return _degraded_restore(session, committed, "corrupt_committed_history")
             continue
-        if version == 2 and not proofs.in_segment(event.payload):
+        if version >= 2 and not proofs.in_segment(event.payload):
             return _degraded_restore(session, committed, "corrupt_committed_history")
-        if version == 2 and event.type == "rollout_request_prepared":
+        if version >= 2 and event.type == "rollout_request_prepared":
             prepared_manifest = event.payload.get("epoch_manifest")
             if (
                 not isinstance(prepared_manifest, dict)
+                or (
+                    version >= 3
+                    and (
+                        not proofs.remember_prepared(event, len(transcript))
+                        or any(ref not in item_events for ref in event.payload["item_event_uuids"])
+                    )
+                )
                 or prepared_manifest.get("version") != version
                 or prepared_manifest.get("transcript_schema_version") != version
                 or event.payload.get("base_commit_id")
@@ -644,9 +677,9 @@ def _restore_rollout(
             ):
                 return _degraded_restore(session, committed, "corrupt_committed_history")
         if event.type == "model_transcript_item":
-            if version == 2 and event.uuid in item_events:
+            if version >= 2 and event.uuid in item_events:
                 return _degraded_restore(session, committed, "corrupt_committed_history")
-            if version == 2 and not proofs.remember_item(event):
+            if version >= 2 and not proofs.remember_item(event):
                 continue
             raw_message = event.payload.get("message")
             try:
@@ -669,46 +702,43 @@ def _restore_rollout(
         base_commit_id = payload.get("base_commit_id")
         if base_commit_id != (committed.commit_id if committed is not None else None):
             return _degraded_restore(session, committed, "corrupt_committed_history")
-        relation = payload.get("relation")
-        refs = payload.get("item_event_uuids")
-        if relation not in ("append", "rewrite") or not isinstance(refs, list):
+        changes = Changes.read(payload, len(transcript))
+        if changes is None:
             return _degraded_restore(session, committed, "corrupt_committed_history")
-        if any(not isinstance(ref, str) or ref not in item_events for ref in refs):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
-        selected = [item_events.get(ref) for ref in refs]
-        previous_serialized = committed.serialized_messages if committed is not None else ()
-        previous_messages = committed.messages if committed is not None else ()
-        serialized = (
-            [*previous_serialized, *(raw for raw, _, _ in selected)]
-            if relation == "append"
-            else [raw for raw, _, _ in selected]
-        )
-        messages = (
-            [*previous_messages, *(message for _, _, message in selected)]
-            if relation == "append"
-            else [message for _, _, message in selected]
-        )
-        if payload.get("item_count") != len(messages):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
-        if relation == "rewrite":
-            transcript_prefix = _transcript_seed(())
-            transcript_items = 0
-        for _raw, canonical_message, _message in selected:
-            check_cancel(cancel_check)
-            if transcript_items:
-                transcript_prefix.update(b",")
-            transcript_prefix.update(canonical_message)
-            transcript_items += 1
-        transcript_digest = transcript_prefix.copy()
-        transcript_digest.update(b"]")
-        if payload.get("transcript_sha256") != transcript_digest.hexdigest():
+        refs = payload["item_event_uuids"]
+        if any(ref not in item_events for ref in refs):
             return _degraded_restore(session, committed, "corrupt_committed_history")
         raw_active = payload.get("active_event_uuids", [])
         if not isinstance(raw_active, list) or any(
             not isinstance(item, str) for item in raw_active
         ):
             return _degraded_restore(session, committed, "corrupt_committed_history")
-        if version == 2 and not proofs.valid_commit(event, len(messages) - len(refs), raw_active):
+        if version >= 2 and not proofs.valid_commit(event, changes, raw_active):
+            return _degraded_restore(session, committed, "corrupt_committed_history")
+        origins = tuple(proofs.items[ref][3] for ref in refs) if version >= 2 else ((),) * len(refs)
+        item_sources = changes.apply(item_sources, origins)
+        if (
+            version >= 3
+            and proofs.active is not None
+            and not proofs.active.keep
+            and any(uid not in proofs.active_sources for ids in item_sources for uid in ids)
+        ):
+            return _degraded_restore(session, committed, "corrupt_committed_history")
+        selected = [item_events.get(ref) for ref in refs]
+        serialized = changes.apply(
+            committed.serialized_messages if committed else (), tuple(raw for raw, _, _ in selected)
+        )
+        messages = changes.apply(
+            committed.messages if committed else (), tuple(message for _, _, message in selected)
+        )
+        transcript = _transcript_hashes(
+            serialized,
+            transcript,
+            changes.edits[0][0],
+            {i: item[1] for i, item in zip(changes.ordinals(), selected, strict=True)},
+            cancel_check,
+        )
+        if payload.get("transcript_sha256") != _transcript_digest(transcript):
             return _degraded_restore(session, committed, "corrupt_committed_history")
         if any(
             type(payload.get(key, 0)) is not int or payload.get(key, 0) < 0
@@ -731,15 +761,16 @@ def _restore_rollout(
         committed = RolloutCommitState(
             schema_version=version,
             usage_reset_through_event_uuid=(
-                payload.get("usage_reset_through_event_uuid") if version == 2 else None
+                payload.get("usage_reset_through_event_uuid") if version >= 2 else None
             ),
             rollout_id=str(payload.get("rollout_id", "")),
             segment_id=str(payload.get("segment_id", "")),
             commit_id=str(payload.get("commit_id", "")),
-            messages=tuple(messages),
+            messages=messages,
+            item_sources=item_sources,
             # Replay only reads these values. Isolate once at the return boundary,
             # rather than copying every cumulative historical prefix.
-            serialized_messages=tuple(serialized),
+            serialized_messages=serialized,
             active_event_uuids=(
                 proofs.active.ids if proofs.active is not None else tuple(raw_active)
             ),
@@ -894,14 +925,17 @@ def finish_rollout_restore(
 class _PendingSnapshot:
     serialized: tuple[dict[str, Any], ...]
     messages: tuple[Message, ...]
-    relation: Literal["append", "rewrite"]
+    changes: Changes
+    origins: tuple[tuple[str, ...], ...]
     item_event_uuids: list[str]
     segment_id: str
     redacted_fields: int
     candidate_hash: str
-    transcript_prefix: SourceHasher
+    transcript: tuple[SourceHasher, ...]
     item_bindings_sha256: str
     compaction_id: str | None
+    prepared_id: str | None = None
+    prepared_sha256: str | None = None
 
 
 def _same_json(left: object, right: object) -> bool:
@@ -921,13 +955,39 @@ def _same_json(left: object, right: object) -> bool:
     return left == right
 
 
-def _has_prefix(current: Sequence[Message], durable: tuple[Message, ...]) -> bool:
-    return len(current) >= len(durable) and all(
-        new == old
-        and new.timestamp.isoformat() == old.timestamp.isoformat()
-        and _same_json(new.meta, old.meta)
-        for new, old in zip(current, durable, strict=False)
-    )
+def _same_message(current: Message, saved: Message, redacted: int) -> bool:
+    if (
+        current.uuid != saved.uuid
+        or current.role != saved.role
+        or current.content != saved.content
+        or current.timestamp != saved.timestamp
+        or current.timestamp.isoformat() != saved.timestamp.isoformat()
+        or current.attachments != saved.attachments
+        or current.references != saved.references
+        or current.images != saved.images
+    ):
+        return False
+    if _same_json(current.meta, saved.meta):
+        return True
+    # JSON round trips turn tuples into lists and the writer filters secrets.
+    # Never upgrade exact eligibility when filtering newly added credentials.
+    normalized, count = _sanitize_value(current.meta)
+    return (not count or bool(redacted)) and _same_json(normalized, saved.meta)
+
+
+def _origins(
+    session: Session, messages: Sequence[Message], compaction_id: str | None
+) -> tuple[tuple[str, ...], ...]:
+    with session._application_history() as applied:
+        # The new compaction is published together with its commit.
+        return tuple(
+            (compaction_id,)
+            if compaction_id
+            and item.meta.get("synthetic") == "context_summary"
+            and item.meta.get("compaction_id") == compaction_id
+            else message_source_uuids(item, applied)
+            for item in messages
+        )
 
 
 @dataclass
@@ -947,7 +1007,8 @@ class SessionRolloutRecorder:
     usage_reset_through_event_uuid: str | None = field(default=None, init=False)
     _committed_serialized: tuple[dict[str, Any], ...] = field(init=False, repr=False)
     _committed_messages: tuple[Message, ...] = field(init=False, repr=False)
-    _transcript_prefix: SourceHasher = field(init=False, repr=False)
+    _transcript: tuple[SourceHasher, ...] = field(init=False, repr=False)
+    _committed_sources: tuple[tuple[str, ...], ...] = field(init=False, repr=False)
     _redacted: int = field(default=0, init=False, repr=False)
     _pending: _PendingSnapshot | None = field(default=None, init=False, repr=False)
     _pending_witness: ProviderRequestWitness | None = field(default=None, init=False, repr=False)
@@ -957,7 +1018,7 @@ class SessionRolloutRecorder:
     def __post_init__(self) -> None:
         self.latest_commit = self.restored
         self.rollout_id = self.restored.rollout_id if self.restored is not None else str(uuid4())
-        # A verified v1 commit can be the parent, never the segment for new records.
+        # A verified older commit can be the parent, never the segment for new records.
         self.segment_id = ""
         self.commit_id = self.restored.commit_id if self.restored is not None else None
         self._committed_serialized = (
@@ -966,11 +1027,19 @@ class SessionRolloutRecorder:
         self._committed_messages = tuple(
             deserialize_message(raw) for raw in self._committed_serialized
         )
-        self._transcript_prefix = _transcript_seed(self._committed_serialized)
+        self._transcript = _transcript_hashes(self._committed_serialized)
+        self._committed_sources = ((),) * len(self._committed_messages)
         if self.restored is not None:
             if self.restored.schema_version == ROLLOUT_SCHEMA_VERSION:
                 self.segment_id = self.restored.segment_id
-            self._encoder.seed(self.restored.commit_id, self.restored.active_event_uuids)
+            if self.restored.item_sources is not None:
+                self._committed_sources = self.restored.item_sources
+            elif self.restored.schema_version >= 2:
+                raise ValueError("missing verified item sources")
+            self._redacted = int(self.restored.exact_ineligibility_reason == "credential_redacted")
+            self._encoder.seed(
+                self.restored.commit_id, self.restored.active_event_uuids, restored=self.restored
+            )
             self.usage_reset_through_event_uuid = self.restored.usage_reset_through_event_uuid
         # The seed is no longer needed once its current state has been adopted.
         self.restored = None
@@ -1075,44 +1144,38 @@ class SessionRolloutRecorder:
         messages: Sequence[Message],
         *,
         reason: str,
-        session: Session,
-        relation: HistoryRelation,
+        origins: tuple[tuple[str, ...], ...],
         compaction_id: str | None = None,
     ) -> tuple[_PendingSnapshot, list[Event]]:
-        prefix = relation != "rewrite" and _has_prefix(messages, self._committed_messages)
-        retained = self._committed_serialized if prefix else ()
-        selected = messages[len(retained) :]
+        # HistoryRelation describes a model/context transition. Only a comparison
+        # with the durable parent can say which rows actually need writing.
+        changes = changes_between(
+            self._committed_messages,
+            messages,
+            lambda i, j: (
+                self._committed_sources[i] == origins[j]
+                and _same_message(messages[j], self._committed_messages[i], self._redacted)
+            ),
+        )
         serialized: list[dict[str, Any]] = []
-        redacted = self._redacted if prefix else 0
-        transcript = self._transcript_prefix.copy() if prefix else _transcript_seed(())
+        redacted = 0 if changes.relation == "rewrite" else self._redacted
         segment_id = self.segment_id
         records: list[Event] = []
-        if not segment_id or not prefix:
+        if not segment_id or changes.relation == "rewrite":
             segment = self._segment_event(reason)
             segment_id = segment.uuid
             records.append(segment)
         item_ids: list[str] = []
         bindings: list[str] = []
-        with session._application_history() as sources:
-            origins = [message_source_uuids(item, sources) for item in selected]
-        for ordinal, (message, source_ids) in enumerate(
-            zip(selected, origins, strict=True), len(retained)
-        ):
-            # Compaction and its model item are published together. It is not
-            # yet in the applied business index when the request is prepared.
-            if (
-                compaction_id
-                and message.meta.get("synthetic") == "context_summary"
-                and message.meta.get("compaction_id") == compaction_id
-            ):
-                source_ids = (compaction_id,)
+        encoded: dict[int, bytes] = {}
+        for ordinal in changes.ordinals():
+            message = messages[ordinal]
+            source_ids = origins[ordinal]
             raw, count = serialize_message(message)
             serialized.append(raw)
             redacted += count
             canonical = _canonical(raw).encode("utf-8")
-            if ordinal:
-                transcript.update(b",")
-            transcript.update(canonical)
+            encoded[ordinal] = canonical
             event = Event(
                 type="model_transcript_item",
                 uuid=str(uuid4()),
@@ -1135,18 +1198,20 @@ class SessionRolloutRecorder:
             records.append(event)
             item_ids.append(event.uuid)
             bindings.append(item_binding(event))
-        complete = transcript.copy()
-        complete.update(b"]")
+        durable = changes.apply(self._committed_serialized, tuple(serialized))
+        transcript = _transcript_hashes(durable, self._transcript, changes.edits[0][0], encoded)
         pending = _PendingSnapshot(
-            serialized=retained + tuple(serialized),
-            messages=(self._committed_messages if prefix else ())
-            + tuple(deserialize_message(raw) for raw in serialized),
-            relation="append" if prefix else "rewrite",
+            serialized=durable,
+            messages=changes.apply(
+                self._committed_messages, tuple(deserialize_message(raw) for raw in serialized)
+            ),
+            changes=changes,
+            origins=origins,
             item_event_uuids=item_ids,
             segment_id=segment_id,
             redacted_fields=redacted,
-            candidate_hash=complete.hexdigest(),
-            transcript_prefix=transcript,
+            candidate_hash=_transcript_digest(transcript),
+            transcript=transcript,
             item_bindings_sha256=fingerprint(bindings),
             compaction_id=compaction_id,
         )
@@ -1167,8 +1232,7 @@ class SessionRolloutRecorder:
             pending, item_events = self._prepare_snapshot(
                 history,
                 reason="provider_request",
-                session=self.session,
-                relation=relation,
+                origins=_origins(self.session, history, compaction_id),
                 compaction_id=compaction_id,
             )
             compaction = self.session.latest_compaction()
@@ -1181,7 +1245,8 @@ class SessionRolloutRecorder:
                     "rollout_id": self.rollout_id,
                     "segment_id": pending.segment_id,
                     "base_commit_id": self.commit_id,
-                    "relation": pending.relation,
+                    "session_identity": session_identity(self.session),
+                    **pending.changes.fields(),
                     "item_event_uuids": list(pending.item_event_uuids),
                     "item_count": len(pending.serialized),
                     "transcript_sha256": pending.candidate_hash,
@@ -1197,8 +1262,13 @@ class SessionRolloutRecorder:
                     "redacted_fields": pending.redacted_fields,
                 },
             )
+            prepared.payload["prepared_sha256"] = fingerprint([prepared.uuid, prepared.payload])
             self._append([*item_events, prepared])
-            self._pending = pending
+            self._pending = replace(
+                pending,
+                prepared_id=prepared.uuid,
+                prepared_sha256=prepared.payload["prepared_sha256"],
+            )
             self._pending_witness = None
             self._pending_cache_diagnostics = None
 
@@ -1258,19 +1328,23 @@ class SessionRolloutRecorder:
             compaction_id = next(
                 (event.uuid for event in context_events if event.type == "compaction"), None
             )
-            pending = None if business_events else self._pending
+            origins = _origins(session, history.items, compaction_id)
+            pending = None if business_events and candidate_session is None else self._pending
             if pending is not None and (
                 pending.compaction_id != compaction_id
                 or len(history.items) != len(pending.messages)
-                or not _has_prefix(history.items, pending.messages)
+                or pending.origins != origins
+                or any(
+                    not _same_message(new, old, pending.redacted_fields)
+                    for new, old in zip(history.items, pending.messages, strict=True)
+                )
             ):
                 pending = None
             if pending is None:
                 pending, item_events = self._prepare_snapshot(
                     history.items,
                     reason="history_rewrite" if history.last_relation == "rewrite" else boundary,
-                    session=session,
-                    relation=history.last_relation,
+                    origins=origins,
                     compaction_id=compaction_id,
                 )
             compaction = next(
@@ -1303,7 +1377,9 @@ class SessionRolloutRecorder:
                     "usage_reset_through_event_uuid": (
                         usage_reset_through_event_uuid or self.usage_reset_through_event_uuid
                     ),
-                    "relation": pending.relation,
+                    "prepared_id": pending.prepared_id,
+                    "prepared_sha256": pending.prepared_sha256,
+                    **pending.changes.fields(),
                     "item_event_uuids": list(pending.item_event_uuids),
                     "item_count": len(pending.serialized),
                     "transcript_sha256": pending.candidate_hash,
@@ -1340,7 +1416,8 @@ class SessionRolloutRecorder:
             self.usage_reset_through_event_uuid = commit.payload["usage_reset_through_event_uuid"]
             self._committed_serialized = pending.serialized
             self._committed_messages = pending.messages
-            self._transcript_prefix = pending.transcript_prefix
+            self._transcript = pending.transcript
+            self._committed_sources = pending.origins
             self._redacted = pending.redacted_fields
             # A terminal commit is a pure recovery DTO. Retain only its current
             # state so the final run_terminal append can publish a cache without
@@ -1378,6 +1455,7 @@ class SessionRolloutRecorder:
             commit_id=payload["commit_id"],
             messages=self._committed_messages,
             serialized_messages=self._committed_serialized,
+            item_sources=self._committed_sources,
             active_event_uuids=tuple(payload["active_event_uuids"]),
             history_generation=payload["history_generation"],
             provider_request_count=payload["provider_request_count"],

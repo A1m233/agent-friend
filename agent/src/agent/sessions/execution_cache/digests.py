@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import RLock
 from typing import Protocol
 
 from ..store_types import SourceVersion
+
+# A cold load streams the suffix. Bound both byte work (including very large
+# tool results) and decoder work (many tiny rows), even for a GB-sized base.
+MAX_SUFFIX_BYTES = 128 * 1024 * 1024
+MAX_SUFFIX_ROWS = 65_536
+_MIN_REPLAY_SAVINGS = 8 * 1024 * 1024
 
 
 class SourceHasher(Protocol):
@@ -28,13 +34,18 @@ class SnapshotPrefix:
     snapshot_bytes: int
     segment_id: str
     schema_version: int
+    suffix_rows: int = 0
 
     def covers_growth(self, current: SourceVersion) -> bool:
-        # Amortize a new base against bytes actually added. Bound the amount
-        # the source reader will ever have to buffer on a cold restore.
+        # Small snapshots still roll over at half their size. For large ones,
+        # amortize a full rewrite against comparable growth, instead of paying
+        # for the entire base every time another 8 MiB has been appended.
         delta = current[2] - self.version[2]
-        return current[:2] == self.version[:2] and 0 < delta <= min(
-            self.snapshot_bytes // 2, 8 * 1024 * 1024
+        reserve = min((self.snapshot_bytes + 1) // 2, _MIN_REPLAY_SAVINGS)
+        return (
+            current[:2] == self.version[:2]
+            and 0 < delta <= min(self.snapshot_bytes - reserve, MAX_SUFFIX_BYTES)
+            and self.suffix_rows <= MAX_SUFFIX_ROWS
         )
 
 
@@ -93,12 +104,18 @@ class SourceDigestTracker:
                 return
             hasher = previous.hasher.copy()
             appended_bytes = 0
+            rows = 0
             for chunk in chunks:
                 hasher.update(chunk)
                 appended_bytes += len(chunk)
+                # The store passes exactly one encoded JSONL row per chunk.
+                rows += 1
             if before[2] + appended_bytes != after[2]:
                 return
-            self._entries[session_id] = _VerifiedSource(after, hasher, previous.prefix)
+            prefix = previous.prefix
+            if prefix is not None:
+                prefix = replace(prefix, suffix_rows=prefix.suffix_rows + rows)
+            self._entries[session_id] = _VerifiedSource(after, hasher, prefix)
 
     def note_snapshot(self, session_id: str, prefix: SnapshotPrefix) -> None:
         with self._lock:
