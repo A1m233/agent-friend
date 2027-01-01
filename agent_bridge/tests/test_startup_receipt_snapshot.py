@@ -1,4 +1,4 @@
-"""An early desktop receipt should not force replay of an otherwise exact snapshot."""
+"""An early desktop receipt must preserve the current journal checkpoint."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def test_early_submission_does_not_replay_rollout_or_publish_before_model(
     app = FastAPI()
     register_routes(app, replace(runtime, session_request_service=service))
     load = store.load_execution
-    publish = store.publish_execution_snapshot
+    assert not (store.base_dir / ".execution").exists()
 
     def block_once(session_id: str, *, cancel_check: CancelCheck = None) -> Session:
         if not blocked.is_set():
@@ -60,15 +60,9 @@ def test_early_submission_does_not_replay_rollout_or_publish_before_model(
     def no_replay(*args: object, **kwargs: object) -> None:
         raise AssertionError("must reuse the committed prefix")
 
-    published = []
-
-    def record_publication(*args: object, **kwargs: object) -> bool:
-        published.append(len(model.calls))
-        return publish(*args, **kwargs)  # type: ignore[arg-type]
-
     monkeypatch.setattr(store, "iter_events", no_replay)
+    monkeypatch.setattr(store, "_hash_source", no_replay)
     monkeypatch.setattr(store, "load_execution", block_once)
-    monkeypatch.setattr(store, "publish_execution_snapshot", record_publication)
     engine.start()
     try:
         assert manager.prepare_execution(sid) == "preparing"
@@ -87,6 +81,7 @@ def test_early_submission_does_not_replay_rollout_or_publish_before_model(
         with TestClient(app) as client:
             response = client.post("/ag-ui/input/targeted", json=body)
             assert response.status_code == 200, response.text
+            assert not (store.base_dir / ".execution").exists()
             release.set()
             assert done.wait(10)
             result = engine.get_run_snapshot("next")
@@ -95,7 +90,7 @@ def test_early_submission_does_not_replay_rollout_or_publish_before_model(
         (request,) = model.calls
         users = [m.get("content") for m in request.messages if m.get("role") == "user"]
         assert "earlier turn 0" in users and users.count("continue") == 1
-        assert published == [1]
+        assert not (store.base_dir / ".execution").exists()
     finally:
         release.set()
         engine.stop()
@@ -108,6 +103,14 @@ def test_verified_receipts_are_restored_from_disk_and_rechecked_under_lease(tmp_
     store = cast(JsonlSessionStore, runtime.persistent_store)
     path = store.base_dir / f"{sid}.jsonl"
     try:
+        version = store._source_version(path)
+        marker = store._checkpoints.read(sid, version)
+        assert marker is not None
+        start, end = marker.start, marker.end
+        with path.open("rb") as source:
+            header = len(source.readline())
+            source.seek(end)
+            prior_rows = len(source.readlines())
         receipt = manager.append_received_input(sid, _receipt())
         receipt.payload["content"] = "mutated after fsync"
         manager.append_received_input(sid, _receipt("next-input"))
@@ -118,8 +121,11 @@ def test_verified_receipts_are_restored_from_disk_and_rechecked_under_lease(tmp_
             "edges-v1:"
         )
         observed = store.execution_cache_observation(sid)
-        assert observed.status == "hit" and observed.suffix_rows == 2
-        assert observed.source_bytes == 16384 + observed.suffix_bytes < path.stat().st_size
+        assert observed.status == "hit" and observed.suffix_rows == prior_rows + 2
+        assert observed.snapshot_bytes == 0 and observed.suffix_bytes == path.stat().st_size - end
+        required = 16384 + header + 1 + end - start + observed.suffix_bytes
+        # An initial parent check can visit the small pre-checkpoint prefix.
+        assert required <= observed.source_bytes <= required + start
         manager.start_conversation(loaded)
         assert store.execution_cache_observation(sid).lease_verified is True
         assert store.execution_cache_observation(sid).lease_source_bytes == 8192

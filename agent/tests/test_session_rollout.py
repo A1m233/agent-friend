@@ -56,6 +56,8 @@ from llm_providers import (
 )
 from memory import Memory, MemoryContext
 
+from .legacy_execution import create_legacy_snapshot, try_legacy_snapshot
+
 
 @dataclass
 class _RecordingLLM:
@@ -436,7 +438,7 @@ def test_execution_load_keeps_business_events_and_verified_current_context(tmp_p
     ]
 
 
-def test_preempted_snapshot_read_stops_before_reencoding_or_replay(
+def test_preempted_legacy_snapshot_read_stops_before_reencoding_or_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agent.sessions import execution_cache
@@ -446,6 +448,8 @@ def test_preempted_snapshot_read_stops_before_reencoding_or_replay(
     sid = _create(manager)
     _run(manager, sid, "first")
     manager.close()
+    session = store.load(sid)
+    assert create_legacy_snapshot(store, session, restore_rollout(session).commit)
     cold = JsonlSessionStore(store.base_dir)
     path = cold._execution_cache.path(sid)
     read_bytes = Path.read_bytes
@@ -471,10 +475,10 @@ def test_preempted_snapshot_read_stops_before_reencoding_or_replay(
     monkeypatch.setattr(execution_cache, "_encode", forbidden)
     monkeypatch.setattr(cold, "iter_events", forbidden)
     with pytest.raises(OSError, match="preempted"):
-        cold.load_execution(sid, cancel_check=check)
+        try_legacy_snapshot(cold, sid, cancel_check=check)
 
 
-def test_persistent_execution_hit_skips_jsonl_replay_and_keeps_exact_state(
+def test_persistent_execution_hit_skips_full_replay_and_keeps_exact_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = JsonlSessionStore(tmp_path / "sessions")
@@ -486,10 +490,10 @@ def test_persistent_execution_hit_skips_jsonl_replay_and_keeps_exact_state(
     cold = JsonlSessionStore(store.base_dir)
 
     def no_replay(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("verified persisted snapshot should skip JSONL decoding")
+        raise AssertionError("verified checkpoint should skip full replay and full hashing")
 
     monkeypatch.setattr(cold, "iter_events", no_replay)
-    monkeypatch.setattr(Event, "from_jsonl", no_replay)
+    monkeypatch.setattr(cold, "_hash_source", no_replay)
     loaded = cold.load_execution(sid)
     actual = loaded.restored_rollout
     assert actual is not None and actual.disposition == "exact"
@@ -497,10 +501,23 @@ def test_persistent_execution_hit_skips_jsonl_replay_and_keeps_exact_state(
     assert actual.history.items == expected.history.items
     observation = cold.execution_cache_observation(sid)
     assert observation is not None and observation.status == "hit"
-    assert observation.source_bytes == min(8192, (store.base_dir / f"{sid}.jsonl").stat().st_size)
+    assert observation.snapshot_bytes == 0 and not (store.base_dir / ".execution").exists()
+    path = store._path(sid)
+    marker = cold._checkpoints.read(sid, cold._source_version(path))
+    assert marker is not None
+    start, end = marker.start, marker.end
+    with path.open("rb") as source:
+        header = len(source.readline())
+    anchors = min(8192, end)
+    if end != path.stat().st_size:
+        anchors += min(8192, path.stat().st_size)
+    # The decoder also checks the preceding newline. At most the short
+    # pre-checkpoint prefix is needed to verify the physical parent.
+    required = anchors + header + 1 + path.stat().st_size - start
+    assert required <= observation.source_bytes <= required + start
 
 
-def test_cache_is_published_after_run_terminal_and_write_failure_cannot_fail_run(
+def test_terminal_is_durable_without_snapshot_even_if_projection_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = JsonlSessionStore(tmp_path / "sessions")
@@ -514,20 +531,26 @@ def test_cache_is_published_after_run_terminal_and_write_failure_cannot_fail_run
     assert conversation.append_run_terminal_event(
         run_id="run-1", status="completed", reason_code="completed", owner_runtime_instance_id="rt"
     )
-    cache_files = list((store.base_dir / ".execution").glob("*.json"))
-    assert len(cache_files) == 1
-    envelope = json.loads(cache_files[0].read_bytes())
-    assert envelope["body"]["state"]["events"][-1]["type"] == "run_terminal"
+    assert not (store.base_dir / ".execution").exists()
+    assert JsonlSessionStore(store.base_dir).load(sid).events[-1].type == "run_terminal"
+    attempts = []
 
     def failed_publish(*args: Any, **kwargs: Any) -> None:
+        attempts.append(True)
         raise OSError("cache disk unavailable")
 
-    monkeypatch.setattr(store, "publish_execution_snapshot", failed_publish)
+    monkeypatch.setattr(store._business_index, "advance", failed_publish)
     assert conversation.append_run_terminal_event(
         run_id="run-2", status="completed", reason_code="completed", owner_runtime_instance_id="rt"
     )
     assert conversation.session.events[-1].payload["status"] == "completed"
     manager.close()
+    assert attempts and not (store.base_dir / ".execution").exists()
+    cold = JsonlSessionStore(store.base_dir).load_execution(sid)
+    assert [e.payload["run_id"] for e in cold.events if e.type == "run_terminal"] == [
+        "run-1",
+        "run-2",
+    ]
 
 
 def test_cold_cache_keeps_current_memory_and_surface_preparation(
@@ -565,6 +588,8 @@ def test_append_invalidates_execution_snapshot_and_delete_cleans_cache(tmp_path:
     sid = _create(manager)
     _run(manager, sid, "first")
     manager.close()
+    session = store.load(sid)
+    assert create_legacy_snapshot(store, session, restore_rollout(session).commit)
     cold = JsonlSessionStore(store.base_dir)
     event = Event(
         type="user_message", uuid="late-input", ts=datetime.now(UTC), payload={"content": "later"}
@@ -628,18 +653,10 @@ def test_warm_turn_maintains_source_hash_without_reading_history(
     conversation = manager.start_conversation(manager.open_for_execution(sid))
     list(conversation.stream("second", surface=DESKTOP_CHAT_SURFACE))
     manager.close()
-    source = (store.base_dir / f"{sid}.jsonl").read_bytes()
-    cache_file = next((store.base_dir / ".execution").glob("*.json"))
-    envelope = json.loads(cache_file.read_bytes())
-    tail = cache_file.with_suffix(".tail")
-    if tail.exists():
-        proof = json.loads(tail.read_bytes())["body"]
-        prefix = envelope["body"]
-        assert prefix["source_sha256"] == sha256(source[: prefix["source_version"][2]]).hexdigest()
-        assert proof["state"]["base_sha256"] == prefix["source_sha256"]
-    else:
-        proof = envelope["body"]
-    assert proof["source_sha256"] == sha256(source).hexdigest()
+    path = store._path(sid)
+    digest = store._source_digests.digest(sid, store._source_version(path))
+    assert digest == sha256(path.read_bytes()).hexdigest()
+    assert not (store.base_dir / ".execution").exists()
     fresh = JsonlSessionStore(store.base_dir)
     loaded = fresh.load_execution(sid)
     assert loaded.restored_rollout is not None and loaded.restored_rollout.disposition == "exact"
@@ -648,7 +665,7 @@ def test_warm_turn_maintains_source_hash_without_reading_history(
 
 
 @pytest.mark.parametrize("silent", [False, True])
-def test_direct_system_turn_publishes_only_after_generator_completion(
+def test_direct_system_turn_recovers_from_journal_after_generator_completion(
     tmp_path: Path, silent: bool
 ) -> None:
     store = JsonlSessionStore(tmp_path / "sessions")
@@ -668,6 +685,7 @@ def test_direct_system_turn_publishes_only_after_generator_completion(
     expected = restore_rollout(cold.load(sid))
     assert cached.restored_rollout is not None
     assert cached.restored_rollout.commit == expected.commit
+    assert not (store.base_dir / ".execution").exists()
     observation = cold.execution_cache_observation(sid)
     assert observation is not None and observation.status == "hit"
 
@@ -1850,8 +1868,8 @@ def test_restored_epoch_detects_each_incompatible_identity(
         boundary="assistant_completed",
         turn_terminal=True,
     )
-    # Seed from the full trusted path, then explicitly exercise a fresh store's
-    # persisted snapshot before testing changed provider/tool identities.
+    # Verify another process can reuse the journal checkpoint before testing
+    # changed provider/tool identities.
     store.load_execution(session.session_id)
     loaded = JsonlSessionStore(store.base_dir).load_execution(session.session_id)
     assert loaded.execution_snapshot_digest is not None

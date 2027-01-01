@@ -129,7 +129,6 @@ class Execution:
         self._store = owner._store
         self._tool_run_policy = owner._tool_run_policy
         self._validate_references_for_session = owner._validate_references_for_session
-        self.publish_execution_snapshot = owner.publish_execution_snapshot
 
     def stream(
         self,
@@ -533,8 +532,6 @@ class Execution:
                         # Runtime owns observation when installed. Direct/CLI callers
                         # also retain failed-turn facts without triggering extraction.
                         self.observe_turn(turn_start_idx, defer_extraction=interrupted)
-                        if not interrupted:
-                            self.publish_execution_snapshot()
             finally:
                 self._close()
 
@@ -767,8 +764,6 @@ class Execution:
                 run_id=run_id,
                 cancel_check=cancel_check,
             )
-            if not self._post_turn_external:
-                self.publish_execution_snapshot()
         finally:
             self._close()
 

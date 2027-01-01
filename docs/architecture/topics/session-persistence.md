@@ -61,6 +61,11 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 [revision]: ../../../agent/src/agent/sessions/execution_cache/revision.py
 [revision-tests]: ../../../agent/tests/test_execution_recovery_217.py
 
+新会话不再生成独立的 `.execution` 文件。已确认的独立 v3 分段从段首重建模型历史，业务事实按同一来源版本重新协调。位置提示只保存边界及来源凭据。[旧会话过渡][checkpoint-migration]保留旧前缀，按需建立独立分段。只有绕开旧快照重读核对成功，并在写租约和维护保护下再次确认文件身份，才清理该会话的旧文件。竞争、校验失败和中断后允许重试。见[迁移和续聊回归][migration-tests]。
+
+[checkpoint-migration]: ../../../agent/src/agent/sessions/checkpoint_migration.py
+[migration-tests]: ../../../agent/tests/test_218_migration.py
+
 新写入的 v3 段可以接续[已核验的 v1 父提交][py:test_read_v1_then_append_a_v3_segment_over_the_verified_parent]或[旧版 v2 提交][mixed-history]。模型条目只从直接父提交按顺序保留，追加和[局部替换][local-edits]校验位置、来源及完整结果。准备阶段保存的条目须在同一父版本下由提交确认，未采纳的请求不会进入模型窗口。摘要和工具精简行带有所属提交，业务读取和执行恢复都只展示[绑定成功的内容][py:committed_context_events]。进程在提交前退出时，即使每行都能解析，候选也不生效。物理维护仍保留原行。见[中断后的冷热读取对照][publication-tests]。
 
 旧会话完全没有模型历史时可初始化一次。检测到[旧版主动投递使历史重新展开][py:is_expanded_delivery]时暂停执行。维护入口默认在隔离副本上核验，明确应用才备份并发布。证据不足时不改动原件。见[旧历史恢复与拒绝用例][expansion-tests]。

@@ -87,17 +87,45 @@ class CommitBindings:
         if state.schema_version >= 2:
             self.segments[state.segment_id] = (state.rollout_id, state.schema_version)
 
-    def segment(self, event: Event, previous: RolloutCommitState | None) -> bool:
+    def valid_checkpoint_row(self, event: Event) -> bool:
+        """A known parent ID alone cannot seed an append or a splice."""
+        if event.payload.get("schema_version") != ROLLOUT_SCHEMA_VERSION:
+            return False
+        if event.type == "rollout_segment":
+            return (
+                not self.segments
+                and event.meta.get("independent_window") is True
+                and not event.payload.get("starts_after_corruption")
+            )
+        if not self.segments:
+            return False
+        if event.type == "rollout_commit" and event.meta.get("independent_window") is not True:
+            return False
+        if event.type in {"rollout_request_prepared", "rollout_commit"}:
+            return event.payload.get("relation") == "rewrite"
+        return True
+
+    def segment(
+        self,
+        event: Event,
+        previous: RolloutCommitState | None,
+        *,
+        checkpoint_parent: tuple[str, str, int] | None = None,
+    ) -> bool:
         payload = event.payload
         rollout_id = payload.get("rollout_id")
+        parent_id = previous.commit_id if previous else None
+        parent_rollout = previous.rollout_id if previous else None
+        if checkpoint_parent is not None:
+            parent_id, parent_rollout, _ = checkpoint_parent
         if (
             not isinstance(rollout_id, str)
             or not rollout_id
             or payload.get("segment_id") != event.uuid
             or event.uuid in self.segments
             or payload.get("session_identity") != self.session_key
-            or payload.get("parent_commit_id") != (previous.commit_id if previous else None)
-            or (previous is not None and rollout_id != previous.rollout_id)
+            or payload.get("parent_commit_id") != parent_id
+            or (parent_rollout is not None and rollout_id != parent_rollout)
         ):
             return False
         self.segments[event.uuid] = (rollout_id, payload["schema_version"])

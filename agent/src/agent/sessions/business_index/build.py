@@ -37,6 +37,10 @@ def apply_rewrite(db: sqlite3.Connection, event: Event, *, with_pages: bool) -> 
         message_visibility.deactivate(db, ids)
 
 
+def projection_epoch(version: SourceVersion) -> str:
+    return sha256(repr(version).encode("utf-8")).hexdigest()[:24]
+
+
 def metadata(db: sqlite3.Connection, epoch: str) -> dict[str, object]:
     # Configuration is a separate projection: never hydrate message/tool bodies.
     placeholders = ",".join("?" for _ in CONFIG_KINDS)
@@ -99,7 +103,7 @@ def rebuild(
         db.rollback()
         return False
     version = state.source_version
-    epoch = sha256(repr(version).encode("utf-8")).hexdigest()[:24]
+    epoch = projection_epoch(version)
     db.execute(
         "INSERT INTO state VALUES (1,?,?,?,?,?)",
         (

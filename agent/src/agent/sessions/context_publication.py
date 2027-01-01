@@ -13,7 +13,10 @@ if TYPE_CHECKING:
 
 
 def committed_context_events(
-    events: Iterable[Event], *, base: RolloutCommitState | None = None
+    events: Iterable[Event],
+    *,
+    base: RolloutCommitState | None = None,
+    parent_id: str | None = None,
 ) -> Iterator[Event]:
     """Read a decoded journal without publishing a torn candidate.
 
@@ -24,7 +27,7 @@ def committed_context_events(
     """
     pending: list[Event] = []
     values: list[Event] = []
-    parent = base.commit_id if base else None
+    parent = base.commit_id if base else parent_id
     bound = base is not None and base.schema_version >= 2
     for event in events:
         if event.type == "rollout_segment" and event.payload.get("schema_version") != 1:

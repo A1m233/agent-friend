@@ -22,6 +22,7 @@ from .build import CONFIG_KINDS, dump
 
 _TABLES = ("positions", "inactive", "sources", "applications", "state")
 _preparing: ContextVar[str | None] = ContextVar("preparing_receipts", default=None)
+_submitting: ContextVar[str | None] = ContextVar("submitting_input", default=None)
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS receipt_state (id INTEGER PRIMARY KEY, sid TEXT, version TEXT, diagnostics TEXT)",
     "CREATE TABLE IF NOT EXISTS receipt_positions (pos INTEGER PRIMARY KEY, size INTEGER NOT NULL, uuid TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, run_id TEXT)",
@@ -44,6 +45,20 @@ def preparing(sid: str) -> Iterator[None]:
 
 def requested(sid: str) -> bool:
     return _preparing.get() == sid
+
+
+@contextmanager
+def submitting(sid: str) -> Iterator[None]:
+    """Only a real input, never a receipt lookup, can initiate an execution handoff."""
+    token = _submitting.set(sid)
+    try:
+        yield
+    finally:
+        _submitting.reset(token)
+
+
+def is_submitting(sid: str) -> bool:
+    return _submitting.get() == sid and not requested(sid)
 
 
 def matches(db: sqlite3.Connection, version: SourceVersion) -> bool:

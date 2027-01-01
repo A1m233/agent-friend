@@ -15,7 +15,8 @@ from typing import Any
 import portalocker
 from portalocker.exceptions import LockException
 
-from ..errors import SessionCorruptError, SessionError
+from ..cold_history import needs_row_digest
+from ..errors import HistoryRecoveryError, SessionCorruptError, SessionError
 from ..events import ROLLOUT_EVENT_TYPES, Event
 from ..message_access import MessagePage, read_message_page
 from ..query import CancelCheck, SessionHistoryPage, SessionQuerySnapshot, check_cancel
@@ -28,8 +29,8 @@ from ..read_views.display import display_event
 from ..read_views.journal import HistoryWindow
 from ..session import Session
 from ..steering import platform_message_keys
-from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion
-from . import admission, build, chat_tail, message_visibility, text_views
+from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion, version_of
+from . import admission, build, chat_tail, execution, message_visibility, run_records, text_views
 from .cancellation import sticky_cancellation
 from .pages import page, recovery_body
 from .reads import is_index_busy, is_index_corrupt, read_database, retry_index_read
@@ -128,12 +129,210 @@ def _upgrade_indexes(db: sqlite3.Connection, *, message_pages: bool) -> bool:
 
 
 class BusinessIndex:
-    def __init__(self, base_dir: Path) -> None:
+    def __init__(
+        self,
+        base_dir: Path,
+        *,
+        path_for_session: Callable[[str], Path | None] | None = None,
+    ) -> None:
         self.root = base_dir / ".business"
+        self._path_for_session = path_for_session
         self._page_recovery = RecoveryCache()
 
     def path(self, session_id: str) -> Path:
         return self.root / (sha256(session_id.encode("utf-8")).hexdigest() + ".sqlite3")
+
+    def has_execution(
+        self, session_id: str, version: SourceVersion, cancel_check: CancelCheck = None
+    ) -> bool:
+        path = self.path(session_id)
+        if not path.exists():
+            return False
+        with read_database(path, cancel_check) as db:
+            info = execution.progress(db, version)
+            return bool(
+                info
+                and info.complete
+                and db.execute("SELECT 1 FROM state WHERE version=?", (dump(version),)).fetchone()
+                and execution.intact(db, info)
+            )
+
+    def can_attach_locations(
+        self, session_id: str, version: SourceVersion, cancel_check: CancelCheck
+    ) -> bool:
+        if not self.matches(session_id, version, cancel_check):
+            return False
+        with read_database(self.path(session_id), cancel_check) as db:
+            return execution.intact(db, execution.progress(db, version))
+
+    def execution_projection(self, session_id: str, version: SourceVersion) -> execution.Projection:
+        path = self._path_for_session(session_id) if self._path_for_session else None
+        return execution.Projection(path, version)
+
+    def attach_existing(
+        self, session: Session, version: SourceVersion, path: Path, cancel_check: CancelCheck = None
+    ) -> bool:
+        """Verify the legacy reader before use, even if index maintenance is unavailable."""
+        sid = session.session_id
+        check = sticky_cancellation(cancel_check)
+        check_cancel(check)
+        if session.loaded_source_version != version or session.load_diagnostics.parse_error_count:
+            raise HistoryRecoveryError("source_conflict")
+        try:
+            verified = execution.verify_legacy(session, version, path, check)
+        except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+            check_cancel(check)
+            raise HistoryRecoveryError("source_conflict") from exc
+        if not self.path(sid).exists():
+            return False
+
+        def check_source() -> None:
+            try:
+                if version_of(path.stat()) != version:
+                    raise HistoryRecoveryError("source_conflict")
+            except OSError as exc:
+                raise HistoryRecoveryError("source_conflict") from exc
+
+        try:
+            with self.database(sid, check, timeout=0) as db:
+                check_source()
+                if not db.execute(
+                    "SELECT 1 FROM state WHERE version=?", (dump(version),)
+                ).fetchone():
+                    return False
+                info = execution.progress(db, version)
+                execution.attach(db, session, version, path, info, check, verified)
+                check_source()
+                return True
+        except HistoryRecoveryError:
+            raise
+        except (
+            OSError,
+            sqlite3.Error,
+            LockException,
+            KeyError,
+            TypeError,
+            ValueError,
+            SessionError,
+        ):
+            check_cancel(check)
+            return False
+
+    def publish_locations(
+        self,
+        session_id: str,
+        version: SourceVersion,
+        stage: sqlite3.Connection,
+        tracker: execution.Projection,
+        is_current: Callable[[], bool],
+        cancel_check: CancelCheck,
+    ) -> bool:
+        """Attach locators to an existing verified business version on first upgrade."""
+        with self.database(session_id, cancel_check, timeout=0) as db:
+            if (
+                not is_current()
+                or not db.execute(
+                    "SELECT 1 FROM state WHERE version=?", (dump(version),)
+                ).fetchone()
+                or not execution.intact(db, tracker.state)
+            ):
+                return False
+            execution.reset(db)
+            for row in stage.execute("SELECT * FROM cold_fields"):
+                check_cancel(cancel_check)
+                db.execute("INSERT INTO cold_fields VALUES (?,?,?)", row)
+            for row in stage.execute("SELECT * FROM run_records"):
+                check_cancel(cancel_check)
+                db.execute(run_records.INSERT, row)
+            path = self._path_for_session(session_id) if self._path_for_session else None
+            tracker.publish(db, path, version)
+            if not is_current():
+                db.rollback()
+                return False
+            return True
+
+    def read_execution(
+        self,
+        session_id: str,
+        version: SourceVersion,
+        cancel_check: CancelCheck = None,
+        *,
+        source_path: Path | None = None,
+    ) -> Session | None:
+        path = self.path(session_id)
+        if not path.exists():
+            return None
+        if source_path is None and self._path_for_session:
+            source_path = self._path_for_session(session_id)
+            if source_path is None:
+                return None
+        with read_database(path, cancel_check) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] not in _READABLE_SCHEMAS:
+                return None
+            return execution.read(db, session_id, version, source_path, cancel_check)
+
+    def segment_location(
+        self, session_id: str, version: SourceVersion, cancel_check: CancelCheck = None
+    ) -> execution.SegmentLocation | None:
+        path = self.path(session_id)
+        if not path.exists():
+            return None
+        with read_database(path, cancel_check) as db:
+            info = execution.progress(db, version)
+            return info.location(version[2]) if info else None
+
+    def latest_segment(
+        self, session_id: str, version: SourceVersion, cancel_check: CancelCheck = None
+    ) -> int | None:
+        info = self.segment_location(session_id, version, cancel_check)
+        return info.offset if info else None
+
+    def catch_up(
+        self,
+        session_id: str,
+        version: SourceVersion,
+        source_path: Path,
+        cancel_check: CancelCheck = None,
+    ) -> bool:
+        path = self.path(session_id)
+        if not path.exists():
+            return False
+        check = sticky_cancellation(cancel_check)
+        try:
+            with read_database(path, check) as db:
+                if db.execute("PRAGMA user_version").fetchone()[0] not in (_POINT_SCHEMA, _SCHEMA):
+                    return False
+                row = db.execute("SELECT version,diagnostics FROM state WHERE id=1").fetchone()
+                if row is None or json.loads(row["diagnostics"])["parse_error_count"]:
+                    return False
+                before: SourceVersion = tuple(json.loads(row["version"]))
+                if before == version:
+                    return version_of(source_path.stat()) == version
+                info = execution.progress(db, before)
+            if info is None:
+                return False
+            changes = execution.read_gap(source_path, before, version, info, check)
+            if changes is None:
+                return False
+            events, encoded = changes
+
+            def current() -> bool:
+                check_cancel(check)
+                return version_of(source_path.stat()) == version
+
+            self.advance(session_id, before, version, events, current, encoded, recovered_gap=True)
+            return current() and self.matches(session_id, version, check)
+        except (
+            OSError,
+            sqlite3.Error,
+            LockException,
+            KeyError,
+            TypeError,
+            ValueError,
+            SessionError,
+        ):
+            check_cancel(check)
+            return False
 
     @contextmanager
     def _locked(
@@ -255,6 +454,7 @@ class BusinessIndex:
                         db.execute(_CHAT_BODIES)
                         for ddl in _STEERING_TABLES:
                             db.execute(ddl)
+                        execution.ensure_tables(db)
                         yield db
                         check_cancel(cancel_check)
             except sqlite3.Error as exc:
@@ -458,6 +658,7 @@ class BusinessIndex:
             if not is_current():
                 return False
             admission.clear(db)
+            execution.reset(db)
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='chat_tail_state'").fetchone():
                 db.execute("DELETE FROM chat_tail_state")
                 db.execute("DELETE FROM chat_tail_rows")
@@ -601,19 +802,55 @@ class BusinessIndex:
         state: SessionReadState,
         is_current: Callable[[], bool],
         cancel_check: CancelCheck = None,
+        *,
+        timeout: float = _BOOTSTRAP_LOCK_TIMEOUT,
     ) -> bool:
-        with self.database(session_id, cancel_check, timeout=_BOOTSTRAP_LOCK_TIMEOUT) as db:
+        with self.database(session_id, cancel_check, timeout=timeout) as db:
             admission.clear(db)
-            return build.rebuild(
+            execution.reset(db)
+            path = self._path_for_session(session_id) if self._path_for_session else None
+            tracker = execution.Projection(path, version)
+            created = isinstance(events, list) and not state.record_size
+            last: bytes | None = None
+            offset = 0
+
+            def insert(conn: sqlite3.Connection, pos: int, event: Event, pages: bool) -> None:
+                nonlocal last, offset
+                self._insert(conn, pos, event, pages)
+                if created:
+                    # Windows excludes all other readers while create holds its
+                    # writer lease. Obtain edges from the just-written events.
+                    last = event.to_jsonl().encode("utf-8") + b"\n"
+                    if not pos:
+                        tracker.state.initial_header(last)
+                    digest = (
+                        sha256(last).hexdigest()
+                        if needs_row_digest(event.type, len(last))
+                        else None
+                    )
+                    tracker.add(conn, pos, event, offset, len(last), digest)
+                    offset += len(last)
+                    return
+                tracker.add(
+                    conn, pos, event, state.record_offset, state.record_size, state.record_sha256
+                )
+
+            published = build.rebuild(
                 db,
                 events,
                 state,
                 version,
-                self._insert,
+                insert,
                 is_current,
                 cancel_check,
                 with_pages=db.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA,
             )
+            if published and state.source_version:
+                tracker.publish(db, path, state.source_version, last)
+                if not is_current():
+                    db.rollback()
+                    return False
+            return published
 
     @staticmethod
     def _insert(
@@ -684,6 +921,8 @@ class BusinessIndex:
         events: list[Event],
         is_current: Callable[[], bool],
         encoded: list[bytes] | None = None,
+        *,
+        recovered_gap: bool = False,
     ) -> None:
         if not self.path(session_id).exists():
             return
@@ -709,17 +948,45 @@ class BusinessIndex:
             if json.loads(row["diagnostics"])["parse_error_count"]:
                 return
             with_pages = db.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA
+            path = self._path_for_session(session_id) if self._path_for_session else None
+            progress = execution.progress(db, before)
+            if progress is None:
+                execution.reset(db)
+            tracker = execution.Projection(path, after, progress)
+            if progress is None:
+                tracker.state.complete = False
+                # A receipt can be the first post-upgrade append. Count legacy
+                # rows on read, outside this foreground write transaction.
+                tracker.state.business_rows = None
+            offset = before[2]
             for position, event in enumerate(events, start=row["count"]):
                 build.apply_rewrite(db, event, with_pages=with_pages)
                 self._insert(db, position, event, with_pages)
+                if encoded:
+                    data = encoded[position - row["count"]]
+                    digest = (
+                        sha256(data).hexdigest()
+                        if needs_row_digest(event.type, len(data))
+                        else None
+                    )
+                    tracker.add(db, position, event, offset, len(data), digest)
+                    offset += len(data)
+            if encoded and offset == after[2]:
+                tracker.publish(db, path, after, encoded[-1])
             db.execute(
                 "UPDATE state SET version=?,count=? WHERE id=1",
                 (dump(after), row["count"] + len(events)),
             )
-            if any(event.type in (*build.CONFIG_KINDS, "turn_rewrite") for event in events):
+            # A contiguous gap can repair the index without a full read, but we
+            # did not observe its writer. Invalidate pre-gap pagination cursors
+            # exactly as an independent rebuild would.
+            if recovered_gap or any(
+                event.type in (*build.CONFIG_KINDS, "turn_rewrite") for event in events
+            ):
+                epoch = build.projection_epoch(after) if recovered_gap else row["epoch"]
                 db.execute(
-                    "UPDATE state SET metadata=? WHERE id=1",
-                    (dump(build.metadata(db, row["epoch"])),),
+                    "UPDATE state SET epoch=?,metadata=? WHERE id=1",
+                    (epoch, dump(build.metadata(db, epoch))),
                 )
             if not is_current():
                 db.rollback()

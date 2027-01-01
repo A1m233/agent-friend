@@ -280,7 +280,7 @@ def test_malformed_usage_index_is_rejected_before_looking_up_the_last_anchor(
             source.decode_event(encoded)
 
 
-def test_execution_load_and_warm_snapshot_defer_old_usage_but_not_model_input(
+def test_execution_load_and_warm_checkpoint_defer_old_usage_but_not_model_input(
     tmp_path: Path,
 ) -> None:
     store = JsonlSessionStore(tmp_path)
@@ -306,7 +306,9 @@ def test_execution_load_and_warm_snapshot_defer_old_usage_but_not_model_input(
         reopened = JsonlSessionStore(tmp_path)
         loaded = reopened.load_execution(sid)
         if warm:
-            assert reopened.execution_cache_observation(sid).status == "hit"
+            observed = reopened.execution_cache_observation(sid)
+            assert observed.status == "hit" and observed.snapshot_bytes == 0
+        assert not (tmp_path / ".execution").exists()
         assert loaded.restored_rollout is not None
         assert loaded.restored_rollout.disposition == "exact"
         assert loaded.restored_rollout.history.items == history.items

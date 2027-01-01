@@ -1,20 +1,19 @@
-"""Disposable execution snapshots bound to a local journal revision."""
+"""Journal recovery observations and read-only support for pre-218 execution snapshots."""
 
 from __future__ import annotations
 
 import json
 import logging
 import math
-import os
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
-from time import perf_counter, thread_time
-from typing import TYPE_CHECKING, Any, cast
+from time import perf_counter
+from typing import Any, cast
 
 from ..business_index.cancellation import sticky_cancellation
 from ..cold_history import ColdHistory
@@ -23,14 +22,11 @@ from ..query import CancelCheck, check_cancel
 from ..session import Session
 from ..store_types import SourceVersion
 from . import blocks
-from .codec import RECOVERY_SEMANTICS_VERSION, SNAPSHOT_SCHEMA_VERSION, decode_state, encode_state
+from .codec import RECOVERY_SEMANTICS_VERSION, SNAPSHOT_SCHEMA_VERSION, decode_state
 from .digests import SnapshotPrefix, SourceDigestTracker, SourceHasher
 from .receipts import ReceiptSuffixes
 from .revision import Revision
 from .suffix import TerminalSuffix, replay_suffix
-
-if TYPE_CHECKING:
-    from ..rollout import RolloutCommitState
 
 logger = logging.getLogger(__name__)
 
@@ -159,13 +155,10 @@ class ExecutionSnapshotCache:
         self,
         base_dir: Path,
         tracker: SourceDigestTracker,
-        *,
-        maintenance_guard: Callable[[str], AbstractContextManager[None]],
     ) -> None:
         self._root = base_dir / ".execution"
         self._tracker = tracker
         self.receipts = ReceiptSuffixes()
-        self._maintenance_guard = maintenance_guard
         self._lock = RLock()
         self._observations: OrderedDict[str, ExecutionCacheObservation] = OrderedDict()
 
@@ -203,7 +196,7 @@ class ExecutionSnapshotCache:
                 extra={"session_key": sha256(session_id.encode()).hexdigest()[:16]},
             )
         except Exception:
-            # An optional log sink must never alter read/write success semantics.
+            # An optional log sink must never affect recovery.
             pass
 
     def _terminal_suffix(
@@ -313,7 +306,6 @@ class ExecutionSnapshotCache:
         check_cancel(cancel_check)
         started = perf_counter()
         full: SourceHasher | None = None
-        upgrade: Revision | None = None
         delta = sha256()
         token = ""
         read_bytes = 0
@@ -344,7 +336,7 @@ class ExecutionSnapshotCache:
             except _INVALID_STATE:
                 check_cancel(cancel_check)
         else:
-            # Unanchored legacy snapshots need a complete byte proof once.
+            # An unanchored legacy snapshot requires a complete byte proof. Never republish it.
             verified_version, full = read_source()
             token = full.hexdigest()
             read_bytes = source_version[2]
@@ -353,7 +345,6 @@ class ExecutionSnapshotCache:
                 with read_revision(source_version[2]) as (_, current, _lines):
                     valid = current.version == source_version
                     read_bytes += current.bytes_read
-                    upgrade = current
                     token = current.token
         elapsed = (perf_counter() - started) * 1000
         if not valid or not is_current():
@@ -372,17 +363,6 @@ class ExecutionSnapshotCache:
         self._tracker.accept(session_id, source_version, full, prefix=prefix, suffix=delta)
         session.loaded_source_version = source_version
         session.execution_snapshot_digest = token
-        if upgrade is not None:
-            # A compatible legacy cache lacks the bounded verification fields.
-            # Upgrade even on a read-only visit so the next process can reuse it.
-            self.publish(
-                session,
-                restored.commit,
-                source_version=source_version,
-                is_current=is_current,
-                revision=lambda: upgrade,
-            )
-            check_cancel(cancel_check)
         self._observe(
             session_id,
             ExecutionCacheObservation(
@@ -396,220 +376,31 @@ class ExecutionSnapshotCache:
         )
         return session
 
-    def publish(
-        self,
-        session: Session,
-        commit: RolloutCommitState | None,
-        *,
-        source_version: SourceVersion,
-        is_current: Callable[[], bool],
-        revision: Callable[[], Revision] | None = None,
-    ) -> bool:
-        """Best effort; never make successful authoritative persistence fail."""
-        from ..rollout import is_exact_rollout_candidate
-
-        started = perf_counter()
-        cpu_started = thread_time()
-        session_id = session.session_id
-        status = "ineligible"
-        size = 0
-        suffix_size = 0
-        suffix_rows = 0
-        phases: dict[str, float] = {}
-        try:
-            # Retain a verified terminal model state even if later business
-            # facts have changed the next request. Never synthesize a terminal.
-            restored = session.restored_rollout
-            changed = (
-                restored is not None
-                and restored.commit is commit
-                and restored.reason == "business_history_changed"
-                and not restored.runtime_blocked
-                and session.loaded_source_version == source_version
-            )
-            if (
-                commit is None
-                or session.load_diagnostics.parse_error_count
-                or session.has_unresolved_tool_transactions()
-                or not commit.turn_terminal
-                or not commit.exact_eligible
-                or not (changed or is_exact_rollout_candidate(session, commit))
-            ):
-                return False
-            source_digest = self._tracker.digest(session_id, source_version)
-            prefix = self._tracker.snapshot_prefix(session_id, source_version)
-            if (
-                source_digest is None and (prefix is None or not prefix.anchor or revision is None)
-            ) or not is_current():
-                status = "unverified_source"
-                return False
-            phase_started, phase_cpu = perf_counter(), thread_time()
-            if (
-                prefix is not None
-                and prefix.anchor is not None
-                and prefix.covers_growth(source_version)
-                and prefix.segment_id == commit.segment_id
-                and prefix.schema_version == commit.schema_version
-                and self.path(session_id).is_file()
-            ):
-                suffix_size = source_version[2] - prefix.version[2]
-                suffix_rows = prefix.suffix_rows
-                delta_digest = self._tracker.suffix_digest(session_id, source_version)
-                if delta_digest is None:
-                    return False
-                state = {
-                    "base_sha256": prefix.source_sha256,
-                    "base_anchor": prefix.anchor,
-                    "base_size": prefix.version[2],
-                    "suffix_sha256": delta_digest,
-                    "commit_id": commit.commit_id,
-                }
-                anchor = None
-            else:
-                state = encode_state(session, commit)
-                if changed:
-                    state["business_tail"] = True
-                anchor = revision().anchor if revision else None
-            body = {
-                "schema": SNAPSHOT_SCHEMA_VERSION,
-                "semantics": RECOVERY_SEMANTICS_VERSION,
-                "session_id": session_id,
-                "source_version": list(source_version),
-                "source_sha256": source_digest,
-                "source_anchor": anchor,
-                "state": state,
-            }
-            phases["state_capture_ms"] = (perf_counter() - phase_started) * 1000
-            phases["state_capture_cpu_ms"] = (thread_time() - phase_cpu) * 1000
-            phase_started, phase_cpu = perf_counter(), thread_time()
-            # Large snapshots are serialized into bounded blocks as we write.
-            encoded = blocks.encode(body, _encode)
-            del body
-            phases["serialization_ms"] = (perf_counter() - phase_started) * 1000
-            phases["serialization_cpu_ms"] = (thread_time() - phase_cpu) * 1000
-            self._root.mkdir(parents=True, exist_ok=True)
-            published = self._publish_encoded(
-                session_id, encoded, is_current, phases, suffix=bool(suffix_size)
-            )
-            size = encoded.size
-            if published and not suffix_size:
-                self._tracker.note_snapshot(
-                    session_id,
-                    SnapshotPrefix(
-                        source_version,
-                        source_digest,
-                        size,
-                        commit.segment_id,
-                        commit.schema_version,
-                        anchor=anchor,
-                    ),
-                )
-            status = "stored" if published else "source_changed"
-            return published
-        except Exception:
-            status = "write_failed"
-            with suppress(Exception):
-                logger.warning("execution snapshot maintenance failed", exc_info=True)
-            return False
-        finally:
-            self._observe(
-                session_id,
-                ExecutionCacheObservation(
-                    status,
-                    snapshot_bytes=size,
-                    maintenance_ms=(perf_counter() - started) * 1000,
-                    maintenance_cpu_ms=(thread_time() - cpu_started) * 1000,
-                    state_capture_ms=phases.get("state_capture_ms", 0.0),
-                    state_capture_cpu_ms=phases.get("state_capture_cpu_ms", 0.0),
-                    serialization_ms=phases.get("serialization_ms", 0.0),
-                    serialization_cpu_ms=phases.get("serialization_cpu_ms", 0.0),
-                    guard_wait_ms=phases.get("guard_wait_ms", 0.0),
-                    guard_wait_cpu_ms=phases.get("guard_wait_cpu_ms", 0.0),
-                    write_flush_ms=phases.get("write_flush_ms", 0.0),
-                    write_flush_cpu_ms=phases.get("write_flush_cpu_ms", 0.0),
-                    atomic_publish_ms=phases.get("atomic_publish_ms", 0.0),
-                    atomic_publish_cpu_ms=phases.get("atomic_publish_cpu_ms", 0.0),
-                    suffix_bytes=suffix_size,
-                    suffix_rows=suffix_rows,
-                ),
-            )
-
-    def _publish_encoded(
+    def note_checkpoint_hit(
         self,
         session_id: str,
-        encoded: blocks.Encoded,
-        is_current: Callable[[], bool],
-        phases: dict[str, float],
         *,
-        suffix: bool,
-    ) -> bool:
-        target = self.path(session_id)
-        temporary = target.with_suffix(".tmp")
-        tail = target.with_suffix(".tail")
-        if suffix:
-            target = tail
+        read_bytes: int,
+        tail_bytes: int,
+        tail_rows: int,
+        elapsed_ms: float,
+    ) -> None:
+        self._observe(
+            session_id,
+            ExecutionCacheObservation(
+                "hit",
+                verification_ms=elapsed_ms,
+                source_bytes=read_bytes,
+                suffix_bytes=tail_bytes,
+                suffix_rows=tail_rows,
+            ),
+        )
 
-        @contextmanager
-        def guard() -> Iterator[None]:
-            wall, cpu = perf_counter(), thread_time()
-            with self._maintenance_guard(session_id), self._lock:
-                phases["guard_wait_ms"] = (
-                    phases.get("guard_wait_ms", 0) + (perf_counter() - wall) * 1000
-                )
-                phases["guard_wait_cpu_ms"] = (
-                    phases.get("guard_wait_cpu_ms", 0) + (thread_time() - cpu) * 1000
-                )
-                yield
-
-        def cleanup() -> None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                with suppress(Exception):
-                    logger.debug("execution snapshot temporary cleanup failed", exc_info=True)
-
-        # Only one .tmp per session. A large, private write can be preempted by
-        # delete or another publisher. Recheck ownership under the same guard
-        # before *either* replacing or removing that path.
-        with ExitStack() as publication:
-            streaming = not isinstance(encoded.data, bytes)
-            with ExitStack() as start:
-                (start if streaming else publication).enter_context(guard())
-                temporary.unlink(missing_ok=True)
-                stream = temporary.open("xb")
-            with stream:
-                try:
-                    wall, cpu = perf_counter(), thread_time()
-                    encoded_ms = phases.setdefault("serialization_ms", 0.0)
-                    encoded_cpu = phases.setdefault("serialization_cpu_ms", 0.0)
-                    encoded.write(stream, phases)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    phases["write_flush_ms"] = (perf_counter() - wall) * 1000 - (
-                        phases["serialization_ms"] - encoded_ms
-                    )
-                    phases["write_flush_cpu_ms"] = (thread_time() - cpu) * 1000 - (
-                        phases["serialization_cpu_ms"] - encoded_cpu
-                    )
-                finally:
-                    if streaming:
-                        publication.enter_context(guard())
-                        if not os.path.samestat(os.fstat(stream.fileno()), temporary.stat()):
-                            raise OSError("snapshot staging file was superseded")
-                    publication.callback(cleanup)
-            phase_started, phase_cpu = perf_counter(), thread_time()
-            if not is_current():
-                return False
-            os.replace(temporary, target)
-            if not suffix:
-                with suppress(OSError):
-                    tail.unlink(missing_ok=True)
-            phases["atomic_publish_ms"] = (perf_counter() - phase_started) * 1000
-            phases["atomic_publish_cpu_ms"] = (thread_time() - phase_cpu) * 1000
-            return True
+    def note_checkpoint_miss(self, session_id: str) -> None:
+        self._observe(session_id, ExecutionCacheObservation("absent"))
 
     def delete(self, session_id: str) -> None:
-        """Caller holds the same authoritative maintenance guard used by publish."""
+        """Caller owns the session maintenance guard for deletion or a failed append."""
         self.receipts.discard(session_id)
         self._tracker.discard(session_id)
         self.path(session_id).unlink(missing_ok=True)

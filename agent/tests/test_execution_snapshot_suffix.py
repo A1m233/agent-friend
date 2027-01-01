@@ -19,6 +19,7 @@ from agent.sessions.rollout import SessionRolloutRecorder, restore_rollout
 from agent.sessions.steering import received_input_event
 from agent.sessions.store import JsonlSessionStore
 
+from .legacy_execution import create_legacy_snapshot, try_legacy_snapshot
 from .test_session_request_history import _measure
 
 
@@ -41,7 +42,14 @@ def _base(
         boundary="assistant_completed",
         turn_terminal=True,
     )
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    return store, recorder, history
+
+
+def _legacy_base(
+    path: Path, size: int = 1000
+) -> tuple[JsonlSessionStore, SessionRolloutRecorder, SessionModelHistory]:
+    store, recorder, history = _base(path, size)
+    assert create_legacy_snapshot(store, recorder.session, recorder.latest_commit)
     return store, recorder, history
 
 
@@ -68,7 +76,7 @@ def _extend(
 def test_terminal_maintenance_skips_verified_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int
 ) -> None:
-    store, recorder, history = _base(tmp_path, size)
+    store, recorder, history = _legacy_base(tmp_path, size)
     session = recorder.session
     sid = session.session_id
     counts = _measure(monkeypatch)
@@ -84,7 +92,7 @@ def test_terminal_maintenance_skips_verified_prefix(
         return encode(event)
 
     monkeypatch.setattr(Event, "to_json_object", count)
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     observed = store.execution_cache_observation(sid)
     assert copied == 0
     assert counts["copied"] == 0 and counts["visits"] <= 16
@@ -92,8 +100,8 @@ def test_terminal_maintenance_skips_verified_prefix(
     assert observed.snapshot_bytes < 1_024
     # A fresh process checks both boundaries and replays only changed records.
     cold = JsonlSessionStore(tmp_path)
-    loaded = cold.load_execution(sid)
-    assert loaded.restored_rollout is not None
+    loaded = try_legacy_snapshot(cold, sid)
+    assert loaded is not None and loaded.restored_rollout is not None
     assert loaded.restored_rollout.commit == recorder.latest_commit
     verification = cold.execution_cache_observation(sid)
     assert verification.status == "hit"
@@ -106,14 +114,14 @@ def test_terminal_maintenance_skips_verified_prefix(
 def test_verified_suffix_matches_replay_including_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: bool
 ) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     session = recorder.session
     sid = session.session_id
     path = store._execution_cache.path(sid)
     prefix = path.read_bytes()
     for _ in range(3):
         _extend(store, recorder, history)
-        assert store.publish_execution_snapshot(session, recorder.latest_commit)
+        assert create_legacy_snapshot(store, session, recorder.latest_commit)
         assert path.read_bytes() == prefix
     cold = JsonlSessionStore(tmp_path)
     if receipt:
@@ -134,8 +142,8 @@ def test_verified_suffix_matches_replay_including_receipts(
         raise AssertionError("valid snapshot prefix should skip replay")
 
     monkeypatch.setattr(cold, "iter_events", no_replay)
-    loaded = cold.load_execution(sid)
-    assert loaded.restored_rollout == restore_rollout(expected)
+    loaded = try_legacy_snapshot(cold, sid)
+    assert loaded is not None and loaded.restored_rollout == restore_rollout(expected)
     assert loaded.active_events == expected.active_events
     assert loaded.execution_snapshot_digest and loaded.execution_snapshot_digest.startswith(
         "edges-v1:"
@@ -149,7 +157,7 @@ def test_verified_suffix_matches_replay_including_receipts(
     marker = Event("run_started", "further", session.created_at, {})
     cold.append_event(sid, marker)
     loaded.append(marker)
-    assert cold.publish_execution_snapshot(loaded, recorder.latest_commit)
+    assert create_legacy_snapshot(cold, loaded, recorder.latest_commit)
     assert path.read_bytes() == prefix
     assert path.with_suffix(".tail").exists()
     cold.delete(sid)
@@ -160,14 +168,14 @@ def test_verified_suffix_matches_replay_including_receipts(
 def test_incomplete_or_corrupt_suffix_proof_falls_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged: str
 ) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     session = recorder.session
     sid = session.session_id
     _extend(store, recorder, history)
     marker = Event("run_started", "tail-event", session.created_at, {})
     store.append_event(sid, marker)
     session.append(marker)
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     path = tmp_path / f"{sid}.jsonl"
     proof = store._execution_cache.path(sid).with_suffix(".tail")
     assert proof.is_file()
@@ -188,15 +196,16 @@ def test_incomplete_or_corrupt_suffix_proof_falls_back(
     else:
         store.append_event(sid, Event("run_started", "late", session.created_at, {}))
     expected = store.load(sid)
+    assert try_legacy_snapshot(cold, sid) is None
     loaded = cold.load_execution(sid)
-    assert loaded.execution_snapshot_digest is None
     assert loaded.active_events == expected.active_events
     assert loaded.restored_rollout == restore_rollout(expected)
-    assert not proof.exists()
+    # Even an invalid legacy proof must remain until migration is verified.
+    assert proof.exists() == (damaged != "missing")
 
 
 def test_cumulative_growth_merges_base_without_unbounded_suffix(tmp_path: Path) -> None:
-    store, recorder, _ = _base(tmp_path, 0)
+    store, recorder, _ = _legacy_base(tmp_path, 0)
     session = recorder.session
     sid = session.session_id
     path = store._execution_cache.path(sid)
@@ -208,16 +217,17 @@ def test_cumulative_growth_merges_base_without_unbounded_suffix(tmp_path: Path) 
         )
         store.append_event(sid, event)
         session.append(event)
-        assert store.publish_execution_snapshot(session, recorder.latest_commit)
+        assert create_legacy_snapshot(store, session, recorder.latest_commit)
         assert path.with_suffix(".tail").exists() == (index == 0)
     assert path.read_bytes() != prefix
     assert store.execution_cache_observation(sid).suffix_bytes == 0
-    assert JsonlSessionStore(tmp_path).load_execution(sid).active_events == session.active_events
+    reopened = try_legacy_snapshot(JsonlSessionStore(tmp_path), sid)
+    assert reopened is not None and reopened.active_events == session.active_events
 
 
 @pytest.mark.parametrize("version", [1, 2])
 def test_snapshot_preserves_rollout_version_and_usage_reset(tmp_path: Path, version: int) -> None:
-    _, recorder, _ = _base(tmp_path, 0)
+    _, recorder, _ = _legacy_base(tmp_path, 0)
     session = recorder.session
     assert recorder.latest_commit is not None
     commit = replace(
@@ -238,7 +248,7 @@ def test_snapshot_preserves_rollout_version_and_usage_reset(tmp_path: Path, vers
 
 
 def test_verified_bytes_still_require_valid_suffix_semantics(tmp_path: Path) -> None:
-    store, recorder, _ = _base(tmp_path, 0)
+    store, recorder, _ = _legacy_base(tmp_path, 0)
     session = recorder.session
     sid = session.session_id
     # A complete, durably appended row can still be incompatible. A proof
@@ -246,11 +256,11 @@ def test_verified_bytes_still_require_valid_suffix_semantics(tmp_path: Path) -> 
     store.append_event(
         sid, Event("rollout_segment", "future", session.created_at, {"schema_version": 99})
     )
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     assert store.execution_cache_observation(sid).suffix_bytes > 0
     cold = JsonlSessionStore(tmp_path)
+    assert try_legacy_snapshot(cold, sid) is None
     loaded = cold.load_execution(sid)
-    assert loaded.execution_snapshot_digest is None
     assert loaded.restored_rollout is not None
     expected = restore_rollout(store.load(sid))
     assert loaded.restored_rollout.commit == expected.commit
@@ -260,7 +270,7 @@ def test_verified_bytes_still_require_valid_suffix_semantics(tmp_path: Path) -> 
 
 
 def test_abandoned_context_never_appears_in_cached_projection(tmp_path: Path) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     session = recorder.session
     sid = session.session_id
     store.append_event(
@@ -274,9 +284,9 @@ def test_abandoned_context_never_appears_in_cached_projection(tmp_path: Path) ->
         ),
     )
     _extend(store, recorder, history)
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     cold = JsonlSessionStore(tmp_path)
-    loaded = cold.load_execution(sid)
-    assert loaded.execution_snapshot_digest is not None
+    loaded = try_legacy_snapshot(cold, sid)
+    assert loaded is not None and loaded.execution_snapshot_digest is not None
     assert loaded.latest_compaction() is None
     assert loaded.active_events == store.load(sid).active_events

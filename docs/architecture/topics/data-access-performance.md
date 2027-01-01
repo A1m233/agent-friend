@@ -14,7 +14,11 @@
 
 [预热][preparation]只保留一个候选，60 秒过期。[驻留维护][residency]将候选、查询和搜索缓存计入空闲池预算，按对象与版本复核后再释放执行资源。活跃执行、语音、审批、进程和未决工具仍受保护。后台陪伴在本次调度结束后可以释放，下次从原会话唤醒。参见[回收与使用竞态][residency-tests]及[释放后续聊][reopen-tests]。
 
-预热确需完整遍历且缺少收件索引时，沿途记录[物理行位置][admission]，包括未被业务历史采纳的候选。核对完整来源后再尝试发布。前台进场、锁冲突或版本变化时可放弃，不把收件位置当成可展示的消息。正常命中执行缓存时不会为此重读历史。见[原始位置、抢占与失败回归][prepared-receipts]。
+预热确需完整遍历且缺少收件索引时，沿途记录[物理行位置][admission]，包括未被业务历史采纳的候选。核对完整来源后再尝试发布。前台进场、锁冲突或版本变化时可放弃，不把收件位置当成可展示的消息。命中已确认模型窗口时无需为此重读历史。见[原始位置、抢占与失败回归][prepared-receipts]。
+
+首次由前台收件读到原始历史且没有可用定位时，[执行读取][receipt-execution]可同时消费物理记录。前台核实来源和刚写入的收件后才允许执行读取结束并发布索引。每个存储实例最多一个消费者，队列受行数与字节预算限制。无法跟上、取消或来源变化时先保证收件，执行端可以重新读取。单独轮询回执不会启动该流程。见[接手、过期和回退][receipt-execution-tests]。
+
+冷切模型核验过的历史可在同一个预热槽中保留。设置操作完成即释放临时写租约，后续写入重新取得租约并核对边界。直接执行和预热均可使启动核查让路。取消不能免除未决事务核查。见[设置交接][setting-handoff]和[启动恢复][startup-recovery]。
 
 [后台工具事务恢复][py:ToolTransactionReconciler.reconcile_known_sessions]按[绑定状态][py:SessionManager.startup_recovery_status]让出只读工作，先查其他会话。只有同一恢复器、同一创建身份的驻留执行者才可接管。未成功绑定仍需补查，进入写入阶段后前台到来不能中断修复。
 
@@ -43,7 +47,7 @@
 
 模型提交复用已核验的前缀，普通追加只编码新增项。局部修改只保存变化项，从首个变化位置重新计算历史摘要。请求校验证据按消息联合复用摘要、角色和来源域。首次重放逐条校验，超出内存预算的模型条目在最终采用对应窗口时才重新展开。[历史大字段][cold-history]按原始行位置和摘要取回。用户文本仍用于每轮来源和工具证据核对。见[提交编码回归][rollout-cost]。
 
-[执行快照][execution-cache]分块保存大对象，按基底体积、原文大小、累计字节和行数限制重放量。日常恢复核对来源版本与边界，跨租约再核对。已发布增量逐字节验证，额外业务记录按白名单读取并重新判断能否精确续接。业务变化可复用旧提交，仍需切换缓存代次。无法核实的增量回到主日志。见[终态成本与冷恢复对照][snapshot-suffix]和[追加、替换与中断][revision-tests]。
+[执行恢复][window-reader]从主日志中已确认的独立模型窗口起读，核对父提交和后续变化。业务索引提供[位置和冷正文引用][business-execution]。首个窗口、压缩生效、旧数据过渡和重放预算到达时允许重写当前有效窗口。位置证据缺失或无法核实时回到完整核验。业务变化可以复用旧提交，是否精确续接由当前请求另行判断。见[独立读取回归][window-tests]和[追加、替换与中断][revision-tests]。
 
 启用自动召回时，完整执行或业务读取可沿用这次遍历准备[召回索引][recall-index]。版本不符或提前退出时不发布。仅位置变化的追加允许短暂合并，消息、编辑、终态或读取触发核实与推进。专用收件路径不为此建库。见[同源读取与失效回归][recall-tests]。
 
@@ -51,15 +55,20 @@
 
 [py:AppliedHistory.extend]: ../../../agent/src/agent/sessions/active_history.py
 [projection-cost]: ../../../agent/tests/test_session_request_history.py
-[snapshot-suffix]: ../../../agent/tests/test_execution_snapshot_suffix.py
+[window-tests]: ../../../agent/tests/test_218_reader.py
 [rollout-cost]: ../../../agent/tests/test_session_rollout_v2.py
 [preparation]: ../../../agent/src/agent/sessions/preparation.py
 [admission]: ../../../agent/src/agent/sessions/business_index/admission.py
 [prepared-receipts]: ../../../agent/tests/test_prepared_receipts.py
+[receipt-execution]: ../../../agent/src/agent/sessions/business_index/receipt_execution.py
+[receipt-execution-tests]: ../../../agent/tests/test_218_receipt_execution.py
+[setting-handoff]: ../../../agent/tests/test_218_edits.py
+[startup-recovery]: ../../../agent/tests/test_startup_recovery_scan.py
 [residency]: ../../../agent_bridge/src/agent_bridge/session_residency.py
 [residency-tests]: ../../../agent_bridge/tests/test_session_residency.py
 [reopen-tests]: ../../../agent/tests/test_recovery_after_eviction.py
-[execution-cache]: ../../../agent/src/agent/sessions/execution_cache/__init__.py
+[window-reader]: ../../../agent/src/agent/sessions/checkpoint_reader.py
+[business-execution]: ../../../agent/src/agent/sessions/business_index/execution.py
 [cold-history]: ../../../agent/src/agent/sessions/cold_history.py
 [revision-tests]: ../../../agent/tests/test_execution_recovery_217.py
 [recall-index]: ../../../agent/src/agent/sessions/recall/index.py
