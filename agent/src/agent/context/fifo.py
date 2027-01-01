@@ -63,12 +63,7 @@ class FifoContextManager:
             return BuildResult(messages=assemble(history))
 
         threshold = runtime.budget.trigger_threshold
-        projected_history, projection = project_tool_results(
-            history,
-            runtime,
-            protect_last_history_turn=new_user_input is None,
-            assemble=assemble,
-        )
+        projected_history, projection = project_tool_results(history, runtime, assemble=assemble)
         full = assemble(projected_history)
         full_estimate = estimate_request_tokens(full, runtime)
         removed = 0
@@ -80,15 +75,13 @@ class FifoContextManager:
         if full_estimate <= threshold:
             return BuildResult(
                 messages=full,
-                new_tool_context_edit=projection.new_edit,
                 notes={
                     "context_strategy": "fifo",
                     "token_estimate": full_estimate,
                     "tool_results_truncated": projection.truncated,
                     "tool_results_omitted": projection.omitted,
                     "tool_image_groups_omitted": projection.image_groups_omitted + removed,
-                    "tool_results_cleared": projection.cleared,
-                    "tool_result_cleared_tokens": projection.cleared_tokens,
+                    **projection.clearing_notes(),
                     "final_strategy": "full",
                 },
             )
@@ -140,7 +133,6 @@ class FifoContextManager:
         return BuildResult(
             messages=chosen_messages,
             dropped_count=chosen_start,
-            new_tool_context_edit=projection.new_edit,
             notes={
                 "context_strategy": "fifo",
                 "fifo_truncated": chosen_start > 0,
@@ -149,8 +141,7 @@ class FifoContextManager:
                 "tool_results_truncated": projection.truncated,
                 "tool_results_omitted": projection.omitted + emergency_projection.omitted,
                 "tool_image_groups_omitted": projection.image_groups_omitted + removed,
-                "tool_results_cleared": projection.cleared,
-                "tool_result_cleared_tokens": projection.cleared_tokens,
+                **projection.clearing_notes(),
                 "final_strategy": "fifo",
             },
         )

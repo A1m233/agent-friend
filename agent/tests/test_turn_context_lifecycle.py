@@ -23,7 +23,7 @@ from llm_providers import LLMEmptyResponseError
 from .test_context_summarizing import (
     _FakeLLM,
     _make_conversation,
-    _seed_large_tool_results,
+    _seed_tool_compaction_window,
     _seed_turns,
 )
 
@@ -127,25 +127,52 @@ def test_edit_does_not_reuse_checkpoint_created_in_replaced_turn(tmp_path: Path)
     assert old.payload["summary"] not in str(llm.generate_requests[-1].messages)
 
 
-def test_edit_commits_tool_projection_checkpoint(tmp_path: Path) -> None:
-    llm = _FakeLLM(context_window=300_000)
+@pytest.mark.parametrize("outcome", ["accept", "cancel", "reject"])
+def test_edit_publishes_tool_projection_with_summary_only_on_acceptance(
+    tmp_path: Path, outcome: str
+) -> None:
+    class Client(_FakeLLM):
+        def stream(self, request: Any) -> Any:
+            if request.control.trace_context.operation == "conversation":
+                assert "result_ref=large-result-0" in str(request.messages)
+                if outcome == "cancel":
+                    raise RunCancelled(
+                        Cancellation(CancelReason.EXPLICIT_REQUEST, datetime.now(UTC))
+                    )
+                if outcome == "reject":
+                    raise RuntimeError("provider rejected request")
+            yield from super().stream(request)
+
+    llm = Client(context_window=220_000)
     conv, session, store = _make_conversation(
         tmp_path,
         fake_llm=llm,
         context_manager=SummarizingContextManager(),
         with_recovery_tool=True,
     )
-    refs = _seed_large_tool_results(session, store)
+    refs = _seed_tool_compaction_window(session, store)
     event = Event(
         type="user_message", uuid=str(uuid4()), ts=datetime.now(UTC), payload={"content": "replace"}
     )
     session.append(event)
     store.append_event(session.session_id, event)
     conv._rollout_recorder = SessionRolloutRecorder(store=store, session=session)
+    if outcome != "accept":
+        with pytest.raises(RunCancelled if outcome == "cancel" else RuntimeError):
+            list(conv.edit_resend_latest("edited"))
+        assert llm.complete_calls == 1
+        loaded = store.load(session.session_id)
+        assert loaded.latest_compaction() is None and loaded.latest_tool_context_edit() is None
+        assert all(
+            "tool result cleared" not in m.content for m in restore_rollout(loaded).history.items
+        )
+        return
+
     list(conv.edit_resend_latest("edited"))
+    assert session.latest_compaction() is not None
     edit = session.latest_tool_context_edit()
     assert edit is not None
-    assert edit.payload["newly_cleared_result_uuids"] == refs[:6]
+    assert edit.payload["newly_cleared_result_uuids"] == refs[:5]
     restored = restore_rollout(store.load(session.session_id))
     assert any("result_ref=" + refs[0] in item.content for item in restored.history.items)
     assert any(

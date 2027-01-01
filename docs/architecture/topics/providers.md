@@ -42,6 +42,8 @@
 
 自定义 Responses 连接的 `responsesTransport` 缺省为“自动”。主对话流可通过 WebSocket 跨轮续接。“仅 HTTP”始终发送完整请求，不尝试升级。内置路由、独立生成、记忆和摘要沿用原路径。
 
+[主对话流][py:LLMClient.stream]为支持缓存键的 OpenAI 兼容 Responses 请求从会话身份派生稳定的非明文 `prompt_cache_key`。显式设置优先。重连、增量帧、仅 HTTP 和回退复用同一键，新会话与分叉分别派生。DeepSeek Responses 不自动带键。键相同仍要核对请求前缀和已提交的连接状态，不能据此恢复旧响应。见[接收端验证][transport-tests]。
+
 **能否续接由会话决定。** [会话传输状态][py:ResponsesSession]在内存中保留连接和上次响应引用。通过终态校验并[成功发布助手输出][py:AssistantOutput.publish_assistant]后，引用才可用。模型、凭据和请求设置仍匹配，且上次完整输入和有序输出逐项构成本次输入前缀时，[组帧逻辑][py:prepare_frame]才附上 `previous_response_id`，只发新增项。新结果即使包含相同的图片也照发。编辑、压缩、裁图或切换模型导致历史失效时，先断开旧连接，按当前有效历史完整发送。重启后也从全量开始。见[会话提交与切换][session-tests]和[跨轮、图片与断线回归][transport-tests]。
 
 **是否再试 WebSocket 由连接决定。** [传输记录][py:TransportHealth]按连接、服务地址、协议和凭据版本跨会话及重启保留，不含对话或响应引用。明确不支持，或从未成功且传输失败后同一目标的 HTTP 请求成功，就记住回退。曾成功的连接遇到临时故障，本次执行余下请求走 HTTP。递增冷却期结束后，下一次业务请求可尝试恢复，并发请求直接走 HTTP。见[首次失败、冷却与并发回归][health-tests]。
@@ -77,6 +79,7 @@ Responses 可在函数结果内传图。[Chat 转换][py:project_chat_tool_image
 - [Responses 传输][py:ResponsesExchange]在握手不可用且尚未发送业务请求时可直接改走 HTTP。已尝试发送后断流，普通生成按原预算恢复，可能再次计费。上游明确拒绝旧响应引用时，丢弃旧连接并按完整输入恢复。可能已经启动且无法核实的远端操作禁止自动重发。
 - 一次执行可能有多次逻辑调用。按[调用日志][observation]的 `call_id` 分开核对 `retry_plans`、`http_attempts`、`websocket_handshakes` 和 `websocket_frames`。握手不计为模型请求，退避期间取消时，已有计划也可能没有下一次发送。
 - [完整请求摘要][py:witness_from_body]用于比较前缀，`request_bytes` 记录完整投影大小。[传输诊断][events]另记 `transport_mode`、`transport_reason` 和本次发出的 JSON 字节数 `sent_bytes`。这些值只覆盖 AF 到所配服务，无法证明代理向上游发了多少字节或上游缓存是否命中。
+- `cache_key_present` 表示内部请求是否持键。按尝试看 `cache_key_send_state`，区分带键发出、无键发出、确定未发及证据不足。只有准备好的请求体或握手成功时不能认定已发。旧记录缺少字段时按未知处理。诊断不记录缓存键原文，实际读取量另看提供方用量。
 - [用量归一][usage]保留来源与推导标记。Responses 的 `input_tokens` 已含缓存部分，不能重复相加。Chat 可从尾块或 Kimi 的 `choice.usage` 读取用量。缓存未报告与明确为零要分开。Chat 诊断只在响应提供时记录 `response_cost` 和来源。单次返回的用量与可选成本无法证明所有尝试的实际扣费。对照[用量与缓存口径][usage-tests]、[缓存观测缺失值][cache-tests]和[重试次数核对][responses-tests]。
 
 [desktop-default]: ../../../frontend/src/lib/model-config/index.ts

@@ -13,7 +13,7 @@ from contextlib import contextmanager
 import pytest
 from llm_providers.call_observation import CallObservation, current_call
 from llm_providers.cancellable_stream import CancellableAsyncStream, StreamIdleTimeoutExceeded
-from llm_providers.request_witness import witness_from_body
+from llm_providers.request_witness import CacheKeyDelivery, witness_from_body
 from llm_providers.responses.socket_io import (
     SocketChannel,
     SocketDisconnected,
@@ -262,17 +262,26 @@ def test_handshake_and_write_timeout_are_distinct(monkeypatch: pytest.MonkeyPatc
         list(socket)
 
     policy = ModelTimeoutPolicy(connect_seconds=0.5, write_seconds=0.05)
-    with monkeypatch.context() as patch:
-        patch.setattr(ClientConnection, "handshake", stall)
-        with _server(lambda _: None) as (spec, channel):
-            with pytest.raises(SocketHandshakeError) as handshake:
+    observation = CallObservation("conversation", cache_key_delivery=CacheKeyDelivery())
+    token = current_call.set(observation)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(ClientConnection, "handshake", stall)
+            with _server(lambda _: None) as (spec, channel):
+                with pytest.raises(SocketHandshakeError) as handshake:
+                    _open(spec, channel, policy=policy)
+                assert handshake.value.timed_out
+        assert observation.cache_key_delivery is not None
+        assert observation.cache_key_delivery.state == "not_sent"
+        observation.cache_key_delivery = CacheKeyDelivery()
+        monkeypatch.setattr(ClientConnection, "send", stall)
+        with _server(drain) as (spec, channel):
+            with pytest.raises(SocketDisconnected) as write:
                 _open(spec, channel, policy=policy)
-            assert handshake.value.timed_out
-    monkeypatch.setattr(ClientConnection, "send", stall)
-    with _server(drain) as (spec, channel):
-        with pytest.raises(SocketDisconnected) as write:
-            _open(spec, channel, policy=policy)
-        assert write.value.timed_out
+            assert write.value.timed_out
+        assert observation.cache_key_delivery.state == "unknown"
+    finally:
+        current_call.reset(token)
 
 
 @pytest.mark.parametrize("message", [b"binary", "private-content", "null", "{}"])

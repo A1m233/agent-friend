@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from llm_providers.responses.session import ResponsesRun
 
     from ..conversation import Conversation
+    from ..prompt_cache_trace import ComparisonSource
     from ..steering.conversation import ConversationInputs
 
 
@@ -93,6 +94,7 @@ class RunScope:
         self.surface: InteractionSurfaceId | None = None
         self.destination: str | None = None
         self.run_id: str | None = None
+        self.comparison_source: ComparisonSource = "system"
         self.turn_context = ""
         self.prompt_builder: PromptBuilder | None = None
         self.approval: SessionApprovalModeState | None = None

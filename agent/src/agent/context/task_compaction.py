@@ -37,7 +37,6 @@ from .protocol import (
     CompactionControl,
     CompactionRecord,
     RuntimeContext,
-    ToolContextEditRecord,
 )
 from .summary_budget import (
     summary_generation_tokens,
@@ -52,7 +51,7 @@ from .task_anchor import (
     anchor_content_digest,
     task_anchor_message,
 )
-from .tool_projection import ToolProjectionStats
+from .tool_projection import ToolProjectionStats, compact_tool_results
 from .turns import (
     preserve_latest_skill_catalog,
     recent_turn_start_candidates,
@@ -261,6 +260,7 @@ def _summarize_prefix(
     lineage_tracker: OperationRequestLineageTracker,
     *,
     tail: list[Message] | None = None,
+    protect_last_history_turn: bool = True,
 ) -> tuple[str, list[Message]]:
     preparation_started = perf_counter()
     # Boundaries are computed before excluding model-only projection items. No
@@ -295,8 +295,7 @@ def _summarize_prefix(
         ).hexdigest()
 
     retry_fingerprint: str | None = None
-    # Render each record once. Re-rendering every growing candidate made a long
-    # history quadratic before the first summary request even started.
+    # Render each record once, except for replacements on a proven input refusal.
     rendered: dict[str, str] = {}
     for message in prefix:
         runtime.check_cancelled()
@@ -321,12 +320,39 @@ def _summarize_prefix(
             "\n".join(rendered[item.uuid] for item in items), control.current_user, target_tokens
         )
 
+    def shorter_tool_transcript() -> dict[str, str]:
+        # Preserve the identities in the coverage record. Only this retry sees
+        # placeholders for the prefix, so it needs no durable tool edit.
+        reduced, edit = compact_tool_results(
+            prefix + (tail or []),
+            runtime,
+            end=len(prefix),
+            protect_last_history_turn=protect_last_history_turn,
+        )
+        if edit is None:
+            return {}
+        changed = set(edit.newly_cleared_result_uuids)
+        return {
+            message.uuid: render_transcript([message])
+            for message in reduced
+            if message.uuid in changed and message.uuid in rendered
+        }
+
     skipped: tuple[tuple[str, ...], ...] = ()
+    cleared = 0
+
+    def validate_shortened_source() -> None:
+        if (
+            (skipped or cleared)
+            and control.validate_source is not None
+            and not control.validate_source()
+        ):
+            raise _failure("source_changed")
+
     request_messages = request_for(source)
     while True:
         runtime.check_cancelled()
-        if skipped and control.validate_source is not None and not control.validate_source():
-            raise _failure("source_changed")
+        validate_shortened_source()
         if control.summary_requests >= MAX_SUMMARY_REQUESTS:
             raise _failure("summary_attempt_limit")
         generation_tokens = summary_generation_tokens(
@@ -388,27 +414,34 @@ def _summarize_prefix(
                 raise _failure("summary_context_window_exceeded") from exc
             if control.summary_requests >= MAX_SUMMARY_REQUESTS:
                 raise _failure("summary_attempt_limit") from exc
-            turn = oldest_safe_turn(prefix, tail or [], boundaries, control, len(skipped))
-            if turn is None:
-                raise _failure("summary_input_too_large") from exc
-            source = [item for item in source if item.uuid not in turn]
-            if not any(item.meta.get("synthetic") != "context_summary" for item in source):
-                raise _failure("summary_input_too_large") from exc
+            replacements = {} if cleared or skipped else shorter_tool_transcript()
+            if replacements:
+                rendered.update(replacements)
+                cleared = len(replacements)
+            else:
+                turn = oldest_safe_turn(prefix, tail or [], boundaries, control, len(skipped))
+                if turn is None:
+                    raise _failure("summary_input_too_large") from exc
+                source = [item for item in source if item.uuid not in turn]
+                if not any(item.meta.get("synthetic") != "context_summary" for item in source):
+                    raise _failure("summary_input_too_large") from exc
+                skipped += (turn,)
             shorter = request_for(source)
             before = sum(len(item["content"]) for item in request_messages)
             after = sum(len(item["content"]) for item in shorter)
             if after >= before:
                 raise _failure("compaction_no_progress") from exc
-            skipped += (turn,)
             request_messages = shorter
             logger.info(
-                "summary_input_retry session=%s run=%s attempt=%s input_chars=%s next_chars=%s omitted_turns=%s",
+                "summary_input_retry session=%s run=%s attempt=%s input_chars=%s next_chars=%s "
+                "omitted_turns=%s cleared_tools=%s",
                 runtime.session_id,
                 runtime.run_id,
                 control.summary_requests,
                 before,
                 after,
                 len(skipped),
+                cleared,
             )
             continue
         except (LLMNetworkError, LLMTransientProviderError) as exc:
@@ -453,14 +486,14 @@ def _summarize_prefix(
             preparation_started = perf_counter()
         runtime.check_cancelled()
         lineage_tracker.complete(lineage, response)
-        if skipped and control.validate_source is not None and not control.validate_source():
-            raise _failure("source_changed")
+        validate_shortened_source()
         summary = strip_analysis(response.text).strip()
         if not summary:
             raise _failure("empty_summary")
         control.summarized_source = source_keys
         control.summary_text = summary
         control.omitted_turns = skipped
+        control.summary_tool_results_cleared = cleared
         control.summary_reuse_key = reuse_key(skipped)
         return summary, source
 
@@ -472,7 +505,6 @@ def compact_task_history(
     *,
     has_new_user_input: bool,
     projection: ToolProjectionStats,
-    new_tool_context_edit: ToolContextEditRecord | None,
     activity_id: str,
     prompt_version: int,
     lineage_tracker: OperationRequestLineageTracker,
@@ -489,9 +521,19 @@ def compact_task_history(
     )
     prefix, tail = history[:cut], history[cut:]
     summary, summary_source = _summarize_prefix(
-        prefix, runtime, control, target_tokens, prompt_version, lineage_tracker, tail=tail
+        prefix,
+        runtime,
+        control,
+        target_tokens,
+        prompt_version,
+        lineage_tracker,
+        tail=tail,
+        protect_last_history_turn=not has_new_user_input,
     )
     summary_uuid = str(uuid4())
+    tail, new_tool_context_edit = compact_tool_results(
+        history, runtime, start=cut, protect_last_history_turn=not has_new_user_input
+    )
     retained = preserve_latest_skill_catalog(history, tail)
     messages = assemble(
         [
@@ -547,7 +589,10 @@ def compact_task_history(
         notes={
             "context_strategy": "summarizing",
             "compacted": True,
-            "summary_input": "trimmed_prefix" if control.omitted_turns else "full_prefix",
+            "summary_input": "trimmed_prefix"
+            if control.omitted_turns or control.summary_tool_results_cleared
+            else "full_prefix",
+            "summary_tool_results_cleared": control.summary_tool_results_cleared,
             "summary_omitted_turns": len(control.omitted_turns),
             "token_estimate": assessment.tokens,
             "summary_attempts": control.summary_requests,
@@ -558,8 +603,7 @@ def compact_task_history(
             "source_fingerprint": control.source_fingerprint,
             "tool_results_truncated": projection.truncated,
             "tool_results_omitted": 0,
-            "tool_results_cleared": projection.cleared,
-            "tool_result_cleared_tokens": projection.cleared_tokens,
+            **projection.clearing_notes(new_tool_context_edit),
             "final_strategy": "summary",
         },
     )

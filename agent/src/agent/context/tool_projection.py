@@ -54,8 +54,15 @@ class ToolProjectionStats:
     image_groups_omitted: int = 0
     cleared: int = 0
     cleared_tokens: int = 0
-    new_edit: ToolContextEditRecord | None = None
-    effective_cleared_result_uuids: tuple[str, ...] = ()
+
+    def clearing_notes(self, edit: ToolContextEditRecord | None = None) -> dict[str, int]:
+        """Combine replayed placeholders with edits in the selected main request."""
+        return {
+            "tool_results_cleared": self.cleared
+            + (len(edit.newly_cleared_result_uuids) if edit else 0),
+            "tool_result_cleared_tokens": self.cleared_tokens
+            + (edit.cleared_tokens if edit else 0),
+        }
 
 
 def _char_budget(token_budget: int) -> int:
@@ -168,37 +175,65 @@ def _cleared_result(message: Message, current_tokens: int) -> tuple[Message, int
     return placeholder, original_tokens
 
 
-def _apply_low_water_edit(
-    projected: list[Message],
-    tool_costs: dict[int, int],
-    prior_ids: set[str],
+def compact_tool_results(
+    history: list[Message],
+    runtime: RuntimeContext,
     *,
-    threshold: int,
     protect_last_history_turn: bool,
-) -> ToolContextEditRecord | None:
-    """按单项估算的差值选择整批替换，达到最小收益后才改写本次视图。"""
+    start: int = 0,
+    end: int | None = None,
+) -> tuple[list[Message], ToolContextEditRecord | None]:
+    """Shrink just one region of an already bounded history during compaction."""
+    projected = history[start:end]
+    if not runtime.tool_result_recovery_available:
+        return projected, None
+    threshold = runtime.budget.trigger_threshold
     high_water = min(
         TOOL_EDIT_HIGH_WATER_MAX_TOKENS,
         max(1, int(threshold * TOOL_EDIT_HIGH_WATER_RATIO)),
     )
+    tool_costs = {}
+    for index, message in enumerate(projected):
+        if message.role != "tool":
+            continue
+        cost = estimate_tokens([message])
+        # The rendered estimator prices images separately.
+        if runtime.request_assessment is not None or runtime.request_estimator is not None:
+            cost -= estimate_attachment_allowance([message])
+        tool_costs[index] = cost
     tokens_before = sum(tool_costs.values())
     if tokens_before <= high_water:
-        return None
+        return projected, None
+
+    # Protection is evaluated against the entire active history. A cut inside
+    # a task can put the user in the prefix and its results in the suffix.
+    current_turn_indices: set[int] = set()
+    if protect_last_history_turn:
+        last_user_index = max(
+            (index for index, message in enumerate(history) if message.role == "user"),
+            default=len(history),
+        )
+        current_turn_indices.update(range(last_user_index + 1, len(history)))
+    protected = current_turn_indices | _recent_historical_tool_indices(
+        history, current_turn_indices
+    )
+    protected_ids = {
+        message.uuid
+        for index, message in enumerate(history)
+        if message.role == "tool"
+        and (
+            index in protected
+            or index < start
+            or (end is not None and index >= end)
+            or not _is_recoverable(message)
+        )
+    }
+    prior = runtime.prior_tool_context_edit
+    prior_ids = set(prior.cleared_result_uuids) if prior else set()
     low_water = min(
         TOOL_EDIT_LOW_WATER_MAX_TOKENS,
         max(1, int(threshold * TOOL_EDIT_LOW_WATER_RATIO)),
     )
-    current_turn_indices: set[int] = set()
-    if protect_last_history_turn:
-        last_user_index = max(
-            (index for index, message in enumerate(projected) if message.role == "user"),
-            default=len(projected),
-        )
-        current_turn_indices.update(index for index in tool_costs if index > last_user_index)
-    protected = current_turn_indices | _recent_historical_tool_indices(
-        projected, current_turn_indices
-    )
-
     # 清理记录按结果身份生效，同一身份在视图中多次出现时仍逐项计费。
     occurrences: dict[str, list[int]] = {}
     for index in tool_costs:
@@ -206,17 +241,11 @@ def _apply_low_water_edit(
     replacements: dict[int, Message] = {}
     newly_cleared: list[str] = []
     tokens_after = tokens_before
-    for index in tool_costs:
-        message = projected[index]
-        if (
-            index in protected
-            or index in replacements
-            or message.uuid in prior_ids
-            or not _is_recoverable(message)
-        ):
+    for uid, positions in occurrences.items():
+        if uid in protected_ids or uid in prior_ids:
             continue
-        newly_cleared.append(message.uuid)
-        for position in occurrences[message.uuid]:
+        newly_cleared.append(uid)
+        for position in positions:
             placeholder, _ = _cleared_result(projected[position], tool_costs[position])
             replacements[position] = placeholder
             # 短结果换成占位符可能反而增加成本。这里只计算低水位，
@@ -227,11 +256,11 @@ def _apply_low_water_edit(
 
     saved = tokens_before - tokens_after
     if not newly_cleared or saved < TOOL_EDIT_MIN_BATCH_TOKENS:
-        return None
+        return projected, None
     for index, replacement in replacements.items():
         projected[index] = replacement
     effective = prior_ids.union(newly_cleared)
-    return ToolContextEditRecord(
+    return projected, ToolContextEditRecord(
         cleared_result_uuids=tuple(
             projected[i].uuid for i in tool_costs if projected[i].uuid in effective
         ),
@@ -262,12 +291,9 @@ def project_tool_results(
     runtime: RuntimeContext,
     *,
     emergency: bool = False,
-    protect_last_history_turn: bool = True,
-    allow_new_edit: bool = True,
-    additional_cleared_result_uuids: tuple[str, ...] = (),
     assemble: Callable[[list[Message]], list[Message]] | None = None,
 ) -> tuple[list[Message], ToolProjectionStats]:
-    """限制 tool result 视图，并对陈旧可恢复结果执行高/低水位清理。"""
+    """重放已提交的占位并限制单条正文和图片，普通投影不新增批量清理。"""
     threshold = runtime.budget.trigger_threshold
     per_result_cap = max(
         MIN_TOOL_RESULT_TOKENS,
@@ -278,10 +304,7 @@ def project_tool_results(
         if runtime.prior_tool_context_edit is not None
         else set()
     )
-    prior_ids.update(additional_cleared_result_uuids)
     projected = list(messages)
-    can_clear = allow_new_edit and runtime.tool_result_recovery_available
-    tool_costs: dict[int, int] = {}
     cleared = cleared_tokens = truncated = 0
     for index, message in enumerate(messages):
         if message.role != "tool":
@@ -300,34 +323,6 @@ def project_tool_results(
                 original_tokens=tokens,
             )
             truncated += 1
-            if can_clear:
-                tokens = estimate_tokens([projected[index]])
-        if can_clear:
-            # With a rendered estimator, the full request prices the images
-            # separately. Otherwise keep the conservative unrendered fallback.
-            if runtime.request_assessment is not None or runtime.request_estimator is not None:
-                tokens -= estimate_attachment_allowance([projected[index]])
-            tool_costs[index] = tokens
-
-    new_edit: ToolContextEditRecord | None = None
-    if can_clear:
-        new_edit = _apply_low_water_edit(
-            projected,
-            tool_costs,
-            prior_ids,
-            threshold=threshold,
-            protect_last_history_turn=protect_last_history_turn,
-        )
-    if new_edit is not None:
-        cleared += len(new_edit.newly_cleared_result_uuids)
-        cleared_tokens += new_edit.cleared_tokens
-        effective_ids = new_edit.cleared_result_uuids
-    else:
-        effective_ids = tuple(
-            message.uuid
-            for message in messages
-            if message.role == "tool" and message.uuid in prior_ids
-        )
 
     projected, image_groups_omitted = bound_tool_images(
         projected, runtime=runtime, assemble=assemble
@@ -370,8 +365,6 @@ def project_tool_results(
         image_groups_omitted=image_groups_omitted,
         cleared=cleared,
         cleared_tokens=cleared_tokens,
-        new_edit=new_edit,
-        effective_cleared_result_uuids=effective_ids,
     )
 
 

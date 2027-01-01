@@ -8,7 +8,7 @@ sizes; request/message/tool content never leaves the request hook.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Any, Literal
 
@@ -24,6 +24,26 @@ ProviderRequestRelation = Literal[
     "rebase",
     "unavailable",
 ]
+
+CacheKeySendState = Literal["sent_with_key", "sent_without_key", "not_sent", "unknown"]
+
+
+@dataclass
+class CacheKeyDelivery:
+    """One attempt's evidence, shared only with that attempt's transport worker."""
+
+    state: CacheKeySendState = "not_sent"
+
+    def confirmed(self, key_in_body: bool | None) -> None:
+        if key_in_body is None:
+            self.state = "unknown"
+        else:
+            self.state = "sent_with_key" if key_in_body else "sent_without_key"
+
+
+def has_prompt_cache_key(body: dict[str, Any]) -> bool:
+    key = body.get("prompt_cache_key")
+    return isinstance(key, str) and bool(key.strip())
 
 
 def _canonical_json_bytes(value: Any) -> bytes:
@@ -77,6 +97,8 @@ class ProviderRequestWitness:
     request_bytes: int
     contributor_mapping_precision: str = "generic"
     version: int = _WITNESS_VERSION
+    # Ephemeral observation only. Legacy/restored witnesses contain no delivery evidence.
+    cache_key_in_body: bool | None = field(default=None, compare=False)
 
     def __repr__(self) -> str:
         return (
@@ -220,7 +242,9 @@ def witness_from_body(
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         parsed = None
+    cache_key_in_body = None
     if isinstance(parsed, dict):
+        cache_key_in_body = has_prompt_cache_key(parsed)
         for candidate in ("messages", "input"):
             value = parsed.get(candidate)
             if isinstance(value, list):
@@ -252,6 +276,7 @@ def witness_from_body(
         envelope_digest=envelope_digest,
         request_digest=_digest("provider-request-body", body),
         request_bytes=len(body),
+        cache_key_in_body=cache_key_in_body,
     )
 
 
@@ -270,6 +295,9 @@ class ProviderRequestCapture:
         from .call_observation import current_call
 
         self._call_observation = current_call.get()
+        self._delivery = (
+            self._call_observation.cache_key_delivery if self._call_observation else None
+        )
         self._provider_id = provider_id
         self._transport = transport
         self._transform_identity = transform_identity
@@ -285,6 +313,9 @@ class ProviderRequestCapture:
         self.witness: ProviderRequestWitness | None = None
 
     def observe(self, request: httpx.Request) -> None:
+        if self._delivery is not None:
+            # A request hook runs before the write, which might never complete.
+            self._delivery.state = "unknown"
         if self._call_observation is not None:
             self._call_observation.sent()
         witness = witness_from_body(
@@ -311,6 +342,11 @@ class ProviderRequestCapture:
 
     async def observe_async(self, request: httpx.Request) -> None:
         self.observe(request)
+
+    async def response_received(self, response: httpx.Response) -> None:
+        # HTTP status errors are also responses to a sent request.
+        if self._delivery is not None:
+            self._delivery.confirmed(self.witness.cache_key_in_body if self.witness else None)
 
 
 __all__ = [

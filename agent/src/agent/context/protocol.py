@@ -54,6 +54,7 @@ class CompactionControl:
     summary_reuse_key: str = ""
     summary_output_retry_used: bool = False
     summary_transient_retry_used: bool = False
+    summary_tool_results_cleared: int = 0
     omitted_turns: tuple[tuple[str, ...], ...] = ()
     # Consult business evidence only after a verified summary input refusal.
     read_active_events: Callable[[], list[Event]] | None = None

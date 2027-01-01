@@ -36,6 +36,7 @@ from llm_providers import (
 
 from .test_context_summarizing import _FakeLLM, _make_conversation, _seed_turns
 from .test_context_task_compaction import SummaryModel, _runtime
+from .test_tool_result_context_edit import _tool_batch
 
 
 def _provider_error(code: str = "context_length_exceeded") -> LLMError:
@@ -109,6 +110,75 @@ def _build(history: list[Message], runtime: RuntimeContext) -> BuildResult:
     return SummarizingContextManager().build_messages(
         history, "system", new_user_input="只核实进度，不要发布。", runtime=runtime
     )
+
+
+def _tool_scenario(model: SummaryModel) -> tuple[list[Message], RuntimeContext]:
+    # 66k of old tool results crosses the full 64k trigger. Cleaning five
+    # before the budget check would incorrectly bypass summarization.
+    history = [Message(role="user", content="look up results", uuid="search")]
+    for index in range(8):
+        history.extend(_tool_batch(index, index, size=11_000))
+    history.append(Message(role="user", content="newer turn", uuid="recent"))
+    runtime = _runtime(model, Message(role="user", uuid="goal", content="只核实进度，不要发布。"))
+    runtime.tool_result_recovery_available = True
+    return history, runtime
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_summary_sees_original_tool_evidence_until_input_is_rejected(refused: bool) -> None:
+    model = SummaryModel(context_window=80_000, outcomes=[_provider_error()] if refused else [])
+    history, runtime = _tool_scenario(model)
+    original = copy.deepcopy(history)
+
+    result = _build(history, runtime)
+
+    assert history == original
+    assert result.new_compaction and result.new_compaction.retained_from_uuid == "recent"
+    assert result.new_tool_context_edit is None
+    assert len(model.requests) == 1 + int(refused)
+    first = model.requests[0].messages[1]["content"]
+    assert all(m.content in first for m in history if m.role == "tool")
+    assert "tool result cleared" not in first
+    if refused:
+        retry = model.requests[1].messages[1]["content"]
+        assert len(retry) < len(first)
+        assert retry.count("tool result cleared") == 5
+        for index in range(8):
+            assert f"result_ref=result-{index}" in retry
+            assert (f"result-{index}-xxxx" in retry) == (index >= 5)
+        assert result.notes["summary_input"] == "trimmed_prefix"
+        assert result.notes["summary_tool_results_cleared"] == 5
+
+
+@pytest.mark.parametrize(
+    ("reason", "attempts"),
+    [
+        ("summary_context_window_exceeded", 1),
+        ("source_changed", 1),
+        ("summary_input_too_large", 2),
+    ],
+)
+def test_failed_tool_retry_never_commits_or_skips_unverified_turns(
+    reason: str, attempts: int
+) -> None:
+    errors: list[str | Exception] = [_provider_error(), _provider_error()]
+    if reason == "summary_context_window_exceeded":
+        errors = [LLMContextWindowError("local estimate")]
+    model = SummaryModel(context_window=80_000, outcomes=errors)
+    history, runtime = _tool_scenario(model)
+    original = copy.deepcopy(history)
+    control = runtime.compaction_control
+    assert control is not None
+    if reason == "source_changed":
+        control.validate_source = lambda: len(model.requests) < 1
+
+    with pytest.raises(ContextCompactionUnavailableError) as caught:
+        _build(history, runtime)
+
+    assert caught.value.reason == reason
+    assert len(model.requests) == control.summary_requests == attempts
+    assert not control.summary_text and not control.omitted_turns
+    assert history == original
 
 
 @pytest.mark.parametrize("materialized", [False, True])

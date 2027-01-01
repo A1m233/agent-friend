@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from functools import cached_property
+from hashlib import sha256
 from typing import Any, cast
 
 import litellm
@@ -600,8 +601,18 @@ class LLMClient:
             previous_request_witness = request.control.previous_request_witness
             transcript_item_domains = request.control.transcript_item_domains
             control = request.control
-            if request.cache_key and uses_kimi_stream_transport(self.spec):
-                overrides.setdefault("prompt_cache_key", request.cache_key)
+            if request.cache_key and "prompt_cache_key" not in self.spec.defaults:
+                route = self.spec.responses
+                if route is not None and route.parameter_profile == "openai":
+                    # This key follows the conversation, never its socket or response ID.
+                    key = sha256(
+                        b"agent-friend:responses-cache-key:v1\0" + request.cache_key.encode()
+                    ).hexdigest()
+                    overrides.setdefault("prompt_cache_key", key)
+                elif (route is not None and route.parameter_profile == "kimi") or (
+                    route is None and uses_kimi_stream_transport(self.spec)
+                ):
+                    overrides.setdefault("prompt_cache_key", request.cache_key)
         else:
             messages = request
             control = ModelCallControl()
@@ -669,6 +680,7 @@ class LLMClient:
         """Attach and emit exactly one observation per logical stream call."""
 
         started = time.perf_counter()
+        call = current_call.get()
         observation_emitted = False
         try:
             for event in upstream:
@@ -676,6 +688,8 @@ class LLMClient:
                     yield event
                     continue
                 diagnostics = event.diagnostics or LLMResponseDiagnostics()
+                if call is not None:
+                    diagnostics = replace(diagnostics, cache_key_present=call.cache_key_present)
                 try:
                     observation = build_prompt_cache_observation(
                         requested_model=self.spec.model,
@@ -699,17 +713,24 @@ class LLMClient:
             try:
                 failed_usage = getattr(exc, "usage", None)
                 failed_diagnostics = getattr(exc, "diagnostics", None)
+                if not isinstance(failed_diagnostics, LLMResponseDiagnostics):
+                    failed_diagnostics = LLMResponseDiagnostics()
+                if call is not None:
+                    delivery = call.cache_key_delivery
+                    failed_diagnostics = replace(
+                        failed_diagnostics,
+                        cache_key_present=call.cache_key_present,
+                        cache_key_send_state=(
+                            delivery.state if delivery else failed_diagnostics.cache_key_send_state
+                        ),
+                    )
                 observation = build_prompt_cache_observation(
                     requested_model=self.spec.model,
                     provider_id=_provider_id_for_spec(self.spec),
                     message_count=len(messages),
                     tool_count=len(tools or []),
                     usage=failed_usage if isinstance(failed_usage, LLMUsage) else None,
-                    diagnostics=(
-                        failed_diagnostics
-                        if isinstance(failed_diagnostics, LLMResponseDiagnostics)
-                        else None
-                    ),
+                    diagnostics=failed_diagnostics,
                     control=control,
                     total_elapsed_ms=round((time.perf_counter() - started) * 1000),
                     status="interrupted" if isinstance(exc, ModelSamplingInterrupted) else "failed",

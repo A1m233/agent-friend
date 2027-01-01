@@ -9,7 +9,7 @@ import pytest
 from agent.attachments import AttachmentRef
 from agent.context import ContextInputTooLargeError, FifoContextManager, SummarizingContextManager
 from agent.context.image_history import image_cut, inline_bytes
-from agent.context.tool_projection import bound_tool_images, project_tool_results
+from agent.context.tool_projection import bound_tool_images, compact_tool_results
 from agent.messages import Message
 from llm_providers.multimodal.tool_images import ImageHistoryLimits
 
@@ -78,5 +78,5 @@ def test_small_images_do_not_trigger_text_only_cleanup_on_measured_routes() -> N
     history = [replace(_tool(i, size=20), images=(IMAGE,)) for i in range(50)]
     runtime = _runtime()
     runtime.request_estimator = lambda _: 60_000
-    projected, stats = project_tool_results(history, runtime, protect_last_history_turn=False)
-    assert projected == history and not stats.new_edit
+    projected, edit = compact_tool_results(history, runtime, protect_last_history_turn=False)
+    assert projected == history and edit is None

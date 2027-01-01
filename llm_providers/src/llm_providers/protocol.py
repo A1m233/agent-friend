@@ -44,6 +44,10 @@ class ModelCallTraceContext:
     comparison_precision: str = "unavailable"
     comparison: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
     adapter_trace: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
+    # A diagnostic baseline is independent of the attempt used for transport retries.
+    comparison_witness: ProviderRequestWitness | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)

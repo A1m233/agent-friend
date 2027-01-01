@@ -29,6 +29,12 @@
 
 暂停联系允许继续探索，但会取消来自内心会话的待投递内容，阻止新分享。暂停活动或关闭还会请求取消当前运行和审批。已写入的消息保留，在途外发仍须核对回执。两类暂停可单独恢复或到期，恢复活动会把下次机会设为当前时间。删除内心会话后，[关联清理][py:CompanionshipStore.forget_session]清空活动状态并关闭自主陪伴。
 
+## 如何判断相邻唤醒的前缀是否连续？
+
+只有内心会话中的陪伴触发才进入[跨唤醒比较][py:PromptCacheTraceTracker.comparison_for]。首请求与同一会话上次唤醒最后有效的主请求比较，工具续轮优先比较本次运行内的请求。重启后复用通过完整性校验的请求指纹。缺少可信来源或指纹时报告无法比较，不借用普通用户轮、摘要或记忆抽取的请求。
+
+查看 `cross_companionship_wake` 下的前缀关系和首个差异，再看[传输与缓存读数][providers]。重试的上一尝试留在 `raw_final_wire_relation`。完整重发仍可能是严格追加，连续两次缓存读取为零也可以核对前缀。比较结果只用于诊断。见[跨唤醒与重启回归][wake-cache-tests]。
+
 ## 内心活动能看到什么，哪些内容会被记住？
 
 - **最近变化。** [会话变化快照][py:capture_changes]以已确认的上次概览为界，排除内心和定时任务会话。首次概览可展示旧消息预览，新增计数从零开始。索引重建后尽量按原消息定位，历史改写或边界无法核实时标记 `history_changed`，新增数量未知。[唤醒概览][py:prepare_wake_overview]只从有新增业务对话的预览提取召回线索，排除 AF 自己主动发出的预览。
@@ -128,6 +134,9 @@
 [py:test_editor_candidate_keeps_session_base_revision_after_external_edit]: ../../../agent_bridge/tests/test_persona_routes.py
 [py:test_strategy_segment_persists_after_persona_switch]: ../../../agent/tests/test_system_prompt_integration.py
 [wake-tests]: ../../../agent/tests/test_companionship_state.py
+[wake-cache-tests]: ../../../agent/tests/test_companionship_cache_trace.py
+[py:PromptCacheTraceTracker.comparison_for]: ../../../agent/src/agent/prompt_cache_trace.py
+[providers]: providers.md
 [runtime-tests]: ../../../agent_bridge/tests/test_companionship_runtime.py
 [read-tests]: ../../../agent/tests/test_conversation_access.py
 [py:test_completed_inner_observation_enters_shared_memory_without_another_user_turn]: ../../../agent/tests/test_memory_feed.py

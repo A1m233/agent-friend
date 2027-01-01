@@ -1713,17 +1713,10 @@ class SessionManager:
             and restored.commit is not None
             and restored.commit.final_wire_witness is not None
         ):
-            cache_diagnostics = restored.commit.cache_diagnostics or {}
-            lineage = cache_diagnostics.get("cross_turn_lineage")
-            lineage = lineage if isinstance(lineage, dict) else {}
-            input_tokens = lineage.get("input_tokens")
-            response_model = cache_diagnostics.get("response_model") or lineage.get(
-                "response_model"
-            )
-            trace_tracker.restore_exact_witness(
+            trace_tracker.restore_committed_witness(
                 restored.commit.final_wire_witness,
-                input_tokens=input_tokens if isinstance(input_tokens, int) else None,
-                response_model=(response_model if isinstance(response_model, str) else None),
+                restored.commit.cache_diagnostics or {},
+                inner_world=session.origin_kind == "inner_world",
             )
         recorder = recovery_recorder or SessionRolloutRecorder(
             store=self._store,

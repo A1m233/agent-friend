@@ -202,10 +202,52 @@ def test_resident_transport_survives_tools_and_reconstructed_turns(runtime: _Run
     list(manager.start_conversation(manager.open(sid)).stream("after eviction"))
     assert model.previous[-1] is None
     assert str(model.frames[-1]["input"]).count("data:image/") == 1
+    keys = [frame["prompt_cache_key"] for frame in model.frames]
+    assert keys[0] and sid not in keys[0]
+    assert keys[0] == keys[1] == keys[2] == keys[4] == keys[5] != keys[3]
     manager.delete(other)
     model.channels[1].close.assert_called_once()
     manager.close()
     model.channels[2].close.assert_called_once()
+
+
+def test_cold_companionship_wake_sends_full_history_with_same_key(runtime: _Runtime) -> None:
+    manager, model, _, probe = runtime
+    sid = manager.create(
+        persona="default",
+        persona_id=BUILTIN_DEFAULT_PERSONA_ID,
+        model=_DEFAULT,
+        origin_kind="inner_world",
+    ).session_id
+
+    def wake(run_id: str) -> None:
+        conversation = manager.start_conversation(manager.open_for_execution(sid), allow_inner=True)
+        list(
+            conversation.dispatch_system_turn(
+                source_kind="companionship",
+                system_prompt_addendum="Check recent changes",
+                tool_mode="normal",
+                presentation="none",
+                run_id=run_id,
+            )
+        )
+
+    model.invoke_tool = True
+    wake("first")
+    assert probe.calls == 1
+    assert manager.release_idle_runtime(sid, manager.resident_states()[sid])
+    wake("second")
+    assert model.previous == [None, "response-1", None]
+    keys = {frame["prompt_cache_key"] for frame in model.frames}
+    assert len(keys) == 1 and all(key and sid not in key for key in keys)
+    session = manager.open_for_execution(sid)
+    event = next(e for e in reversed(session.events) if e.type == "assistant_message")
+    observation = event.meta["context_usage"]["cache_diagnostics"]["observation"]
+    structure = observation["structure"]
+    assert structure["transport_mode"] == "ws_full"
+    assert structure["comparison_scope"] == "cross_companionship_wake"
+    assert structure["cross_turn_relation"] == "strict_extension"
+    assert structure["lost_prefix_items"] == 0
 
 
 @pytest.mark.parametrize("boundary", ["assistant_completed", "tool_call_received"])

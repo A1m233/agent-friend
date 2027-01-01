@@ -30,7 +30,12 @@ class ResponsesSource:
             api_key=spec.api_key,
             base_url=spec.api_base or spec.responses.api_base,
             max_retries=0,
-            http_client=httpx.AsyncClient(event_hooks={"request": [self.capture.observe_async]}),
+            http_client=httpx.AsyncClient(
+                event_hooks={
+                    "request": [self.capture.observe_async],
+                    "response": [self.capture.response_received],
+                }
+            ),
         )
         self.request = request
         self.response: Any = None

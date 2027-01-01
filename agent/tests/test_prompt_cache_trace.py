@@ -325,7 +325,7 @@ def test_non_user_run_does_not_displace_last_user_turn_anchor() -> None:
         cache_state="reported_zero",
         run_id="user-run-a",
         witness=user_witness,
-        user_turn=True,
+        source="user",
     )
 
     system_messages = [{"role": "user", "content": "system-triggered turn"}]
@@ -335,7 +335,7 @@ def test_non_user_run_does_not_displace_last_user_turn_anchor() -> None:
         cache_state="reported_zero",
         run_id="system-run",
         witness=_witness(system_messages),
-        user_turn=False,
+        source="system",
     )
 
     next_user = _begin(
@@ -346,6 +346,76 @@ def test_non_user_run_does_not_displace_last_user_turn_anchor() -> None:
 
     assert comparison.scope == "cross_user_turn"
     assert comparison.previous_witness == user_witness
+    assert next_user.first_divergence_index == 0  # Compared to the intervening system call.
+    assert comparison.first_divergence_index is None
+    assert comparison.first_divergence_role is None
+
+
+def test_wake_comparisons_do_not_cross_sources_or_reuse_an_old_witness() -> None:
+    tracker = PromptCacheTraceTracker()
+    messages = [{"role": "user", "content": "PRIVATE_WAKE"}]
+    trace = _begin(tracker, messages)
+    witness = _witness(messages)
+    user_messages = [{"role": "user", "content": "private user turn"}]
+    user_witness = _witness(user_messages)
+    tracker.finish(
+        _begin(tracker, user_messages),
+        cache_state="reported_zero",
+        run_id="user",
+        witness=user_witness,
+    )
+    first = tracker.comparison_for(trace, run_id="wake-1", source="companionship")
+    assert first.comparison_witness is None and first.unavailable_reason
+    durable = tracker.finish(
+        trace,
+        cache_state="unavailable",
+        run_id="wake-1",
+        source="companionship",
+        witness=witness,
+        input_tokens=100,
+    )
+    assert durable["comparison_source"] == "companionship"
+    assert "cross_turn_lineage" not in durable
+    assert "PRIVATE_WAKE" not in json.dumps(durable)
+    assert "transcript_item_digests" not in json.dumps(durable)
+    assert tracker.comparison_for(trace, run_id="user-2").previous_witness == user_witness
+    second = tracker.comparison_for(trace, run_id="wake-2", source="companionship")
+    assert second.previous_witness is None and second.comparison_witness == witness
+    assert second.previous_input_tokens == 100
+    tracker.finish(trace, cache_state="unavailable", run_id="wake-2", source="companionship")
+    third = tracker.comparison_for(trace, run_id="wake-3", source="companionship")
+    assert third.precision == "unavailable"
+    assert third.comparison_witness is None and third.unavailable_reason
+
+
+@pytest.mark.parametrize("source", [None, "system", "companionship"])
+def test_restore_cannot_assume_an_unlabelled_or_system_witness_is_a_user_turn(
+    source: str | None,
+) -> None:
+    tracker = PromptCacheTraceTracker()
+    messages = [{"role": "user", "content": "wake"}]
+    witness = _witness(messages)
+    diagnostics = {"comparison_source": source} if source else {}
+    tracker.restore_committed_witness(witness, diagnostics, inner_world=False)
+    trace = _begin(tracker, messages)
+    assert tracker.comparison_for(trace, run_id="user").previous_witness is None
+    wake = tracker.comparison_for(trace, run_id="wake", source="companionship")
+    assert wake.precision == "unavailable"
+    tracker.restore_committed_witness(
+        witness, {"cross_turn_lineage": {"version": 1, "input_tokens": 42}}, inner_world=False
+    )
+    legacy = tracker.comparison_for(trace, run_id="user")
+    assert legacy.previous_witness == witness and legacy.previous_input_tokens == 42
+
+
+def test_legacy_inner_commit_without_wake_provenance_is_unavailable() -> None:
+    tracker = PromptCacheTraceTracker()
+    messages = [{"role": "user", "content": "legacy wake"}]
+    tracker.restore_committed_witness(_witness(messages), {}, inner_world=True)
+    trace = _begin(tracker, messages)
+    wake = tracker.comparison_for(trace, run_id="wake", source="companionship")
+    assert wake.precision == "unavailable" and wake.unavailable_reason
+    assert tracker.comparison_for(trace, run_id="user").previous_witness is None
 
 
 def test_skill_snapshot_change_is_classified_in_tools_domain() -> None:

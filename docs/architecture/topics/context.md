@@ -16,12 +16,12 @@
 
 ## 为什么模型只看到部分工具结果？
 
-[默认摘要策略][py:SummarizingContextManager.stream_build_messages]先折叠已验证的旧摘要，再处理仍在历史里的工具结果。以下处理可以分别发生。
+[默认摘要策略][py:SummarizingContextManager.stream_build_messages]先折叠已验证的旧摘要，重放已采纳的清理记录，再评估整包预算。正常续轮不会仅因工具结果累计超过 64,000 tokens 就替换旧正文。达到整体压缩条件时直接进入压缩，保留原有摘要来源。
 
 | 现象 | 触发条件和可核对的事实 |
 | --- | --- |
 | 只见结果首尾或旧图被移除 | [结果投影][py:project_tool_results]对过长的无图结果截去中段。[历史图片预算][py:image_cut]按内联体积和提供方明确的请求上限控制，成组移出旧图，保留最新完整组和旧结果的文字、引用。 |
-| 旧正文换成带 `result_ref` 的占位 | 工具结果的估算总量超过高水位时，从旧到新选择可恢复结果，目标是回落到低水位。保护续轮最后一条用户角色消息后的结果、[最近几批历史结果][py:_recent_historical_tool_indices]和固定保留项。只有恢复工具可用且整批节省足够时才新增清理记录。固定保留项仍受单条长度限制。 |
+| 旧正文换成带 `result_ref` 的占位 | 确定摘要范围后，[保留区清理][py:compact_tool_results]只对该区评估高低水位和整批收益。按切分前的完整历史保护当前轮、[最近三个历史批次][py:_recent_historical_tool_indices]、固定保留和不可恢复的结果。只有恢复工具可用且收益足够时才提出新的清理记录。固定保留项仍受单条长度限制。 |
 | 成功命令的诊断字段变少 | 恢复工具已注册时，[命令投影][py:project_successful_command]只精简符合条件的缓冲模式成功退出结果，保留输出、状态和恢复引用。执行失败或有丢失字节时跳过这项精简。 |
 
 工具截图按包含 Base64 填充和前缀的体积计量。通常超过 25 MiB 后集中降至 15 MiB 以内，最新完整组可单独超过软目标。提供方明确的请求上限另行生效，用户附件占用容量但不会作为工具图被移出。支持工具图的路由对新增的内联图片做[尺寸估算][py:estimate_inline_image_tokens]，尺寸不可用时保留原估值。完整请求超预算时，先[尝试释放旧图][py:relieve_image_pressure]再进入摘要或整轮裁剪。见[历史图片回归][history-image-tests]。
@@ -36,7 +36,7 @@
 
 [摘要请求][py:_summarize_prefix]从当前有效窗口一次提交选定前缀的完整转录。保留已有摘要，跳过仅供模型使用的临时项，目标来源单列。摘要要保留多长与生成时能用多少输出额度[分别计算][summary-budget]。只接纳[完整终态正文][py:generate_summary]。短暂网络或服务故障可重试一次，输出耗尽且还有增量空间时可扩大一次输出额度。首次请求和所有重试合计最多四次，主请求收紧预算时继续使用剩余额度。
 
-只有提供方[明确拒绝本次摘要输入][py:summary_input_rejected]时，才检查[最早一轮能否省略][py:oldest_safe_turn]。每次拒绝最多移除一个有独立完成证据、无关联操作和引用的普通问答，核对完整转录确实缩短后再试。遇到需要保护的轮次就停，不越过它继续找。主请求超限、估算过大、错误类别未知和[缺少拒绝证据][py:test_capacity_error_stops_after_one_call_without_fallback]都不能触发省略。
+只有提供方[明确拒绝本次摘要输入][py:summary_input_rejected]时，才尝试在摘要重试中缩减可恢复的工具正文，保留调用与结果引用。这次替换只影响发给摘要模型的转录，不会在主历史里发布清理记录。没有合适结果或重试仍遭拒时，按[最早一轮能否省略][py:oldest_safe_turn]判断，每次最多移除一个有独立完成证据、无关联操作和引用的普通问答。转录必须缩短，所有重试共用原有次数限制。遇到需要保护的轮次就停。主请求超限、估算过大、错误类别未知和[缺少拒绝证据][py:test_capacity_error_stops_after_one_call_without_fallback]都不能触发摘要输入缩减。
 
 普通对话带有任务压缩控制，压缩失败会保留历史并返回原因。[默认工厂][py:default_context_manager]还为其他摘要路径配置先进先出的裁剪策略。[兜底检查][py:SummarizingContextManager._fallback_result]会拒绝丢掉整轮或省略工具结果的候选。
 
@@ -67,6 +67,7 @@
 [memory]: memory.md
 [py:_recent_historical_tool_indices]: ../../../agent/src/agent/context/tool_projection.py
 [py:project_tool_results]: ../../../agent/src/agent/context/tool_projection.py
+[py:compact_tool_results]: ../../../agent/src/agent/context/tool_projection.py
 [py:project_successful_command]: ../../../agent/src/agent/context/command_projection.py
 [py:ToolResultRecoveryTool.invoke]: ../../../agent/src/agent/tools/builtin/tool_result_recovery/tool.py
 [projection-tests]: ../../../agent/tests/test_tool_result_context_edit.py

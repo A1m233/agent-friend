@@ -217,6 +217,10 @@ class Execution:
     ) -> Iterator[ConversationEvent]:
         """Execute a tool-enabled turn, preserving the source of its initiating event."""
         autonomous = trigger is not None and trigger.source_kind == "companionship"
+        if trigger is None:
+            self.run.comparison_source = "user"
+        elif autonomous and self._session.origin_kind == "inner_world":
+            self.run.comparison_source = "companionship"
         skill_enabled = trigger is None or autonomous
         self._prepare_history()
         turn_attachments = list(attachments or [])
@@ -506,7 +510,6 @@ class Execution:
                 context=tool_run_context,
                 progress=no_progress,
                 current_turn_start_idx=turn_start_idx,
-                user_turn=trigger is None,
                 cancel_check=cancel_check,
             )
         finally:
