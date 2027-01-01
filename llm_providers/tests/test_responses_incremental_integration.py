@@ -13,9 +13,14 @@ from typing import Any, Literal
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer as LocalServer
-from llm_providers.errors import LLMTransientProviderError, ModelSamplingInterrupted
+from llm_providers.errors import (
+    LLMNetworkError,
+    LLMTransientProviderError,
+    ModelSamplingInterrupted,
+)
 from llm_providers.responses.session import ResponsesRun, ResponsesSession
 from llm_providers.spec import ProviderSpec, ResponsesRoute
+from llm_providers.stream_events import LLMTransportDiagnostic
 from llm_providers.transport_health import TransportHealth
 
 from llm_providers import (
@@ -72,6 +77,7 @@ class _Gateway:
         self.output: list[Item] = [_message("ok")]
         self.fault: Literal["reject", "drop", "expired", "cooldown", "hold"] | None = None
         self.holding = asyncio.Event()
+        self.drop_http = False
         self.interrupted_events: list[Item] = []
         self.prelude: list[Item] = []
 
@@ -121,6 +127,10 @@ class _Gateway:
         raw = await request.read()
         body = json.loads(raw)
         self.received.append(_Received(None, body, len(raw), body["input"]))
+        if self.drop_http:
+            assert request.transport is not None
+            request.transport.abort()
+            return web.Response()
         return web.Response(
             text=f"data: {json.dumps(self.completed())}\n\ndata: [DONE]\n\n",
             content_type="text/event-stream",
@@ -204,10 +214,18 @@ async def session(gateway: _Gateway) -> AsyncIterator[ResponsesSession]:
 
 
 async def _ask(
-    client: LLMClient, run: ResponsesRun, history: list[Item], *, commit: bool = True
+    client: LLMClient,
+    run: ResponsesRun,
+    history: list[Item],
+    *,
+    commit: bool = True,
+    cache_key: str | None = None,
 ) -> LLMTurnDone:
     request = ModelRequest(
-        messages=history, tools=TOOLS, control=ModelCallControl(responses_run=run, retry_limit=1)
+        messages=history,
+        tools=TOOLS,
+        cache_key=cache_key,
+        control=ModelCallControl(responses_run=run, retry_limit=1),
     )
     events = await asyncio.to_thread(lambda: list(client.stream(request)))
     (done,) = (event for event in events if isinstance(event, LLMTurnDone))
@@ -216,6 +234,87 @@ async def _ask(
         history.extend(done.assistant_turn.to_openai_messages())
         run.commit()
     return done
+
+
+async def test_cache_key_survives_reconnect_restart_and_http_fallback(
+    gateway: _Gateway, session: ResponsesSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="llm_providers")
+    history: list[Item] = []
+    internal_key = "private-session-214"
+
+    async def turn(
+        owner: ResponsesSession, transport: Literal["auto", "http"] = "auto"
+    ) -> str | None:
+        history.append({"role": "user", "content": "continue"})
+        run = owner.begin_run()
+        result = await _ask(gateway.client(transport), run, history, cache_key=internal_key)
+        run.finish()
+        assert result.diagnostics is not None
+        assert result.diagnostics.cache_key_present is True
+        assert result.diagnostics.cache_key_send_state == "sent_with_key"
+        return result.diagnostics.transport_mode
+
+    assert await turn(session) == "ws_full"
+    assert await turn(session) == "ws_incremental"
+    assert gateway.socket is not None
+    await gateway.socket.close()
+    assert await turn(session) == "ws_full"
+    await asyncio.to_thread(session.close)
+
+    restored = ResponsesSession()
+    try:
+        assert await turn(restored) == "ws_full"
+        assert await turn(restored, "http") == "http"
+        gateway.fault = "drop"
+        assert await turn(restored) == "http_fallback"
+    finally:
+        await asyncio.to_thread(restored.close)
+
+    keys = {r.body["prompt_cache_key"] for r in gateway.received}
+    assert len(keys) == 1
+    (key,) = keys
+    assert key and internal_key not in key
+    assert internal_key not in caplog.text and key not in caplog.text
+    assert [r.connection for r in gateway.received] == [1, 1, 2, 3, None, 4, None]
+    assert gateway.received[-1].history == gateway.received[-2].history
+
+    fork = ResponsesSession()
+    try:
+        run = fork.begin_run()
+        await _ask(gateway.client("http"), run, history, cache_key="fork-214")
+        run.finish()
+        assert gateway.received[-1].body["prompt_cache_key"] != key
+    finally:
+        await asyncio.to_thread(fork.close)
+
+
+async def test_socket_send_does_not_claim_a_later_http_attempt_was_sent(
+    gateway: _Gateway, session: ResponsesSession
+) -> None:
+    gateway.fault = "drop"
+    gateway.drop_http = True
+    diagnostics: list[LLMTransportDiagnostic] = []
+    run = session.begin_run()
+    request = ModelRequest(
+        messages=[{"role": "user", "content": "continue"}],
+        cache_key="private-session",
+        control=ModelCallControl(
+            responses_run=run, retry_limit=1, diagnostic_callback=diagnostics.append
+        ),
+    )
+    with pytest.raises(LLMNetworkError) as caught:
+        await asyncio.to_thread(lambda: list(gateway.client().stream(request)))
+    run.finish()
+    assert [item.connection for item in gateway.received] == [1, None]
+    assert len({item.body["prompt_cache_key"] for item in gateway.received}) == 1
+    failed = [item for item in diagnostics if item.phase == "request_failed"]
+    assert [(item.attempt, item.transport_mode, item.cache_key_send_state) for item in failed] == [
+        (1, "ws_full", "sent_with_key"),
+        (2, "http_fallback", "unknown"),
+    ]
+    final = getattr(caught.value, "diagnostics", None)
+    assert final is not None and final.cache_key_send_state == "unknown"
 
 
 async def test_three_user_turns_reuse_committed_output_across_clients(
@@ -259,6 +358,8 @@ async def test_three_user_turns_reuse_committed_output_across_clients(
         assert result.diagnostics is not None
         assert result.diagnostics.transport_mode == ("ws_incremental" if index else "ws_full")
         assert result.diagnostics.sent_bytes == received.nbytes
+        assert result.diagnostics.cache_key_present is False
+        assert result.diagnostics.cache_key_send_state == "sent_without_key"
     assert gateway.handshakes == 1
     assert [r.body.get("previous_response_id") for r in gateway.received] == [
         None,
@@ -439,6 +540,8 @@ async def test_handshake_retry_after_does_not_trigger_immediate_http(
         await _ask(gateway.client(), run, [{"role": "user", "content": "hello"}])
     run.finish()
     assert caught.value.retry_after_seconds == 3600
+    diagnostics = getattr(caught.value, "diagnostics", None)
+    assert diagnostics is not None and diagnostics.cache_key_send_state == "not_sent"
     assert gateway.handshakes == 1
     assert not gateway.received
 

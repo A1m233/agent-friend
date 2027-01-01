@@ -91,6 +91,8 @@ def test_transport_attempts_keep_logical_size_and_hide_continuation_ids(
                     "responses",
                     request_bytes=18001,
                     transport_mode="ws_incremental",
+                    cache_key_present=True,
+                    cache_key_send_state="unknown",
                     sent_bytes=371,
                     response_id="private-previous-response",
                 )
@@ -105,6 +107,8 @@ def test_transport_attempts_keep_logical_size_and_hide_continuation_ids(
                     request_bytes=18001,
                     transport_mode="http_fallback",
                     transport_reason="disconnected",
+                    cache_key_present=True,
+                    cache_key_send_state="sent_with_key",
                     sent_bytes=18001,
                     response_id="private-final-response",
                 )
@@ -117,6 +121,8 @@ def test_transport_attempts_keep_logical_size_and_hide_continuation_ids(
                     request_bytes=18001,
                     transport_mode="http_fallback",
                     transport_reason="disconnected",
+                    cache_key_present=True,
+                    cache_key_send_state="sent_with_key",
                     sent_bytes=18001,
                     response_id="private-final-response",
                 ),
@@ -133,6 +139,7 @@ def test_transport_attempts_keep_logical_size_and_hide_continuation_ids(
         (2, "http_fallback", 18001),
     ]
     assert all(e["request_bytes"] == 18001 for e in attempts)
+    assert [e["cache_key_send_state"] for e in attempts] == ["unknown", "sent_with_key"]
     (done,) = [e for e in events if e["event"] == "llm_stream_done"]
     assert done["retry_count"] == 1 and done["transport_reason"] == "disconnected"
     assert done["response_ref"] == attempts[1]["response_ref"] != attempts[0]["response_ref"]
@@ -140,6 +147,8 @@ def test_transport_attempts_keep_logical_size_and_hide_continuation_ids(
     durable = assistant.meta["context_usage"]["cache_diagnostics"]
     assert durable["response_ref"] == done["response_ref"]
     assert durable["transport_mode"] == "http_fallback" and durable["sent_bytes"] == 18001
+    assert durable["cache_key_present"] is done["cache_key_present"] is True
+    assert durable["cache_key_send_state"] == done["cache_key_send_state"] == "sent_with_key"
     assert "private-" not in str(events) + str(durable) + caplog.text
 
 
@@ -171,4 +180,6 @@ def test_failed_transport_preserves_unknown_write_size(
     ]
     assert failed["transport_mode"] == "ws_full" and failed["transport_reason"] == "reconnect"
     assert failed["request_bytes"] == 9000 and failed["sent_bytes"] is None
+    assert failed["cache_key_present"] is None
+    assert failed["cache_key_send_state"] == "unknown"
     assert "private-response" not in str(failed) + caplog.text

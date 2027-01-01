@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from .errors import LLMError, LLMNetworkError, LLMTransientProviderError, ModelSamplingInterrupted
+from .request_witness import CacheKeyDelivery
 from .stream_events import LLMTurnDone
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ class CallObservation:
     timeout_policy: dict[str, Any] | None = None
     business_deadline: bool = False
     business_remaining_seconds: float | None = None
+    cache_key_present: bool | None = None
+    cache_key_delivery: CacheKeyDelivery | None = None
 
     def plan_retry(self, error: LLMError, delay: float) -> None:
         self.retry_plans += 1
@@ -123,6 +126,7 @@ def _new(args: tuple[Any, ...], kwargs: dict[str, Any]) -> CallObservation:
         session_ref=digest(getattr(trace, "session_id", None)),
         run_ref=digest(getattr(trace, "run_id", None)),
         route_ref=digest(route),
+        cache_key_present=bool(getattr(request, "cache_key", None)),
     )
 
 

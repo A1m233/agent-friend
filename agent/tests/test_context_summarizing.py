@@ -875,6 +875,13 @@ def _seed_large_tool_results(
     return result_refs
 
 
+def _seed_tool_compaction_window(session: Session, store: JsonlSessionStore) -> list[str]:
+    # The full request exceeds a 220k window's 176k trigger. Four exchanges
+    # leave a further cut for a reduced-budget retry without splitting tools.
+    _seed_turns(session, store, n=4, size=20_000)
+    return _seed_large_tool_results(session, store, count=8, size=11_000)
+
+
 def _make_conversation(
     tmp_path: Path,
     *,
@@ -1048,20 +1055,22 @@ def test_unsupported_summary_parameter_is_blocked_only_for_same_run_and_model(
 
 
 def test_tool_context_edit_is_committed_and_reused_after_restart(tmp_path: Path) -> None:
-    llm = _FakeLLM(context_window=300_000)
+    llm = _FakeLLM(context_window=220_000)
     conv, session, store = _make_conversation(
         tmp_path,
         fake_llm=llm,
         context_manager=SummarizingContextManager(),
         with_recovery_tool=True,
     )
-    result_refs = _seed_large_tool_results(session, store)
+    result_refs = _seed_tool_compaction_window(session, store)
 
-    assert conv.send("触发低水位清理") == "ok"
+    assert conv.send("压缩后继续核对工具结果") == "ok"
+    assert llm.complete_calls == _count_compactions(session) == 1
+    assert "tool result cleared" not in str(llm.generate_requests[0].messages)
     assert _count_tool_context_edits(session) == 1
     checkpoint = session.latest_tool_context_edit()
     assert checkpoint is not None
-    assert checkpoint.payload["newly_cleared_result_uuids"] == result_refs[:6]
+    assert checkpoint.payload["newly_cleared_result_uuids"] == result_refs[:5]
     assert any(
         f"result_ref={result_refs[0]}" in str(message.get("content", ""))
         for message in llm.received[-1]
@@ -1090,26 +1099,32 @@ def test_tool_context_edit_is_committed_and_reused_after_restart(tmp_path: Path)
     )
 
     assert restarted.send("重启后继续") == "ok"
+    assert llm.complete_calls == _count_compactions(reloaded) == 1
     assert _count_tool_context_edits(reloaded) == 1
     assert any(
         f"result_ref={result_refs[0]}" in str(message.get("content", ""))
         for message in llm.received[-1]
     )
+    recovered = ToolResultRecoveryTool(store).invoke(
+        {"result_ref": result_refs[0], "__agent_friend_current_session_id": reloaded.session_id}
+    )
+    assert not recovered.is_error and "large-0-xxxx" in recovered.text
 
 
 def test_provider_rejection_discards_tool_edit_candidate_before_retry(tmp_path: Path) -> None:
-    llm = _ContextRejectOnceLLM(context_window=300_000)
+    llm = _ContextRejectOnceLLM(context_window=220_000)
     conv, session, store = _make_conversation(
         tmp_path,
         fake_llm=llm,
         context_manager=SummarizingContextManager(),
         with_recovery_tool=True,
     )
-    _seed_large_tool_results(session, store)
+    _seed_tool_compaction_window(session, store)
 
     assert conv.send("provider 拒绝后重建") == "ok"
 
-    assert llm.stream_calls == 2
+    assert llm.stream_calls == llm.complete_calls == 2
+    assert _count_compactions(session) == 1
     assert _count_tool_context_edits(session) == 1
     assert conv.last_context_notes["trigger_reason"] == "provider_context_exceeded"
 

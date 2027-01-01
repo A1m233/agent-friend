@@ -55,7 +55,6 @@ from .protocol import (
     ContextManager,
     PriorSummary,
     RuntimeContext,
-    ToolContextEditRecord,
     assemble_messages,
 )
 from .summary_budget import (
@@ -70,7 +69,12 @@ from .summary_prompt import (
     strip_analysis,
 )
 from .task_compaction import compact_task_history
-from .tool_projection import ToolProjectionStats, project_tool_results, relieve_image_pressure
+from .tool_projection import (
+    ToolProjectionStats,
+    compact_tool_results,
+    project_tool_results,
+    relieve_image_pressure,
+)
 from .turns import preserve_latest_skill_catalog, recent_turn_start_candidates
 
 MAX_CONSECUTIVE_FAILURES = 3
@@ -253,12 +257,10 @@ class SummarizingContextManager:
                     "附件内容超过当前模型的上下文容量，请减少附件后重试。",
                 )
 
-        # 先折叠已摘要的旧段，再对仍活跃的 tool result 做低水位投影；避免重复处理
-        # 已经被 summary 覆盖的巨大结果。
+        # Keep the accepted prefix intact until the complete request needs compaction.
         projected_history, projection = project_tool_results(
             active_history,
             runtime,
-            protect_last_history_turn=new_user_input is None,
             assemble=parts.assemble,
         )
         folded_msgs = parts.assemble(projected_history)
@@ -276,7 +278,6 @@ class SummarizingContextManager:
         if admitted and not force:
             return BuildResult(
                 messages=folded_msgs,
-                new_tool_context_edit=projection.new_edit,
                 notes={
                     "context_strategy": "summarizing",
                     "folded": prior is not None,
@@ -284,8 +285,7 @@ class SummarizingContextManager:
                     "tool_results_truncated": projection.truncated,
                     "tool_results_omitted": projection.omitted,
                     "tool_image_groups_omitted": projection.image_groups_omitted + removed,
-                    "tool_results_cleared": projection.cleared,
-                    "tool_result_cleared_tokens": projection.cleared_tokens,
+                    **projection.clearing_notes(),
                     "final_strategy": "summary" if prior is not None else "full",
                 },
             )
@@ -318,7 +318,6 @@ class SummarizingContextManager:
                 runtime,
                 threshold,
                 projection,
-                projection.new_edit,
                 activity_id,
             )
         except Exception:
@@ -337,7 +336,6 @@ class SummarizingContextManager:
         runtime: RuntimeContext,
         threshold: int,
         projection: ToolProjectionStats,
-        new_tool_context_edit: ToolContextEditRecord | None,
         activity_id: str,
     ) -> BuildResult:
         if runtime.compaction_control is not None:
@@ -347,7 +345,6 @@ class SummarizingContextManager:
                 runtime,
                 has_new_user_input=parts.new_user_input is not None,
                 projection=projection,
-                new_tool_context_edit=new_tool_context_edit,
                 activity_id=activity_id,
                 prompt_version=SUMMARY_PROMPT_VERSION,
                 lineage_tracker=self._prompt_cache_lineage,
@@ -360,7 +357,12 @@ class SummarizingContextManager:
             return self._fallback_result(history, parts, runtime, reason="nothing_to_compact")
 
         older = history[:cut]
-        tail = history[cut:]
+        tail, new_tool_context_edit = compact_tool_results(
+            history,
+            runtime,
+            start=cut,
+            protect_last_history_turn=parts.new_user_input is None,
+        )
         # A summary cannot repair an over-budget mandatory tail. Check the same
         # retained catalog/dynamic projection before spending a model call.
         retained = preserve_latest_skill_catalog(history, tail)
@@ -499,8 +501,7 @@ class SummarizingContextManager:
         self._consecutive_failures = 0
         summary_uuid = str(uuid4())
         summary_msg = summary_message(summary, summary_uuid, activity_id)
-        retained_tail = preserve_latest_skill_catalog(history, tail)
-        msgs = parts.assemble([summary_msg, *retained_tail])
+        msgs = parts.assemble([summary_msg, *retained])
         assessment = assess_request_budget(msgs, runtime)
         if assessment.unknown_components:
             raise ContextCompactionUnavailableError(
@@ -549,8 +550,7 @@ class SummarizingContextManager:
                 "summary_input_chars": sum(len(item["content"]) for item in request_messages),
                 "tool_results_truncated": projection.truncated,
                 "tool_results_omitted": 0,
-                "tool_results_cleared": projection.cleared,
-                "tool_result_cleared_tokens": projection.cleared_tokens,
+                **projection.clearing_notes(new_tool_context_edit),
                 "final_strategy": "summary",
             },
         )

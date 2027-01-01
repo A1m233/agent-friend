@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from llm_providers.call_observation import CallObservation
+from llm_providers.request_witness import ProviderRequestWitness, witness_from_body
 
 from llm_providers import (
     PROMPT_CACHE_OBSERVATION_SCHEMA_REVISION,
@@ -264,6 +265,112 @@ def test_cross_process_resume_never_claims_wire_baseline_or_exact_prefix() -> No
     assert structure["lost_prefix_items"] is None
     assert structure["lost_prefix_tokens_estimate"] is None
     assert observation["outcome"]["interpretation"] == "insufficient_observation"
+
+
+def _wake_witness(*texts: str) -> ProviderRequestWitness:
+    return witness_from_body(
+        json.dumps(
+            {
+                "input": [{"role": "user", "content": text} for text in texts],
+                "prompt_cache_key": "sensitive-wire-key",
+            }
+        ).encode(),
+        provider_id="custom",
+        transport="responses",
+        transform_identity="v1",
+    )
+
+
+@pytest.mark.parametrize(
+    ("items", "relation", "prefix", "lost", "interpretation"),
+    [
+        (("a", "b", "c"), "strict_extension", 2, 0, "structure_preserved_no_cache_read"),
+        (("a", "b"), "same_request", 2, 0, "structure_preserved_no_cache_read"),
+        (("a", "edited"), "rebase", 1, 1, "structure_changed"),
+    ],
+)
+def test_wake_comparison_keeps_last_attempt_separate(
+    items: tuple[str, ...], relation: str, prefix: int, lost: int, interpretation: str
+) -> None:
+    previous = _wake_witness("a", "b")
+    current = _wake_witness(*items)
+    diagnostics = LLMResponseDiagnostics(
+        request_relation="same_request_retry",
+        request_witness=current,
+        common_prefix_items=len(items),
+        cache_key_present=True,
+        cache_key_send_state="sent_with_key",
+    )
+    result = build_prompt_cache_observation(
+        requested_model="example",
+        provider_id="custom",
+        message_count=len(items),
+        tool_count=0,
+        usage=LLMUsage(
+            prompt_tokens=20, completion_tokens=1, total_tokens=21, cached_prompt_tokens=0
+        ),
+        diagnostics=diagnostics,
+        control=ModelCallControl(
+            trace_context=ModelCallTraceContext(
+                comparison_scope="cross_companionship_wake",
+                comparison_precision="exact_item",
+                comparison={"previous_input_tokens": 20},
+                comparison_witness=previous,
+            )
+        ),
+    )
+    structure = result["structure"]
+    assert (
+        diagnostics.request_relation == structure["raw_final_wire_relation"] == "same_request_retry"
+    )
+    assert structure["cross_turn_relation"] == structure["final_wire_relation"] == relation
+    assert structure["common_prefix_items"] == prefix
+    assert structure["lost_prefix_items"] == lost
+    assert structure["lost_prefix_tokens_estimate"] == 10 * lost
+    assert structure["first_divergence_index"] == (1 if lost else None)
+    assert structure["first_divergence_role"] == ("user" if lost else None)
+    assert structure["cache_key_present"] is True
+    assert structure["cache_key_send_state"] == "sent_with_key"
+    assert result["outcome"]["interpretation"] == interpretation
+    for secret in (
+        "sensitive-wire-key",
+        previous.request_digest,
+        current.transcript_item_digests[0],
+    ):
+        assert secret not in json.dumps(result)
+
+
+@pytest.mark.parametrize("missing", ["previous", "current", "both"])
+def test_unknown_wake_never_inherits_retry_evidence(missing: str) -> None:
+    result = build_prompt_cache_observation(
+        requested_model="example",
+        provider_id="custom",
+        message_count=1,
+        tool_count=0,
+        usage=None,
+        diagnostics=LLMResponseDiagnostics(
+            request_relation="rebase",
+            first_divergence_index=0,
+            first_divergence_domain="system",
+            common_prefix_items=0,
+            request_witness=_wake_witness("c") if missing == "previous" else None,
+        ),
+        control=ModelCallControl(
+            trace_context=ModelCallTraceContext(
+                comparison_scope="cross_companionship_wake",
+                comparison_precision="exact_item",
+                comparison_witness=_wake_witness("b") if missing == "current" else None,
+            )
+        ),
+    )
+    structure = result["structure"]
+    assert structure["raw_final_wire_relation"] == "rebase"
+    assert structure["comparison_precision"] == structure["cross_turn_relation"] == "unavailable"
+    assert structure["first_divergence_index"] is structure["first_divergence_domain"] is None
+    assert structure["common_prefix_items"] is structure["lost_prefix_items"] is None
+    assert structure["unavailable_reason"] == "missing_wake_witness"
+    assert structure["cache_key_present"] is None
+    assert structure["cache_key_send_state"] == "unknown"
 
 
 def test_non_stream_client_attaches_same_observation_schema(

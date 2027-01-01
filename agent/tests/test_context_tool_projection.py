@@ -35,19 +35,21 @@ def test_edit_matches_full_replay_including_cap_images_and_negative_savings() ->
     history.extend([Message(role="user", content="current"), *_tool_batch(5, 11, size=1_000)])
     raw = [message.to_dict() for message in history]
     runtime = _runtime(prior=PriorToolContextEdit(("inactive", "result-0", "result-6")))
-    before, prior = tool_projection.project_tool_results(history, runtime, allow_new_edit=False)
+    before, prior = tool_projection.project_tool_results(history, runtime)
     newly = ("result-1", "result-2", "result-3")
-    expected, _ = tool_projection.project_tool_results(
+    expected, replay = tool_projection.project_tool_results(
         history,
-        runtime,
-        allow_new_edit=False,
-        additional_cleared_result_uuids=newly,
+        replace(
+            runtime, prior_tool_context_edit=PriorToolContextEdit(("result-0", *newly, "result-6"))
+        ),
     )
     cost_before, cost_after = _tool_cost(before), _tool_cost(expected)
     assert cost_before > 24_000 and cost_after <= 12_000
-    projected, stats = tool_projection.project_tool_results(history, runtime)
+    projected, edit = tool_projection.compact_tool_results(
+        before, runtime, protect_last_history_turn=True
+    )
     assert projected == expected
-    assert stats.new_edit == ToolContextEditRecord(
+    assert edit == ToolContextEditRecord(
         cleared_result_uuids=("result-0", *newly, "result-6"),
         newly_cleared_result_uuids=newly,
         tokens_before=cost_before,
@@ -57,16 +59,17 @@ def test_edit_matches_full_replay_including_cap_images_and_negative_savings() ->
         low_water_tokens=12_000,
         policy_version=2,
     )
-    assert stats.effective_cleared_result_uuids == stats.new_edit.cleared_result_uuids
-    assert stats.cleared_tokens == prior.cleared_tokens + cost_before - cost_after
-    assert stats.cleared == 5 and stats.truncated == 1
+    assert prior.cleared == 2 and prior.truncated == 1
+    assert replay.cleared == 5 and replay.truncated == 0
     assert not projected[5].images and "result_ref=result-3" in projected[5].content
 
     result = SummarizingContextManager().build_messages(history, "sys", runtime=runtime)
-    assert result.new_tool_context_edit == stats.new_edit
+    # An ordinary request replays the old checkpoint and single-result cap,
+    # even when the low-water algorithm could clear more.
+    assert result.new_tool_context_edit is None and result.new_compaction is None
     assert [item.to_openai() for item in result.messages] == [
         {"role": "system", "content": "sys"},
-        *(item.to_openai() for item in expected),
+        *(item.to_openai() for item in before),
     ]
     assert [message.to_dict() for message in history] == raw
 
@@ -74,20 +77,47 @@ def test_edit_matches_full_replay_including_cap_images_and_negative_savings() ->
 def test_too_small_batch_leaves_no_new_placeholders() -> None:
     history = [_tool(i) for i in range(4)]
     assert _tool_cost(history) > 24_000
-    projected, stats = tool_projection.project_tool_results(history, _runtime())
+    projected, edit = tool_projection.compact_tool_results(
+        history, _runtime(), protect_last_history_turn=False
+    )
     assert projected == history
-    assert stats == tool_projection.ToolProjectionStats()
+    assert edit is None
+
+
+def test_compaction_cut_cannot_expose_current_or_protected_results_to_clearing() -> None:
+    history = [Message(role="user", content="older"), *_tool_batch(0, 0)]
+    history.append(Message(role="user", content="current"))
+    cut = len(history)
+    for index in range(1, 10):
+        history.extend(_tool_batch(index, index))
+    # A cut inside a task leaves the user message on the other side. The
+    # current turn must still be protected beyond the last three batches.
+    tail, edit = tool_projection.compact_tool_results(
+        history, _runtime(), start=cut, protect_last_history_turn=True
+    )
+    assert tail == history[cut:] and edit is None
+
+    history[cut + 1] = _tool(1, retention="pinned")
+    history[cut + 3] = replace(_tool(2), meta={"tool_name": "unknown", "tool_call_id": "call-2"})
+    tail, edit = tool_projection.compact_tool_results(
+        history, _runtime(), start=cut, protect_last_history_turn=False
+    )
+    assert edit and edit.newly_cleared_result_uuids == tuple(f"result-{i}" for i in range(3, 7))
+    assert tail[:4] == history[cut : cut + 4]
+    assert tail[-6:] == history[-6:]
 
 
 def test_duplicate_occurrences_share_an_edit_but_count_both_costs() -> None:
     first = _tool(0, size=12_000)
     history = [first, first, _tool(1), _tool(2), _tool(3)]
-    projected, stats = tool_projection.project_tool_results(history, _runtime())
-    assert stats.new_edit is not None
-    assert stats.new_edit.newly_cleared_result_uuids == ("result-0",)
-    assert stats.new_edit.cleared_result_uuids == ("result-0", "result-0")
+    projected, edit = tool_projection.compact_tool_results(
+        history, _runtime(), protect_last_history_turn=False
+    )
+    assert edit is not None
+    assert edit.newly_cleared_result_uuids == ("result-0",)
+    assert edit.cleared_result_uuids == ("result-0", "result-0")
     assert projected[0] == projected[1] != first
-    assert stats.new_edit.tokens_after == _tool_cost(projected)
+    assert edit.tokens_after == _tool_cost(projected)
 
 
 @pytest.mark.parametrize("count", [32, 128])
@@ -108,8 +138,9 @@ def test_low_water_work_scales_with_results(monkeypatch: pytest.MonkeyPatch, cou
 
     monkeypatch.setattr(tool_projection, "estimate_tokens", count_tokens)
     monkeypatch.setattr(tool_projection, "_cleared_placeholder", count_placeholders)
-    projected, stats = tool_projection.project_tool_results(history, _runtime())
-    assert stats.cleared == count - 3
-    assert stats.new_edit is not None and stats.new_edit.tokens_after == _tool_cost(projected)
-    assert count <= estimated <= count + stats.cleared
-    assert placeholders == stats.cleared
+    projected, edit = tool_projection.compact_tool_results(
+        history, _runtime(), protect_last_history_turn=False
+    )
+    assert edit and edit.tokens_after == _tool_cost(projected)
+    assert placeholders == len(edit.newly_cleared_result_uuids) == count - 3
+    assert count <= estimated <= count + placeholders

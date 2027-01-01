@@ -25,7 +25,7 @@ from llm_providers.errors import (
 )
 from llm_providers.responses.request import prepare_request
 from llm_providers.responses.stream import ResponsesState
-from llm_providers.spec import ProviderSpec
+from llm_providers.spec import ProviderSpec, ResponsesRoute
 from llm_providers.stream_events import LLMResponseDiagnostics, LLMRetryScheduled
 from llm_providers.usage import extract_responses_usage
 
@@ -672,6 +672,57 @@ def test_kimi_reasoning_cache_and_structured_output_mapping() -> None:
     assert result["text"]["format"] == {"type": "json_schema", "name": "result", "schema": schema}
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "expected"),
+    [("deepseek", "deepseek/deepseek-flash", None), ("kimi", "kimi/kimi-k3", "session-key")],
+)
+def test_responses_auto_key_respects_provider_contract(
+    http_mock: Any, provider: str, model: str, expected: str | None
+) -> None:
+    requests = http_mock(text_events())
+    client = LLMClient(build_provider_spec(provider_id=provider, model_id=model, api_key="fixture"))
+    events = list(client.stream(ModelRequest(messages=[], cache_key="session-key")))
+    done = events[-1]
+    assert isinstance(done, LLMTurnDone) and done.diagnostics is not None
+    assert done.diagnostics.cache_key_present is True
+    body = json.loads(requests[0].content)
+    if expected is None:
+        assert "prompt_cache_key" not in body
+        assert done.diagnostics.cache_key_send_state == "sent_without_key"
+    else:
+        assert body["prompt_cache_key"] == expected
+        assert done.diagnostics.cache_key_send_state == "sent_with_key"
+
+
+@pytest.mark.parametrize(
+    ("request_override", "internal_key"), [(True, True), (False, True), (True, False)]
+)
+def test_responses_explicit_key_wins_without_exposing_key(
+    http_mock: Any, caplog: pytest.LogCaptureFixture, request_override: bool, internal_key: bool
+) -> None:
+    caplog.set_level("INFO", logger="llm_providers")
+    requests = http_mock(text_events())
+    spec = ProviderSpec(
+        model="openai/fixture",
+        api_key="fixture",
+        defaults={"prompt_cache_key": "default-private"},
+        responses=ResponsesRoute("fixture", "https://fixture.invalid/v1"),
+    )
+    request = ModelRequest(
+        messages=[],
+        cache_key="internal-private" if internal_key else None,
+        settings={"prompt_cache_key": "override-private"} if request_override else {},
+    )
+    done = list(LLMClient(spec).stream(request))[-1]
+    assert isinstance(done, LLMTurnDone) and done.diagnostics is not None
+    assert done.diagnostics.cache_key_present is internal_key
+    assert done.diagnostics.cache_key_send_state == "sent_with_key"
+    assert json.loads(requests[0].content)["prompt_cache_key"] == (
+        "override-private" if request_override else "default-private"
+    )
+    assert "-private" not in repr(done.diagnostics) + caplog.text
+
+
 @pytest.mark.parametrize("effort", ["low", "high", "max"])
 def test_k3_native_stream_keeps_reasoning_without_chat_compatibility_settings(
     http_mock: Any, monkeypatch: pytest.MonkeyPatch, effort: str
@@ -759,13 +810,15 @@ def test_eof_does_not_complete(http_mock: Any) -> None:
 
 def test_http_auth_error_does_not_fallback(http_mock: Any) -> None:
     requests = http_mock([], 401)
-    with pytest.raises(LLMAuthError):
+    with pytest.raises(LLMAuthError) as caught:
         list(
             LLMClient(build_provider_spec(provider_id="deepseek", api_key="fixture")).stream(
                 ModelRequest(messages=[])
             )
         )
     assert len(requests) == 1
+    diagnostics = getattr(caught.value, "diagnostics", None)
+    assert diagnostics is not None and diagnostics.cache_key_send_state == "sent_without_key"
 
 
 @pytest.mark.parametrize("streaming", [True, False])
@@ -1117,6 +1170,9 @@ def test_network_retry_boundary(monkeypatch: pytest.MonkeyPatch, after_output: b
         assert (
             len(calls) == 2 and sum(isinstance(event, LLMRetryScheduled) for event in events) == 1
         )
+        done = events[-1]
+        assert isinstance(done, LLMTurnDone) and done.diagnostics is not None
+        assert done.diagnostics.cache_key_send_state == "unknown"
         assert isinstance(events[-1], LLMTurnDone)
 
 

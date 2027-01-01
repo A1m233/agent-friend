@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
@@ -220,13 +221,17 @@ def _lost_prefix_fields(
     diagnostics: LLMResponseDiagnostics | None,
     comparison: Mapping[str, Any],
 ) -> tuple[int | None, int | None]:
-    if scope not in {"cross_user_turn", "within_operation"} or diagnostics is None:
+    if diagnostics is None or scope not in {
+        "cross_user_turn",
+        "cross_companionship_wake",
+        "within_operation",
+    }:
         return None, None
     previous_items = diagnostics.previous_request_items
     if previous_items is None:
         previous_items = _nonnegative_int(comparison.get("previous_item_count"))
     previous_tokens = _nonnegative_int(comparison.get("previous_input_tokens"))
-    if relation in {"strict_extension", "same_request_retry"}:
+    if relation in {"strict_extension", "same_request_retry", "same_request"}:
         return 0, 0
     if relation != "rebase":
         return None, None
@@ -258,7 +263,7 @@ def classify_prompt_cache_result(
         return "baseline_request"
     if relation == "same_request_retry":
         return "transport_retry_result"
-    if relation == "strict_extension":
+    if relation in {"strict_extension", "same_request"}:
         if cache_read_tokens is None:
             return "structure_preserved_usage_unavailable"
         if cache_read_tokens > 0:
@@ -321,6 +326,52 @@ def _usage_payload(usage: LLMUsage | None) -> dict[str, Any]:
     }
 
 
+def _wake_comparison(
+    trace: ModelCallTraceContext,
+    diagnostics: LLMResponseDiagnostics,
+) -> LLMResponseDiagnostics:
+    """Compare completed wakes without changing the transport's retry or epoch decisions."""
+    previous = trace.comparison_witness
+    current = diagnostics.request_witness
+    if (
+        current is None
+        or previous is None
+        or current.transcript_field is None
+        or previous.transcript_field is None
+    ):
+        # A retry can have a perfectly good *attempt* prefix even on the first wake.
+        return replace(
+            diagnostics,
+            request_relation="unavailable",
+            common_prefix_items=None,
+            previous_request_items=None,
+            lost_prefix_items=None,
+            first_divergence_index=None,
+            first_divergence_role=None,
+            first_divergence_domain=None,
+            first_divergence_previous_domain=None,
+            first_divergence_current_domain=None,
+        )
+    relation = current.relation_to(previous)
+    changed = relation == "rebase"
+    return replace(
+        diagnostics,
+        request_relation=relation,
+        previous_request_items=len(previous.transcript_item_digests),
+        common_prefix_items=current.common_prefix_items(previous),
+        lost_prefix_items=current.lost_prefix_items(previous),
+        first_divergence_index=current.first_divergence_index(previous) if changed else None,
+        first_divergence_role=current.first_divergence_role(previous) if changed else None,
+        first_divergence_domain=current.first_divergence_domain(previous) if changed else None,
+        first_divergence_previous_domain=(
+            current.first_divergence_previous_domain(previous) if changed else None
+        ),
+        first_divergence_current_domain=(
+            current.first_divergence_current_domain(previous) if changed else None
+        ),
+    )
+
+
 def build_prompt_cache_observation(
     *,
     requested_model: str,
@@ -338,10 +389,20 @@ def build_prompt_cache_observation(
 
     control = control or ModelCallControl()
     trace = control.trace_context or ModelCallTraceContext()
-    wire_relation = diagnostics.request_relation if diagnostics is not None else "unavailable"
+    raw_wire_relation = diagnostics.request_relation if diagnostics is not None else "unavailable"
     comparison_scope = trace.comparison_scope
     comparison_precision = trace.comparison_precision
     comparison = _safe_comparison(trace.comparison)
+    if comparison_scope == "cross_companionship_wake":
+        if diagnostics is not None:
+            diagnostics = _wake_comparison(trace, diagnostics)
+        if diagnostics is None or diagnostics.request_relation == "unavailable":
+            comparison_precision = "unavailable"
+            if not comparison.get("unavailable_reason"):
+                comparison["unavailable_reason"] = "missing_wake_witness"
+    wire_relation: str = diagnostics.request_relation if diagnostics is not None else "unavailable"
+    if comparison_scope == "cross_companionship_wake" and wire_relation == "same_request_retry":
+        wire_relation = "same_request"
     final_wire_relation = wire_relation
     if wire_relation == "baseline" and comparison_scope in {
         "cross_user_turn",
@@ -411,7 +472,9 @@ def build_prompt_cache_observation(
         "usage": _usage_payload(usage),
         "structure": {
             "final_wire_relation": final_wire_relation,
-            "raw_final_wire_relation": wire_relation,
+            "raw_final_wire_relation": raw_wire_relation,
+            "cache_key_present": diagnostics.cache_key_present if diagnostics else None,
+            "cache_key_send_state": diagnostics.cache_key_send_state if diagnostics else "unknown",
             "comparison_scope": comparison_scope,
             "comparison_precision": comparison_precision,
             "unavailable_reason": _text(comparison.get("unavailable_reason")),

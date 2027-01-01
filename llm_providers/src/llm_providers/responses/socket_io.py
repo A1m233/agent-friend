@@ -140,6 +140,7 @@ class SocketChannel:
         cancel_check: Callable[[], None] | None,
         timeout_seconds: float,
         policy: ModelTimeoutPolicy,
+        cache_key_in_frame: bool | None = None,
     ) -> CancellableAsyncStream:
         if cancel_check is not None:
             cancel_check()
@@ -160,7 +161,7 @@ class SocketChannel:
                 # In particular, never redial here with previous_response_id.
                 raise SocketHandshakeError(stale=True)
             stream = _SocketStream(
-                _SocketSource(self, spec, payload, witness, policy),
+                _SocketSource(self, spec, payload, witness, policy, cache_key_in_frame),
                 cancel_check or (lambda: None),
                 timeout_seconds=timeout_seconds,
                 timeout_policy=policy,
@@ -229,6 +230,7 @@ class _SocketSource:
         payload: bytes,
         witness: ProviderRequestWitness,
         policy: ModelTimeoutPolicy,
+        cache_key_in_frame: bool | None,
     ) -> None:
         self.channel = channel
         self.spec = spec
@@ -236,6 +238,8 @@ class _SocketSource:
         self.request_witness = witness
         self.policy = policy
         self.observation = current_call.get()
+        self.delivery = self.observation.cache_key_delivery if self.observation else None
+        self.cache_key_in_frame = cache_key_in_frame
         self.completed = False
 
     async def _connect(self) -> ClientConnection:
@@ -270,6 +274,8 @@ class _SocketSource:
         socket = self.channel._socket
         if socket.state is not State.OPEN:
             raise SocketHandshakeError(stale=True)
+        if self.delivery is not None:
+            self.delivery.state = "unknown"
         try:
             async with asyncio.timeout(self.policy.write_seconds):
                 await socket.send(self.payload, text=True)
@@ -277,6 +283,9 @@ class _SocketSource:
             raise SocketDisconnected(timed_out=True) from None
         except (ConnectionClosed, OSError):
             raise SocketDisconnected(socket.close_code) from None
+        if self.delivery is not None:
+            # The full logical witness describes history, not the incremental frame.
+            self.delivery.confirmed(self.cache_key_in_frame)
         if self.observation is not None:
             self.observation.websocket_sent(len(self.payload))
         self.payload = b""

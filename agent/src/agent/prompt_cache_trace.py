@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from llm_providers import ProviderRequestWitness
@@ -19,6 +19,7 @@ from .context import CHARS_TO_TOKENS
 PROCESS_INSTANCE_ID = f"{os.getpid()}-{uuid4().hex[:12]}"
 _FINGERPRINT_VERSION = 1
 _DIGEST_CHARS = 24
+ComparisonSource = Literal["user", "companionship", "system"]
 
 
 def _canonical_json(value: Any) -> str:
@@ -285,6 +286,10 @@ class PromptCacheComparison:
     first_divergence_role: str | None = None
     coarse_relation: str | None = None
     change_flags: Mapping[str, bool | None] | None = None
+    # Observation only. Passing this as a transport predecessor would let a
+    # cross-wake rebase advance the cache epoch during response acceptance.
+    comparison_witness: ProviderRequestWitness | None = None
+    unavailable_reason: str | None = None
 
     def observation_fields(self) -> dict[str, Any]:
         return {
@@ -295,6 +300,7 @@ class PromptCacheComparison:
             "first_divergence_index": self.first_divergence_index,
             "first_divergence_role": self.first_divergence_role,
             "coarse_relation": self.coarse_relation,
+            "unavailable_reason": self.unavailable_reason,
             "change_flags": dict(self.change_flags or {}),
         }
 
@@ -303,6 +309,7 @@ class PromptCacheComparison:
 class _PreviousRequest:
     trace: PromptRequestTrace
     run_id: str | None
+    source: ComparisonSource
     witness: ProviderRequestWitness | None
     input_tokens: int | None
     response_model: str | None
@@ -339,6 +346,7 @@ class _RestoredCrossTurn:
 @dataclass(frozen=True)
 class _RestoredExactWitness:
     witness: ProviderRequestWitness
+    source: ComparisonSource
     input_tokens: int | None
     response_model: str | None
 
@@ -360,13 +368,50 @@ class PromptCacheTraceTracker:
         *,
         input_tokens: int | None = None,
         response_model: str | None = None,
+        source: ComparisonSource = "user",
     ) -> None:
         """Restore a content-free final-wire anchor without treating it as history."""
 
         self._restored_exact_witness = _RestoredExactWitness(
             witness=witness,
+            source=source,
             input_tokens=input_tokens,
             response_model=response_model,
+        )
+
+    def restore_committed_witness(
+        self, witness: ProviderRequestWitness, diagnostics: dict[str, Any], *, inner_world: bool
+    ) -> None:
+        """Use only source evidence bound to the same verified terminal commit."""
+        source = diagnostics.get("comparison_source")
+        if inner_world:
+            if source != "companionship":
+                return
+            observation = diagnostics.get("observation")
+            usage = observation.get("usage") if isinstance(observation, dict) else None
+            self.restore_exact_witness(
+                witness,
+                source="companionship",
+                input_tokens=_optional_nonnegative_int(usage.get("input_total"))
+                if isinstance(usage, dict)
+                else None,
+                response_model=_optional_text(diagnostics.get("response_model")),
+            )
+            return
+        # Older user calls already identify themselves by their user-only
+        # lineage. An unrelated system call must not replace the user anchor.
+        lineage = diagnostics.get("cross_turn_lineage")
+        if (
+            source not in (None, "user")
+            or not isinstance(lineage, dict)
+            or lineage.get("version") != 1
+        ):
+            return
+        self.restore_exact_witness(
+            witness,
+            input_tokens=_optional_nonnegative_int(lineage.get("input_tokens")),
+            response_model=_optional_text(diagnostics.get("response_model"))
+            or _optional_text(lineage.get("response_model")),
         )
 
     def restore(self, value: Any, *, finished_at_unix_ms: int) -> None:
@@ -385,6 +430,8 @@ class PromptCacheTraceTracker:
             ),
         )
         lineage = value.get("cross_turn_lineage")
+        if value.get("comparison_source") not in (None, "user"):
+            return
         if self._restored_cross_turn is not None or not isinstance(lineage, dict):
             return
         if lineage.get("version") != 1:
@@ -599,28 +646,51 @@ class PromptCacheTraceTracker:
             tool_schema_preserved=tool_schema_preserved,
         )
 
+    def _wake_comparison(self) -> PromptCacheComparison:
+        # Only companionship runs write the dedicated inner session. Reuse
+        # the last completed call, never skip an unverified one to find a hit.
+        previous = self._last_completed or self._restored_exact_witness
+        if previous is None or previous.source != "companionship" or previous.witness is None:
+            return PromptCacheComparison(
+                scope="cross_companionship_wake",
+                precision="unavailable",
+                unavailable_reason="no_verified_previous_wake",
+            )
+        return PromptCacheComparison(
+            scope="cross_companionship_wake",
+            precision="exact_item",
+            comparison_witness=previous.witness,
+            previous_item_count=len(previous.witness.transcript_item_digests),
+            previous_input_tokens=previous.input_tokens,
+            previous_response_model=previous.response_model,
+        )
+
     def comparison_for(
         self,
         trace: PromptRequestTrace,
         *,
         run_id: str,
-        user_turn: bool = True,
+        source: ComparisonSource = "user",
     ) -> PromptCacheComparison:
-        """Bind the current request to the last completed user-run request."""
+        """Compare within a run first, then only across matching turn sources."""
 
         recent = self._last_completed
         previous: _PreviousRequest | None
-        if recent is not None and recent.run_id == run_id:
+        if recent is not None and recent.run_id == run_id and recent.source == source:
             previous = recent
             scope = "within_run"
-        elif user_turn:
+        elif source == "companionship":
+            return self._wake_comparison()
+        elif source == "user":
             previous = self._last_user_completed
             scope = "cross_user_turn"
         else:
-            previous = None
-            scope = "unavailable"
+            return PromptCacheComparison(scope="unavailable", precision="unavailable")
         if previous is not None and previous.run_id is not None:
             flags = _exact_change_flags(previous.trace, trace)
+            # Adapter diagnostics describe the most recent call in that
+            # namespace, which might be an unrelated system trigger.
+            same_anchor = self._previous.get(trace.namespace) is previous
             precision = "exact_item" if previous.witness is not None else "domain_only"
             first_domain = _first_changed_domain(flags)
             coarse_relation = (
@@ -642,14 +712,14 @@ class PromptCacheTraceTracker:
                 previous_input_tokens=previous.input_tokens,
                 previous_response_model=previous.response_model,
                 first_divergence_domain=first_domain,
-                first_divergence_index=trace.first_divergence_index,
-                first_divergence_role=trace.first_divergence_role,
+                first_divergence_index=trace.first_divergence_index if same_anchor else None,
+                first_divergence_role=trace.first_divergence_role if same_anchor else None,
                 coarse_relation=coarse_relation,
                 change_flags=flags,
             )
 
-        restored_exact = self._restored_exact_witness if user_turn else None
-        if restored_exact is not None:
+        restored_exact = self._restored_exact_witness
+        if restored_exact is not None and restored_exact.source == "user":
             return PromptCacheComparison(
                 scope="cross_process_resume",
                 precision="exact_item",
@@ -659,7 +729,7 @@ class PromptCacheTraceTracker:
                 previous_response_model=restored_exact.response_model,
             )
 
-        restored = self._restored_cross_turn if user_turn else None
+        restored = self._restored_cross_turn
         if restored is not None:
             flags = _coarse_change_flags(restored, trace)
             return PromptCacheComparison(
@@ -688,13 +758,14 @@ class PromptCacheTraceTracker:
         witness: ProviderRequestWitness | None = None,
         input_tokens: int | None = None,
         response_model: str | None = None,
-        user_turn: bool = True,
+        source: ComparisonSource = "user",
     ) -> dict[str, Any]:
         """Advance lineage and return the durable, content-free summary."""
         finished_at_unix_ms = int(time.time() * 1000)
         completed = _PreviousRequest(
             trace=trace,
             run_id=run_id,
+            source=source,
             witness=witness,
             input_tokens=input_tokens,
             response_model=response_model,
@@ -704,14 +775,20 @@ class PromptCacheTraceTracker:
         self._previous[trace.namespace] = completed
         if run_id is not None:
             self._last_completed = completed
-        if run_id is not None and user_turn:
+        if run_id is not None and source == "user":
             self._last_user_completed = completed
             self._restored_cross_turn = None
+        if (
+            run_id is not None
+            and self._restored_exact_witness is not None
+            and self._restored_exact_witness.source == source
+        ):
             self._restored_exact_witness = None
         self._restored.pop(trace.namespace, None)
         durable = {
             "version": _FINGERPRINT_VERSION,
             "cache_namespace": trace.namespace,
+            "comparison_source": source,
             "process_instance_id": trace.process_instance_id,
             "prompt_fingerprint": trace.prompt_fingerprint,
             "system_fingerprint": trace.system_fingerprint,
@@ -734,7 +811,7 @@ class PromptCacheTraceTracker:
             "max_tool_result_chars": trace.max_tool_result_chars,
             "finished_at_unix_ms": finished_at_unix_ms,
         }
-        if run_id is not None and user_turn:
+        if run_id is not None and source == "user":
             durable["cross_turn_lineage"] = {
                 "version": 1,
                 "system_fingerprint": trace.system_fingerprint,

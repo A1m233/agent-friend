@@ -547,7 +547,8 @@ class Usage:
             "prompt_tokens=%s cached_prompt_tokens=%s cache_miss_prompt_tokens=%s "
             "hit_ratio=%s cache_reporting_state=%s usage_source=%s "
             "cached_prompt_tokens_source=%s cache_miss_prompt_tokens_source=%s "
-            "cache_miss_prompt_tokens_derived=%s cache_key=%s cache_namespace=%s "
+            "cache_miss_prompt_tokens_derived=%s cache_key_present=%s "
+            "cache_key_send_state=%s cache_namespace=%s "
             "cache_lineage=%s cache_idle_ms=%s previous_request_prefix_preserved=%s "
             "transport=%s request_bytes=%s request_fingerprint=%s "
             "stream_open_ms=%s first_chunk_ms=%s "
@@ -577,7 +578,8 @@ class Usage:
                 else "unavailable"
             ),
             usage.cache_miss_prompt_tokens_derived if usage is not None else False,
-            "present",
+            ev.diagnostics.cache_key_present if ev.diagnostics else None,
+            ev.diagnostics.cache_key_send_state if ev.diagnostics else "unknown",
             cache_diagnostics.get("cache_namespace", "unavailable"),
             cache_diagnostics.get("cache_lineage", "unavailable"),
             cache_diagnostics.get("cache_idle_ms", "unavailable"),

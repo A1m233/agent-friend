@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from ..assistant_content import AssistantContentPart, normalize_annotations
+from ..call_observation import current_call
 from ..error_normalization import map_provider_error
 from ..errors import (
     ErrorEvidence,
@@ -24,7 +25,7 @@ from ..errors import (
 )
 from ..image_output import LLMImageStart, decode_image_result
 from ..reasoning import build_provider_reasoning_state
-from ..request_witness import ProviderRequestWitness
+from ..request_witness import CacheKeyDelivery, ProviderRequestWitness
 from ..spec import ProviderSpec
 from ..stream_events import (
     LLMActivity,
@@ -838,6 +839,11 @@ def stream_responses(
     timeout_policy: ModelTimeoutPolicy | None = None,
     responses_run: ResponsesRun | None = None,
 ) -> Iterator[LLMStreamEvent]:
+    call = current_call.get()
+    if call is not None:
+        # Workers capture this object, not the next attempt's evidence.
+        call.cache_key_delivery = CacheKeyDelivery()
+    delivery = call.cache_key_delivery if call else None
     request = prepare_request(spec, messages, tools, overrides)
     request["stream"] = stream_response
     policy = timeout_policy or resolve_timeout_policy(
@@ -850,7 +856,11 @@ def stream_responses(
     request["timeout"] = policy.http_timeout()
     started = time.monotonic()
     state = ResponsesState(spec)
-    diagnostics = LLMResponseDiagnostics(transport="responses")
+    diagnostics = LLMResponseDiagnostics(
+        transport="responses",
+        cache_key_present=call.cache_key_present if call else None,
+        cache_key_send_state="not_sent",
+    )
     exchange: ResponsesExchange | None = None
 
     def notify(phase: str) -> None:
@@ -861,6 +871,8 @@ def stream_responses(
                     attempt=diagnostic_attempt,
                     attempt_elapsed_ms=int((time.monotonic() - started) * 1000),
                     transport="responses",
+                    cache_key_present=diagnostics.cache_key_present,
+                    cache_key_send_state=diagnostics.cache_key_send_state,
                     transport_mode=diagnostics.transport_mode,
                     transport_reason=diagnostics.transport_reason,
                     sent_bytes=diagnostics.sent_bytes,
@@ -888,6 +900,9 @@ def stream_responses(
                 cancel_check()
             stream = open_responses_stream(spec, request, cancel_check, timeout_seconds, policy)
         witness = stream.request_witness
+        if delivery is not None and delivery.state == "not_sent":
+            # An uninstrumented transport opened without reporting the write.
+            delivery.state = "unknown"
         if exchange is not None:
             diagnostics = replace(
                 diagnostics,
@@ -901,6 +916,7 @@ def stream_responses(
             diagnostics,
             stream_open_ms=int((time.monotonic() - started) * 1000),
             provider_request_id=stream.request_id,
+            cache_key_send_state=delivery.state if delivery else "unknown",
         )
         if isinstance(witness, ProviderRequestWitness):
             diagnostics = replace(
@@ -958,7 +974,11 @@ def stream_responses(
             cancel_check()
         failed_witness = getattr(error, "request_witness", None)
         if exchange is not None:
-            if failed_witness is None and exchange.frame is not None:
+            if (
+                failed_witness is None
+                and exchange.frame is not None
+                and exchange.mode in ("ws_full", "ws_incremental")
+            ):
                 failed_witness = exchange.frame.witness
             error = exchange.failed(error) or error
             diagnostics = replace(
@@ -974,7 +994,10 @@ def stream_responses(
                 request_fingerprint=failed_witness.request_fingerprint,
             )
         diagnostics = replace(
-            diagnostics, response_id=state.response_id, response_model=state.response_model
+            diagnostics,
+            response_id=state.response_id,
+            response_model=state.response_model,
+            cache_key_send_state=delivery.state if delivery else "unknown",
         )
         notify("request_failed")
         if isinstance(error, _ResponseFailure) and stream is not None:

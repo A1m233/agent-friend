@@ -52,6 +52,8 @@ def _attempt_fields(
         "transport": diagnostics.transport if diagnostics else None,
         "transport_mode": mode,
         "transport_reason": diagnostics.transport_reason if diagnostics else None,
+        "cache_key_present": diagnostics.cache_key_present if diagnostics else None,
+        "cache_key_send_state": diagnostics.cache_key_send_state if diagnostics else "unknown",
         "request_bytes": diagnostics.request_bytes if diagnostics else None,
         "sent_bytes": diagnostics.sent_bytes if diagnostics else None,
         "request_fingerprint": diagnostics.request_fingerprint if diagnostics else None,
@@ -100,7 +102,6 @@ class _CallTrace:
     started_ms: int
     provider_model: str
     comparison_run_id: str
-    user_turn: bool
     request: PromptRequestTrace | None = None
     comparison: PromptCacheComparison = field(
         default_factory=lambda: PromptCacheComparison(scope="unavailable", precision="unavailable")
@@ -218,6 +219,7 @@ class _CallTrace:
             comparison_scope=self.comparison.scope,
             comparison_precision=self.comparison.precision,
             comparison=self.comparison.observation_fields(),
+            comparison_witness=self.comparison.comparison_witness,
             adapter_trace=_adapter_trace(trace) if trace is not None else None,
         )
 
@@ -320,7 +322,7 @@ class ModelTrace:
         self._session = owner._session
         self._session_model_history = owner._session_model_history
 
-    def start_call(self, call_kind: str, turn_idx: int, user_turn: bool) -> _CallTrace:
+    def start_call(self, call_kind: str, turn_idx: int) -> _CallTrace:
         context = self._run_latency_context
         if context is not None:
             call_index = context.next_llm_call_index()
@@ -337,8 +339,8 @@ class ModelTrace:
             provider_model=self.run.model_id(),
             comparison_run_id=self.run.run_id
             or (context.run_id if context is not None else None)
+            or (self.run.model.phase.run_id if self.run.model is not None else None)
             or f"unscoped-call-{call_index}",
-            user_turn=user_turn,
         )
 
     def observe(
@@ -347,12 +349,11 @@ class ModelTrace:
         *,
         call_kind: str,
         turn_idx: int,
-        user_turn: bool = True,
         cancel_check: Callable[[], None] | None = None,
     ) -> Iterator[Any]:
         """Wrap every provider stream with run-correlated, content-free timings."""
         tools = request.source.tool_specs
-        call = self.start_call(call_kind, turn_idx, user_turn)
+        call = self.start_call(call_kind, turn_idx)
         done: LLMTurnDone | None = None
         call.log(
             "llm_stream_start",
@@ -449,7 +450,7 @@ class ModelTrace:
         )
         call.request = trace
         call.comparison = self._prompt_cache_trace_tracker.comparison_for(
-            trace, run_id=call.comparison_run_id, user_turn=call.user_turn
+            trace, run_id=call.comparison_run_id, source=self.run.comparison_source
         )
         notes = self.measurements.last_context_notes
         call.log(
@@ -503,7 +504,7 @@ class ModelTrace:
                 witness=witness,
                 input_tokens=usage.prompt_tokens if usage else None,
                 response_model=diagnostics.response_model if diagnostics else None,
-                user_turn=call.user_turn,
+                source=self.run.comparison_source,
             )
             durable.update(
                 comparison_scope=call.comparison.scope,

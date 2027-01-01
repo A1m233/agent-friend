@@ -22,7 +22,7 @@ from typing import Any, Literal
 from .assistant_content import AssistantContentPart
 from .image_output import LLMImageResult, LLMImageStart
 from .reasoning import ProviderReasoningState
-from .request_witness import ProviderRequestRelation, ProviderRequestWitness
+from .request_witness import CacheKeySendState, ProviderRequestRelation, ProviderRequestWitness
 
 
 @dataclass(frozen=True, repr=False)
@@ -286,6 +286,8 @@ class LLMResponseDiagnostics:
     transport_mode: str | None = None
     sent_bytes: int | None = None
     transport_reason: str | None = None
+    cache_key_present: bool | None = None
+    cache_key_send_state: CacheKeySendState = "unknown"
 
 
 @dataclass(frozen=True)
@@ -320,6 +322,8 @@ class LLMTransportDiagnostic:
     transport_mode: str | None = None
     sent_bytes: int | None = None
     transport_reason: str | None = None
+    cache_key_present: bool | None = None
+    cache_key_send_state: CacheKeySendState = "unknown"
 
 
 @dataclass(frozen=True)

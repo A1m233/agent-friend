@@ -256,7 +256,7 @@ class CommandProgress:
         deadline: float,
     ) -> tuple[str, dict[int, dict[str, Any]], str]:
         # Never commit this temporary tool result to the primary cache or Responses run.
-        call = self.trace.start_call("command_progress", self.turn_idx, user_turn=True)
+        call = self.trace.start_call("command_progress", self.turn_idx)
         control = ModelCallControl(
             cancel_check=check,
             deadline_monotonic=deadline,

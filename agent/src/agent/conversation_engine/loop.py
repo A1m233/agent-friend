@@ -111,7 +111,6 @@ class TurnLoop:
         context: ToolRunContext,
         progress: ToolProgressTracker,
         current_turn_start_idx: int,
-        user_turn: bool,
         cancel_check: Callable[[], None] | None,
     ) -> Iterator[ConversationEvent]:
         """Run the common model/tool continuation loop for send and edit-resend."""
@@ -139,7 +138,6 @@ class TurnLoop:
                         persona_id=persona_id,
                         model_snapshot=model_snapshot,
                         runtime=runtime,
-                        user_turn=user_turn,
                         cancel_check=cancel_check,
                     )
                     return
@@ -188,7 +186,6 @@ class TurnLoop:
                 request,
                 call_kind="initial" if turn_idx == 0 else "tool_continuation",
                 turn_idx=turn_idx,
-                user_turn=user_turn,
                 cancel_check=cancel_check,
             )
             for event in inputs.sample(sample_events) if inputs else sample_events:
@@ -352,7 +349,6 @@ class TurnLoop:
                     persona_id=persona_id,
                     model_snapshot=model_snapshot,
                     runtime=runtime,
-                    user_turn=user_turn,
                     cancel_check=cancel_check,
                 )
                 return
@@ -377,7 +373,6 @@ class TurnLoop:
         persona_id: str | None,
         model_snapshot: str,
         runtime: ToolRunState,
-        user_turn: bool,
         cancel_check: Callable[[], None] | None = None,
     ) -> Iterator[ConversationEvent]:
         while True:
@@ -390,7 +385,6 @@ class TurnLoop:
                 persona_id=persona_id,
                 model_snapshot=model_snapshot,
                 runtime=runtime,
-                user_turn=user_turn,
                 cancel_check=cancel_check,
             )
             if finished:
@@ -403,7 +397,6 @@ class TurnLoop:
         persona_id: str | None,
         model_snapshot: str,
         runtime: ToolRunState,
-        user_turn: bool,
         cancel_check: Callable[[], None] | None = None,
     ) -> Generator[ConversationEvent, None, bool]:
         """Finalize once with tools disabled after an explicit resource-policy stop."""
@@ -425,7 +418,6 @@ class TurnLoop:
             request,
             call_kind="tool_finalization",
             turn_idx=runtime.model_continuations + 1,
-            user_turn=user_turn,
             cancel_check=cancel_check,
         )
         inputs = self.run.inputs

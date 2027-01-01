@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from importlib.metadata import version
 from typing import Any
 
-from ..request_witness import ProviderRequestWitness, witness_from_body
+from ..request_witness import ProviderRequestWitness, has_prompt_cache_key, witness_from_body
 from ..spec import ProviderSpec
 
 
@@ -75,6 +75,7 @@ class PreparedFrame:
     payload: bytes = field(repr=False)
     witness: ProviderRequestWitness
     reason: str | None
+    cache_key_in_frame: bool
 
     @property
     def incremental(self) -> bool:
@@ -137,4 +138,5 @@ def prepare_frame(
     if previous is not None and reason is None:
         logical["input"] = logical["input"][len(previous.prefix_digests) :]
         logical["previous_response_id"] = previous.response_id
-    return PreparedFrame(_encode({"type": "response.create", **logical}), witness, reason)
+    frame = {"type": "response.create", **logical}
+    return PreparedFrame(_encode(frame), witness, reason, has_prompt_cache_key(frame))

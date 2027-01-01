@@ -137,7 +137,13 @@ class ResponsesExchange:
                 cancel_check()
             try:
                 stream = self.channel.open(
-                    self.spec, frame.payload, frame.witness, cancel_check, timeout_seconds, policy
+                    self.spec,
+                    frame.payload,
+                    frame.witness,
+                    cancel_check,
+                    timeout_seconds,
+                    policy,
+                    frame.cache_key_in_frame,
                 )
             except SocketHandshakeError as error:
                 if error.stale and previous is not None:
