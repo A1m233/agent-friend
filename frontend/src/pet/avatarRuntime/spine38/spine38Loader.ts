@@ -1,19 +1,22 @@
 import * as PIXI7 from "pixi7";
-import { BaseTexture, Texture } from "@pixi/core";
+import { BaseTexture } from "@pixi/core";
+import type { Container } from "@pixi/display";
 import { Spine as Spine38, TextureAtlas } from "pixi-spine";
 import { AtlasAttachmentLoader, SkeletonBinary } from "@pixi-spine/runtime-3.8";
 import type { SpineAvatarModelEntry } from "@/avatar-models";
 
 interface Spine38Resource {
-  spineData: ConstructorParameters<typeof Spine38>[0];
-  spineAtlas: TextureAtlas;
+  spineData: Promise<ConstructorParameters<typeof Spine38>[0]>;
+  textures: BaseTexture[];
+  users: number;
 }
 
 interface Spine38TextureQualityTarget {
   baseTexture: object;
 }
 
-const spine38ResourceCache = new Map<string, Promise<Spine38Resource>>();
+// Count pending loads as well as mounted instances. Only live aliases may retain pages.
+const spine38ResourceCache = new Map<string, Spine38Resource>();
 
 export function getSpine38AssetAlias(entry: SpineAvatarModelEntry): string {
   return `spine38:v6:${entry.id}@${entry.contentRevision ?? "builtin"}`;
@@ -46,8 +49,10 @@ function readAtlasTexturePages(atlasText: string): string[] {
   return pages;
 }
 
-async function loadSpine38TextureAtlas(entry: SpineAvatarModelEntry) {
-  if (!entry.resources.textures?.length) return undefined;
+async function loadSpine38TextureAtlas(entry: SpineAvatarModelEntry, owned: BaseTexture[]) {
+  if (!entry.resources.textures?.length) {
+    throw new Error(`Missing Spine atlas textures: ${entry.id}`);
+  }
 
   const response = await fetch(entry.resources.atlas);
   if (!response.ok) {
@@ -55,8 +60,9 @@ async function loadSpine38TextureAtlas(entry: SpineAvatarModelEntry) {
   }
   const atlasText = await response.text();
   const pages = readAtlasTexturePages(atlasText);
-  const textures: Record<string, Texture> = {};
-  await Promise.all(
+  const textures = new Map<string, BaseTexture>();
+  // Do not release a failed atlas while another page is still decoding.
+  const results = await Promise.allSettled(
     pages.map(async (page: string, index: number) => {
       const texturePath = entry.resources.textures?.[index];
       if (!texturePath) return;
@@ -65,23 +71,34 @@ async function loadSpine38TextureAtlas(entry: SpineAvatarModelEntry) {
         throw new Error(`Failed to load Spine texture: ${textureResponse.status}`);
       }
       const bitmap = await createImageBitmap(await textureResponse.blob());
-      const texture = new Texture(BaseTexture.from(bitmap));
-      applySpine38TextureQuality(texture);
-      textures[page] = texture;
+      // BaseTexture.from adds the bitmap to Pixi's global cache. We own this
+      // decode exclusively, including closing its ImageBitmap on destruction.
+      let baseTexture: BaseTexture;
+      try {
+        baseTexture = new BaseTexture(bitmap, { resourceOptions: { ownsImageBitmap: true } });
+      } catch (error) {
+        bitmap.close();
+        throw error;
+      }
+      owned.push(baseTexture);
+      applySpine38TextureQuality({ baseTexture });
+      textures.set(page, baseTexture);
     }),
   );
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 
   return await new Promise<TextureAtlas>((resolve, reject) => {
     let atlas: TextureAtlas | null = null;
     atlas = new TextureAtlas(
       atlasText,
       (page: string, callback: (baseTexture: unknown) => void) => {
-        const texture = textures[page] ?? Object.values(textures)[0];
+        const texture = textures.get(page) ?? owned[0];
         if (!texture) {
           reject(new Error(`Missing Spine atlas texture: ${page}`));
           return;
         }
-        callback(texture.baseTexture);
+        callback(texture);
       },
       (loadedAtlas?: TextureAtlas) => {
         const resolvedAtlas = loadedAtlas ?? atlas;
@@ -95,39 +112,39 @@ async function loadSpine38TextureAtlas(entry: SpineAvatarModelEntry) {
   });
 }
 
-async function loadSpine38Resource(entry: SpineAvatarModelEntry): Promise<Spine38Resource> {
-  const alias = getSpine38AssetAlias(entry);
-  let resourcePromise = spine38ResourceCache.get(alias);
-  if (!resourcePromise) {
-    const loadPromise = (async () => {
-      const spineAtlas = await loadSpine38TextureAtlas(entry);
-      if (!spineAtlas) {
-        throw new Error(`Missing Spine atlas textures: ${entry.id}`);
-      }
-      const response = await fetch(entry.resources.skeleton);
-      if (!response.ok) {
-        throw new Error(`Failed to load Spine skeleton: ${response.status}`);
-      }
-      const skeleton = new Uint8Array(await response.arrayBuffer());
-      const parser = new SkeletonBinary(new AtlasAttachmentLoader(spineAtlas));
-      parser.scale = entry.spine.fit?.readerScale ?? 1;
-      return {
-        spineData: parser.readSkeletonData(skeleton),
-        spineAtlas,
-      };
-    })();
-    spine38ResourceCache.set(alias, loadPromise);
-    void loadPromise.catch(() => {
-      if (spine38ResourceCache.get(alias) === loadPromise) {
-        spine38ResourceCache.delete(alias);
-      }
-    });
-    resourcePromise = loadPromise;
+async function loadSpine38Data(entry: SpineAvatarModelEntry, textures: BaseTexture[]) {
+  const spineAtlas = await loadSpine38TextureAtlas(entry, textures);
+  const response = await fetch(entry.resources.skeleton);
+  if (!response.ok) {
+    throw new Error(`Failed to load Spine skeleton: ${response.status}`);
   }
-  return resourcePromise;
+  const skeleton = new Uint8Array(await response.arrayBuffer());
+  const parser = new SkeletonBinary(new AtlasAttachmentLoader(spineAtlas));
+  parser.scale = entry.spine.fit?.readerScale ?? 1;
+  return parser.readSkeletonData(skeleton);
 }
 
 export async function loadSpine38Model(entry: SpineAvatarModelEntry): Promise<Spine38> {
-  const resource = await loadSpine38Resource(entry);
-  return new Spine38(resource.spineData);
+  const alias = getSpine38AssetAlias(entry);
+  let resource = spine38ResourceCache.get(alias);
+  if (!resource) {
+    const textures: BaseTexture[] = [];
+    resource = { spineData: loadSpine38Data(entry, textures), textures, users: 0 };
+    spine38ResourceCache.set(alias, resource);
+  }
+  resource.users++;
+  const release = () => {
+    if (--resource.users !== 0) return;
+    spine38ResourceCache.delete(alias);
+    for (const texture of resource.textures) texture.destroy();
+  };
+  try {
+    const spine = new Spine38(await resource.spineData) as Spine38 & Pick<Container, "once">;
+    // Includes both cancelled loads and the normal recursive stage teardown.
+    spine.once("destroyed", release);
+    return spine;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }

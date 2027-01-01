@@ -21,6 +21,8 @@ mod diagnostics;
 mod exit_windows;
 pub mod install_contract;
 mod link_navigation;
+#[cfg(target_os = "macos")]
+mod macos_display_state;
 mod maintenance;
 mod model_connections;
 pub mod native_crash;
@@ -168,14 +170,44 @@ impl WorkspaceNavigationState {
 #[derive(Default)]
 struct PetOverlayState {
     inner: Mutex<PetOverlayStateInner>,
+    cursor_wake: std::sync::Condvar,
 }
 
 #[derive(Default)]
 struct PetOverlayStateInner {
     topology_epoch: pet_display_topology::TopologyEpochState,
     display_recovery: pet_display_recovery::PetDisplayRecoveryState,
+    cursor_stopped: bool,
     bounds_correction_request_id: u64,
     bounds_correction_pending: bool,
+}
+
+impl PetOverlayState {
+    // Park rather than polling the OS while the pet is hidden. The predicate
+    // shares the recovery mutex so a show between checking and waiting is safe.
+    fn wait_for_cursor(&self) -> Option<u64> {
+        let guard = self
+            .cursor_wake
+            .wait_while(self.inner.lock().ok()?, |inner| {
+                !inner.cursor_stopped && !inner.display_recovery.render_state().drawable
+            })
+            .ok()?;
+        (!guard.cursor_stopped).then_some(guard.display_recovery.render_state().revision)
+    }
+
+    fn cursor_current(&self, revision: u64) -> bool {
+        self.inner.lock().is_ok_and(|inner| {
+            let render = inner.display_recovery.render_state();
+            !inner.cursor_stopped && render.drawable && render.revision == revision
+        })
+    }
+
+    fn stop_cursor(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.cursor_stopped = true;
+        }
+        self.cursor_wake.notify_one();
+    }
 }
 
 impl VoiceLaunchState {
@@ -943,7 +975,8 @@ fn spawn_cursor_feed(app: &tauri::AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
         let mut sample_id = 0u64;
-        loop {
+        let overlay = handle.state::<PetOverlayState>();
+        while let Some(revision) = overlay.wait_for_cursor() {
             if let Some(pet) = handle.get_webview_window("pet") {
                 if let (Ok(cursor), Ok(pos), Ok(pet_scale)) = (
                     handle.cursor_position(),
@@ -968,7 +1001,10 @@ fn spawn_cursor_feed(app: &tauri::AppHandle) {
                         origin_x: pos.x,
                         origin_y: pos.y,
                     };
-                    let _ = handle.emit_to("pet", "pet://cursor", CursorPos { x, y, diagnostic });
+                    if overlay.cursor_current(revision) {
+                        let _ =
+                            handle.emit_to("pet", "pet://cursor", CursorPos { x, y, diagnostic });
+                    }
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -1578,6 +1614,7 @@ pub fn run() {
         hide_pet,
         pet_cursor_passthrough::set_pet_cursor_passthrough,
         set_pet_webview_dpr,
+        pet_display_recovery::get_pet_render_state,
         record_pet_input_evidence,
         pet_render_evidence::record_pet_render_sample,
         pet_render_evidence::mark_pet_render_incident,
@@ -1699,6 +1736,7 @@ pub fn run() {
         hide_pet,
         pet_cursor_passthrough::set_pet_cursor_passthrough,
         set_pet_webview_dpr,
+        pet_display_recovery::get_pet_render_state,
         record_pet_input_evidence,
         pet_render_evidence::record_pet_render_sample,
         pet_render_evidence::mark_pet_render_incident,
@@ -2109,7 +2147,10 @@ pub fn run() {
                     log::error!("pet overlay startup fail-open failed: {error}");
                 }
                 reconcile_pet_overlay(app.handle(), "setup", true);
-                if !app_updates::handoff::restore_windows(app.handle()) {
+                let shown = if app_updates::handoff::restore_windows(app.handle()) {
+                    // Update handoff can show the HWND directly without pet.show().
+                    pet.is_visible().unwrap_or(true)
+                } else {
                     let before = pet_render_evidence::window_state(&pet);
                     let result = pet.show();
                     pet_render_evidence::operation(
@@ -2119,19 +2160,26 @@ pub fn run() {
                         before,
                         result.is_ok(),
                     );
-                    if let Err(error) = result {
-                        log::warn!("pet overlay startup show failed: {error}");
+                    match result {
+                        Ok(()) => true,
+                        Err(error) => {
+                            log::warn!("pet overlay startup show failed: {error}");
+                            pet.is_visible().unwrap_or(false)
+                        }
                     }
-                }
+                };
                 #[cfg(target_os = "macos")]
                 {
                     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                     apply_pet_nspanel(&pet);
                 }
+                pet_display_recovery::refresh_render_state(app.handle(), Some(shown));
             }
             spawn_pet_overlay_reconciler(app.handle());
             #[cfg(target_os = "windows")]
             windows_display_state::install(app.handle());
+            #[cfg(target_os = "macos")]
+            macos_display_state::install(app.handle());
             #[cfg(debug_assertions)]
             setup_live2d_debugger_window(app.handle())?;
             #[cfg(debug_assertions)]
@@ -2189,6 +2237,11 @@ pub fn run() {
                 }
             }
             if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(overlay) = app_handle.try_state::<PetOverlayState>() {
+                    overlay.stop_cursor();
+                }
+                #[cfg(target_os = "macos")]
+                macos_display_state::uninstall();
                 exit_runtime_service_supervisor.cancel_startup();
                 if let Some(watch) = app_handle.try_state::<tray_artwork::Watch>() {
                     watch.stop();

@@ -75,6 +75,9 @@ pub struct Settings {
     pub avatar_model_scale_percents: BTreeMap<String, u16>,
     #[serde(default = "default_pet_mini_scale_percent")]
     pub pet_mini_scale_percent: u16,
+    /// Upper bound shared by both avatar backends. Zero explicitly opts out.
+    #[serde(default = "default_pet_frame_rate_limit")]
+    pub pet_frame_rate_limit: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -272,6 +275,10 @@ fn default_pet_mini_scale_percent() -> u16 {
     50
 }
 
+fn default_pet_frame_rate_limit() -> u32 {
+    60
+}
+
 fn default_immersive_mode() -> bool {
     true
 }
@@ -318,6 +325,7 @@ impl Default for Settings {
             pet_action_bar_page: 0,
             avatar_model_scale_percents: BTreeMap::new(),
             pet_mini_scale_percent: default_pet_mini_scale_percent(),
+            pet_frame_rate_limit: default_pet_frame_rate_limit(),
         }
     }
 }
@@ -1011,6 +1019,15 @@ fn update_pet_action_bar_page(
     Ok(())
 }
 
+fn update_pet_frame_rate_limit(
+    settings: &mut Settings,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    settings.pet_frame_rate_limit = serde_json::from_value(value)
+        .map_err(|error| format!("invalid petFrameRateLimit: {error}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn set_setting(
     app: AppHandle,
@@ -1149,6 +1166,9 @@ pub fn set_setting(
             let percent: u16 = serde_json::from_value(payload.value.clone())
                 .map_err(|e| format!("invalid petMiniScalePercent: {e}"))?;
             s.pet_mini_scale_percent = validate_percent(percent, 25, 75, "petMiniScalePercent")?;
+        }
+        "petFrameRateLimit" => {
+            update_pet_frame_rate_limit(&mut s, payload.value.clone())?;
         }
         "petDisplayMode" => {
             let mode: LegacyPetDisplayMode = serde_json::from_value(payload.value.clone())
@@ -1874,6 +1894,42 @@ mod tests {
 
         assert!(settings.avatar_model_scale_percents.is_empty());
         assert_eq!(settings.pet_mini_scale_percent, 50);
+    }
+
+    #[test]
+    fn pet_frame_rate_defaults_and_round_trips_custom_and_uncapped_values() {
+        assert_eq!(Settings::default().pet_frame_rate_limit, 60);
+        let dir = temp_settings_dir("pet-frame-rate");
+        let path = dir.join("settings.json");
+        write_raw(&path, r#"{"settings":{"theme":"dark"}}"#);
+        let mut settings = read_settings_file(&path).expect("legacy settings");
+        assert_eq!(settings.pet_frame_rate_limit, 60);
+        for limit in [0, 1, 15, 30, 45, 60, 120, 144, u32::MAX] {
+            update_pet_frame_rate_limit(&mut settings, serde_json::json!(limit)).unwrap();
+            write_settings_file(&path, &settings).unwrap();
+            let restored = read_settings_file(&path).unwrap();
+            assert_eq!(restored.pet_frame_rate_limit, limit);
+            assert!(
+                build_init_script(&restored).contains(&format!("\"petFrameRateLimit\":{limit}"))
+            );
+        }
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn invalid_pet_frame_rate_rejects_the_write_and_preserves_the_limit() {
+        let mut settings = Settings::default();
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!(59.5),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+            serde_json::json!("60"),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ] {
+            assert!(update_pet_frame_rate_limit(&mut settings, invalid).is_err());
+            assert_eq!(settings.pet_frame_rate_limit, 60);
+        }
     }
 
     #[test]

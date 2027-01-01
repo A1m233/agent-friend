@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, type RefObject } from "react";
 import * as PIXI from "pixi.js";
 import { listen } from "@tauri-apps/api/event";
 import { Priority } from "easy-live2d";
@@ -75,13 +75,19 @@ export function usePetInteractions(
     };
   }, [spriteReady, spriteRef, gaze, tap, drag, mouthDriver]);
 
-  // cursor channel 副订阅 → gaze
+  // Keep one native subscription while the avatar moves. A fresh listen/unlisten
+  // pair per drag event costs IPC and can deliver stale target coordinates.
+  const bounds = useRef(spriteScreen);
   useEffect(() => {
-    if (!isTauri() || !spriteScreen) return;
+    bounds.current = spriteScreen;
+  }, [spriteScreen]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     void listen<{ x: number; y: number }>("pet://cursor", (e) => {
-      gaze.updateCursor(e.payload.x, e.payload.y, spriteScreen);
+      if (!cancelled && bounds.current) gaze.updateCursor(e.payload.x, e.payload.y, bounds.current);
     }).then((u) => {
       if (cancelled) safeUnlisten(u);
       else unlisten = u;
@@ -90,7 +96,7 @@ export function usePetInteractions(
       cancelled = true;
       safeUnlisten(unlisten);
     };
-  }, [spriteScreen, gaze]);
+  }, [gaze]);
 
   const triggerTapFeedback = useCallback((): "played" | "skipped_by_phase" => {
       const phase = usePetStateStore.getState().phase;

@@ -13,6 +13,7 @@ import {
 import { useLive2DDebugBridge } from "@/pages/pet/useLive2DDebugBridge";
 import { usePetLive2D } from "@/pet/usePetLive2D";
 import { TextCadenceMouthDriver } from "@/pet/MouthDriver";
+import { subscribePetDrawable } from "@/pet/renderClock";
 import { alphaHitTestFromApp } from "@/pet/avatarRuntime/framebuffer";
 import type { PetDisplayProfile } from "@/pages/pet/petDisplayProfile";
 import type { PetWebviewDisplayContext } from "@/pages/pet/petWebviewDisplayContext";
@@ -96,23 +97,27 @@ export function Live2DAvatarSurface({
   const driver = useMemo(() => new TextCadenceMouthDriver(), []);
 
   useEffect(() => {
-    let prevPhase: PetPhase = usePetStateStore.getState().phase;
-    const unsub = usePetStateStore.subscribe((state) => {
-      const nextPhase = state.phase;
-      if (nextPhase === prevPhase) return;
-      const sprite = spriteRef.current;
-      if (prevPhase !== "speaking" && nextPhase === "speaking" && sprite) {
-        driver.attach(sprite);
-      } else if (prevPhase === "speaking" && nextPhase !== "speaking") {
-        driver.detach();
+    const sprite = spriteRef.current;
+    if (!spriteReady || !sprite) return;
+    let visible = false;
+    const sync = () => {
+      if (visible && usePetStateStore.getState().phase === "speaking") {
+        if (!driver.active) driver.attach(sprite);
+      } else if (driver.active) {
+        driver.detach(); // Drop unfinished syllables on hide, even mid-speech.
       }
-      prevPhase = nextPhase;
+    };
+    const unsub = usePetStateStore.subscribe(sync);
+    const stopVisibility = subscribePetDrawable((drawable) => {
+      visible = drawable;
+      sync();
     });
     return () => {
+      stopVisibility();
       unsub();
       driver.detach();
     };
-  }, [driver, spriteRef]);
+  }, [driver, spriteRef, spriteReady]);
 
   const { onSlotClick, onSlotDragMove, debugControls } = usePetInteractions(
     spriteRef,

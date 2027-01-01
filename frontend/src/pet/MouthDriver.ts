@@ -6,7 +6,7 @@
  * - 17c 计划：`AudioRmsMouthDriver`——接 voice_bridge audio out / 火山 RTC PCM 流做滑窗 RMS
  *
  * 状态机在 enter speaking 时 `driver.attach(sprite)` + 把 push event 中 text_delta 转发到
- * `onTextDelta`；exit speaking 时 `driver.detach()`，driver 内部把 mouth 参数回零 + 清 timer。
+ * `onTextDelta`；exit speaking 时 `driver.detach()`，driver 内部把 mouth 参数回零 + 清时序。
  *
  * 024 改造：driver 不再自己 hook `sprite.onRender`，而是实现 `ParamSource` 接口，由
  * `composePetRender` 统一在 onRender 中按顺序调用 `apply(sprite)`。这样 gaze / tap / drag
@@ -28,7 +28,7 @@ export interface MouthDriver extends ParamSource {
   /** 音频类 driver 未来实现（17c 接 voice_bridge）；speaking 态期间 PCM 帧。 */
   onAudioFrame?(pcm: Float32Array, sampleRate: number): void;
 
-  /** 由状态机在 exit speaking 态时调；driver 把 mouth 参数回零 + 释放内部 timer / 资源。 */
+  /** 由状态机在 exit speaking 态时调；driver 把 mouth 参数回零 + 释放内部资源。 */
   detach(): void;
 }
 
@@ -54,76 +54,19 @@ const MOUTH_OPEN_PEAK = 0.8;
  */
 export class TextCadenceMouthDriver implements MouthDriver {
   private sprite: Live2DSprite | null = null;
-  private rafId: number | null = null;
-  private queue: string[] = [];
-  /** raf step 计算出的当前 mouth open 目标值（0..1），由 composer 的 apply 真正 set 到 sprite。 */
-  private currentMouthValue = 0;
-  /** dev only · 首次 setMouthOpen 时打日志（验证参数 ID + sprite API 真生效） */
-  private setMouthOpenLogged = false;
+  // Sample the active syllable from onRender. No text retained, timer or
+  // independent animation loop. A slow frame can cross multiple boundaries.
+  private queue: { start: number; end: number }[] = [];
 
   attach(sprite: Live2DSprite): void {
+    if (this.sprite !== sprite) this.queue = [];
     this.sprite = sprite;
-    if (import.meta.env.DEV) {
-      console.info("[lip-sync] driver attached, sprite=", !!sprite);
-    }
-    // 024：onRender hook 移除，改由 composePetRender 统一调度 apply
   }
 
   onTextDelta(text: string): void {
-    if (!this.sprite || text.length === 0) return;
-    if (import.meta.env.DEV && this.queue.length === 0 && this.rafId === null) {
-      console.info("[lip-sync] onTextDelta first chunk:", text.slice(0, 10));
-    }
-    this.queue.push(text);
-    if (this.rafId === null) {
-      this.tickQueue();
-    }
-  }
-
-  private tickQueue(): void {
-    const next = this.queue.shift();
-    if (!next || !this.sprite) {
-      this.rafId = null;
-      return;
-    }
-    const durationMs = Math.max(MIN_DURATION_MS, next.length * MS_PER_CHAR);
-    const startTs = performance.now();
-    const step = (): void => {
-      if (!this.sprite) {
-        this.rafId = null;
-        return;
-      }
-      const elapsed = performance.now() - startTs;
-      if (elapsed >= durationMs) {
-        this.setMouthOpen(0);
-        this.rafId = null;
-        this.tickQueue();
-        return;
-      }
-      const t = elapsed / durationMs;
-      const open = Math.sin(t * Math.PI) * MOUTH_OPEN_PEAK;
-      this.setMouthOpen(open);
-      this.rafId = requestAnimationFrame(step);
-    };
-    this.rafId = requestAnimationFrame(step);
-  }
-
-  private setMouthOpen(v: number): void {
-    this.currentMouthValue = v;
-    if (import.meta.env.DEV && !this.setMouthOpenLogged) {
-      this.setMouthOpenLogged = true;
-      try {
-        const range = this.sprite?.getParameterValueRangeById?.(PARAM_MOUTH_OPEN_Y);
-        console.info(
-          `[lip-sync] setMouthOpen(${v.toFixed(2)}) first call · param "${PARAM_MOUTH_OPEN_Y}" range=`,
-          range,
-        );
-      } catch (e) {
-        console.warn("[lip-sync] getParameterValueRangeById threw:", e);
-      }
-    }
-    // 024：不再直接 setParameterValueById；由 composer 在 onRender 后调 apply 写入，
-    // 确保 motion apply 之后我赢。
+    if (!this.sprite || !text.length) return;
+    const start = Math.max(performance.now(), this.queue.at(-1)?.end ?? 0);
+    this.queue.push({ start, end: start + Math.max(MIN_DURATION_MS, text.length * MS_PER_CHAR) });
   }
 
   get active(): boolean {
@@ -132,24 +75,21 @@ export class TextCadenceMouthDriver implements MouthDriver {
 
   apply(sprite: Live2DSprite): void {
     if (this.sprite !== sprite) return;
-    sprite.setParameterValueById(PARAM_MOUTH_OPEN_Y, this.currentMouthValue);
+    const now = performance.now();
+    while (this.queue.length && this.queue[0].end <= now) this.queue.shift();
+    const segment = this.queue[0];
+    const open = segment
+      ? Math.sin(Math.PI * (now - segment.start) / (segment.end - segment.start)) * MOUTH_OPEN_PEAK
+      : 0;
+    sprite.setParameterValueById(PARAM_MOUTH_OPEN_Y, open);
   }
 
   detach(): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
     this.queue = [];
-    this.currentMouthValue = 0;
-    if (this.sprite) {
-      // 显式 set 0 让嘴回零
+    if (this.sprite && !this.sprite.destroyed) {
       this.sprite.setParameterValueById(PARAM_MOUTH_OPEN_Y, 0);
     }
     this.sprite = null;
-    if (import.meta.env.DEV) {
-      console.info("[lip-sync] driver detached");
-    }
   }
 }
 

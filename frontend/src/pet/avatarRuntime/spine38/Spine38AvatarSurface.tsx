@@ -11,10 +11,7 @@ import {
   resolveAnimationName,
   resolveSpineActionMapping,
 } from "@/pet/avatarRuntime/actionMapping";
-import {
-  alphaHitTestFromApp,
-  findAdaptiveVisibleRegionFromApp,
-} from "@/pet/avatarRuntime/framebuffer";
+import { alphaHitTestFromApp } from "@/pet/avatarRuntime/framebuffer";
 import type {
   AvatarActionResult,
   PetAvatarRuntime,
@@ -25,7 +22,8 @@ import { publishAnchorDiagnostics } from "@/pet/anchorDiagnostics";
 import type { PetDisplayProfile } from "@/pages/pet/petDisplayProfile";
 import type { PetWebviewDisplayContext } from "@/pages/pet/petWebviewDisplayContext";
 import { isFiniteRect } from "@/pages/pet/petGeometry";
-import { syncPixiRendererDpr } from "@/pet/avatarRuntime/pixiRendererDpr";
+import { drivePetTicker, notifyPetDrag, subscribePetDrawable } from "@/pet/renderClock";
+import { SpineCanvas } from "./spine38Canvas";
 import { isPrimaryPointerButton } from "@/pet/pointerInput";
 import {
   boundsToRegion,
@@ -85,17 +83,11 @@ const CLICK_MAX_DURATION_MS = 300;
 const ALPHA_SCAN_NULL_FRAMES = 30;
 // Future settings slider plugs into this factor without changing model normalization or mini mode.
 
-function getGlobalPoint(event: unknown): { x: number; y: number } | null {
+function getGlobalPoint(event: unknown, surface: SpineCanvas): PixelPoint | null {
   const candidate = event as { global?: { x?: unknown; y?: unknown } };
   const x = candidate.global?.x;
   const y = candidate.global?.y;
-  return typeof x === "number" && typeof y === "number" ? { x, y } : null;
-}
-
-function getTickerDeltaMs(tickerArg: unknown): number {
-  if (typeof tickerArg === "number") return tickerArg * (1000 / 60);
-  const ticker = tickerArg as { deltaMS?: unknown };
-  return typeof ticker.deltaMS === "number" ? ticker.deltaMS : 1000 / 60;
+  return typeof x === "number" && typeof y === "number" ? surface.toViewport({ x, y }) : null;
 }
 
 function setSlotHitArea(slot: PIXI7.Container, region: PixelRegion): void {
@@ -188,7 +180,7 @@ function readPositiveScreenSizeValue(value: unknown): number | null {
 }
 
 function resolveInitialStageViewport(
-  app: PIXI7.Application<HTMLCanvasElement>,
+  viewport: PetWebviewDisplayContext["overlayViewport"],
 ): Spine38StageViewport {
   const screenWidth =
     readPositiveScreenSizeValue(window.screen?.availWidth) ??
@@ -200,8 +192,8 @@ function resolveInitialStageViewport(
   return {
     x: 0,
     y: 0,
-    w: screenWidth ? Math.min(app.screen.width, screenWidth) : app.screen.width,
-    h: screenHeight ? Math.min(app.screen.height, screenHeight) : app.screen.height,
+    w: Math.min(viewport.w || window.innerWidth, screenWidth ?? Infinity),
+    h: Math.min(viewport.h || window.innerHeight, screenHeight ?? Infinity),
   };
 }
 
@@ -219,6 +211,7 @@ export function Spine38AvatarSurface({
 }: Props) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const appRef = useRef<PIXI7.Application<HTMLCanvasElement> | null>(null);
+  const surfaceRef = useRef<SpineCanvas | null>(null);
   const slotRef = useRef<PIXI7.Container | null>(null);
   const facingLayerRef = useRef<PIXI7.Container | null>(null);
   const spineRef = useRef<Spine38 | null>(null);
@@ -501,6 +494,8 @@ export function Spine38AvatarSurface({
     let nullScanCount = 0;
     let tickerElapsed = 0;
     let stopEvidence = () => {};
+    let stopClock = () => {};
+    let stopInput = () => {};
 
     const setup = async () => {
       setReady(false);
@@ -523,13 +518,18 @@ export function Spine38AvatarSurface({
 
       app = new PIXI7.Application<HTMLCanvasElement>({
         backgroundAlpha: 0,
-        resizeTo: stage,
+        autoStart: false,
+        width: stage.clientWidth,
+        height: stage.clientHeight,
         antialias: true,
         autoDensity: true,
         resolution: displayContextRef.current.dpr,
         preserveDrawingBuffer: true,
       });
       appRef.current = app;
+      const surface = new SpineCanvas(app);
+      const { ticker, view } = app;
+      surfaceRef.current = surface;
       stopEvidence = observePetRenderer(app.renderer, app.ticker, app.view, "pixi7");
       stage.appendChild(app.view);
 
@@ -556,7 +556,7 @@ export function Spine38AvatarSurface({
 
       slot.on("pointerdown", (event: unknown) => {
         if (!isPrimaryPointerButton(event)) return;
-        const global = getGlobalPoint(event);
+        const global = getGlobalPoint(event, surface);
         if (!global) return;
         pointerStart = global;
         slotStart = { x: slot.x, y: slot.y };
@@ -566,13 +566,19 @@ export function Spine38AvatarSurface({
       });
 
       slot.on("globalpointermove", (event: unknown) => {
-        const global = getGlobalPoint(event);
+        const global = getGlobalPoint(event, surface);
         if (!global || !pointerStart || !slotStart) return;
         const dx = global.x - pointerStart.x;
         const dy = global.y - pointerStart.y;
         if (!dragArmed) {
           if (Math.hypot(dx, dy) <= DRAG_MOVE_THRESHOLD_PX) return;
           dragArmed = true;
+          // A delayed first alpha calibration must never snap a manually moved
+          // model back to the startup anchor. Discard the pre-drag sample too.
+          initialVisibleAnchorAlignedRef.current = true;
+          visibleBoundsStabilityRef.current = discardPendingSpineVisibleBoundsSample(
+            visibleBoundsStabilityRef.current,
+          );
           slot.cursor = "grabbing";
           setIsDragging(true);
           playMappedAction("dragStart");
@@ -581,15 +587,31 @@ export function Spine38AvatarSurface({
         if (nextFacing && turnTransition.turnTo(nextFacing)) {
           onFacingChange(nextFacing);
         }
-        slot.x = slotStart.x + dx;
-        slot.y = slotStart.y + dy;
+        const nextX = slotStart.x + dx;
+        const nextY = slotStart.y + dy;
+        if (nextX !== slot.x || nextY !== slot.y) notifyPetDrag(ticker, "move");
+        slot.x = nextX;
+        slot.y = nextY;
         syncBounds();
       });
+
+      const finishPointer = () => {
+        pointerStart = null;
+        slotStart = null;
+        facingDetector.end();
+        if (!dragArmed) return;
+        dragArmed = false;
+        notifyPetDrag(ticker, "end");
+        setIsDragging(false);
+        slot.cursor = "grab";
+        playMappedAction("dragEnd");
+        syncBounds();
+      };
 
       const endPointer = (event: unknown) => {
         if (!pointerStart || !slotStart) return;
         if (!isPrimaryPointerButton(event)) return;
-        const global = getGlobalPoint(event);
+        const global = getGlobalPoint(event, surface);
         const duration = performance.now() - downTimestamp;
         const dx = global ? global.x - pointerStart.x : 0;
         const dy = global ? global.y - pointerStart.y : 0;
@@ -597,17 +619,7 @@ export function Spine38AvatarSurface({
         const wasClick =
           !dragArmed && duration < CLICK_MAX_DURATION_MS && dist < DRAG_MOVE_THRESHOLD_PX;
 
-        pointerStart = null;
-        slotStart = null;
-        facingDetector.end();
-
-        if (dragArmed) {
-          setIsDragging(false);
-          slot.cursor = "grab";
-          playMappedAction("dragEnd");
-          syncBounds();
-        }
-        dragArmed = false;
+        finishPointer();
 
         if (wasClick) {
           playMappedAction("tap");
@@ -616,11 +628,25 @@ export function Spine38AvatarSurface({
       slot.on("pointerup", endPointer);
       slot.on("pointerupoutside", endPointer);
 
+      const cancelPointer = (e: PointerEvent) => {
+        if (e.isPrimary && pointerStart) finishPointer();
+      };
+      view.addEventListener("pointercancel", cancelPointer);
+      const stopVisibility = subscribePetDrawable((drawable) => {
+        surface.setInteractive(drawable);
+        if (!drawable && pointerStart) finishPointer();
+      });
+      stopInput = () => {
+        view.removeEventListener("pointercancel", cancelPointer);
+        stopVisibility();
+      };
+
       const spine = await loadSpine38Model(entry);
       if (cancelled) {
         spine.destroy({ children: true });
         return;
       }
+      spine.autoUpdate = false;
       spine.eventMode = "none";
       facingLayer.addChild(spine);
       spineRef.current = spine;
@@ -639,17 +665,20 @@ export function Spine38AvatarSurface({
         spine,
         entry.spine.fit,
         layoutBounds,
-        resolveInitialStageViewport(app),
+        resolveInitialStageViewport(displayContextRef.current.overlayViewport),
       );
       normalizationScaleRef.current = slot.scale.x;
       playMappedAction("idle");
       syncBounds();
       setReady(true);
 
-      app.ticker.add((ticker: unknown) => {
+      // The stable layout may take many cycles to settle for variable-width
+      // animations. It never gates the independently measured drawing bounds.
+      let firstFrame = true;
+      stopClock = drivePetTicker(ticker, (deltaMs) => {
         const currentApp = app;
         if (!currentApp) return;
-        const deltaMs = getTickerDeltaMs(ticker);
+        spine.update(deltaMs / 1000);
         const turnFrame = turnTransition.update(deltaMs);
         facingLayer.scale.x = turnFrame.scaleX;
         if (turnFrame.completedFacing) {
@@ -661,6 +690,7 @@ export function Spine38AvatarSurface({
         if (tickerElapsed < 250) return;
         tickerElapsed = 0;
         if (
+          !pointerStart &&
           !turnTransition.isAnimating &&
           !alphaScanReadyRef.current &&
           !alphaScanGivenUpRef.current
@@ -680,7 +710,7 @@ export function Spine38AvatarSurface({
             ? toScreenRegion(slot, spine, layoutBounds, geometryFacingRef.current)
             : boundsToRegion(slot.getBounds());
           const visibleRegion = screenBounds
-            ? findAdaptiveVisibleRegionFromApp(currentApp, screenBounds)
+            ? surface.scan(screenBounds)
             : null;
           if (visibleRegion && !visibleRegion.complete) {
             // Repeated edge-clipped frames can be stable but are not the whole model.
@@ -726,7 +756,7 @@ export function Spine38AvatarSurface({
             };
             const normalizationScale = resolveSpine38NormalizationScale(
               localVisualBounds,
-              resolveInitialStageViewport(currentApp),
+              resolveInitialStageViewport(displayContextRef.current.overlayViewport),
               entry.spine.fit,
             );
             normalizationScaleRef.current = normalizationScale;
@@ -817,6 +847,15 @@ export function Spine38AvatarSurface({
         }
         syncBounds();
       });
+      app.ticker.add(() => {
+        const { dpr, overlayViewport } = displayContextRef.current;
+        surface.prepare(
+          { width: overlayViewport.w || stage.clientWidth, height: overlayViewport.h || stage.clientHeight },
+          dpr,
+          firstFrame || !layoutBoundsRef.current ? null : spine,
+        );
+        firstFrame = false;
+      }, undefined, -10); // after pose/placement, before the Application render at LOW (-25)
     };
 
     void setup().catch((error) => {
@@ -826,6 +865,9 @@ export function Spine38AvatarSurface({
 
     return () => {
       cancelled = true;
+      stopClock();
+      stopInput();
+      surfaceRef.current = null;
       stopEvidence();
       setReady(false);
       setIsDragging(false);
@@ -898,8 +940,7 @@ export function Spine38AvatarSurface({
   ]);
 
   useEffect(() => {
-    const app = appRef.current;
-    if (!app || !syncPixiRendererDpr(app, displayContext.dpr)) return;
+    if (!appRef.current) return;
 
     // DPR changes alter framebuffer density, not the Spine model's local geometry. Keep the
     // last trusted visible bounds and normalization scale instead of re-learning them from a
@@ -907,7 +948,7 @@ export function Spine38AvatarSurface({
     lastSpriteScreenRef.current = null;
     lastActionBarAnchorRef.current = null;
     syncBounds();
-  }, [displayContext.dpr, syncBounds]);
+  }, [displayContext.dpr, displayProfile.renderScale, displayProfile.placementKey, syncBounds]);
 
   const runtime = useMemo<PetAvatarRuntime>(
     () => ({
@@ -920,7 +961,8 @@ export function Spine38AvatarSurface({
       alphaHitTest: (cursor) => {
         if (alphaScanGivenUpRef.current) return true;
         const app = appRef.current;
-        return app ? alphaHitTestFromApp(app, cursor) : false;
+        const surface = surfaceRef.current;
+        return app && surface ? alphaHitTestFromApp(app, surface.toLocal(cursor)) : false;
       },
     }),
     [entry, playMappedAction, ready],

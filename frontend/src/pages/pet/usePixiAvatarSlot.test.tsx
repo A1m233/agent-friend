@@ -8,6 +8,9 @@ import type { PetInteractionCallbacks } from "./usePetInteractions";
 
 // 轻量 PIXI mock：只保留 usePixiAvatarSlot 用到的 event / ticker / stage 行为
 class MockTicker {
+  lastTime = 0;
+  stop = vi.fn();
+  update = vi.fn();
   private cb: ((t: number) => void) | null = null;
   add(cb: (t: number) => void): void {
     this.cb = cb;

@@ -2,6 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
+import * as renderClock from "@/pet/renderClock";
 import { resolvePetDisplayProfile, type PetRect } from "./petDisplayProfile";
 import { slotBoundsHit } from "./slotBoundsHit";
 import { usePixiAvatarSlot } from "./usePixiAvatarSlot";
@@ -9,17 +10,30 @@ import { usePixiAvatarSlot } from "./usePixiAvatarSlot";
 type Pointer = { button: number; global: { x: number; y: number } };
 const frame = vi.hoisted(() => ({
   tick: vi.fn<() => void>(),
+  init: vi.fn(),
+  resize: vi.fn(),
+  update: vi.fn(),
+  eventTicker: { domElement: null as HTMLCanvasElement | null, removeTickerListener: vi.fn() },
   events: new Map<string, (event: Pointer) => void>(),
   pixels: null as PetRect | null,
   readPixels: vi.fn(),
 }));
 vi.mock("pixi.js", () => ({
+  EventsTicker: frame.eventTicker,
   Application: class {
     canvas = document.createElement("canvas");
     screen = { width: 800, height: 600 };
     stage = { addChild: vi.fn() };
-    ticker = { add: (callback: () => void) => frame.tick.mockImplementation(callback) };
-    init() {
+    renderer = { resize: frame.resize, resolution: 1 };
+    ticker = {
+      add: (callback: () => void) => frame.tick.mockImplementation(callback),
+      stop: vi.fn(),
+      update: frame.update,
+      lastTime: 0,
+    };
+    init(options: unknown) {
+      frame.init(options);
+      frame.eventTicker.domElement = this.canvas;
       Object.assign(this.canvas, this.screen, { getContext: () => ({ readPixels: frame.readPixels }) });
     }
     destroy = vi.fn();
@@ -45,6 +59,9 @@ afterEach(() => {
   frame.events.clear();
   frame.pixels = null;
   frame.readPixels.mockReset();
+  frame.eventTicker.domElement = null;
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -80,8 +97,81 @@ async function mountAvatar(referenceScale: number, overlayDpr: number, initialX 
     return null;
   }
   await act(async () => { root.render(createElement(Avatar)); });
-  return { publish, handles, unmount: () => act(() => root.unmount()) };
+  return { publish, handles, dragging, stage, unmount: () => act(() => root.unmount()) };
 }
+
+it("defers first render and pending resize while hidden, then releases a missed drag and disposes", async () => {
+  const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  const request = vi.fn<(frame: FrameRequestCallback) => number>().mockReturnValue(42);
+  const cancel = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", request);
+  vi.stubGlobal("cancelAnimationFrame", cancel);
+  const { stage, dragging, unmount } = await mountAvatar(1, 1);
+  try {
+    expect(frame.init).toHaveBeenCalledWith(expect.objectContaining({ autoStart: false, sharedTicker: false }));
+    expect(frame.init.mock.lastCall![0]).not.toHaveProperty("resizeTo");
+    expect(frame.eventTicker.removeTickerListener).toHaveBeenCalledTimes(1);
+    Object.defineProperties(stage.current, { clientWidth: { value: 920 }, clientHeight: { value: 730 } });
+    window.dispatchEvent(new Event("resize"));
+    expect(frame.resize).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    visible.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(request).toHaveBeenCalledTimes(1);
+    request.mock.lastCall![0](performance.now());
+    expect(frame.resize).toHaveBeenCalledWith(920, 730);
+    expect(frame.update).toHaveBeenCalledTimes(1);
+
+    const move = (x: number) => ({ button: 0, global: { x, y: 300 } });
+    frame.events.get("pointerdown")!(move(400));
+    frame.events.get("globalpointermove")!(move(460));
+    expect(dragging).toHaveBeenLastCalledWith(true);
+    visible.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(dragging).toHaveBeenLastCalledWith(false);
+    visible.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    frame.events.get("globalpointermove")!(move(520));
+    expect(dragging).toHaveBeenLastCalledWith(false);
+    expect(frame.update).toHaveBeenCalledTimes(1);
+  } finally {
+    unmount();
+  }
+  expect(cancel).toHaveBeenCalledWith(42);
+  request.mock.lastCall![0](performance.now() + 60_000);
+  expect(frame.update).toHaveBeenCalledTimes(1);
+});
+
+it.each(["pointerup", "pointerupoutside", "pointercancel"])(
+  "only lifts the Live2D frame limit for actual drag movement and ends on %s",
+  async (release) => {
+    const notify = vi.spyOn(renderClock, "notifyPetDrag");
+    const { handles, unmount } = await mountAvatar(1, 1);
+    try {
+      frame.pixels = { x: 360, y: 250, w: 80, h: 100 };
+      frame.tick();
+      const ticker = handles.app!.ticker;
+      const emit = (event: string, x: number) =>
+        frame.events.get(event)!({ button: 0, global: { x, y: 300 } });
+      emit("pointerdown", 400);
+      emit("globalpointermove", 405);
+      expect(notify).not.toHaveBeenCalled();
+      emit("globalpointermove", 406);
+      emit("globalpointermove", 406);
+      expect(notify.mock.calls).toEqual([[ticker, "move"]]);
+      emit("globalpointermove", 420);
+      if (release === "pointercancel") {
+        handles.app!.canvas.dispatchEvent(new PointerEvent(release, { isPrimary: true }));
+      } else {
+        emit(release, 420);
+      }
+      emit("globalpointermove", 440);
+      expect(notify.mock.calls).toEqual([[ticker, "move"], [ticker, "move"], [ticker, "end"]]);
+    } finally {
+      await unmount();
+    }
+  },
+);
 
 it("keeps Live2D hit bounds in sync when the first alpha scan coincides with DPI correction", async () => {
   const avatar = await mountAvatar(1.5, 1.25);

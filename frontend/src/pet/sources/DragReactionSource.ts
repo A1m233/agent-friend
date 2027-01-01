@@ -89,10 +89,22 @@ export class DragReactionSource implements ParamSource {
       return;
     }
 
-    const dt = clamp((now - this.lastStepTs) / 1000, 0, MAX_STEP_SECONDS);
+    const elapsed = (now - this.lastStepTs) / 1000;
     this.lastStepTs = now;
-    if (dt === 0) return;
+    if (elapsed <= 0) return;
+    // Integrate the full visible interval at low FPS using stable substeps.
+    // After a longer pause go directly to rest, never replay a hidden drag.
+    if (elapsed > 1) {
+      this.lean = this.targetLean;
+      this.expression = this.targetExpression;
+      this.leanVelocity = this.expressionVelocity = 0;
+      return;
+    }
+    const steps = Math.ceil(elapsed / MAX_STEP_SECONDS);
+    for (let i = 0; i < steps; i++) this.integrate(elapsed / steps);
+  }
 
+  private integrate(dt: number): void {
     const leanNext = stepSpring(
       this.lean,
       this.leanVelocity,

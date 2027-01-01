@@ -78,6 +78,8 @@ export interface Settings {
   petActionBarPage: number;
   avatarModelScalePercents: Record<string, number>;
   petMiniScalePercent: number;
+  /** Zero opts out of limiting visible frames. Hidden pets still pause. */
+  petFrameRateLimit: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -108,7 +110,12 @@ export const DEFAULT_SETTINGS: Settings = {
   petActionBarPage: 0,
   avatarModelScalePercents: {},
   petMiniScalePercent: 50,
+  petFrameRateLimit: 60,
 };
+
+export function isPetFrameRateLimit(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+}
 
 export const AVATAR_MODEL_SCALE_MIN_PERCENT = 50;
 export const AVATAR_MODEL_SCALE_MAX_PERCENT = 200;
@@ -148,6 +155,9 @@ function normalizeSettingsSnapshot(
   const { petDisplayMode, deepseekModel, deepseekMemoryModel, settingsRevision: _revision, ...current } =
     payload ?? {};
   const settings = { ...DEFAULT_SETTINGS, ...current };
+  if (!isPetFrameRateLimit(settings.petFrameRateLimit)) {
+    settings.petFrameRateLimit = DEFAULT_SETTINGS.petFrameRateLimit;
+  }
   if (!["auto_review", "full_access"].includes(settings.authorizationMode)) {
     settings.authorizationMode = "auto_review";
   }
@@ -361,21 +371,29 @@ export async function setSetting<K extends keyof Settings>(key: K, next: Setting
   }
 }
 
+/** React controls and long-lived renderers share the same native subscription. */
+export function observeSettings(update: (settings: Settings) => void): () => void {
+  const listener = subscribeSettings();
+  const observer = (settings: Settings) => update(settings);
+  observers.add(observer);
+  void listener.ready.catch((error) => console.warn("setting subscription unavailable", error));
+  const dispose = () => {
+    if (observers.delete(observer)) listener.dispose();
+  };
+  try {
+    observer(getSettingsSnapshot());
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  return dispose;
+}
+
 export function useSetting<K extends keyof Settings>(
   key: K,
 ): [Settings[K], (next: Settings[K]) => Promise<void>, (confirmed: Settings[K]) => void] {
   const [value, setValueState] = useState<Settings[K]>(() => getSettingsSnapshot()[key]);
-  useEffect(() => {
-    const update = (settings: Settings) => setValueState(settings[key]);
-    const listener = subscribeSettings();
-    observers.add(update);
-    update(getSettingsSnapshot());
-    void listener.ready.catch((error) => console.warn("setting subscription unavailable", error));
-    return () => {
-      observers.delete(update);
-      listener.dispose();
-    };
-  }, [key]);
+  useEffect(() => observeSettings((settings) => setValueState(settings[key])), [key]);
 
   const setValue = useCallback(async (next: Settings[K]) => {
     try {

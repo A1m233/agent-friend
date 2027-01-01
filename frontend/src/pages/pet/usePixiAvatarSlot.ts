@@ -1,4 +1,5 @@
 import { observePetRenderer } from "@/pet/renderEvidence/observe";
+import { drivePetTicker, notifyPetDrag, subscribePetDrawable } from "@/pet/renderClock";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import * as PIXI from "pixi.js";
 import type { PetInteractionCallbacks } from "./usePetInteractions";
@@ -12,7 +13,7 @@ import { isPrimaryPointerButton } from "@/pet/pointerInput";
  * 17a · PIXI canvas + avatar-slot Container 生命周期 hook（design §5.1 ~ §5.3）。
  *
  * 职责：
- * - 在 stageRef 内挂 PIXI v8 Application（resizeTo: stageRef + autoDensity + DPR；
+ * - 在 stageRef 内挂 PIXI v8 Application（按容器尺寸 + autoDensity + DPR；
  *   StrictMode 双 mount cleanup pattern：cancelled flag + destroy 顺序沿
  *   macOS spike §5.5.7 / Win spike §6.4.4.7 同款）
  * - 建 avatar-slot `PIXI.Container`；正常加载阶段保持透明，真模型 ready 后才出现，
@@ -27,7 +28,7 @@ import { isPrimaryPointerButton } from "@/pet/pointerInput";
  *
  * **AC-6 hover 不在本 hook 内承载**：PIXI pointerover/out 在原生鼠标切回穿透后
  * true（cursor 离开 sprite 之后）后不再触发，会导致 hover state stuck；改由
- * `usePetPassthrough` 用 Rust 60Hz cursor 数据驱动 `setCursorOnSprite`（那个 channel 一直跑）。
+ * `usePetPassthrough` 用可见期间的 Rust cursor 数据驱动 `setCursorOnSprite`。
  */
 
 export interface UsePixiAvatarSlotHandles {
@@ -123,13 +124,18 @@ export function usePixiAvatarSlot(
     let cancelled = false;
     let appInstance: PIXI.Application | null = null;
     let stopEvidence = () => {};
+    let stopRendering = () => {};
     const initialAnchorPoint = options.initialAnchorPoint ?? null;
 
     void (async () => {
       const pixi = new PIXI.Application();
       await pixi.init({
         backgroundAlpha: 0,
-        resizeTo: stage,
+        autoStart: false,
+        sharedTicker: false,
+        // Pixi ResizePlugin also calls render() on resize, outside the pet clock.
+        width: stage.clientWidth || window.innerWidth,
+        height: stage.clientHeight || window.innerHeight,
         antialias: true,
         autoDensity: true,
         resolution: (displayContextRef.current?.dpr ?? window.devicePixelRatio) || 1,
@@ -145,6 +151,11 @@ export function usePixiAvatarSlot(
         return;
       }
       appInstance = pixi;
+      // Static slots get real pointer events. Only remove this canvas's synthetic
+      // move listener, leaving Ticker.system and unrelated consumers intact.
+      if (PIXI.EventsTicker.domElement === pixi.canvas) {
+        PIXI.EventsTicker.removeTickerListener();
+      }
       stopEvidence = observePetRenderer(pixi.renderer, pixi.ticker, pixi.canvas, "pixi8");
       stage.appendChild(pixi.canvas);
 
@@ -458,8 +469,11 @@ export function usePixiAvatarSlot(
           }
         }
 
-        slot.x = slotStart.x + dx;
-        slot.y = slotStart.y + dy;
+        const nextX = slotStart.x + dx;
+        const nextY = slotStart.y + dy;
+        if (nextX !== slot.x || nextY !== slot.y) notifyPetDrag(pixi.ticker, "move");
+        slot.x = nextX;
+        slot.y = nextY;
 
         const onSlotDragMove = interactionsRef?.current?.onSlotDragMove;
         if (onSlotDragMove) {
@@ -479,6 +493,15 @@ export function usePixiAvatarSlot(
         emitSpritePos();
       });
 
+      const finishPointer = () => {
+        pointerStart = slotStart = lastPointer = null;
+        if (!dragArmed) return;
+        dragArmed = false;
+        notifyPetDrag(pixi.ticker, "end");
+        setIsDragging(false);
+        slot.cursor = "grab";
+        emitSpritePos();
+      };
       const endPointer = (e: PIXI.FederatedPointerEvent) => {
         if (!pointerStart || !slotStart) return;
         if (!isPrimaryPointerButton(e)) return;
@@ -488,15 +511,7 @@ export function usePixiAvatarSlot(
         const dist = Math.hypot(dx, dy);
         const wasClick = !dragArmed && duration < CLICK_MAX_DURATION_MS && dist < DRAG_MOVE_THRESHOLD_PX;
 
-        pointerStart = null;
-        slotStart = null;
-
-        if (dragArmed) {
-          setIsDragging(false);
-          slot.cursor = "grab";
-          emitSpritePos(); // commit 最终位置
-        }
-        dragArmed = false;
+        finishPointer();
 
         if (wasClick) {
           interactionsRef?.current?.onSlotClick?.(e);
@@ -504,6 +519,36 @@ export function usePixiAvatarSlot(
       };
       slot.on("pointerup", endPointer);
       slot.on("pointerupoutside", endPointer);
+      const cancelPointer = (e: PointerEvent) => {
+        if (e.isPrimary && pointerStart) finishPointer();
+      };
+      pixi.canvas.addEventListener("pointercancel", cancelPointer);
+
+      let resizePending = true;
+      const markResize = () => { resizePending = true; };
+      window.addEventListener("resize", markResize);
+      const stopVisibility = subscribePetDrawable((visible) => {
+        if (visible) {
+          markResize();
+        } else {
+          // A hidden window can miss pointerup. Do not resume an old drag.
+          finishPointer();
+        }
+      });
+      const stopClock = drivePetTicker(pixi.ticker, () => {
+        if (!resizePending) return;
+        resizePending = false;
+        const { clientWidth: w, clientHeight: h } = stage;
+        if (w > 0 && h > 0 && (w !== pixi.screen.width || h !== pixi.screen.height)) {
+          pixi.renderer.resize(w, h);
+        }
+      });
+      stopRendering = () => {
+        stopClock();
+        stopVisibility();
+        pixi.canvas.removeEventListener("pointercancel", cancelPointer);
+        window.removeEventListener("resize", markResize);
+      };
 
       // AC-6 修复：原 PIXI slot.on("pointerover/out") → setHoverActionBar
       //   在 cursor 离开 sprite 后原生鼠标切回穿透，webview 不再
@@ -516,6 +561,7 @@ export function usePixiAvatarSlot(
 
     return () => {
       cancelled = true;
+      stopRendering();
       stopEvidence();
       if (appInstance) {
         try {

@@ -8,7 +8,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: mocks.listen }));
 import {
   applySettingCache, DEFAULT_SETTINGS, getCommittedSettingsSnapshot,
-  getSettingsSnapshot, setSetting, useSetting,
+  getSettingsSnapshot, observeSettings, setSetting, useSetting,
 } from "./index";
 import { registerSettingsListener, unregisterSettingsListener } from "./listen";
 
@@ -146,5 +146,35 @@ describe("ActionBar saved page snapshot", () => {
   it.each([0, 2, 0xffff_ffff])("preserves valid page %s for layout-level clamping", (page) => {
     window.__AGENT_FRIEND_SETTINGS__ = { petActionBarPage: page };
     expect(getSettingsSnapshot().petActionBarPage).toBe(page);
+  });
+});
+
+describe("pet frame rate snapshots", () => {
+  it.each([undefined, -1, 1.5, Number.NaN, 0x1_0000_0000])("defaults an invalid limit %s to 60", (value) => {
+    window.__AGENT_FRIEND_SETTINGS__ = { petFrameRateLimit: value };
+    expect(getSettingsSnapshot().petFrameRateLimit).toBe(60);
+  });
+
+  it("delivers the current cap immediately, follows committed revisions and unsubscribes", async () => {
+    const stop = vi.fn();
+    mocks.listen.mockResolvedValue(stop);
+    window.__AGENT_FRIEND_SETTINGS__ = { petFrameRateLimit: 0, settingsRevision: 1 };
+    const observed: number[] = [];
+    const dispose = observeSettings((settings) => observed.push(settings.petFrameRateLimit));
+    expect(observed).toEqual([0]);
+    await act(async () => root.render(createElement(Harness)));
+    expect(mocks.listen).toHaveBeenCalledOnce();
+    const push = (limit: number, revision: number) => mocks.listen.mock.calls[0][1]({
+      payload: {
+        key: "petFrameRateLimit", value: limit,
+        snapshot: { ...DEFAULT_SETTINGS, petFrameRateLimit: limit, settingsRevision: revision },
+      },
+    });
+    await act(async () => { push(144, 3); push(60, 2); });
+    dispose();
+    await act(async () => { push(30, 4); });
+    expect(observed).toEqual([0, 144]);
+    expect(stop).not.toHaveBeenCalled();
+    expect(getSettingsSnapshot().petFrameRateLimit).toBe(30);
   });
 });
