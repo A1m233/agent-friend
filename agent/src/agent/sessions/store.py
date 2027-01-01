@@ -44,10 +44,12 @@ from .business_index.builds import BuildTail, BusinessBuilds
 from .business_index.cancellation import sticky_cancellation
 from .business_index.reads import is_index_busy, is_index_corrupt, retry_index_read
 from .changes import SessionChangeBroker
+from .checkpoint_positions import CheckpointPositions
 from .cold_history import AppendProjection, ColdHistory, needs_row_digest
 from .context_publication import committed_context_events
 from .deletion_journal import DeletionJournal, creation_identity, file_identity
 from .errors import (
+    HistoryRecoveryError,
     SessionCorruptError,
     SessionHistoryChanged,
     SessionIndexBusyError,
@@ -90,11 +92,10 @@ from .recovery_scan import RecoveryChecks, RecoverySource
 from .rollout_encoding import RolloutDecoder
 from .rollout_integrity import valid_context_binding
 from .session import Session
-from .store_types import SessionLoadDiagnostics, SessionReadState
+from .store_types import SessionLoadDiagnostics, SessionReadState, version_of
 
 if TYPE_CHECKING:
     from .reading import SessionReader
-    from .rollout import RolloutCommitState
 
 _LOCK_TIMEOUT_SECONDS = 10.0
 """Maximum wait for a session file lock; timeout alone does not identify its owner."""
@@ -373,16 +374,22 @@ class JsonlSessionStore:
         self._query_cache = SessionQueryCache(
             max_entries=query_cache_entries, max_bytes=query_cache_bytes
         )
-        self._recall_index = RecallIndex(self._base_dir)
-        self._business_index = BusinessIndex(self._base_dir)
+        self._business_index = BusinessIndex(self._base_dir, path_for_session=self._existing_path)
+        self._recall_index = RecallIndex(
+            self._base_dir,
+            resolve_source=self._existing_path,
+            business_path=self._business_index.path,
+        )
         self._business_builds = BusinessBuilds()
         self._source_digests = SourceDigestTracker()
         self._configuration = ConfigurationCache(self._base_dir)
         self._activity_times = ActivityTimes(self._base_dir)
         self._recovery_checks = RecoveryChecks(self._base_dir)
-        self._execution_cache = ExecutionSnapshotCache(
-            self._base_dir, self._source_digests, maintenance_guard=self.maintenance_guard
-        )
+        self._execution_cache = ExecutionSnapshotCache(self._base_dir, self._source_digests)
+        self._checkpoints = CheckpointPositions(self._base_dir)
+        from .business_index.receipt_execution import ReceiptExecution
+
+        self._receipt_execution = ReceiptExecution()
         self._summary_cache: OrderedDict[Path, tuple[SourceVersion, SessionSummary]] = OrderedDict()
         self._activity_cache: OrderedDict[Path, tuple[SourceVersion, SessionActivity]] = (
             OrderedDict()
@@ -402,6 +409,9 @@ class JsonlSessionStore:
     def base_dir(self) -> Path:
         """会话文件根目录（只读视图）。"""
         return self._base_dir
+
+    def cancel_receipt_execution(self) -> None:
+        self._receipt_execution.cancel()
 
     def trim_query_cache(self, budget: int) -> int:
         return self._query_cache.trim(budget)
@@ -495,6 +505,11 @@ class JsonlSessionStore:
                 binary.flush()
                 os.fsync(binary.fileno())
                 created_version = self._handle_version(binary, path)
+                initial_check = (
+                    self._recovery_checks.observe(binary) if len(session.events) == 1 else None
+                )
+                if initial_check is not None:
+                    initial_check.include(session.events[0])
                 session.creation_identity = str(
                     creation_identity(
                         session.session_id,
@@ -523,6 +538,9 @@ class JsonlSessionStore:
         except OSError as e:
             raise SessionPersistError(f"写入会话文件失败: {path}: {e}") from e
         try:
+            self._recovery_checks.complete(
+                session.session_id, path, initial_check, written=True, publish=False
+            )
             self._source_digests.accept(session.session_id, created_version, digest)
         except Exception as exc:
             observe_query_maintenance_failure(session.session_id, exc)
@@ -638,7 +656,10 @@ class JsonlSessionStore:
         # This holds across lease release and subsequent process restarts.
         # Invalidation runs under the same maintenance guard as publication.
         try:
-            self._execution_cache.delete(session_id)
+            self._source_digests.discard(session_id)
+            self._execution_cache.receipts.discard(session_id)
+            self._receipt_execution.cancel(session_id)
+            self._checkpoints.invalidate(session_id)
         except OSError as exc:
             observe_query_maintenance_failure(session_id, exc)
         if session_id not in self._writer_versions:
@@ -689,6 +710,7 @@ class JsonlSessionStore:
                     before = self._handle_version(binary, path)
                     self._validate_writer_version(session_id, before)
                     known_clean = self._writer_versions.get(session_id) == (before, True)
+                    recovery_check = self._recovery_checks.before_append(session_id, binary)
                     recovery = (
                         events[0].type == "rollout_segment"
                         and events[0].payload.get("starts_after_corruption") is True
@@ -728,6 +750,11 @@ class JsonlSessionStore:
                     raise
                 with observation.phase("version"):
                     after = self._handle_version(binary, path)
+                    if recovery_check is not None:
+                        if clean_boundary and can_project and not recovery:
+                            recovery_check.appended(binary, events, encoded)
+                        else:
+                            recovery_check = None
                     try:
                         self._configuration.advance(session_id, before, after, events)
                         if clean_boundary:
@@ -757,6 +784,7 @@ class JsonlSessionStore:
                             and events[0].meta.get("request_fingerprint")
                             else None,
                         )
+                        self._checkpoints.appended(session_id, before, after, events, encoded)
                         self._business_builds.appended(
                             session_id,
                             before,
@@ -777,6 +805,13 @@ class JsonlSessionStore:
             self._source_digests.discard(session_id)
             raise SessionPersistError(f"追加事件失败: {path}: {e}") from e
         try:
+            self._recovery_checks.complete(
+                session_id,
+                path,
+                recovery_check,
+                written=True,
+                publish=events[-1].payload.get("source") != "startup_reconciliation",
+            )
             self._advance_read_caches(
                 path, session_id, before, after, events, clean_boundary and can_project
             )
@@ -809,6 +844,7 @@ class JsonlSessionStore:
                     after,
                     events,
                     is_current=lambda: self._source_version(path) == after,
+                    last=encoded[-1],
                 )
             except AlreadyLocked:
                 observe_query_maintenance_deferred(session_id, projection_kind="recall")
@@ -996,33 +1032,179 @@ class JsonlSessionStore:
     def load_execution(self, session_id: str, *, cancel_check: CancelCheck = None) -> Session:
         from .execution_loading import load_execution_session
 
+        session = self.read_checkpoint(session_id, cancel_check=cancel_check)
+        if session is not None:
+            return session
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
         version = self._source_version(path)
-        cached = self._execution_cache.try_load(
-            session_id,
-            source_version=version,
-            read_source=lambda: self._hash_source(path, cancel_check),
-            read_revision=lambda end: self._snapshot_revision(path, cancel_check, end),
-            history=ColdHistory(path, version),
-            is_current=lambda: self._source_version(path) == version,
-            cancel_check=cancel_check,
+        self._execution_cache.note_checkpoint_miss(session_id)
+        if (
+            not self._checkpoints.path(session_id).exists()
+            and self.legacy_execution_path(session_id).is_file()
+        ):
+            cached = self._execution_cache.try_load(
+                session_id,
+                source_version=version,
+                read_source=lambda: self._hash_source(path, cancel_check),
+                read_revision=lambda end: self._snapshot_revision(path, cancel_check, end),
+                history=ColdHistory(path, version),
+                is_current=lambda: self._source_version(path) == version,
+                cancel_check=cancel_check,
+            )
+            if cached is not None:
+                # Legacy references can locate old values. They must not be
+                # their own evidence during independent journal verification.
+                try:
+                    self._business_index.attach_existing(cached, version, path, cancel_check)
+                except HistoryRecoveryError as exc:
+                    check_cancel(cancel_check)
+                    self._execution_cache.note_checkpoint_miss(session_id)
+                    observe_query_maintenance_failure(session_id, exc)
+                else:
+                    self.bind_execution_projection(cached)
+                    return cached
+        state = SessionReadState()
+
+        def read(current: SessionReadState) -> Iterator[Event]:
+            nonlocal state
+            state = current
+            return self._iter_with_recall(session_id, current, cancel_check=cancel_check)
+
+        shared = self._receipt_execution.take(
+            session_id, path, version, self._execution_cache.receipts, cancel_check
         )
-        if cached is not None:
-            self.bind_execution_projection(cached)
-            return cached
-        session = load_execution_session(
-            lambda state: self._iter_with_recall(session_id, state, cancel_check=cancel_check),
-            cancel_check=cancel_check,
-            source_path=path,
+        if shared is None:
+            session = load_execution_session(
+                read,
+                cancel_check=cancel_check,
+                source_path=path,
+            )
+        else:
+            session, state = shared
+        self.bind_execution_projection(session)
+        restored = session.restored_rollout
+        if (
+            state.checkpoint_end
+            and state.source_version == version
+            and not state.diagnostics.parse_error_count
+            and restored
+            and restored.commit
+            and restored.disposition
+            not in {"corrupt_committed_history", "incompatible_rollout_schema"}
+        ):
+            try:
+                with self._read_lock(path, cancel_check) as source:
+                    if self._handle_version(source, path) == version:
+                        base = revision(source, version, state.checkpoint_end)
+                        self._checkpoints.store(
+                            session_id,
+                            version,
+                            state.checkpoint_start,
+                            state.checkpoint_end,
+                            base,
+                            state.checkpoint_parent,
+                        )
+                        self._checkpoints.restored(
+                            session_id,
+                            version,
+                            state.checkpoint_end,
+                            state.checkpoint_row,
+                            state.last_commit,
+                        )
+            except (OSError, ValueError, LockException) as exc:
+                check_cancel(cancel_check)
+                observe_query_maintenance_failure(session_id, exc)
+        return session
+
+    def read_checkpoint(
+        self, session_id: str, *, cancel_check: CancelCheck = None
+    ) -> Session | None:
+        """Recover only from the current journal, never from a legacy snapshot."""
+        from .checkpoint_reader import load_checkpoint
+
+        started = perf_counter()
+        cancel_check = sticky_cancellation(cancel_check)
+        check_cancel(cancel_check)
+        path = self._existing_path(session_id)
+        if path is None:
+            return None
+        version = self._source_version(path)
+        marker = self._checkpoints.read(session_id, version)
+        if marker is None:
+            return None
+        start, end = marker.start, marker.end
+        try:
+            with self._read_lock(path, cancel_check) as source:
+                if self._handle_version(source, path) != version:
+                    return None
+                prefix = revision(source, version, end)
+                if prefix.anchor != marker.anchor:
+                    return None
+                current = prefix if end == version[2] else revision(source, version, version[2])
+            business = self._business_index
+            session = business.read_execution(session_id, version, cancel_check, source_path=path)
+            if session is None:
+                advanced = business.catch_up(session_id, version, path, cancel_check)
+                if not advanced and not admission.requested(session_id):
+                    advanced = self._history_version(session_id, cancel_check) == version
+                if advanced:
+                    session = business.read_execution(
+                        session_id, version, cancel_check, source_path=path
+                    )
+            if session is None or session.session_id != session_id:
+                return None
+            location = business.segment_location(session_id, version, cancel_check)
+            if location is not None and location.offset != start:
+                location = None
+            result = load_checkpoint(
+                session=session,
+                path=path,
+                version=version,
+                cancel_check=cancel_check,
+                offset=start if location is not None else None,
+                location=location,
+                max_offset=end,
+                proven_parent=marker.parent if location is not None else None,
+            )
+            if (
+                result is None
+                or result.commit_end != end
+                or result.offset != start
+                or self._source_version(path) != version
+            ):
+                return None
+        except (
+            OSError,
+            sqlite3.Error,
+            LockException,
+            SessionCorruptError,
+            SessionPersistError,
+            TypeError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            ValueError,
+            SessionHistoryChanged,
+            SessionIndexBusyError,
+        ) as exc:
+            check_cancel(cancel_check)
+            observe_query_maintenance_failure(session_id, exc)
+            return None
+        session.restored_rollout = result.restored
+        session.execution_snapshot_digest = current.token
+        self._checkpoints.restored(session_id, version, end, result.tail_rows, result.last_commit)
+        self._execution_cache.note_checkpoint_hit(
+            session_id,
+            read_bytes=result.read_bytes
+            + prefix.bytes_read
+            + (current.bytes_read if current is not prefix else 0),
+            tail_bytes=result.tail_bytes,
+            tail_rows=result.tail_rows,
+            elapsed_ms=(perf_counter() - started) * 1000,
         )
         self.bind_execution_projection(session)
-        if session.restored_rollout is not None and (
-            session.restored_rollout.disposition == "exact"
-            or session.restored_rollout.reason == "business_history_changed"
-        ):
-            self.publish_execution_snapshot(session, session.restored_rollout.commit)
         return session
 
     def session_head(self, session_id: str) -> Session:
@@ -1214,25 +1396,26 @@ class JsonlSessionStore:
         check_cancel(cancel_check)
         return version, digest
 
-    def publish_execution_snapshot(
-        self, session: Session, commit: RolloutCommitState | None
-    ) -> bool:
-        try:
-            path = self._existing_path(session.session_id)
-            if path is None:
-                return False
-            version = self._source_version(path)
-            self._validate_writer_version(session.session_id, version)
-            return self._execution_cache.publish(
-                session,
-                commit,
-                source_version=version,
-                revision=lambda: self._journal_revision(path, version),
-                is_current=lambda: self._source_version(path) == version,
-            )
-        except Exception as exc:
-            observe_query_maintenance_failure(session.session_id, exc)
-            return False
+    def legacy_execution_path(self, session_id: str) -> Path:
+        return self._execution_cache.path(session_id)
+
+    def checkpoint_growth(self, session_id: str) -> tuple[int, int] | None:
+        path = self._existing_path(session_id)
+        if path is None:
+            return None
+        return self._checkpoints.growth(session_id, self._source_version(path))
+
+    def confirm_checkpoint(self, session_id: str, commit_id: str) -> None:
+        """After fsync, remember only a byte range and its source evidence."""
+        path = self._existing_path(session_id)
+        if path is None:
+            return
+        version = self._source_version(path)
+        boundary = self._checkpoints.confirmed(session_id, version, commit_id)
+        if boundary is not None:
+            start, parent = boundary
+            base = self._journal_revision(path, version)
+            self._checkpoints.store(session_id, version, start, version[2], base, parent)
 
     def execution_cache_observation(self, session_id: str) -> Any:
         return self._execution_cache.observation(session_id)
@@ -1315,10 +1498,7 @@ class JsonlSessionStore:
 
     @staticmethod
     def _version(info: os.stat_result) -> SourceVersion:
-        # Windows stat reports legacy creation-time ctime, while fstat reports
-        # change time on current Python. birthtime has identical semantics in both.
-        identity_time = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, identity_time)
+        return version_of(info)
 
     def _source_version(self, path: Path) -> SourceVersion:
         try:
@@ -1408,6 +1588,13 @@ class JsonlSessionStore:
             if not query_only or event.type not in ROLLOUT_EVENT_TYPES
         ]
         assert state.source_version is not None
+        # Explicit full-history callers (e.g. CLI open) bind and validate this
+        # projection without first calling load_execution. Retain its budget,
+        # but do not certify an unvalidated prefix for a later fast read.
+        if not query_only and state.checkpoint_end and not state.diagnostics.parse_error_count:
+            self._checkpoints.restored(
+                session_id, state.source_version, state.checkpoint_end, state.checkpoint_row
+            )
         return records, state.diagnostics, state.source_version, state.event_count
 
     def iter_events(
@@ -1465,6 +1652,7 @@ class JsonlSessionStore:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
         gaps = _JournalGaps()
         event_count = 0
+        pending_window: tuple[str, int] | None = None
         decoder = RolloutDecoder()
         digest = sha256()
         try:
@@ -1478,6 +1666,7 @@ class JsonlSessionStore:
                     binary = cast(BinaryIO, f)
                     version = self._handle_version(binary, path)
                     state.source_version = version
+                    recovery_check = self._recovery_checks.observe(binary)
                     try:
                         descriptor = os.dup(binary.fileno())
                     except io.UnsupportedOperation:
@@ -1522,7 +1711,29 @@ class JsonlSessionStore:
                         gaps.parsed(event)
                         if event_count == 0:
                             Session.from_events([event])
+                        if recovery_check is not None:
+                            recovery_check.include(event)
                         event_count += 1
+                        if state.checkpoint_end:
+                            state.checkpoint_row += 1
+                        if event.type == "rollout_segment":
+                            pending_window = (
+                                (event.uuid, state.record_offset)
+                                if event.meta.get("independent_window") is True
+                                else None
+                            )
+                        if event.type == "rollout_commit":
+                            if (
+                                pending_window
+                                and event.meta.get("independent_window") is True
+                                and pending_window[0] == event.payload.get("segment_id")
+                            ):
+                                state.checkpoint_start = pending_window[1]
+                                state.checkpoint_end = offset
+                                state.checkpoint_parent = state.last_commit
+                                state.checkpoint_row = 0
+                            state.last_commit = (state.record_offset, event.uuid)
+                            pending_window = None
                         yield event
                     diagnostics = gaps.finish(path)
                     if not event_count:
@@ -1538,7 +1749,12 @@ class JsonlSessionStore:
         check_cancel(cancel_check)
         state.diagnostics = diagnostics
         state.event_count = event_count
+        state.physical_event_count = event_count
         if self._source_version(path) == state.source_version:
+            # A receipt builder may have appended rows to its stream after
+            # taking the snapshot. The original token only proves that prefix.
+            if not diagnostics.parse_error_count and offset == version[2]:
+                self._recovery_checks.complete(session_id, path, recovery_check)
             self._source_digests.accept(session_id, state.source_version, digest)
 
     @staticmethod
@@ -1618,20 +1834,38 @@ class JsonlSessionStore:
             session_id, state, cancel_check=cancel_check, materialize_rollout=business_tail is None
         )
         with close_iterator(source):
-            records = (
-                source
-                if business_tail is None
-                else chain(source, self._business_builds.stream_catch_up(business_tail, state))
+            yield from self._prime_projections(
+                session_id, source, state, cancel_check, business_tail=business_tail
             )
+
+    def _prime_projections(
+        self,
+        session_id: str,
+        source: Iterator[Event],
+        state: SessionReadState,
+        cancel_check: CancelCheck,
+        *,
+        business_tail: BuildTail | None = None,
+    ) -> Iterator[Event]:
+        from .business_index import execution_stage
+        from .execution_loading import close_iterator
+
+        def current() -> bool:
+            return self.reader.version(session_id) == state.source_version
+
+        records: Iterator[Event] = source
+        if business_tail is not None:
+            records = chain(source, self._business_builds.stream_catch_up(business_tail, state))
+        elif not admission.requested(session_id):
+            records = execution_stage.prime(
+                self._business_index, session_id, source, state, current, cancel_check
+            )
+        with close_iterator(records):
             if not self.reader.prepare_automatic_recall:
                 yield from records
                 return
             yield from self._recall_index.prime(
-                session_id,
-                records,
-                state,
-                is_current=lambda: self.reader.version(session_id) == state.source_version,
-                cancel_check=cancel_check,
+                session_id, records, state, is_current=current, cancel_check=cancel_check
             )
 
     def query_recall(
@@ -1680,27 +1914,49 @@ class JsonlSessionStore:
                     observation.action = "coalesced"
                     return cached
                 observation.action = "rebuilt"
-                builder = RecallBuilder()
-                state = SessionReadState()
-                for position, event in enumerate(
-                    self.iter_events(
-                        session_id, state, cancel_check=cancel_check, materialize_rollout=False
+                # A current business projection already has the committed order,
+                # including inactive IDs. Never *build* it just to answer recall.
+                try:
+                    projected = self._recall_index.read_business(
+                        session_id, self._source_version(path), projection_cancel
                     )
-                ):
-                    builder.add(position, event)
-                snapshot = builder.snapshot(
-                    count=state.event_count,
-                    version=state.source_version,
-                    diagnostics=state.diagnostics,
-                )
+                except (
+                    sqlite3.Error,
+                    OSError,
+                    LockException,
+                    SessionCorruptError,
+                    ValueError,
+                ) as exc:
+                    if cancellation_errors:
+                        raise cancellation_errors[0] from None
+                    check_cancel(cancel_check)
+                    observe_query_maintenance_failure(session_id, exc)
+                    projected = None
+                if projected is None:
+                    builder = RecallBuilder()
+                    state = SessionReadState()
+                    for position, event in enumerate(
+                        self.iter_events(
+                            session_id, state, cancel_check=cancel_check, materialize_rollout=False
+                        )
+                    ):
+                        builder.add(position, event)
+                    snapshot = builder.snapshot(
+                        count=state.event_count,
+                        version=state.source_version,
+                        diagnostics=state.diagnostics,
+                    )
+                    inactive = builder.inactive
+                else:
+                    snapshot, inactive = projected
                 if snapshot.session_id != session_id:
                     raise SessionCorruptError("session recall identity mismatch")
                 check_cancel(cancel_check)
                 try:
                     observation.published = self._recall_index.publish(
                         snapshot,
-                        builder.inactive,
-                        is_current=lambda: self._source_version(path) == state.source_version,
+                        inactive,
+                        is_current=lambda: self._source_version(path) == snapshot.source_version,
                         cancel_check=projection_cancel,
                     )
                     observation.publish_reason = (
@@ -1857,6 +2113,60 @@ class JsonlSessionStore:
         except (OSError, LockException) as exc:
             raise SessionPersistError("会话收件记录暂不可读") from exc
 
+    def _rebuild_receipts(
+        self,
+        sid: str,
+        path: Path,
+        version: SourceVersion,
+        state: SessionReadState,
+        tail: BuildTail,
+        cancel_check: CancelCheck,
+    ) -> bool:
+        """Use the physical read to prepare execution only when no fast path exists."""
+        shared = None
+        if (
+            admission.is_submitting(sid)
+            and self._checkpoints.read(sid, version) is None
+            and not self.legacy_execution_path(sid).is_file()
+        ):
+            shared = self._receipt_execution.begin(
+                sid,
+                path,
+                version,
+                lambda events, progress, check: self._prime_projections(
+                    sid, events, progress, check
+                ),
+            )
+
+        def physical() -> Iterator[Event]:
+            for event in self.iter_events(
+                sid, state, cancel_check=cancel_check, materialize_rollout=False, receipt_tail=tail
+            ):
+                if shared is not None:
+                    shared.offer(event, state)
+                yield event
+
+        sealed = False
+        try:
+            published = self._business_index.rebuild_receipts(
+                sid,
+                physical(),
+                state,
+                lambda: self._source_version(path) == state.source_version,
+                cancel_check,
+            )
+            if shared is not None and published and state.source_version == version:
+                try:
+                    shared.seal(state, self._journal_revision(path, version).anchor)
+                    sealed = True
+                except (OSError, SessionPersistError, ValueError, LockException) as exc:
+                    check_cancel(cancel_check)
+                    observe_query_maintenance_failure(sid, exc)
+            return published
+        finally:
+            if shared is not None and not sealed:
+                shared.discard()
+
     def _ensure_history_version(
         self,
         session_id: str,
@@ -1873,6 +2183,10 @@ class JsonlSessionStore:
             if self._business_index.matches(
                 session_id, version, cancel_check, inputs_only=inputs_only
             ):
+                return version
+            # A transiently busy writer may have left a *verified* prefix.
+            # Complete that prefix before staging another initial scan.
+            if self._business_index.catch_up(session_id, version, path, cancel_check):
                 return version
         except sqlite3.Error as exc:
             check_cancel(cancel_check)
@@ -1899,17 +2213,12 @@ class JsonlSessionStore:
                     observation.action = "rebuilt"
                     observation.cache_source = "journal"
                     with self._business_builds.capture(session_id, receipt_version=version) as tail:
-                        observation.published = self._business_index.rebuild_receipts(
+                        observation.published = self._rebuild_receipts(
                             session_id,
-                            self.iter_events(
-                                session_id,
-                                state,
-                                cancel_check=cancel_check,
-                                materialize_rollout=False,
-                                receipt_tail=tail,
-                            ),
+                            path,
+                            version,
                             state,
-                            lambda: self._source_version(path) == state.source_version,
+                            tail,
                             cancel_check,
                         )
                     if not observation.published:
@@ -1922,6 +2231,17 @@ class JsonlSessionStore:
             version = self._source_version(path)
             if self._business_index.matches(session_id, version, cancel_check, upgrade=True):
                 return version
+            if self._checkpoints.read(session_id, version) is not None:
+                from .business_index import receipt_reuse
+
+                if receipt_reuse.rebuild(
+                    self._business_index, session_id, path, version, cancel_check
+                ):
+                    observation.action = "rebuilt"
+                    observation.cache_source = "persistent"
+                    observation.published = True
+                    observation.publish_reason = "stored"
+                    return version
             state = SessionReadState()
             with self._business_builds.capture(session_id) as tail:
                 observation.action = "rebuilt"
@@ -2068,10 +2388,12 @@ class JsonlSessionStore:
             self._delete_projections(session_id, strict=True)
 
     def _delete_projections(self, session_id: str, *, strict: bool) -> None:
+        self._receipt_execution.cancel(session_id)
         for projection in (
             self._recall_index,
             self._business_index,
             self._execution_cache,
+            self._checkpoints,
             self._configuration,
             self._activity_times,
             self._recovery_checks,
@@ -2455,6 +2777,11 @@ class NotifyingSessionStore:
     def base_dir(self) -> Path | None:
         return getattr(self._inner, "base_dir", None)
 
+    def cancel_receipt_execution(self) -> None:
+        cancel = getattr(self._inner, "cancel_receipt_execution", None)
+        if callable(cancel):
+            cancel()
+
     def trim_query_cache(self, budget: int) -> int:
         trim = getattr(self._inner, "trim_query_cache", None)
         return int(trim(budget)) if callable(trim) else 0
@@ -2589,11 +2916,22 @@ class NotifyingSessionStore:
         if callable(method):
             method(session)
 
-    def publish_execution_snapshot(
-        self, session: Session, commit: RolloutCommitState | None
-    ) -> bool:
-        method = getattr(self._inner, "publish_execution_snapshot", None)
-        return bool(method(session, commit)) if callable(method) else False
+    def checkpoint_growth(self, session_id: str) -> tuple[int, int] | None:
+        method = getattr(self._inner, "checkpoint_growth", None)
+        return cast(tuple[int, int] | None, method(session_id)) if callable(method) else None
+
+    def confirm_checkpoint(self, session_id: str, commit_id: str) -> None:
+        method = getattr(self._inner, "confirm_checkpoint", None)
+        if callable(method):
+            method(session_id, commit_id)
+
+    def read_checkpoint(
+        self, session_id: str, *, cancel_check: CancelCheck = None
+    ) -> Session | None:
+        method = getattr(self._inner, "read_checkpoint", None)
+        if callable(method):
+            return cast(Session | None, method(session_id, cancel_check=cancel_check))
+        return None
 
     def revalidate_execution_snapshot(
         self, session: Session, *, cancel_check: CancelCheck = None

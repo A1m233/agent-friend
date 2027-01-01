@@ -357,22 +357,26 @@ def test_missing_index_admits_once_without_building_display_history(
         validation_states.append(manager.preparation_status(sid))
         return validate(*args, **kwargs)  # type: ignore[arg-type]
 
-    entering, release = Signal(), Signal()
+    entering, release, received = Signal(), Signal(), Signal()
     append = manager.append_received_input
+    rebuild = store._business_index.rebuild_stream
 
     def pause_append(*args: object, **kwargs: object) -> Event:
         entering.set()
         assert release.wait(10)
-        return append(*args, **kwargs)  # type: ignore[arg-type]
+        event = append(*args, **kwargs)  # type: ignore[arg-type]
+        received.set()
+        return event
 
-    def no_rebuild(*args: object, **kwargs: object) -> None:
-        rebuilds.append(True)
-        raise AssertionError("input admission built the complete business index")
+    def after_receipt_only(*args: object, **kwargs: object) -> bool:
+        rebuilds.append(received.is_set())
+        assert received.is_set(), "input admission built the complete business index"
+        return rebuild(*args, **kwargs)  # type: ignore[arg-type]
 
     engine.start()
     try:
         with monkeypatch.context() as patch, TestClient(app) as http:
-            patch.setattr(store._business_index, "rebuild_stream", no_rebuild)
+            patch.setattr(store._business_index, "rebuild_stream", after_receipt_only)
             patch.setattr(store._business_index, "rebuild_receipts", record_validation)
             patch.setattr(manager, "append_received_input", pause_append)
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -397,7 +401,7 @@ def test_missing_index_admits_once_without_building_display_history(
             assert http.post(endpoint + "/receipt", json=body).json() == response.json()
             assert http.post(endpoint, json=body).json() == response.json()
             assert len(model.calls) == 1
-            assert not rebuilds
+            assert rebuilds == [True]
             assert validation_states == ["preparing"]
         events = store.query(sid).events
         assert [e.uuid for e in events if e.type == "user_input_received"] == ["first"]

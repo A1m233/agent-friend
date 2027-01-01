@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -24,6 +25,8 @@ from .query import _freeze, _ReadOnlyDict
 from .store_types import SourceVersion
 
 _MIN_ROW_BYTES = 512
+_RUN_MARKERS = frozenset({"run_started", "run_terminal"})
+_ROW_DIGEST = re.compile("(?:event:)?[0-9a-f]{64}")
 type _UsageKeys = tuple[tuple[str, str], ...]
 # User text is an active input to every turn. Skill evidence and legacy
 # indirect request provenance both revisit it, including before compaction.
@@ -37,7 +40,7 @@ _BODY_KEYS: dict[str, tuple[str, ...]] = {
 
 
 def needs_row_digest(event_type: str, size: int) -> bool:
-    return size >= _MIN_ROW_BYTES and event_type in _BODY_KEYS
+    return event_type in _RUN_MARKERS or (size >= _MIN_ROW_BYTES and event_type in _BODY_KEYS)
 
 
 def _large(value: object) -> bool:
@@ -75,7 +78,8 @@ class AppendProjection(local):
         for event, line in zip(events, encoded, strict=True):
             size = len(line)
             if (
-                needs_row_digest(event.type, size)
+                event.type in _BODY_KEYS
+                and needs_row_digest(event.type, size)
                 and not is_projected(event)
                 and any(_selection(event))
             ):
@@ -125,7 +129,11 @@ class ColdHistory:
         return self._usage.get(keys, keys)
 
     def project(self, event: Event, offset: int, size: int, digest: str | None = None) -> Event:
-        if not needs_row_digest(event.type, size) or is_projected(event):
+        if (
+            event.type not in _BODY_KEYS
+            or not needs_row_digest(event.type, size)
+            or is_projected(event)
+        ):
             return event
         payload_keys, meta_keys, extra_keys = _selection(event)
         if not (payload_keys or meta_keys or extra_keys):
@@ -233,11 +241,10 @@ class _Row:
             type(self.offset) is not int
             or type(self.size) is not int
             or self.offset < 0
-            or self.size < _MIN_ROW_BYTES
+            or self.size < (1 if self.kind in _RUN_MARKERS else _MIN_ROW_BYTES)
             or self.offset + self.size > self.owner.version[2]
             or not isinstance(self.digest, str)
-            or len(self.digest.removeprefix("event:")) != 64
-            or any(c not in "0123456789abcdef" for c in self.digest.removeprefix("event:"))
+            or _ROW_DIGEST.fullmatch(self.digest) is None
         ):
             raise ValueError("invalid cold journal range")
 
@@ -280,6 +287,12 @@ class _Row:
                     raise HistoryRecoveryError("session_replaced")
         except OSError as exc:
             raise HistoryRecoveryError("session_replaced") from exc
+        return self.decode(line)
+
+    def decode(self, line: bytes) -> Event:
+        """Validate one exact range, including when a migration shares a reader."""
+        if len(line) != self.size:
+            raise HistoryRecoveryError("source_conflict")
         raw = not self.digest.startswith("event:")
         if raw and hashlib.sha256(line).hexdigest() != self.digest:
             raise HistoryRecoveryError("source_conflict")

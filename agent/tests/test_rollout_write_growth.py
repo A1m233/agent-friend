@@ -61,6 +61,9 @@ def _append_cost(
             Event("user_message", f"user-{i}", session.created_at, {"content": str(i) * 512})
         )
     store.create(session)
+    # The execution owner keeps rollout rows on disk. Appending them to an
+    # unbound raw session would measure building a new display projection.
+    store.bind_execution_projection(session)
     session.use_committed_history()
     history = SessionModelHistory.from_session(session)
     recorder = SessionRolloutRecorder(store, session)
@@ -78,7 +81,8 @@ def _append_cost(
         )
 
     publish(_witness([m.to_openai() for m in history.items]))
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert store.checkpoint_growth(sid) == (0, 0)
+    assert not (root / ".execution").exists()
     path = store._path(sid)
     start = path.stat().st_size
     event = Event("user_message", "added", session.created_at, {"content": "added"})
@@ -100,8 +104,6 @@ def _append_cost(
                 run_id="new",
             )
             publish(witness)
-        assert store.publish_execution_snapshot(session, recorder.latest_commit)
-        observation = store.execution_cache_observation(sid)
         assert encode.call_count == 1
         assert counters["copied"] == 0 and counters["visits"] <= 40
     with path.open("rb") as journal:
@@ -119,10 +121,14 @@ def _append_cost(
     assert recovered.exact_continuation_candidate
     assert recovered.commit and recovered.commit.final_wire_witness == witness
     assert recovered.history.items == history.items
-    assert observation.suffix_bytes == len(appended)
+    assert store.checkpoint_growth(sid) == (len(appended), len(records))
     cold = JsonlSessionStore(root)
     assert cold.load_execution(sid).restored_rollout == recovered
-    assert cold.execution_cache_observation(sid).status == "hit"
+    observation = cold.execution_cache_observation(sid)
+    assert observation.status == "hit" and observation.snapshot_bytes == 0
+    assert observation.suffix_bytes == len(appended)
+    assert observation.suffix_rows == len(records)
+    assert not (root / ".execution").exists()
     print(
         f"active={active} unrelated={unrelated} journal_bytes={len(appended)} "
         f"snapshot_bytes={observation.snapshot_bytes} business_history={counters}"
@@ -301,4 +307,14 @@ def test_alternating_sessions_continue_through_repeated_compaction_and_reopen(
             recorders[side] = SessionRolloutRecorder(cold, loaded, restored.commit)
     for recorder in recorders:
         events = recorder.session.events
-        assert sum(e.type == "model_transcript_item" for e in events) == 2 * 50 + 5
+        # Each cut materializes its own summary and four messages. The 45
+        # ordinary turns must still write only their two new messages.
+        commits = [e for e in events if e.type == "rollout_commit"]
+        assert len(commits) == 50
+        for index, event in enumerate(commits, start=1):
+            cut = index % 10 == 0
+            assert len(event.payload["item_event_uuids"]) == (5 if cut else 2)
+            if cut:
+                assert event.meta["independent_window"] is True
+                assert event.payload["relation"] == "rewrite"
+        assert sum(e.type == "model_transcript_item" for e in events) == 45 * 2 + 5 * 5

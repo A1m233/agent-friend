@@ -36,6 +36,7 @@ class _Entry:
 class AppendWriter:
     session: Session | None
     lease: SessionWriterLease | None
+    reacquired: bool = False
 
 
 class ExecutionPreparation:
@@ -54,6 +55,7 @@ class ExecutionPreparation:
         self._lock = RLock()
         self._entries: dict[str, _Entry] = {}
         self._foreground: dict[str, int] = {}
+        self._direct_reads: dict[str, int] = {}
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-prepare")
         self._closed = False
         self._running = False
@@ -89,9 +91,29 @@ class ExecutionPreparation:
                     self._discard(sid)
             return self.status(sid)
 
-    def is_foreground(self, sid: str) -> bool:
+    def reading_execution(self, sid: str) -> bool:
+        """Observe ongoing reads without invoking lease or file checks under this lock."""
         with self._lock:
-            return sid in self._foreground
+            entry = self._entries.get(sid)
+            return (
+                sid in self._foreground
+                or sid in self._direct_reads
+                or (entry is not None and entry.state == "preparing")
+            )
+
+    @contextmanager
+    def direct_read(self, sid: str) -> Iterator[None]:
+        """Defer startup work without claiming input admission or a writer lease."""
+        with self._lock:
+            self._discard(sid)
+            self._direct_reads[sid] = self._direct_reads.get(sid, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._direct_reads[sid] -= 1
+                if not self._direct_reads[sid]:
+                    del self._direct_reads[sid]
 
     @contextmanager
     def foreground(self, sid: str) -> Iterator[None]:
@@ -104,7 +126,8 @@ class ExecutionPreparation:
                 self._discard(sid)
             self._foreground[sid] = self._foreground.get(sid, 0) + 1
         try:
-            yield
+            with admission.submitting(sid):
+                yield
         finally:
             with self._lock:
                 self._foreground[sid] -= 1
@@ -245,7 +268,9 @@ class ExecutionPreparation:
             entry = self._current_entry(sid)
             return entry.session if entry is not None and entry.state == "ready" else None
 
-    def _ready(self, sid: str, entry: _Entry, session: Session, lease: SessionWriterLease) -> None:
+    def _ready(
+        self, sid: str, entry: _Entry, session: Session, lease: SessionWriterLease | None
+    ) -> None:
         entry.session, entry.lease, entry.state = session, lease, "ready"
         entry.estimated_bytes = None
         if entry.expiry is None:
@@ -265,8 +290,10 @@ class ExecutionPreparation:
             session = self.peek(sid)
             if session is not None:
                 reservation = self._entries[sid]
-                assert reservation.lease is not None
-                writer = AppendWriter(session, reservation.lease)
+                lease = reservation.lease
+                writer = AppendWriter(
+                    session, lease if lease is not None else self._acquire(sid), lease is None
+                )
                 # Cancellation and expiry can remove this slot while the foreground
                 # writes. Only the borrower owns the lease during the append.
                 reservation.session = reservation.lease = None
@@ -281,7 +308,21 @@ class ExecutionPreparation:
             completed = True
         finally:
             with self._lock:
-                if reservation is not None and self._entries.get(sid) is reservation:
+                if (
+                    reservation is None
+                    and completed
+                    and writer.session is not None
+                    and writer.session.loaded_source_version is not None
+                    and writer.lease is not None
+                    and not self._closed
+                    and not self._entries
+                ):
+                    # A cold model change already paid for verification. Use the
+                    # same bounded slot, but release the writer between actions.
+                    entry = _Entry()
+                    self._entries[sid] = entry
+                    self._ready(sid, entry, writer.session, None)
+                elif reservation is not None and self._entries.get(sid) is reservation:
                     if (
                         completed
                         and writer.session is not None
@@ -289,8 +330,11 @@ class ExecutionPreparation:
                         and writer.lease is not None
                     ):
                         # A later peek rechecks this exact committed version.
-                        self._ready(sid, reservation, writer.session, writer.lease)
-                        writer.lease = None
+                        if writer.reacquired:
+                            self._ready(sid, reservation, writer.session, None)
+                        else:
+                            self._ready(sid, reservation, writer.session, writer.lease)
+                            writer.lease = None
                     else:
                         self._discard(sid)
                 if writer.lease is not None:

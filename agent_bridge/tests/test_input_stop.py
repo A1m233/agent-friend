@@ -16,7 +16,9 @@ import pytest
 from agent.runtime import RunOutcome
 from agent.runtime.steering import InputTicket, RunInputBuffer
 from agent.session_requests.user_input import InputReceipt, UserInput
+from agent.sessions.errors import SessionHistoryChanged
 from agent.sessions.events import Event
+from agent.sessions.mutations import serialized_session
 from agent.steering.conversation import ConversationInputs
 from agent_bridge.protocols.ag_ui.routes import register_routes
 from agent_bridge.routes.runs import register_routes as register_run_routes
@@ -93,6 +95,37 @@ def test_read_collision_waits_only_for_the_stopping_owner(
         release.set()
         engine.stop()
         manager.close()
+
+
+def test_last_receipt_retry_serializes_with_same_session_writer_only() -> None:
+    raced = threading.Event()
+    released = threading.Event()
+    attempts = 0
+
+    def lookup() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raced.set()
+        if attempts <= 2:
+            raise SessionHistoryChanged()
+        assert released.is_set()
+        return "verified"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with serialized_session("race"):
+            result = pool.submit(
+                human_requests.read_input_fact, lookup, lambda: False, session_id="race"
+            )
+            assert raced.wait(timeout=5)
+            other = pool.submit(
+                human_requests.read_input_fact, lambda: "ok", lambda: False, session_id="other"
+            )
+            assert other.result(timeout=5) == "ok"
+            assert not result.done()
+            released.set()
+        assert result.result(timeout=5) == "verified"
+    assert attempts == 3
 
 
 def test_repeated_denial_does_not_imply_a_missing_receipt() -> None:

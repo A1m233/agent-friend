@@ -7,7 +7,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 from agent.attachments.models import AttachmentRef
@@ -19,6 +19,7 @@ from agent.session_requests.errors import InputTargetChanged
 from agent.session_requests.user_input import InputReceipt, UserInput
 from agent.sessions import SessionCorruptError, SessionNotFoundError, SessionPersistError
 from agent.sessions.events import Event
+from agent.sessions.mutations import serialized_session
 
 from ..session_turns import SessionTurnCoordinator
 
@@ -148,11 +149,24 @@ class HumanInputAdmissions:
                 raise InputNotConfirmed("input_receipt_temporarily_unavailable")
 
 
-def read_input_fact[T](lookup: Callable[[], T], wait_for_stop: Callable[[], bool]) -> T | None:
+def read_input_fact[T](
+    lookup: Callable[[], T],
+    wait_for_stop: Callable[[], bool],
+    *,
+    session_id: str | None = None,
+) -> T | None:
     """Retry short, version-checked reads when a live writer advances the index."""
     for attempt in range(3):
         try:
-            return lookup()
+            # A duplicate delivery can race several consecutive local appends.
+            # Only the last read competes for the same short mutation guard.
+            # Never wait for the owner to stop or submit input under this lock.
+            with (
+                serialized_session(session_id)
+                if attempt == 2 and session_id is not None
+                else nullcontext()
+            ):
+                return lookup()
         except SessionNotFoundError:
             return None
         except PermissionError as error:

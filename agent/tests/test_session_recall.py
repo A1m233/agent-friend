@@ -214,6 +214,8 @@ def test_cancelled_build_is_not_published_and_cancelled_hit_is_not_discarded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = store_with_history(tmp_path)
+    # Exercise cancellation of the physical stream even with index sharing enabled.
+    store.discard_business_index("one")
     token = CancellationToken()
     original = store.iter_events
 

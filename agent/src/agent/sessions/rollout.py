@@ -17,7 +17,12 @@ from llm_providers import ProviderRequestWitness
 
 from ..messages import Message
 from .cache_epoch import CacheEnvelopeState, PreparedCacheEpoch, SessionCacheEpoch
-from .errors import SessionError, SessionPersistError, SessionWriterConflictError
+from .errors import (
+    SessionCorruptError,
+    SessionError,
+    SessionPersistError,
+    SessionWriterConflictError,
+)
 from .events import ROLLOUT_EVENT_TYPES, Event
 from .model_context import (
     CalendarState,
@@ -62,6 +67,11 @@ RolloutBoundary = Literal[
     "model_output_rejected",
     "manual_checkpoint",
 ]
+
+# Measured from the end of the last accepted independent commit. The bytes
+# spent writing that complete window must never trigger another rollover.
+CHECKPOINT_BYTES = 32 * 1024 * 1024
+CHECKPOINT_ROWS = 8_192
 
 _SENSITIVE_KEY_PARTS = (
     "api_key",
@@ -124,6 +134,10 @@ def serialize_message(message: Message) -> tuple[dict[str, Any], int]:
     """Serialize one adopted Message while filtering credential-shaped metadata keys."""
 
     raw = message.to_dict()
+    # The model keeps immutable tool images. Match the journal's JSON arrays
+    # in memory too, so a verified reread compares equal to the original commit.
+    if "images" in raw:
+        raw["images"] = list(raw["images"])
     sanitized_meta, redacted = _sanitize_value(raw.get("meta", {}))
     raw["meta"] = sanitized_meta
     return raw, redacted
@@ -567,7 +581,15 @@ def restore_rollout(
     events: Iterable[Event] | None = None,
     reconcile: bool = True,
     initial_commit: RolloutCommitState | None = None,
+    checkpoint_parent: tuple[str, str, int] | None = None,
 ) -> RolloutRestoreResult:
+    """Replay the journal or a window starting at a verified parent boundary.
+
+    A checkpoint parent is only a previously verified identity, not a transcript.
+    The reader must establish that identity independently of the segment marker.
+    """
+    if checkpoint_parent is not None and initial_commit is not None:
+        raise ValueError("ambiguous replay start")
     with RolloutItems() as items:
         return _restore_rollout(
             session,
@@ -576,6 +598,7 @@ def restore_rollout(
             events=events,
             reconcile=reconcile,
             initial_commit=initial_commit,
+            checkpoint_parent=checkpoint_parent,
         )
 
 
@@ -632,6 +655,7 @@ def _restore_rollout(
     events: Iterable[Event] | None,
     reconcile: bool,
     initial_commit: RolloutCommitState | None,
+    checkpoint_parent: tuple[str, str, int] | None,
 ) -> RolloutRestoreResult:
     """Apply only complete, hash-valid rollout commits from the session stream."""
 
@@ -640,6 +664,18 @@ def _restore_rollout(
     proofs = CommitBindings(session_identity(session))
     if committed is not None:
         proofs.committed(committed)
+    parent_id = committed.commit_id if committed else None
+    if checkpoint_parent is not None:
+        parent_id, parent_rollout, parent_version = checkpoint_parent
+        if (
+            not parent_id
+            or not parent_rollout
+            or type(parent_version) is not int
+            or parent_version not in (1, 2, ROLLOUT_SCHEMA_VERSION)
+        ):
+            return _degraded_restore(session, None, "corrupt_committed_history")
+        proofs.schema_version = parent_version
+        proofs.seen_commits.add(parent_id)
     saw_rollout = False
     verified_manifest: dict[str, Any] | None = None
     seed = committed.serialized_messages if committed is not None else ()
@@ -692,8 +728,12 @@ def _restore_rollout(
             return _degraded_restore(session, materialized(), "incompatible_rollout_schema")
         if version < proofs.schema_version:
             return _degraded_restore(session, materialized(), "corrupt_committed_history")
+        if checkpoint_parent is not None and not proofs.valid_checkpoint_row(event):
+            return _degraded_restore(session, None, "corrupt_committed_history")
         if event.type == "rollout_segment":
-            if version >= 2 and not proofs.segment(event, committed):
+            if version >= 2 and not proofs.segment(
+                event, committed, checkpoint_parent=checkpoint_parent
+            ):
                 return _degraded_restore(session, materialized(), "corrupt_committed_history")
             continue
         if version >= 2 and not proofs.in_segment(event.payload):
@@ -711,8 +751,7 @@ def _restore_rollout(
                 )
                 or prepared_manifest.get("version") != version
                 or prepared_manifest.get("transcript_schema_version") != version
-                or event.payload.get("base_commit_id")
-                != (committed.commit_id if committed else None)
+                or event.payload.get("base_commit_id") != parent_id
             ):
                 return _degraded_restore(session, materialized(), "corrupt_committed_history")
         if event.type == "model_transcript_item":
@@ -743,7 +782,7 @@ def _restore_rollout(
             continue
         payload = event.payload
         base_commit_id = payload.get("base_commit_id")
-        if base_commit_id != (committed.commit_id if committed is not None else None):
+        if base_commit_id != parent_id:
             return _degraded_restore(session, materialized(), "corrupt_committed_history")
         changes = Changes.read(payload, len(transcript))
         if changes is None:
@@ -824,10 +863,14 @@ def _restore_rollout(
         )
 
         window = candidate
+        parent_id = committed.commit_id
+        checkpoint_parent = None
         proofs.committed(committed)
         if version >= 2:
             item_events.committed()
 
+    if checkpoint_parent is not None:
+        return _degraded_restore(session, None, "corrupt_committed_history")
     if saw_rollout and committed is None:
         # Only a provable first intake may be replayed from an interrupted
         # first segment. A partial migration must never unfold old history.
@@ -968,6 +1011,7 @@ class _PendingSnapshot:
     transcript: tuple[SourceHasher, ...]
     item_bindings_sha256: str
     compaction_id: str | None
+    independent_window: bool
     prepared_id: str | None = None
     prepared_sha256: str | None = None
 
@@ -1088,8 +1132,11 @@ class SessionRolloutRecorder:
         *,
         cancel_check: CancelCheck = None,
         identities: IdentityPrefix | None = None,
+        reset_dictionary: bool = False,
     ) -> None:
-        encoder = self._encoder.fork()
+        # Reset *before* preparing the first request in the new segment. Even
+        # a logical rewrite could otherwise refer to values from the old one.
+        encoder = RolloutEncoder() if reset_dictionary else self._encoder.fork()
         encoded = [
             record for event in events for record in encoder.encode(event, identities=identities)
         ]
@@ -1172,12 +1219,19 @@ class SessionRolloutRecorder:
             # Preserve the original append exception if confirmation also failed.
             return False
 
-    def _segment_event(self, reason: str, *, starts_after_corruption: bool = False) -> Event:
+    def _segment_event(
+        self,
+        reason: str,
+        *,
+        starts_after_corruption: bool = False,
+        independent_window: bool = False,
+    ) -> Event:
         segment_id = str(uuid4())
         return Event(
             type="rollout_segment",
             uuid=segment_id,
             ts=_utc_now(),
+            meta={"independent_window": True} if independent_window else {},
             payload={
                 "schema_version": ROLLOUT_SCHEMA_VERSION,
                 "rollout_id": self.rollout_id,
@@ -1189,6 +1243,20 @@ class SessionRolloutRecorder:
             },
         )
 
+    def _at_checkpoint_limit(self) -> bool:
+        growth = getattr(self.store, "checkpoint_growth", None)
+        if not callable(growth):
+            return False
+        try:
+            measured: tuple[int, int] | None = growth(self.session.session_id)
+            if measured is None:
+                return False
+            size, rows = measured
+            return size >= CHECKPOINT_BYTES or rows >= CHECKPOINT_ROWS
+        except Exception:
+            logging.getLogger(__name__).warning("checkpoint budget unavailable", exc_info=True)
+            return False
+
     def _prepare_snapshot(
         self,
         messages: Sequence[Message],
@@ -1196,6 +1264,7 @@ class SessionRolloutRecorder:
         reason: str,
         origins: tuple[tuple[str, ...], ...],
         compaction_id: str | None = None,
+        force_checkpoint: bool = False,
     ) -> tuple[_PendingSnapshot, list[Event]]:
         # HistoryRelation describes a model/context transition. Only a comparison
         # with the durable parent can say which rows actually need writing.
@@ -1207,12 +1276,20 @@ class SessionRolloutRecorder:
                 and _same_message(messages[j], self._committed_messages[i], self._redacted)
             ),
         )
-        serialized: list[dict[str, Any]] = []
+        # Only the logical change can retire old redactions. Re-encoding the
+        # same sanitized transcript must never upgrade its eligibility.
         redacted = 0 if changes.relation == "rewrite" else self._redacted
+        if changes.relation != "rewrite" and (
+            force_checkpoint or compaction_id is not None or self._at_checkpoint_limit()
+        ):
+            changes = Changes("rewrite", ((0, len(self._committed_messages), len(messages)),))
+        serialized: list[dict[str, Any]] = []
         segment_id = self.segment_id
         records: list[Event] = []
+        independent = False
         if not segment_id or changes.relation == "rewrite":
-            segment = self._segment_event(reason)
+            independent = self.commit_id is None or changes.relation == "rewrite"
+            segment = self._segment_event(reason, independent_window=independent)
             segment_id = segment.uuid
             records.append(segment)
         item_ids: list[str] = []
@@ -1264,6 +1341,7 @@ class SessionRolloutRecorder:
             transcript=transcript,
             item_bindings_sha256=fingerprint(bindings),
             compaction_id=compaction_id,
+            independent_window=independent,
         )
         return pending, records
 
@@ -1313,7 +1391,7 @@ class SessionRolloutRecorder:
                 },
             )
             prepared.payload["prepared_sha256"] = fingerprint([prepared.uuid, prepared.payload])
-            self._append([*item_events, prepared])
+            self._append([*item_events, prepared], reset_dictionary=pending.independent_window)
             self._pending = replace(
                 pending,
                 prepared_id=prepared.uuid,
@@ -1355,6 +1433,8 @@ class SessionRolloutRecorder:
         cancel_check: CancelCheck = None,
         recovery_source_commit_id: str | None = None,
         usage_reset_through_event_uuid: str | None = None,
+        force_checkpoint: bool = False,
+        _recovery_parent: RolloutCommitState | None = None,
     ) -> None:
         with serialized_session(self.session.session_id):
             if recovery_source_commit_id is not None and boundary != "manual_checkpoint":
@@ -1372,16 +1452,20 @@ class SessionRolloutRecorder:
                 for event in context_events or ()
             ]
             active = history.active_event_uuids + tuple(event.uuid for event in context_events)
-            identities = self._encoder.next_identities(self.commit_id, active)
             session = candidate_session or self.session
             item_events: list[Event] = []
             compaction_id = next(
                 (event.uuid for event in context_events if event.type == "compaction"), None
             )
-            origins = _origins(session, history.items, compaction_id)
+            origins = (
+                self._committed_sources
+                if _recovery_parent is not None
+                else _origins(session, history.items, compaction_id)
+            )
             pending = None if business_events and candidate_session is None else self._pending
             if pending is not None and (
-                pending.compaction_id != compaction_id
+                (force_checkpoint and not pending.independent_window)
+                or pending.compaction_id != compaction_id
                 or len(history.items) != len(pending.messages)
                 or pending.origins != origins
                 or any(
@@ -1396,7 +1480,13 @@ class SessionRolloutRecorder:
                     reason="history_rewrite" if history.last_relation == "rewrite" else boundary,
                     origins=origins,
                     compaction_id=compaction_id,
+                    force_checkpoint=force_checkpoint,
                 )
+            identities = (
+                IdentityPrefix(active)
+                if pending.independent_window
+                else self._encoder.next_identities(self.commit_id, active)
+            )
             compaction = next(
                 (event for event in reversed(context_events) if event.type == "compaction"),
                 session.latest_compaction(),
@@ -1416,6 +1506,7 @@ class SessionRolloutRecorder:
                 type="rollout_commit",
                 uuid=new_commit_id,
                 ts=_utc_now(),
+                meta={"independent_window": True} if pending.independent_window else {},
                 payload={
                     "schema_version": ROLLOUT_SCHEMA_VERSION,
                     "rollout_id": self.rollout_id,
@@ -1448,8 +1539,16 @@ class SessionRolloutRecorder:
                     "turn_terminal": turn_terminal,
                     "model_context": serialize_model_context(model_context),
                     "epoch_manifest": epoch_manifest,
-                    "final_wire_witness": serialize_witness(self._pending_witness),
-                    "cache_diagnostics": copy.deepcopy(self._pending_cache_diagnostics),
+                    "final_wire_witness": serialize_witness(
+                        _recovery_parent.final_wire_witness
+                        if _recovery_parent is not None
+                        else self._pending_witness
+                    ),
+                    "cache_diagnostics": copy.deepcopy(
+                        _recovery_parent.cache_diagnostics
+                        if _recovery_parent is not None
+                        else self._pending_cache_diagnostics
+                    ),
                     "exact_eligible": effective_ineligibility_reason is None,
                     "exact_ineligibility_reason": effective_ineligibility_reason,
                     "redacted_fields": redacted_fields,
@@ -1460,7 +1559,19 @@ class SessionRolloutRecorder:
                 [*(business_events or ()), *item_events, *context_events, commit],
                 cancel_check=cancel_check,
                 identities=identities,
+                reset_dictionary=pending.independent_window and pending.prepared_id is None,
             )
+            if pending.independent_window:
+                # Only a confirmed logical commit can advance the seek hint.
+                # Noticing a segment or even a commit in raw bytes is insufficient.
+                try:
+                    confirm = getattr(self.store, "confirm_checkpoint", None)
+                    if callable(confirm):
+                        confirm(self.session.session_id, new_commit_id)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "checkpoint publication failed", exc_info=True
+                    )
             self.segment_id = pending.segment_id
             self.commit_id = new_commit_id
             self.usage_reset_through_event_uuid = commit.payload["usage_reset_through_event_uuid"]
@@ -1469,26 +1580,24 @@ class SessionRolloutRecorder:
             self._transcript = pending.transcript
             self._committed_sources = pending.origins
             self._redacted = pending.redacted_fields
-            # A terminal commit is a pure recovery DTO. Retain only its current
-            # state so the final run_terminal append can publish a cache without
-            # replaying the complete journal. Derive from the persisted payload,
-            # never from later-mutated runtime context or unredacted messages.
+            # Derive recovery evidence from persisted fields, never from
+            # later-mutated runtime state or unredacted messages.
             self.latest_commit = None
             self.latest_commit_capture_ms = 0.0
-            if turn_terminal:
+            if turn_terminal or _recovery_parent is not None:
                 capture_started = perf_counter()
                 try:
-                    self.latest_commit = self._terminal_commit_state(commit.payload)
+                    self.latest_commit = self._commit_state(commit.payload)
                 except Exception:
                     # Capturing a disposable optimization cannot undo a durable
                     # commit or change its successful completion semantics.
                     logging.getLogger(__name__).warning(
-                        "execution snapshot candidate capture failed", exc_info=True
+                        "rollout commit state capture failed", exc_info=True
                     )
                 finally:
                     self.latest_commit_capture_ms = (perf_counter() - capture_started) * 1000
                     logging.getLogger(__name__).debug(
-                        "execution_snapshot_candidate_capture duration_ms=%.3f",
+                        "rollout_commit_capture duration_ms=%.3f",
                         self.latest_commit_capture_ms,
                     )
             self._pending = None
@@ -1496,7 +1605,7 @@ class SessionRolloutRecorder:
                 self._pending_witness = None
                 self._pending_cache_diagnostics = None
 
-    def _terminal_commit_state(self, payload: dict[str, Any]) -> RolloutCommitState:
+    def _commit_state(self, payload: dict[str, Any]) -> RolloutCommitState:
         return RolloutCommitState(
             schema_version=payload["schema_version"],
             usage_reset_through_event_uuid=payload["usage_reset_through_event_uuid"],
@@ -1512,12 +1621,50 @@ class SessionRolloutRecorder:
             model_context=deserialize_model_context(payload["model_context"]),
             cache_epoch=deserialize_epoch(payload["epoch_manifest"]),
             boundary=payload["boundary"],
-            turn_terminal=True,
+            turn_terminal=payload["turn_terminal"],
             final_wire_witness=deserialize_witness(payload["final_wire_witness"]),
             cache_diagnostics=copy.deepcopy(payload["cache_diagnostics"]),
             exact_eligible=payload["exact_eligible"],
             exact_ineligibility_reason=payload["exact_ineligibility_reason"],
         )
+
+    def commit_recovery_checkpoint(self, parent: RolloutCommitState) -> RolloutCommitState:
+        """Rebase a verified commit without adopting pending inputs or completing the turn."""
+        with serialized_session(self.session.session_id):
+            if (
+                self.latest_commit is not parent
+                or self.commit_id != parent.commit_id
+                or self._pending is not None
+                or self.starts_after_corruption
+            ):
+                raise ValueError("checkpoint requires the verified direct parent")
+            if (
+                not parent.rollout_id
+                or not parent.commit_id
+                or (parent.exact_eligible and parent.exact_ineligibility_reason is not None)
+                or (not parent.exact_eligible and not parent.exact_ineligibility_reason)
+            ):
+                raise SessionCorruptError("旧会话提交身份或续聊资格不完整，已保留原始记录")
+            history = SessionModelHistory(
+                items=list(self._committed_messages),
+                active_event_uuids=parent.active_event_uuids,
+                generation=parent.history_generation,
+                provider_request_count=parent.provider_request_count,
+            )
+            self.commit(
+                history=history,
+                model_context=parent.model_context,
+                cache_epoch=parent.cache_epoch,
+                boundary="manual_checkpoint",
+                turn_terminal=parent.turn_terminal,
+                exact_ineligibility_reason=parent.exact_ineligibility_reason,
+                recovery_source_commit_id=parent.commit_id,
+                force_checkpoint=True,
+                _recovery_parent=parent,
+            )
+            if self.latest_commit is None:
+                raise SessionPersistError("recovery checkpoint capture failed")
+            return self.latest_commit
 
     def commit_legacy_migration(
         self,

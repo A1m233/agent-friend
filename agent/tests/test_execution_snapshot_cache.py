@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from agent.sessions import Event, Session
-from agent.sessions.execution_cache import ExecutionSnapshotCache, SourceDigestTracker
+from agent.sessions.execution_cache import SourceDigestTracker
 from agent.sessions.rollout import (
     SessionRolloutRecorder,
     finish_rollout_restore,
@@ -16,6 +16,8 @@ from agent.sessions.rollout import (
 )
 from agent.sessions.store import JsonlSessionStore
 from agent.sessions.store_types import SessionLoadDiagnostics, SourceVersion
+
+from .legacy_execution import LegacySnapshotWriter
 
 
 def test_digest_maintenance_requires_contiguous_clean_durable_bytes() -> None:
@@ -36,7 +38,7 @@ def test_digest_maintenance_requires_contiguous_clean_durable_bytes() -> None:
     assert tracker.digest("session", after) is None
 
 
-def _snapshot(tmp_path: Path) -> tuple[ExecutionSnapshotCache, Session, SourceVersion, bytes]:
+def _snapshot(tmp_path: Path) -> tuple[LegacySnapshotWriter, Session, SourceVersion, bytes]:
     from agent.sessions import SessionCacheEpoch, SessionModelContext, SessionModelHistory
 
     store = JsonlSessionStore(tmp_path)
@@ -59,7 +61,7 @@ def _snapshot(tmp_path: Path) -> tuple[ExecutionSnapshotCache, Session, SourceVe
     version: SourceVersion = (1, 2, len(source), 4, 5)
     tracker = SourceDigestTracker()
     tracker.accept(session.session_id, version, sha256(source))
-    cache = ExecutionSnapshotCache(tmp_path, tracker, maintenance_guard=store.maintenance_guard)
+    cache = LegacySnapshotWriter(tmp_path, tracker, maintenance_guard=store.maintenance_guard)
     assert cache.publish(
         session, restore_rollout(session).commit, source_version=version, is_current=lambda: True
     )
@@ -207,7 +209,7 @@ def test_failed_atomic_replace_preserves_previous_snapshot_and_cleans_temporary(
     def fail_replace(*_args: object) -> None:
         raise OSError("simulated disk failure")
 
-    monkeypatch.setattr("agent.sessions.execution_cache.os.replace", fail_replace)
+    monkeypatch.setattr("os.replace", fail_replace)
     assert not cache.publish(
         session, restore_rollout(session).commit, source_version=version, is_current=lambda: True
     )

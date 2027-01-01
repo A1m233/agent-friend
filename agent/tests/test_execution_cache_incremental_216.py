@@ -19,7 +19,8 @@ from agent.sessions import (
 from agent.sessions.execution_cache import _encode, digests
 from agent.sessions.execution_cache.codec import decode_state, encode_state
 
-from .test_execution_snapshot_suffix import _base, _extend
+from .legacy_execution import create_legacy_snapshot, try_legacy_snapshot
+from .test_execution_snapshot_suffix import _extend, _legacy_base
 from .test_session_rollout import _create, _manager, _RecordingLLM, _run
 from .test_session_write_compatibility import _seed
 
@@ -37,12 +38,16 @@ def _marker(
 
 def test_growth_crosses_two_real_8_mib_boundaries_without_recapturing_the_base(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store, recorder, history = _base(tmp_path, 0)
+    # Reproduce a long single 217 segment. The 218 writer would otherwise
+    # create a new independent segment after the first 32 MiB of growth.
+    monkeypatch.setattr("agent.sessions.rollout.CHECKPOINT_BYTES", digests.MAX_SUFFIX_BYTES)
+    store, recorder, history = _legacy_base(tmp_path, 0)
     session = recorder.session
     sid = session.session_id
     _marker(store, recorder, "old-business", 26 * _MIB)
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     path = store._execution_cache.path(sid)
     base = path.stat()
     tail = path.with_suffix(".tail")
@@ -53,7 +58,7 @@ def test_growth_crosses_two_real_8_mib_boundaries_without_recapturing_the_base(
     for index in range(17):
         _marker(store, recorder, f"delta-{index}", _MIB)
         _extend(store, recorder, history)
-        assert store.publish_execution_snapshot(session, recorder.latest_commit)
+        assert create_legacy_snapshot(store, session, recorder.latest_commit)
         observed = store.execution_cache_observation(sid)
         assert observed.snapshot_bytes == tail.stat().st_size
         written += observed.snapshot_bytes
@@ -62,7 +67,8 @@ def test_growth_crosses_two_real_8_mib_boundaries_without_recapturing_the_base(
     assert path.stat() == base
     assert observed.suffix_bytes > 16 * _MIB
     cold = JsonlSessionStore(tmp_path)
-    loaded = cold.load_execution(sid)
+    loaded = try_legacy_snapshot(cold, sid)
+    assert loaded is not None
     verified = cold.execution_cache_observation(sid)
     assert verified.status == "hit" and verified.suffix_rows == observed.suffix_rows
     assert verified.suffix_bytes == observed.suffix_bytes
@@ -76,7 +82,7 @@ def test_growth_crosses_two_real_8_mib_boundaries_without_recapturing_the_base(
 def test_100_turns_charge_replayed_growth_across_restarts_and_multiple_rollovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
-    store, recorder, history = _base(tmp_path, 1_000)
+    store, recorder, history = _legacy_base(tmp_path, 1_000)
     sid = recorder.session.session_id
     path = store._execution_cache.path(sid)
     source = tmp_path / f"{sid}.jsonl"
@@ -94,7 +100,7 @@ def test_100_turns_charge_replayed_growth_across_restarts_and_multiple_rollovers
             offset = stream.tell()
         rows += additions.count(b"\n")
         size += len(additions)
-        assert store.publish_execution_snapshot(recorder.session, recorder.latest_commit)
+        assert create_legacy_snapshot(store, recorder.session, recorder.latest_commit)
         observed = store.execution_cache_observation(sid)
         if rows > row_limit or size > byte_limit:
             cycles += 1
@@ -106,7 +112,8 @@ def test_100_turns_charge_replayed_growth_across_restarts_and_multiple_rollovers
         assert observed.suffix_rows == rows and observed.suffix_bytes == size
         if index % 3 == 0:
             store = JsonlSessionStore(tmp_path)
-            loaded = store.load_execution(sid)
+            loaded = try_legacy_snapshot(store, sid)
+            assert loaded is not None
             assert store.revalidate_execution_snapshot(loaded)
             assert store.execution_cache_observation(sid).status == "hit"
             state = loaded.restored_rollout
@@ -123,8 +130,10 @@ def test_old_snapshot_without_sources_then_upgrade_and_reopen(tmp_path: Path, ve
     sid = journal.stem
     original = journal.read_bytes()
     store = JsonlSessionStore(journal.parent)
-    expected = store.load_execution(sid).restored_rollout
+    first = store.load_execution(sid)
+    expected = first.restored_rollout
     assert expected is not None and expected.commit is not None
+    assert create_legacy_snapshot(store, first, expected.commit)
     path = store._execution_cache.path(sid)
     # Recreate a correctly checksummed pre-upgrade cache, not a damaged file.
     body = json.loads(path.read_bytes())["body"]
@@ -135,24 +144,22 @@ def test_old_snapshot_without_sources_then_upgrade_and_reopen(tmp_path: Path, ve
     path.write_bytes(_encode({"body": body, "sha256": sha256(_encode(body)).hexdigest()}))
 
     cold = JsonlSessionStore(journal.parent)
+    previous = path.read_bytes()
+    # v1 has no bindings. v2 must replay the source to recover them.
+    candidate = try_legacy_snapshot(cold, sid)
+    assert (candidate is not None) == (version == 1)
     loaded = cold.load_execution(sid)
-    # v1 has no bindings. Only v2 requires one full replay to recover them.
-    assert (loaded.execution_snapshot_digest is not None) == (version == 1)
     assert loaded.restored_rollout is not None and loaded.restored_rollout.commit == expected.commit
-    assert JsonlSessionStore(journal.parent).load_execution(sid).execution_snapshot_digest
+    assert path.read_bytes() == previous
     recorder = SessionRolloutRecorder(cold, loaded, restored=expected.commit)
     history = loaded.restored_rollout.history
     _marker(cold, recorder, "upgrade", 32_768)
     _extend(cold, recorder, history)
-    assert cold.publish_execution_snapshot(loaded, recorder.latest_commit)
-    assert cold.execution_cache_observation(sid).suffix_bytes == 0
-    base = path.read_bytes()
     _extend(cold, recorder, history)
-    assert cold.publish_execution_snapshot(loaded, recorder.latest_commit)
-    assert path.read_bytes() == base and path.with_suffix(".tail").is_file()
+    assert path.read_bytes() == previous and not path.with_suffix(".tail").exists()
     assert journal.read_bytes().startswith(original)
     mixed = JsonlSessionStore(journal.parent).load_execution(sid)
-    assert mixed.execution_snapshot_digest is not None
+    assert path.read_bytes() == previous
     assert mixed.restored_rollout == restore_rollout(store.load(sid))
     assert mixed.restored_rollout is not None
     assert mixed.restored_rollout.commit == recorder.latest_commit
@@ -162,7 +169,7 @@ def test_old_snapshot_without_sources_then_upgrade_and_reopen(tmp_path: Path, ve
     "bad", [None, [], [None], [[1]], [[""]], [["unknown"]], [["base", "base"]]]
 )
 def test_v3_snapshot_cannot_guess_invalid_per_item_sources(tmp_path: Path, bad: object) -> None:
-    _, recorder, _ = _base(tmp_path, 0)
+    _, recorder, _ = _legacy_base(tmp_path, 0)
     assert recorder.latest_commit is not None
     state = encode_state(recorder.session, recorder.latest_commit)
     if bad is None:
@@ -177,12 +184,12 @@ def test_v3_snapshot_cannot_guess_invalid_per_item_sources(tmp_path: Path, bad: 
 def test_failed_or_lost_checkpoint_is_rebuilt_only_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     session = recorder.session
     sid = session.session_id
     base = store._execution_cache.path(sid)
     _extend(store, recorder, history)
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     _extend(store, recorder, history)
     original = (tmp_path / f"{sid}.jsonl").read_bytes()
     if failure == "publish":
@@ -191,11 +198,11 @@ def test_failed_or_lost_checkpoint_is_rebuilt_only_once(
             raise OSError("simulated full disk")
 
         with monkeypatch.context() as context:
-            context.setattr("agent.sessions.execution_cache.os.replace", disk_full)
-            assert not store.publish_execution_snapshot(session, recorder.latest_commit)
+            context.setattr("os.replace", disk_full)
+            assert not create_legacy_snapshot(store, session, recorder.latest_commit)
         assert store.execution_cache_observation(sid).status == "write_failed"
     else:
-        assert store.publish_execution_snapshot(session, recorder.latest_commit)
+        assert create_legacy_snapshot(store, session, recorder.latest_commit)
         if failure == "missing":
             base.unlink()
         elif failure == "corrupt":
@@ -203,22 +210,31 @@ def test_failed_or_lost_checkpoint_is_rebuilt_only_once(
         else:
             monkeypatch.setattr(digests, "MAX_SUFFIX_ROWS", 1)
     assert not base.with_suffix(".tmp").exists()
+    assert try_legacy_snapshot(JsonlSessionStore(tmp_path), sid) is None
+    store._checkpoints.delete(sid)
+    previous_base = base.read_bytes() if base.is_file() else None
+    previous_tail = base.with_suffix(".tail").read_bytes()
     for attempt in range(3):
-        loaded = JsonlSessionStore(tmp_path).load_execution(sid)
-        assert (loaded.execution_snapshot_digest is None) == (attempt == 0)
+        new = JsonlSessionStore(tmp_path)
+        loaded = new.load_execution(sid)
+        observed = new.execution_cache_observation(sid)
+        assert (observed.status == "hit") == (attempt > 0)
+        if attempt:
+            assert observed.snapshot_bytes == 0
         assert loaded.restored_rollout is not None
         assert loaded.restored_rollout.commit == recorder.latest_commit
         assert loaded.active_events == session.active_events
-        assert not base.with_suffix(".tail").exists()
+        assert (base.read_bytes() if base.is_file() else None) == previous_base
+        assert base.with_suffix(".tail").read_bytes() == previous_tail
         assert (tmp_path / f"{sid}.jsonl").read_bytes() == original
 
 
 def test_pending_tool_after_verified_terminal_never_reuses_the_proof(tmp_path: Path) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     session = recorder.session
     sid = session.session_id
     _extend(store, recorder, history)
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     pending = Event(
         "tool_call_request",
         "pending",
@@ -228,12 +244,13 @@ def test_pending_tool_after_verified_terminal_never_reuses_the_proof(tmp_path: P
     store.append_event(sid, pending)
     # Even a writer still holding the previous in-memory view cannot make
     # this proof usable: the suffix reader sees the extra pending tool row.
-    assert store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, session, recorder.latest_commit)
     session.append(pending)
-    assert not store.publish_execution_snapshot(session, recorder.latest_commit)
+    assert not create_legacy_snapshot(store, session, recorder.latest_commit)
     for _ in range(2):
-        reopened = JsonlSessionStore(tmp_path).load_execution(sid)
-        assert reopened.execution_snapshot_digest is None
+        reader = JsonlSessionStore(tmp_path)
+        assert try_legacy_snapshot(reader, sid) is None
+        reopened = reader.load_execution(sid)
         assert reopened.has_unresolved_tool_transactions()
         assert [e.uuid for e in reopened.events if e.type == "tool_call_request"] == ["pending"]
 
@@ -241,14 +258,14 @@ def test_pending_tool_after_verified_terminal_never_reuses_the_proof(tmp_path: P
 def test_lease_rechecks_content_even_when_metadata_matches_after_suffix_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     sid = recorder.session.session_id
     _extend(store, recorder, history)
     _marker(store, recorder, "after-checkpoint", 8)
-    assert store.publish_execution_snapshot(recorder.session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, recorder.session, recorder.latest_commit)
     cold = JsonlSessionStore(tmp_path)
-    session = cold.load_execution(sid)
-    assert session.execution_snapshot_digest
+    session = try_legacy_snapshot(cold, sid)
+    assert session is not None and session.execution_snapshot_digest
     version = session.loaded_source_version
     path = tmp_path / f"{sid}.jsonl"
     source = path.read_bytes()
@@ -285,10 +302,13 @@ def test_edit_resend_replays_the_published_branch_on_the_same_base(tmp_path: Pat
         _run(manager, sid, "keep " * 14_000)
         _run(manager, sid, "before")
         path = store._execution_cache.path(sid)
-        original = path.read_bytes()
+        assert not path.exists()
+        source = store._path(sid)
+        original = source.read_bytes()
         conversation = manager.start_conversation(manager.open_for_execution(sid))
         list(conversation.edit_resend_latest("after", expected_user_content="before"))
-        assert path.read_bytes() == original and path.with_suffix(".tail").exists()
+        assert source.read_bytes().startswith(original)
+        assert not path.exists() and not path.with_suffix(".tail").exists()
     finally:
         manager.close()
     cold = JsonlSessionStore(store.base_dir).load_execution(sid)
@@ -300,7 +320,7 @@ def test_edit_resend_replays_the_published_branch_on_the_same_base(tmp_path: Pat
 
 
 def test_rejected_full_candidate_does_not_invalidate_a_later_append(tmp_path: Path) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     sid = recorder.session.session_id
     recorder.stage_request(
         history=(Message(role="assistant", content="never accepted"),),
@@ -313,22 +333,22 @@ def test_rejected_full_candidate_does_not_invalidate_a_later_append(tmp_path: Pa
     )
     recorder.discard_request()
     _extend(store, recorder, history)
-    assert store.publish_execution_snapshot(recorder.session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, recorder.session, recorder.latest_commit)
     assert store.execution_cache_observation(sid).suffix_bytes > 0
-    loaded = JsonlSessionStore(tmp_path).load_execution(sid)
-    assert loaded.execution_snapshot_digest is not None
+    loaded = try_legacy_snapshot(JsonlSessionStore(tmp_path), sid)
+    assert loaded is not None and loaded.execution_snapshot_digest is not None
     assert loaded.restored_rollout == restore_rollout(store.load(sid))
     assert loaded.restored_rollout is not None
     assert all(m.content != "never accepted" for m in loaded.restored_rollout.history.items)
 
 
 def test_manual_checkpoint_needing_an_earlier_commit_requires_full_replay(tmp_path: Path) -> None:
-    store, recorder, history = _base(tmp_path, 0)
+    store, recorder, history = _legacy_base(tmp_path, 0)
     sid = recorder.session.session_id
     earlier = recorder.commit_id
     _extend(store, recorder, history)
     _marker(store, recorder, "larger-base", 32_768)
-    assert store.publish_execution_snapshot(recorder.session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, recorder.session, recorder.latest_commit)
     assert store.execution_cache_observation(sid).suffix_bytes == 0
     recorder.commit(
         history=history,
@@ -338,26 +358,29 @@ def test_manual_checkpoint_needing_an_earlier_commit_requires_full_replay(tmp_pa
         turn_terminal=True,
         recovery_source_commit_id=earlier,
     )
-    assert store.publish_execution_snapshot(recorder.session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, recorder.session, recorder.latest_commit)
     assert store.execution_cache_observation(sid).suffix_bytes > 0
-    loaded = JsonlSessionStore(tmp_path).load_execution(sid)
-    assert loaded.execution_snapshot_digest is None
+    reader = JsonlSessionStore(tmp_path)
+    assert try_legacy_snapshot(reader, sid) is None
+    loaded = reader.load_execution(sid)
     assert (
         loaded.restored_rollout is not None
         and loaded.restored_rollout.commit == recorder.latest_commit
     )
-    assert JsonlSessionStore(tmp_path).load_execution(sid).execution_snapshot_digest is not None
+    assert (
+        JsonlSessionStore(tmp_path).load_execution(sid).restored_rollout == loaded.restored_rollout
+    )
 
 
 @pytest.mark.parametrize("action", ["append", "cancel"])
 def test_interruption_during_replay_never_adopts_a_partial_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
-    store, recorder, history = _base(tmp_path)
+    store, recorder, history = _legacy_base(tmp_path)
     sid = recorder.session.session_id
     _marker(store, recorder, "interrupt", 8)
     _extend(store, recorder, history)
-    assert store.publish_execution_snapshot(recorder.session, recorder.latest_commit)
+    assert create_legacy_snapshot(store, recorder.session, recorder.latest_commit)
     cold = JsonlSessionStore(tmp_path)
     original = Event.from_jsonl
     triggered = False
@@ -378,12 +401,12 @@ def test_interruption_during_replay_never_adopts_a_partial_snapshot(
     monkeypatch.setattr(Event, "from_jsonl", read)
     if action == "cancel":
         with pytest.raises(ValueError, match="superseded preload"):
-            cold.load_execution(sid, cancel_check=check)
-        loaded = cold.load_execution(sid)
-        assert loaded.execution_snapshot_digest is not None
+            try_legacy_snapshot(cold, sid, cancel_check=check)
+        loaded = try_legacy_snapshot(cold, sid)
+        assert loaded is not None and loaded.execution_snapshot_digest is not None
     else:
+        assert try_legacy_snapshot(cold, sid) is None
         loaded = cold.load_execution(sid)
-        assert loaded.execution_snapshot_digest is None
         assert loaded.events[-1].uuid == "concurrent"
     assert triggered
     assert loaded.restored_rollout == restore_rollout(store.load(sid))

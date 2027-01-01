@@ -117,18 +117,21 @@ def test_prepared_receipts_include_abandoned_physical_rows_and_raw_byte_position
         assert read.event("abandoned", active=False) == records[-1]
 
 
-def test_plain_load_and_warm_preparation_never_build_missing_receipts(tmp_path: Path) -> None:
+def test_cold_execution_covers_receipts_without_another_receipt_index(tmp_path: Path) -> None:
     path = _seed(tmp_path)
     sid = path.stem
     store = JsonlSessionStore(path.parent)
-    store.load_execution(sid)
-    assert not store._business_index.path(sid).exists()
-    with (
-        closing(SessionManager(store)) as manager,
-        patch.object(store, "iter_events", side_effect=AssertionError("unexpected preload replay")),
-    ):
-        _prepare(manager, sid)
-    assert not store._business_index.path(sid).exists()
+    with patch.object(admission, "ReceiptStage", side_effect=AssertionError("extra receipt build")):
+        session = store.load_execution(sid)
+        assert store._business_index.matches(sid, store.reader.version(sid))
+        with (
+            patch.object(store, "iter_events", side_effect=AssertionError("extra receipt replay")),
+            store.reader.input_snapshot(sid) as read,
+        ):
+            assert read.source_version == session.loaded_source_version
+            assert read.last_journal_id() == json.loads(path.read_bytes().splitlines()[-1])["uuid"]
+        with closing(SessionManager(store)) as manager:
+            _prepare(manager, sid)
 
 
 @pytest.mark.parametrize("full", [False, True])

@@ -193,20 +193,18 @@ class ToolTransactionReconciler:
         reports: list[ReconciliationSummary] = []
         deferred: list[RecoverySource] = []
 
-        def inspect(source: RecoverySource, *, allow_defer: bool) -> None:
+        def inspect(source: RecoverySource) -> None:
             try:
                 if binding_status is not None:
                     state = binding_status(self, source.session_id, source.created_at)
                     if state == "resident":
                         reports.append(ReconciliationSummary(source.session_id))
                         return
-                    if state == "binding" and allow_defer:
+                    if state == "binding":
                         deferred.append(source)
                         return
                 reports.append(
-                    self._reconcile_summary(
-                        source, mutation, cancel_check, binding_status if allow_defer else None
-                    )
+                    self._reconcile_summary(source, mutation, cancel_check, binding_status)
                 )
             except _DeferStartupRead:
                 deferred.append(source)
@@ -223,16 +221,16 @@ class ToolTransactionReconciler:
             check_stopping()
             # Stream one journal at a time; recovery does not need navigation order or activity.
             for source in recovery_sources(self._store, cancel_check):
-                inspect(source, allow_defer=True)
-            # No reader or lease is retained here. Drain other sessions first,
-            # then give all concurrent bindings one bounded grace period.
-            deadline = monotonic() + 30
+                inspect(source)
+            # A long foreground restore still owns its read after 30 seconds.
+            # Hold no lease while waiting. Only successful binding by this
+            # reconciler transfers responsibility; failure/expiry must retry.
             stop = stopping or ThreadEvent()
             while deferred:
                 pending, deferred = deferred, []
                 for source in pending:
                     check_stopping()
-                    inspect(source, allow_defer=monotonic() < deadline)
+                    inspect(source)
                 if deferred and stop.wait(0.05):
                     break
         except _StartupRecoveryStopped:

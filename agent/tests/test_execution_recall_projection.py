@@ -117,7 +117,8 @@ def test_missing_projection_does_not_bootstrap_the_business_index(tmp_path: Path
     ):
         assert store.reader.recall_ids("s") == ("u", "a", "new")
         assert store.reader.recall_text("s").events[-1].uuid == "new"
-        assert reads.call_count == 1
+        # The already current business index supplies the committed order.
+        assert reads.call_count == 0
         with patch.object(store._recall_index, "_apply", side_effect=AssertionError("restaged")):
             store.load_execution("s")
 

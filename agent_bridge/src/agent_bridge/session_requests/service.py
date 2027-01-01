@@ -137,7 +137,7 @@ class SessionRequestService:
             engine = self.runtime.agent_runtime
             return engine is not None and engine.wait_for_stopping_owner(sid, timeout=0.25)
 
-        return read_input_fact(lookup, wait_for_stop)
+        return read_input_fact(lookup, wait_for_stop, session_id=sid)
 
     def _input_event(
         self,

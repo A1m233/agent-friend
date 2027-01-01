@@ -319,7 +319,17 @@ def test_mixed_session_edit_reopen_business_views_archive_and_delete(tmp_path: P
     assert "new response" in follow_up
     expected = path.read_bytes()
     assert expected.startswith(original)
-    assert _MODEL_ONLY.encode() not in expected[len(original) :]
+    # The first independent v3 window must carry the model-only item. A
+    # subsequent edit and another ordinary turn must not duplicate it.
+    added = [json.loads(line) for line in expected[len(original) :].splitlines()]
+    roots = {
+        event["uuid"]
+        for event in added
+        if event["type"] == "rollout_segment" and event.get("meta", {}).get("independent_window")
+    }
+    (model_only,) = [event for event in added if _MODEL_ONLY in json.dumps(event)]
+    assert model_only["type"] == "model_transcript_item"
+    assert model_only["payload"]["segment_id"] in roots
     state = _reopen(path)
     assert state.exact_continuation_candidate
     store = JsonlSessionStore(path.parent)

@@ -42,6 +42,7 @@ from ..session_workspaces.manager import WorkspaceManager, workspace_name
 from ..time_provider import SystemTimeProvider, TimeProvider
 from .cache_epoch import SessionCacheEpoch
 from .changes import SessionChangeBroker, session_mutation_context
+from .checkpoint_migration import migrate_on_bind
 from .deletion import CleanupSteps, DeletionPendingError, SessionDeletions
 from .deletion_journal import DeleteOperation, DeleteTarget, DeletionJournal
 from .delivery_expansion import is_expanded_delivery
@@ -361,6 +362,9 @@ class SessionManager:
         """Release resident transports and writer leases during a clean Bridge shutdown."""
 
         self._preparation.close()
+        cancel_read = getattr(self._store, "cancel_receipt_execution", None)
+        if callable(cancel_read):
+            cancel_read()
         states = tuple(self._runtime_states.values())
         self._runtime_states.clear()
         for state in states:
@@ -651,11 +655,14 @@ class SessionManager:
         prepared = self._preparation.peek(session_id)
         if prepared is not None:
             return prepared
-        self._preparation.cancel(session_id)
-        loader = getattr(self._store, "load_execution", None)
-        if callable(loader):
-            return cast(Session, loader(session_id, cancel_check=cancel_check))
-        return self.open(session_id, cancel_check=cancel_check)
+        # Voice, companionship and other direct callers need the same startup
+        # handoff as human input. Leave the guard even if the reader is cancelled:
+        # only a verified source or a bound runtime can discharge the check.
+        with self._preparation.direct_read(session_id):
+            loader = getattr(self._store, "load_execution", None)
+            if callable(loader):
+                return cast(Session, loader(session_id, cancel_check=cancel_check))
+            return self.open(session_id, cancel_check=cancel_check)
 
     def _load_for_preparation(self, session_id: str, cancel_check: CancelCheck) -> Session:
         loader = getattr(self._store, "load_execution", None)
@@ -679,10 +686,11 @@ class SessionManager:
         self, reconciler: ToolTransactionReconciler, sid: str, created_at: datetime
     ) -> Literal["idle", "binding", "resident"]:
         # Only _restore_runtime_state with this very reconciler can take
-        # over the startup check. A speculative read never runs recovery.
+        # over the startup check. A speculative read can temporarily defer
+        # it, but never takes over orphan reconciliation.
         if self._transaction_reconciler is not reconciler:
             return "idle"
-        binding = self._preparation.is_foreground(sid)
+        binding = self._preparation.reading_execution(sid)
         state = self._runtime_states.get(sid)
         if state is not None and state.rollout_recorder.session.created_at == created_at:
             return "resident"
@@ -745,6 +753,11 @@ class SessionManager:
             )
             if borrowed is not None:
                 owner.prepared, owner.temporary = borrowed.session, borrowed.lease
+                if borrowed.reacquired and owner.prepared is not None:
+                    revalidate = getattr(self._store, "revalidate_execution_snapshot", None)
+                    if not callable(revalidate) or not revalidate(owner.prepared):
+                        owner.prepared = None
+                        self._verified_mutation_version = None
             elif state is None:
                 session = self._preparation.peek(session_id) if prepared else None
                 if session is not None:
@@ -758,6 +771,7 @@ class SessionManager:
             finally:
                 if borrowed is not None:
                     borrowed.lease = owner.temporary
+                    borrowed.session = owner.prepared
                 elif owner.temporary is not None:
                     owner.temporary.release()
 
@@ -821,6 +835,12 @@ class SessionManager:
                         loaded = self._load_for_preparation(session_id, None)
                         if torn:
                             self._recover_tail(owner, loaded)
+                        elif (
+                            prepared == "append"
+                            and loaded.execution_snapshot_digest is not None
+                            and loaded.execution_snapshot_digest.startswith("edges-v1:")
+                        ):
+                            owner.prepared = loaded
             yield owner
             if owner.temporary is not None:
                 self._remember_verified(session_id, owner.temporary)
@@ -869,12 +889,15 @@ class SessionManager:
         The caller owns the session mutation reservation. A cold session also needs
         the cross-process writer lease; resident state already owns that lease.
         """
-        with self._verified_mutation(
-            session_id,
-            expected_created_at=expected_created_at,
-            delivery=expected_created_at is not None,
-            prepared="append",
-        ) as owner:
+        with (
+            self.foreground_execution(session_id),
+            self._verified_mutation(
+                session_id,
+                expected_created_at=expected_created_at,
+                delivery=expected_created_at is not None,
+                prepared="append",
+            ) as owner,
+        ):
             session = owner.session or owner.prepared
             current = (
                 session.current_model_config
@@ -1775,6 +1798,7 @@ class SessionManager:
                 cache_epoch=restored.cache_epoch,
             )
             recovery_disposition = "legacy_migrated"
+        migrate_on_bind(self._store, recorder, restored, writer_lease, cancel_check)
         restored.cache_epoch.recovery_disposition = recovery_disposition
         restored.cache_epoch.exact_continuation_candidate = restored.exact_continuation_candidate
         return session, _SessionRuntimeState(

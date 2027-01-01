@@ -858,8 +858,6 @@ class Conversation:
             finished_at=finished_at,
         )
         append_to_session(self._store, self._session, event)
-        if status == "completed":
-            self.publish_execution_snapshot()
         return True
 
     def confirmed_terminal(self, run_id: str, owner_runtime_instance_id: str) -> Event | None:
@@ -884,19 +882,6 @@ class Conversation:
             return None
         confirm_journal_version(self._store, sid, identity.source_version)
         return event
-
-    def publish_execution_snapshot(self) -> None:
-        """Maintain a disposable snapshot only after the final durable boundary."""
-        recorder = self._rollout_recorder
-        publish = getattr(self._store, "publish_execution_snapshot", None)
-        if recorder is None or not callable(publish):
-            return
-        try:
-            publish(self._session, recorder.latest_commit)
-        except Exception:
-            # In particular this must never reach the runtime's terminal-event
-            # persistence error handler and turn a completed run into a failure.
-            logger.warning("execution snapshot maintenance failed", exc_info=True)
 
     def _commit_input_checkpoint(self, event: Event) -> None:
         append_to_session(self._store, self._session, event)

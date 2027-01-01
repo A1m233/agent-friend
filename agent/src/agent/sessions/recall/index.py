@@ -24,17 +24,19 @@ from portalocker.exceptions import AlreadyLocked, LockException
 
 from ..errors import SessionCorruptError, SessionError
 from ..events import ROLLOUT_EVENT_TYPES, Event
+from ..journal_edges import JournalEdges
 from ..query import CancelCheck, check_cancel
 from ..query_observation import (
     observe_query_maintenance_deferred,
     observe_query_maintenance_failure,
 )
 from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion
+from . import repair
+from .repair import MESSAGES as _MESSAGES
 from .snapshot import SessionRecallSnapshot, conversation_event, inactive_uuids
 
 _SCHEMA = 1
 _TABLES = ("state", "positions", "inactive", "utterances")
-_MESSAGES = frozenset({"user_message", "user_input_received", "assistant_message"})
 _FLUSH = _MESSAGES | {"turn_rewrite", "run_terminal"}
 
 
@@ -69,13 +71,59 @@ _DDL = (
 
 
 class RecallIndex:
-    def __init__(self, base_dir: Path) -> None:
+    def __init__(
+        self,
+        base_dir: Path,
+        *,
+        resolve_source: Callable[[str], Path | None] | None = None,
+        business_path: Callable[[str], Path] | None = None,
+    ) -> None:
         self.root = base_dir / ".recall"
         self._pending: dict[str, _Positions] = {}
         self._pending_lock = Lock()
+        self._resolve_source = resolve_source
+        self._business_path = business_path
 
     def path(self, session_id: str) -> Path:
         return self.root / (sha256(session_id.encode("utf-8")).hexdigest() + ".sqlite3")
+
+    def read_business(
+        self, session_id: str, version: SourceVersion, cancel_check: CancelCheck = None
+    ) -> tuple[SessionRecallSnapshot, set[str]] | None:
+        if self._business_path is None:
+            return None
+        return repair.read_business(
+            self._business_path(session_id), session_id, version, cancel_check
+        )
+
+    def _remember(
+        self,
+        db: sqlite3.Connection,
+        sid: str,
+        version: SourceVersion,
+        edges: JournalEdges | None = None,
+        last: bytes | None = None,
+    ) -> None:
+        if self._resolve_source is not None:
+            edges = edges or JournalEdges()
+            source = None if last and edges.head_digest else self._resolve_source(sid)
+            edges.record(source, version, last)
+            repair.save_edges(db, edges)
+
+    def _read_state(
+        self, db: sqlite3.Connection, sid: str, version: SourceVersion, cancel_check: CancelCheck
+    ) -> sqlite3.Row | None:
+        row = self._sync_state(db, sid, version)
+        if row is not None or self._resolve_source is None:
+            return row
+        source = self._resolve_source(sid)
+        if source is None:
+            return None
+        business = self._business_path(sid) if self._business_path else None
+        row = repair.catch_up(db, sid, source, business, version, self._apply, cancel_check)
+        if row is not None:
+            self._ack_positions(sid, version)
+        return row
 
     @contextmanager
     def _locked(
@@ -162,7 +210,7 @@ class RecallIndex:
         with self._pending_lock:
             tail = self._pending.get(session_id)
             if tail is None or tail.after != before:
-                if len(self._pending) >= 8:
+                if tail is None and len(self._pending) >= 8:
                     return False
                 tail = _Positions(before, before, ())
             if len(tail.ids) + len(events) > 128:
@@ -171,8 +219,21 @@ class RecallIndex:
             self._pending[session_id] = _Positions(tail.before, after, tail.ids + ids)
             return True
 
+    def _ack_positions(self, session_id: str, version: SourceVersion) -> None:
+        # Another store can have repaired this batch already. Never consume
+        # positions of a later local append against that earlier durable row.
+        with self._pending_lock:
+            tail = self._pending.get(session_id)
+            if tail and tail.after == version:
+                del self._pending[session_id]
+
     def _sync_state(
-        self, db: sqlite3.Connection, session_id: str, version: SourceVersion
+        self,
+        db: sqlite3.Connection,
+        session_id: str,
+        version: SourceVersion,
+        *,
+        remember: bool = True,
     ) -> sqlite3.Row | None:
         """Return this version only, first applying any contiguous position-only tail."""
         row: sqlite3.Row | None = db.execute(
@@ -180,7 +241,10 @@ class RecallIndex:
             "AND EXISTS (SELECT 1 FROM positions WHERE uuid=? AND position=0)",
             (session_id,),
         ).fetchone()
-        if row is None or row["version"] == json.dumps(version):
+        if row is None:
+            return None
+        if row["version"] == json.dumps(version):
+            self._ack_positions(session_id, version)
             return row
         # Complete a contiguous local append batch in this same transaction.
         # Cancellation, eviction, another process or a crash leaves the older
@@ -204,6 +268,8 @@ class RecallIndex:
             "UPDATE state SET version=?, count=count+? WHERE id=1",
             (json.dumps(version), len(tail.ids)),
         )
+        if remember:
+            self._remember(db, session_id, version)
         row = db.execute("SELECT * FROM state WHERE id=1").fetchone()
         return row
 
@@ -215,7 +281,7 @@ class RecallIndex:
             return None
         try:
             with self._locked(path, cancel_check), self._database(path, cancel_check) as db:
-                if self._sync_state(db, session_id, version) is None:
+                if self._read_state(db, session_id, version, cancel_check) is None:
                     return None
                 ids = []
                 for (uid,) in db.execute("SELECT uuid FROM utterances ORDER BY position"):
@@ -263,6 +329,7 @@ class RecallIndex:
                     rows = staged.execute(f"SELECT * FROM {table}")
                     params = ",".join("?" for _ in rows.description)
                     db.executemany(f"INSERT INTO {table} VALUES ({params})", rows)
+                self._remember(db, session_id, version)
                 if not is_current():
                     db.rollback()
 
@@ -364,7 +431,7 @@ class RecallIndex:
         with self._locked(path, cancel_check):
             try:
                 with self._database(path, cancel_check) as db:
-                    row = self._sync_state(db, session_id, version)
+                    row = self._read_state(db, session_id, version, cancel_check)
                     if row is None:
                         return None
                     positions = {}
@@ -452,6 +519,8 @@ class RecallIndex:
                     snapshot.updated_at.isoformat(),
                 ),
             )
+            if snapshot.source_version is not None:
+                self._remember(db, snapshot.session_id, snapshot.source_version)
             return True
 
     @staticmethod
@@ -489,6 +558,7 @@ class RecallIndex:
         after: SourceVersion,
         events: list[Event],
         is_current: Callable[[], bool],
+        last: bytes | None = None,
     ) -> None:
         path = self.path(session_id)
         if not path.exists():
@@ -498,7 +568,10 @@ class RecallIndex:
         with self._locked(path, None, wait=False), self._database(path, None) as db:
             if not is_current():
                 return
-            row = self._sync_state(db, session_id, before)
+            # A contiguous in-memory tail and this append share one publication.
+            # Keep its original header proof and hash only the last encoded row.
+            edges = repair.current_edges(db)
+            row = self._sync_state(db, session_id, before, remember=False)
             if row is None or json.loads(row["diagnostics"])["parse_error_count"]:
                 return
             updated = row["updated"]
@@ -514,6 +587,7 @@ class RecallIndex:
                     updated,
                 ),
             )
+            self._remember(db, session_id, after, edges, last)
 
     def delete(self, session_id: str) -> None:
         with self._pending_lock:
