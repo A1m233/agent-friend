@@ -1,17 +1,16 @@
-"""In-process hashes of fully read prefixes, advanced only by durable appends."""
+"""Track exact journal hashes separately from resumable local versions."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from threading import RLock
 from typing import Protocol
 
 from ..store_types import SourceVersion
 
-# A cold load streams the suffix. Bound both byte work (including very large
-# tool results) and decoder work (many tiny rows), even for a GB-sized base.
 MAX_SUFFIX_BYTES = 128 * 1024 * 1024
 MAX_SUFFIX_ROWS = 65_536
 _MIN_REPLAY_SAVINGS = 8 * 1024 * 1024
@@ -27,24 +26,23 @@ class SourceHasher(Protocol):
 
 @dataclass(frozen=True)
 class SnapshotPrefix:
-    """Byte-exact base preserved only through a proven chain of durable appends."""
-
     version: SourceVersion
-    source_sha256: str
+    source_sha256: str | None
     snapshot_bytes: int
     segment_id: str
     schema_version: int
     suffix_rows: int = 0
+    anchor: str | None = None
 
     def covers_growth(self, current: SourceVersion) -> bool:
-        # Small snapshots still roll over at half their size. For large ones,
-        # amortize a full rewrite against comparable growth, instead of paying
-        # for the entire base every time another 8 MiB has been appended.
+        # A compact snapshot now represents a much larger journal. Limit replay
+        # work independently of the compression ratio on long histories.
         delta = current[2] - self.version[2]
         reserve = min((self.snapshot_bytes + 1) // 2, _MIN_REPLAY_SAVINGS)
+        limit = max(self.snapshot_bytes - reserve, self.version[2] // 8)
         return (
             current[:2] == self.version[:2]
-            and 0 < delta <= min(self.snapshot_bytes - reserve, MAX_SUFFIX_BYTES)
+            and 0 < delta <= min(limit, MAX_SUFFIX_BYTES)
             and self.suffix_rows <= MAX_SUFFIX_ROWS
         )
 
@@ -52,12 +50,13 @@ class SnapshotPrefix:
 @dataclass
 class _VerifiedSource:
     version: SourceVersion
-    hasher: SourceHasher
+    hasher: SourceHasher | None
     prefix: SnapshotPrefix | None = None
+    suffix: SourceHasher = field(default_factory=sha256)
 
 
 class SourceDigestTracker:
-    """No hash state is persisted; a new process must read every original byte."""
+    """A version hit can advance the suffix but cannot authorize a byte-exact edit."""
 
     def __init__(self, *, max_entries: int = 512) -> None:
         self._entries: OrderedDict[str, _VerifiedSource] = OrderedDict()
@@ -68,21 +67,31 @@ class SourceDigestTracker:
         self,
         session_id: str,
         version: SourceVersion,
-        hasher: SourceHasher,
+        hasher: SourceHasher | None,
         *,
         prefix: SnapshotPrefix | None = None,
+        suffix: SourceHasher | None = None,
     ) -> None:
+        if hasher is None and (prefix is None or not prefix.anchor):
+            raise ValueError("missing snapshot source proof")
         with self._lock:
             previous = self._entries.get(session_id)
-            # A lease recheck reads identical bytes and must not lose the base.
             if (
                 prefix is None
                 and previous is not None
                 and previous.version == version
+                and previous.hasher is not None
+                and hasher is not None
                 and previous.hasher.hexdigest() == hasher.hexdigest()
             ):
                 prefix = previous.prefix
-            self._entries[session_id] = _VerifiedSource(version, hasher.copy(), prefix)
+                suffix = previous.suffix
+            self._entries[session_id] = _VerifiedSource(
+                version,
+                hasher.copy() if hasher else None,
+                prefix,
+                suffix.copy() if suffix else sha256(),
+            )
             self._entries.move_to_end(session_id)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
@@ -102,20 +111,21 @@ class SourceDigestTracker:
                 return
             if before[:2] != after[:2] or before[2] > after[2]:
                 return
-            hasher = previous.hasher.copy()
-            appended_bytes = 0
-            rows = 0
+            appended_bytes = rows = 0
             for chunk in chunks:
-                hasher.update(chunk)
+                if previous.hasher is not None:
+                    previous.hasher.update(chunk)
+                if previous.prefix is not None:
+                    previous.suffix.update(chunk)
                 appended_bytes += len(chunk)
-                # The store passes exactly one encoded JSONL row per chunk.
                 rows += 1
             if before[2] + appended_bytes != after[2]:
                 return
             prefix = previous.prefix
             if prefix is not None:
-                prefix = replace(prefix, suffix_rows=prefix.suffix_rows + rows)
-            self._entries[session_id] = _VerifiedSource(after, hasher, prefix)
+                previous.prefix = replace(prefix, suffix_rows=prefix.suffix_rows + rows)
+            previous.version = after
+            self._entries[session_id] = previous
 
     def note_snapshot(self, session_id: str, prefix: SnapshotPrefix) -> None:
         with self._lock:
@@ -123,18 +133,27 @@ class SourceDigestTracker:
             if (
                 entry is not None
                 and entry.version == prefix.version
-                and entry.hasher.hexdigest() == prefix.source_sha256
+                and (
+                    (entry.hasher is not None and entry.hasher.hexdigest() == prefix.source_sha256)
+                    or (entry.hasher is None and prefix.anchor is not None)
+                )
             ):
                 entry.prefix = prefix
+                entry.suffix = sha256()
 
     def snapshot_prefix(self, session_id: str, version: SourceVersion) -> SnapshotPrefix | None:
         with self._lock:
             entry = self._entries.get(session_id)
             return entry.prefix if entry is not None and entry.version == version else None
 
+    def suffix_digest(self, session_id: str, version: SourceVersion) -> str | None:
+        with self._lock:
+            entry = self._entries.get(session_id)
+            if entry is None or entry.version != version or entry.prefix is None:
+                return None
+            return entry.suffix.hexdigest()
+
     def forget_snapshot(self, session_id: str) -> None:
-        # A missing/corrupt disposable snapshot says nothing about a durable
-        # hash which another reader or writer may still need.
         with self._lock:
             entry = self._entries.get(session_id)
             if entry is not None:
@@ -143,9 +162,9 @@ class SourceDigestTracker:
     def digest(self, session_id: str, version: SourceVersion) -> str | None:
         with self._lock:
             entry = self._entries.get(session_id)
-            return (
-                entry.hasher.hexdigest() if entry is not None and entry.version == version else None
-            )
+            if entry is None or entry.version != version or entry.hasher is None:
+                return None
+            return entry.hasher.hexdigest()
 
     def discard(self, session_id: str) -> None:
         with self._lock:

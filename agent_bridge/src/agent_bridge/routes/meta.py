@@ -264,22 +264,34 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         return cast(dict[str, Any], await read_session(request, load))
 
     @app.post("/v1/sessions/{session_id}/prepare")
-    async def prepare_session(session_id: str, request: Request) -> dict[str, str]:
+    async def prepare_session(
+        session_id: str,
+        request: Request,
+        owner_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    ) -> dict[str, str]:
         session = await read_session(
             request, lambda cancel: mgr.composer_session(session_id, cancel_check=cancel)
         )
         if session.origin_kind == "inner_world":
             raise HTTPException(status_code=403, detail="Session is read-only")
-        return {"session_id": session_id, "state": mgr.prepare_execution(session_id)}
+        return {
+            "session_id": session_id,
+            "state": mgr.prepare_execution(session_id, owner_id=owner_id),
+        }
 
     @app.get("/v1/sessions/{session_id}/prepare")
     def preparation_status(session_id: str) -> dict[str, str]:
         return {"session_id": session_id, "state": mgr.preparation_status(session_id)}
 
     @app.delete("/v1/sessions/{session_id}/prepare")
-    def cancel_preparation(session_id: str) -> dict[str, str]:
-        mgr.cancel_preparation(session_id)
-        return {"session_id": session_id, "state": "idle"}
+    def cancel_preparation(
+        session_id: str,
+        owner_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    ) -> dict[str, str]:
+        return {
+            "session_id": session_id,
+            "state": mgr.release_preparation(session_id, owner_id=owner_id),
+        }
 
     @router.get("/sessions")
     def list_sessions(

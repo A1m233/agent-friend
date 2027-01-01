@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -470,3 +471,109 @@ def test_preparation_coalesces_pending_switches(tmp_path: Path) -> None:
         finish.set()
         preparation.close()
     assert calls == ["one", "pending-99"]
+
+
+@pytest.mark.parametrize("reason", ["cancel", "timeout", "transfer", "budget", "close"])
+def test_preparation_drops_session_and_lease_even_if_old_timer_survives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    store = history(tmp_path, turns=2)
+    preparation = ExecutionPreparation(
+        lambda sid, _: store.load(sid), store.acquire_writer_lease, store.can_reuse_loaded
+    )
+    try:
+        assert preparation.request("one", owner_id="a") == "preparing"
+        preparation._executor.submit(lambda: None).result(timeout=3)
+        loaded = preparation.peek("one")
+        assert loaded is not None
+        weak = weakref.ref(loaded)
+        entry = preparation._entries["one"]
+        timer = entry.expiry
+        assert timer is not None
+        assert preparation.trim(1_000_000) > 0
+        if reason == "transfer":
+            lease, exact = preparation.acquire_for_execution(loaded)
+            assert exact
+            lease.release()
+        elif reason == "budget":
+            with preparation.foreground("one"):
+                assert preparation.trim(0) > 0
+                assert preparation.peek("one") is loaded
+            assert preparation.trim(0) == 0
+        elif reason == "cancel":
+            preparation.release_owner("one", "a")
+        elif reason == "timeout":
+            monkeypatch.setattr("agent.sessions.preparation.monotonic", lambda: entry.touched + 60)
+            preparation._expire("one", entry)
+        else:
+            preparation.close()
+        del loaded
+        assert timer.finished.is_set() and entry.expiry is None
+        assert weak() is None
+        assert preparation.status("one") == "idle"
+        JsonlSessionStore(tmp_path).acquire_writer_lease("one").release()
+    finally:
+        preparation.close()
+
+
+@pytest.mark.parametrize("replacement", ["other_window", "same_session_append"])
+def test_preparation_pressure_during_replacement_never_drops_newer_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    store = history(tmp_path, turns=1)
+    prep = ExecutionPreparation(
+        lambda sid, _: store.load(sid), store.acquire_writer_lease, store.can_reuse_loaded
+    )
+    entered, finish = Signal(), Signal()
+
+    def measure(_: object) -> int:
+        entered.set()
+        assert finish.wait(4)
+        return 50
+
+    monkeypatch.setattr("agent.sessions.preparation.retained_bytes", measure)
+    try:
+        prep.request("one", owner_id="first")
+        prep._executor.submit(lambda: None).result(timeout=3)
+        with ThreadPoolExecutor(1) as worker:
+            result = worker.submit(prep.trim, 1)
+            try:
+                assert entered.wait(3)
+                if replacement == "other_window":
+                    prep.release_owner("one", "first")
+                    assert prep.request("one", owner_id="second") == "preparing"
+                    prep._executor.submit(lambda: None).result(timeout=3)
+                else:
+                    with prep.writer_for_append("one") as writer:
+                        assert writer.session is not None
+                        event_to_append = event("user_message", "u2", content="new question")
+                        store.append_event("one", event_to_append)
+                        writer.session.append(event_to_append)
+                        writer.session.loaded_source_version = store.reader.version("one")
+            finally:
+                finish.set()
+            assert result.result(timeout=2) == 0
+        assert prep.status("one") == "ready"
+    finally:
+        prep.close()
+
+
+def test_abandoned_preparation_owner_cannot_inherit_another_editors_renewals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = history(tmp_path, turns=1)
+    prep = ExecutionPreparation(
+        lambda sid, _: store.load(sid), store.acquire_writer_lease, store.can_reuse_loaded
+    )
+    try:
+        prep.request("one", owner_id="abandoned")
+        prep._executor.submit(lambda: None).result(timeout=3)
+        start = prep._entries["one"].touched
+        now = start + 30
+        monkeypatch.setattr("agent.sessions.preparation.monotonic", lambda: now)
+        assert prep.request("one", owner_id="active") == "ready"
+        now = start + 70
+        assert prep.release_owner("one", "active") == "idle"
+        store.acquire_writer_lease("one").release()
+    finally:
+        prep.close()

@@ -318,11 +318,18 @@ class SessionQueryCache:
             if observation is not None:
                 observation.published = snapshot.session_id in self._entries
                 observation.publish_reason = "stored" if observation.published else "capacity"
-            while (
-                len(self._entries) > self._max_entries
-                or sum(item.estimated_bytes for item in self._entries.values()) > self._max_bytes
-            ):
-                self._entries.popitem(last=False)
+            self._trim(self._max_bytes)
+
+    def trim(self, budget: int) -> int:
+        with self._lock:
+            return self._trim(budget)
+
+    def _trim(self, budget: int) -> int:
+        total = sum(item.estimated_bytes for item in self._entries.values())
+        while self._entries and (len(self._entries) > self._max_entries or total > budget):
+            _, item = self._entries.popitem(last=False)
+            total -= item.estimated_bytes
+        return total
 
     def discard(self, session_id: str) -> None:
         with self._lock:

@@ -12,7 +12,7 @@ import {
 } from "@/stores";
 import { focusVoiceCallWindow, useVoiceStore } from "@/stores/voice";
 import { isSameVoiceSession, isVoiceCallBlockingText } from "@/stores/voiceStateMachine";
-import { retryComposerPreparation, useComposerSessionStore } from "@/stores/composerSession";
+import { canSubmitToComposer, retryComposerPreparation, useComposerSessionStore } from "@/stores/composerSession";
 import { handlePushReconnectedForSync } from "@/stores/sessionSync";
 import { CHAT_COMPOSER_FALLBACK_HEIGHT_PX, CHAT_CONTENT_CONTAINER_CLASS } from "../layout";
 import { ApprovalDock } from "./ApprovalDock";
@@ -38,6 +38,12 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
   const historyLoading = useConversationStore((state) => state.historyLoading);
   const calibrationFailed = useConversationStore((state) => state.runCalibrationPhase === "degraded");
   const preparation = useComposerSessionStore();
+  // New chats get a verified identity with their first receipt, without opening
+  // the composer endpoint. An optimistic ID alone cannot start a warm-up.
+  const createdAt = useConversationStore(state =>
+    state.currentSessionId ? state.sessionViews[state.currentSessionId]?.createdAt : undefined);
+  const canTrackDraft = preparation.phase === "idle" || (preparation.phase === "configured"
+    && preparation.sessionId === currentSessionId && canSubmitToComposer(preparation));
   const voiceBlocksText = useVoiceStore((voice) =>
     isSameVoiceSession(voice, currentSessionId,
       preparation.sessionId === currentSessionId ? preparation.configuration?.created_at : null)
@@ -63,7 +69,7 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
   const runtimeUnavailable = status !== "online";
   const composerDisabled = voiceBlocksText;
   const preparing = Boolean(currentSessionId && preparation.sessionId === currentSessionId
-    && preparation.phase !== "ready");
+    && !canSubmitToComposer(preparation));
   const sendUnavailable = runtimeUnavailable || voiceBlocksText || preparing;
   const composerDisabledReason = "语音通话中，文字输入已暂时停用";
   const preparationFailed = preparation.sessionId === currentSessionId && preparation.phase === "failed";
@@ -131,6 +137,7 @@ export function ChatContentSurface({ active = true }: { active?: boolean }) {
           />
           {readOnly ? <div className="mt-3 border-t border-border px-4 py-3 text-sm text-muted">内心活动 · 只读。这里记录 AF 的自主探索，分享给你的消息会出现在普通会话中。</div> : <Composer
             ref={composerRef}
+            draftUsageCreatedAt={active && canTrackDraft ? createdAt : undefined}
             disabled={composerDisabled}
             disabledReason={composerDisabledReason}
             startupMode={startupMode}

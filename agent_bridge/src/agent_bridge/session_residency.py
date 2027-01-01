@@ -16,10 +16,14 @@ logger = logging.getLogger(__name__)
 def sweep(runtime: BridgeRuntime) -> tuple[str, ...]:
     manager = runtime.persistent_session_manager
     agent_runtime = runtime.agent_runtime
+    policy = runtime.session_residency
+    reserved = manager.trim_recovery_caches(policy.budget)
+    if runtime.session_search_service is not None:
+        reserved += runtime.session_search_service.trim(max(0, policy.budget - reserved))
+    residents = manager.resident_states()
+    revisions = {sid: manager.resident_revision(state) for sid, state in residents.items()}
 
     def protected(sid: str) -> bool:
-        if manager.has_unresolved_tool_transactions(sid):
-            return True
         if agent_runtime is not None and agent_runtime.list_run_snapshots(
             session_ids=(sid,),
             include_recent_terminal=False,
@@ -27,9 +31,11 @@ def sweep(runtime: BridgeRuntime) -> tuple[str, ...]:
             return True
         if runtime.approval_broker is not None and runtime.approval_broker.pending_for_session(sid):
             return True
-        return runtime.command_runtime is not None and any(
+        if runtime.command_runtime is not None and any(
             not process.terminal() for process in runtime.command_runtime.snapshots(session_id=sid)
-        )
+        ):
+            return True
+        return manager.has_unresolved_tool_transactions(sid)
 
     def release(sid: str, expected: object) -> bool:
         try:
@@ -39,16 +45,26 @@ def sweep(runtime: BridgeRuntime) -> tuple[str, ...]:
             ):
                 if protected(sid):
                     return False
-                return manager.release_idle_runtime(sid, expected)
+                # The scheduler may have completed while its wake record is still
+                # being finalized. Do not retire the inner session in that gap.
+                if (
+                    manager.resident_is_background(expected)
+                    and runtime.companionship is not None
+                    and not runtime.companionship.update_idle()
+                ):
+                    return False
+                return manager.release_idle_runtime(sid, expected, revision=revisions[sid])
         except SessionBusyError:
             return False
 
-    return runtime.session_residency.sweep(
-        manager.resident_states(),
+    return policy.sweep(
+        residents,
         protected=protected,
         size=manager.resident_size,
         release=release,
         revision=manager.resident_revision,
+        extra_bytes=reserved,
+        retire=lambda state: manager.retire_on_idle(state) or manager.resident_is_background(state),
     )
 
 

@@ -20,10 +20,16 @@ function startupSendPending(config: SessionComposerState | null): boolean {
 
 export interface ComposerSessionState {
   sessionId: string | null;
-  phase: "idle" | "loading" | "preparing" | "ready" | "failed";
+  // A verified target can accept ordinary submissions without a resident runtime.
+  // Older bridges still gate ordinary input on prepare/ready.
+  phase: "idle" | "loading" | "configured" | "preparing" | "ready" | "failed";
   configuration: SessionComposerState | null;
   error: string | null;
   canRetry: boolean;
+}
+
+export function canSubmitToComposer(state: ComposerSessionState): boolean {
+  return state.phase === "ready" || (state.phase === "configured" && state.configuration?.read_only === false);
 }
 
 export const useComposerSessionStore = create<ComposerSessionState>(() => ({
@@ -31,6 +37,7 @@ export const useComposerSessionStore = create<ComposerSessionState>(() => ({
 }));
 
 let controller: AbortController | null = null;
+let preparationOwner: string | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let retry: (() => void) | null = null;
 export const COMPOSER_RETRY_DELAYS_MS = [300, 1200, 4000];
@@ -50,12 +57,14 @@ export function showStartupRestoreError(sessionId: string, error: string, retryR
 
 export function resetComposerSession(): Promise<void> {
   const previous = useComposerSessionStore.getState().sessionId;
+  const owner = preparationOwner;
+  preparationOwner = undefined;
   controller?.abort(); controller = null;
   clearTimeout(timer); timer = undefined;
   retry = null;
   useComposerSessionStore.setState(useComposerSessionStore.getInitialState());
-  if (previous && typeof sessionsApi.cancelPreparation === "function") {
-    return sessionsApi.cancelPreparation(previous).then(() => undefined, () => undefined);
+  if (previous && owner) {
+    return sessionsApi.cancelPreparation(previous, owner).then(() => undefined, () => undefined);
   }
   return Promise.resolve();
 }
@@ -74,7 +83,7 @@ export function openComposerSession(
   const live = () => controller === current && !current.signal.aborted;
   let attempts = 0;
   useComposerSessionStore.setState({ sessionId, phase: "loading" });
-  const settle = (phase: "ready" | "failed", error: string | null = null, canRetry = false) => {
+  const settle = (phase: "configured" | "ready" | "failed", error: string | null = null, canRetry = false) => {
     useComposerSessionStore.setState({ phase, error, canRetry });
   };
   type Step = "configure" | "prepare" | "poll";
@@ -105,9 +114,17 @@ export function openComposerSession(
         const config = verified ?? await sessionsApi.composer(sessionId, current.signal);
         if (!live()) return;
         if (config.session_id !== sessionId) throw new Error("Session composer identity mismatch");
+        if (config.supports_ordinary_input_target && !config.read_only && !config.created_at?.trim()) {
+          settle("failed", "无法核实原会话的身份或写入权限");
+          return;
+        }
         apply(config);
+        if (!live()) return;
         useComposerSessionStore.setState({ configuration: config });
-        if (config.read_only) { settle("ready"); return; }
+        if (config.read_only || config.supports_ordinary_input_target) {
+          settle("configured");
+          return;
+        }
         await previousCancelled;
         if (live()) await run("prepare");
         return;
@@ -127,21 +144,28 @@ export function openComposerSession(
           current.signal.addEventListener("abort", unsubscribe, { once: true });
           return;
         }
+        preparationOwner ??= crypto.randomUUID();
       }
       const result = step === "prepare"
-        ? await sessionsApi.prepare(sessionId, current.signal)
+        ? await sessionsApi.prepare(sessionId, current.signal, preparationOwner)
         : await sessionsApi.preparation(sessionId, current.signal);
       if (!live()) return;
       if (result.session_id !== sessionId) throw new Error("Session preparation identity mismatch");
       if (result.state === "failed") { fail(null, "prepare"); return; }
-      if (result.state === "idle" && step === "poll") { await run("prepare"); return; }
+      if (result.state === "idle") {
+        // A queued send can settle before an older bridge ever prepares the thread.
+        // Start once in that case. Expiry must not trigger periodic reloading.
+        if (!preparationOwner) { await run("prepare"); return; }
+        fail({ friendly: "会话准备已过期，请重新准备" }, "prepare");
+        return;
+      }
       if (result.state === "ready") {
         attempts = 0;
         settle("ready");
-      } else {
-        useComposerSessionStore.setState({ phase: "preparing" });
+        return;
       }
-      timer = setTimeout(() => void run("poll"), result.state === "ready" ? 10000 : 200);
+      useComposerSessionStore.setState({ phase: "preparing" });
+      timer = setTimeout(() => void run("poll"), 200);
     } catch (error) { fail(error, step); }
   };
   void run("configure");

@@ -53,6 +53,38 @@ def steps[T](read: SessionRead, operation: Callable[[], T]) -> tuple[T, int]:
         read._db.set_progress_handler(None, 0)
 
 
+def test_text_queries_visit_text_rows_in_order_without_scanning_runs(
+    store: JsonlSessionStore,
+) -> None:
+    store.append_events(
+        "one",
+        [
+            item("user_message", "z", content="question"),
+            item("assistant_message", "old", content="obsolete"),
+            item("turn_rewrite", "edit", inactive_event_uuids=["old"]),
+            item("assistant_message", "a", content="answer"),
+            item("system_trigger", "marker", "other"),
+        ],
+    )
+
+    def sample(start: int, end: int) -> tuple[int, int]:
+        noise = []
+        for i in range(start, end):
+            run = f"run-{i}"
+            noise.append(item("run_started", f"s{i}", run, run_id=run))
+            noise.append(item("run_terminal", f"t{i}", run, run_id=run, status="completed"))
+        store.append_events("one", noise)
+        with store.reader.snapshot("one") as read:
+            rows, search_cost = steps(read, lambda: list(read.search_events()))
+            ids, recall_cost = steps(read, read.conversation_ids)
+            assert [event.uuid for event in rows] == ["z", "a", "marker"]
+            assert ids == ("z", "a")
+            return search_cost, recall_cost
+
+    small, large = sample(0, 25), sample(25, 250)
+    assert all(b <= a + 100 for a, b in zip(small, large, strict=True)), (small, large)
+
+
 def test_visible_pages_skip_hidden_runs_partial_and_tools(store: JsonlSessionStore) -> None:
     store.append_events(
         "one", [item("user_message", "u", content="hello"), item("system_trigger", "h", "hidden")]
@@ -354,6 +386,8 @@ def test_old_point_reads_appends_and_contended_preview_do_not_build_pages(
             "one", [item("system_trigger", "marker", "hide"), item("user_message", "new")]
         )
         fresh.append_event("one", item("turn_rewrite", "edit", inactive_event_uuids=["old"]))
+        with fresh.reader.snapshot("one") as read:
+            assert [e.uuid for e in read.search_events()] == ["hidden", "marker", "new"]
         assert fresh.history_window("one", turn_limit=2).active_events
         with fresh._business_index._locked(path.with_suffix(".lock"), None):
             result = fresh.query_messages("one", limit=5)

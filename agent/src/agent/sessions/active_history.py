@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -120,6 +121,38 @@ class AppliedHistory:
         self.position = len(active)
 
 
+def usage_index_keys(usage: object) -> Iterator[tuple[str, str]]:
+    """Independent measurements can survive at different journal positions."""
+    if not isinstance(usage, dict):
+        return
+    model = usage.get("model")
+    if isinstance(model, str):
+        tokens = usage.get("prompt_tokens")
+        if isinstance(tokens, int) and tokens > 0:
+            yield "tokens", model
+        if "input_anchor" in usage:
+            yield "anchor", model
+    key = usage.get("calibration_key")
+    factor = usage.get("calibration_factor")
+    if (
+        isinstance(key, str)
+        and len(key) == 64
+        and usage.get("attachment_input_projection") == INPUT_PROJECTION_VERSION
+        and isinstance(factor, (int, float))
+        and (isinstance(factor, int) or math.isfinite(factor))
+    ):
+        yield "calibration", key
+    diagnostics = usage.get("cache_diagnostics")
+    if not isinstance(diagnostics, dict):
+        return
+    namespace = diagnostics.get("cache_namespace")
+    if isinstance(namespace, str) and namespace:
+        yield "cache", namespace
+        lineage = diagnostics.get("cross_turn_lineage")
+        if isinstance(lineage, dict) and lineage.get("version") == 1:
+            yield "lineage", ""
+
+
 @dataclass
 class ActiveHistory:
     generation: object
@@ -143,37 +176,10 @@ class ActiveHistory:
     usage_positions: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def _note_usage(self, event: Event, position: int) -> None:
-        # Different observations can supply the last count, anchor, calibration,
-        # cache namespace and cross-turn lineage. None supersedes the others.
-        usage = event.meta.get("context_usage")
-        if not isinstance(usage, dict):
-            return
-        model = usage.get("model")
-        if isinstance(model, str):
-            tokens = usage.get("prompt_tokens")
-            if isinstance(tokens, int) and tokens > 0:
-                self.usage_positions["tokens", model] = position
-            if "input_anchor" in usage:
-                self.usage_positions["anchor", model] = position
-        key = usage.get("calibration_key")
-        factor = usage.get("calibration_factor")
-        if (
-            isinstance(key, str)
-            and len(key) == 64
-            and usage.get("attachment_input_projection") == INPUT_PROJECTION_VERSION
-            and isinstance(factor, (int, float))
-            and (isinstance(factor, int) or math.isfinite(factor))
-        ):
-            self.usage_positions["calibration", key] = position
-        diagnostics = usage.get("cache_diagnostics")
-        if not isinstance(diagnostics, dict):
-            return
-        namespace = diagnostics.get("cache_namespace")
-        if isinstance(namespace, str) and namespace:
-            self.usage_positions["cache", namespace] = position
-            lineage = diagnostics.get("cross_turn_lineage")
-            if isinstance(lineage, dict) and lineage.get("version") == 1:
-                self.usage_positions["lineage", ""] = position
+        from .cold_history import usage_positions
+
+        for kind, identity in usage_positions(event.meta):
+            self.usage_positions[kind, identity] = position
 
     def latest_usage(self, events: list[Event], reset: str | None) -> list[Event]:
         self.active(events)

@@ -234,13 +234,19 @@ class SessionSearchService:
                         self._cache[descriptor.session_id] = cached
                     # Text projections are derived and cheaply evicted; the store
                     # remains the sole owner of source freshness and file reads.
-                    while (
-                        len(self._cache) > 64
-                        or sum(item.estimated_bytes for item in self._cache.values())
-                        > self._max_cache_bytes
-                    ):
-                        self._cache.pop(next(iter(self._cache)))
+                    self.trim(self._max_cache_bytes)
             yield descriptor, cached
+
+    def discard(self, session_id: str) -> None:
+        with self._lock:
+            self._cache.pop(session_id, None)
+
+    def trim(self, budget: int) -> int:
+        with self._lock:
+            total = sum(item.estimated_bytes for item in self._cache.values())
+            while self._cache and (len(self._cache) > 64 or total > budget):
+                total -= self._cache.pop(next(iter(self._cache))).estimated_bytes
+            return total
 
     @staticmethod
     def _match_titles(

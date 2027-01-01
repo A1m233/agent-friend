@@ -9,7 +9,9 @@ from dataclasses import dataclass, field
 from threading import Event, RLock, Timer
 from time import monotonic
 
+from .business_index import admission
 from .query import CancelCheck
+from .residency import retained_bytes
 from .session import Session
 from .store import SessionWriterLease
 
@@ -26,6 +28,8 @@ class _Entry:
     lease: SessionWriterLease | None = None
     touched: float = field(default_factory=monotonic)
     expiry: Timer | None = None
+    owners: dict[str | None, float] = field(default_factory=dict)
+    estimated_bytes: int | None = None
 
 
 @dataclass
@@ -61,13 +65,29 @@ class ExecutionPreparation:
             entry.cancelled.set()
             if entry.expiry is not None:
                 entry.expiry.cancel()
+                # Timer.args points back to the entry. Don't leave the entire
+                # loaded session waiting for cycle collection after handoff.
+                entry.expiry = None
+            entry.session = None
             if entry.lease is not None:
-                entry.lease.release()
-                entry.lease = None
+                lease, entry.lease = entry.lease, None
+                lease.release()
 
     def cancel(self, sid: str) -> None:
         with self._lock:
             self._discard(sid)
+
+    def release_owner(self, sid: str, owner_id: str | None) -> str:
+        """Only release this view's request. A delayed close can name an older view."""
+        with self._lock:
+            entry = self._entries.get(sid)
+            if entry is not None and owner_id in entry.owners:
+                del entry.owners[owner_id]
+                if entry.owners:
+                    entry.touched = max(entry.owners.values())
+                else:
+                    self._discard(sid)
+            return self.status(sid)
 
     def is_foreground(self, sid: str) -> bool:
         with self._lock:
@@ -101,12 +121,11 @@ class ExecutionPreparation:
         entry = self._entries.get(sid)
         if entry is None:
             return None
-        if monotonic() - entry.touched > 60 or (
+        if (entry.state != "preparing" and monotonic() - entry.touched >= 60) or (
             entry.session is not None and not self._current(entry.session)
         ):
             self._discard(sid)
             return None
-        entry.touched = monotonic()
         return entry
 
     def status(self, sid: str) -> str:
@@ -120,22 +139,59 @@ class ExecutionPreparation:
                 return entry.state
             return "preparing" if sid in self._foreground else "idle"
 
-    def request(self, sid: str) -> str:
+    def request(self, sid: str, *, owner_id: str | None = None) -> str:
         with self._lock:
             if self._closed:
                 return "failed"
             state = self.status(sid)
             if state in {"preparing", "ready"}:
+                entry = self._entries.get(sid)
+                if entry is not None:
+                    # A window lost without a DELETE cannot ride another
+                    # window's renewals indefinitely. Polls never renew.
+                    now = monotonic()
+                    for owner, touched in tuple(entry.owners.items()):
+                        if now - touched >= 60:
+                            del entry.owners[owner]
+                    entry.owners[owner_id] = entry.touched = now
                 return state
             for previous in tuple(self._entries):
                 self._discard(previous)
-            entry = _Entry()
+            entry = _Entry(owners={owner_id: monotonic()})
             self._entries[sid] = entry
             self._pending = (sid, entry)
             if not self._running:
                 self._running = True
                 self._executor.submit(self._drain)
             return "preparing"
+
+    def trim(self, budget: int) -> int:
+        """Account for the single speculative slot without holding up a real send."""
+        with self._lock:
+            if not self._entries:
+                return 0
+            sid, entry = next(iter(self._entries.items()))
+            session = entry.session
+            if session is None:
+                return 0
+            estimate = entry.estimated_bytes
+            touched = entry.touched
+            version = session.loaded_source_version
+        if estimate is None:
+            estimate = retained_bytes(session)
+        with self._lock:
+            if (
+                self._entries.get(sid) is not entry
+                or entry.session is not session
+                or entry.touched != touched
+                or session.loaded_source_version != version
+            ):
+                return 0
+            entry.estimated_bytes = estimate
+            if estimate > budget and sid not in self._foreground:
+                self._discard(sid)
+                return 0
+            return estimate
 
     def _drain(self) -> None:
         while True:
@@ -167,7 +223,8 @@ class ExecutionPreparation:
                 # Publish the lease before a foreground claimant can cancel this entry.
                 lease = self._acquire(sid)
                 entry.lease = lease
-            session = self._loader(sid, check)
+            with admission.preparing(sid):
+                session = self._loader(sid, check)
             check()
             with self._lock:
                 check()
@@ -190,8 +247,12 @@ class ExecutionPreparation:
 
     def _ready(self, sid: str, entry: _Entry, session: Session, lease: SessionWriterLease) -> None:
         entry.session, entry.lease, entry.state = session, lease, "ready"
-        entry.touched = monotonic()
+        entry.estimated_bytes = None
         if entry.expiry is None:
+            # Start the initial lifetime after loading. A later speculative
+            # handoff for an unrelated receipt must not extend this lifetime.
+            entry.touched = monotonic()
+            entry.owners = dict.fromkeys(entry.owners, entry.touched)
             entry.expiry = Timer(60, self._expire, args=(sid, entry))
             entry.expiry.daemon = True
             entry.expiry.start()

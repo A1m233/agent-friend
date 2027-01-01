@@ -24,6 +24,7 @@ from agent.sessions.errors import (
     SessionPersistError,
     SessionWriterConflictError,
 )
+from agent.sessions.execution_cache.revision import revision
 from agent.sessions.query import CancelCheck
 from agent.sessions.recovery import ToolTransactionReconciler
 from agent.sessions.steering import received_input_event
@@ -577,7 +578,10 @@ def test_committed_append_preserves_proof_only_while_preparation_is_owned(
     try:
         wait_for_ready_preparation(manager, sid)
         monkeypatch.setattr(store, "append_prepared_event", wait_after_fsync)
-        with ThreadPoolExecutor(1) as pool:
+        with ThreadPoolExecutor(1) as pool, monkeypatch.context() as append_guard:
+            append_guard.setattr(
+                store, "_hash_source", lambda *_: pytest.fail("append rescanned the journal")
+            )
             pending = pool.submit(manager.append_received_input, sid, event)
             try:
                 assert entered.wait(10)
@@ -595,7 +599,10 @@ def test_committed_append_preserves_proof_only_while_preparation_is_owned(
             version = ready.loaded_source_version
             path = store.base_dir / f"{sid}.jsonl"
             source = path.read_bytes()
-            assert ready.execution_snapshot_digest == sha256(source).hexdigest()
+            assert version is not None and version[2] == len(source)
+            with path.open("rb") as journal:
+                anchor = revision(journal, version, len(source))
+            assert ready.execution_snapshot_digest in (anchor.token, sha256(source).hexdigest())
             manager.cancel_preparation(sid)
             altered = source.replace(b'"session_meta"', b'"session_fail"', 1)
             assert altered != source and len(altered) == len(source)
@@ -643,7 +650,10 @@ def test_prepared_receipt_with_failed_fsync_is_rechecked_from_the_journal(
         manager.close()
 
 
-def test_evicted_source_digest_preserves_the_receipt_and_drops_the_preload(tmp_path: Path) -> None:
+@pytest.mark.parametrize("anchor_available", [False, True])
+def test_evicted_digest_preserves_receipt_and_requires_fresh_proof_to_reuse_preload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, anchor_available: bool
+) -> None:
     sid = seed_committed_conversation(tmp_path, 1).session_id
     runtime, manager, _ = make_runtime(tmp_path, lambda _: cast(LanguageModel, RecordingModel()))
     store = cast(JsonlSessionStore, runtime.persistent_store)
@@ -653,8 +663,22 @@ def test_evicted_source_digest_preserves_the_receipt_and_drops_the_preload(tmp_p
     try:
         wait_for_ready_preparation(manager, sid)
         store._source_digests.discard(sid)
-        committed = manager.append_received_input(sid, event)
-        assert manager.preparation_status(sid) == "idle"
+
+        def unavailable(*_: object) -> None:
+            raise OSError("cannot read the journal edges")
+
+        with monkeypatch.context() as append_guard:
+            if not anchor_available:
+                append_guard.setattr(store, "_journal_revision", unavailable)
+            committed = manager.append_received_input(sid, event)
+        assert manager.preparation_status(sid) == ("ready" if anchor_available else "idle")
+        if anchor_available:
+            ready = manager.open_for_execution(sid)
+            assert ready.loaded_source_version is not None
+            path = store.base_dir / f"{sid}.jsonl"
+            with path.open("rb") as journal:
+                expected = revision(journal, ready.loaded_source_version, path.stat().st_size)
+            assert ready.execution_snapshot_digest == expected.token
         assert manager.append_received_input(sid, event) == committed
         assert [e.uuid for e in manager.open_for_execution(sid).events if e.uuid == "pending"] == [
             "pending"

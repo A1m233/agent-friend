@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -44,7 +44,7 @@ from .rollout_integrity import (
     session_identity,
     valid_context_binding,
 )
-from .rollout_items import RolloutItems
+from .rollout_items import ReplayItem, RolloutItems, SpilledItem
 from .session import Session
 from .store import SessionStore, append_session_events
 
@@ -77,14 +77,11 @@ _SENSITIVE_KEY_PARTS = (
 )
 
 
+_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def _canonical(value: object) -> str:
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
+    return _ENCODER.encode(value)
 
 
 def _digest(label: str, value: object) -> str:
@@ -590,10 +587,25 @@ def _transcript_hashes(
     cancel_check: CancelCheck = None,
 ) -> tuple[SourceHasher, ...]:
     """Retain the v1 canonical digest at each boundary of the live window only."""
-    if start == len(messages) == len(previous):
+
+    def encoded(index: int) -> bytes:
+        raw = canonical.get(index) if canonical else None
+        return raw if raw is not None else _canonical(messages[index]).encode("utf-8")
+
+    return _hash_window(len(messages), encoded, previous, start, cancel_check)
+
+
+def _hash_window(
+    size: int,
+    encoded: Callable[[int], bytes],
+    previous: tuple[SourceHasher, ...],
+    start: int,
+    cancel_check: CancelCheck,
+) -> tuple[SourceHasher, ...]:
+    if start == size == len(previous):
         return previous
     states = list(previous[:start])
-    for index in range(start, len(messages)):
+    for index in range(start, size):
         check_cancel(cancel_check)
         digest: SourceHasher
         if states:
@@ -601,8 +613,7 @@ def _transcript_hashes(
             digest.update(b",")
         else:
             digest = sha256(b"agent-friend:model-transcript:v1\0[")
-        raw = canonical.get(index) if canonical else None
-        digest.update(raw if raw is not None else _canonical(messages[index]).encode("utf-8"))
+        digest.update(encoded(index))
         states.append(digest)
     return tuple(states)
 
@@ -625,6 +636,7 @@ def _restore_rollout(
     """Apply only complete, hash-valid rollout commits from the session stream."""
 
     committed = initial_commit
+
     proofs = CommitBindings(session_identity(session))
     if committed is not None:
         proofs.committed(committed)
@@ -632,10 +644,37 @@ def _restore_rollout(
     verified_manifest: dict[str, Any] | None = None
     seed = committed.serialized_messages if committed is not None else ()
     transcript = _transcript_hashes(seed)
+    # Old windows can be much larger than the live one. Keep committed
+    # metadata and a view of verified rows. Decode spilled bodies only when
+    # returning the latest *accepted* commit, including on failure.
+    window: tuple[ReplayItem, ...] = (
+        tuple((raw, None, msg) for raw, msg in zip(seed, committed.messages, strict=True))
+        if committed is not None
+        else ()
+    )
+
+    def materialized() -> RolloutCommitState | None:
+        if committed is None or committed is initial_commit:
+            return committed
+        serialized = []
+        messages = []
+        for item in window:
+            check_cancel(cancel_check)
+            raw, _, msg = item_events.resolve(item)
+            serialized.append(raw)
+            messages.append(msg)
+        return replace(committed, messages=tuple(messages), serialized_messages=tuple(serialized))
+
+    def encoded(index: int) -> bytes:
+        item = candidate[index]
+        if isinstance(item, SpilledItem):
+            return item_events.read(item)
+        return item[1] if item[1] is not None else _canonical(item[0]).encode("utf-8")
+
     item_sources = committed.item_sources if committed is not None else ()
     if item_sources is None:
         if committed and committed.schema_version >= 2:
-            return _degraded_restore(session, committed, "missing_item_sources")
+            return _degraded_restore(session, materialized(), "missing_item_sources")
         item_sources = ((),) * len(seed)
     for event in session.events if events is None else events:
         check_cancel(cancel_check)
@@ -650,15 +689,15 @@ def _restore_rollout(
             continue
         version = event.payload.get("schema_version")
         if type(version) is not int or version not in (1, 2, ROLLOUT_SCHEMA_VERSION):
-            return _degraded_restore(session, committed, "incompatible_rollout_schema")
+            return _degraded_restore(session, materialized(), "incompatible_rollout_schema")
         if version < proofs.schema_version:
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         if event.type == "rollout_segment":
             if version >= 2 and not proofs.segment(event, committed):
-                return _degraded_restore(session, committed, "corrupt_committed_history")
+                return _degraded_restore(session, materialized(), "corrupt_committed_history")
             continue
         if version >= 2 and not proofs.in_segment(event.payload):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         if version >= 2 and event.type == "rollout_request_prepared":
             prepared_manifest = event.payload.get("epoch_manifest")
             if (
@@ -675,10 +714,10 @@ def _restore_rollout(
                 or event.payload.get("base_commit_id")
                 != (committed.commit_id if committed else None)
             ):
-                return _degraded_restore(session, committed, "corrupt_committed_history")
+                return _degraded_restore(session, materialized(), "corrupt_committed_history")
         if event.type == "model_transcript_item":
             if version >= 2 and event.uuid in item_events:
-                return _degraded_restore(session, committed, "corrupt_committed_history")
+                return _degraded_restore(session, materialized(), "corrupt_committed_history")
             if version >= 2 and not proofs.remember_item(event):
                 continue
             raw_message = event.payload.get("message")
@@ -693,7 +732,11 @@ def _restore_rollout(
             ):
                 continue
             item_events.put(
-                event.uuid, canonical_message, cast(dict[str, Any], raw_message), message
+                event.uuid,
+                canonical_message,
+                cast(dict[str, Any], raw_message),
+                message,
+                scoped=version >= 2,
             )
             continue
         if event.type != "rollout_commit":
@@ -701,20 +744,20 @@ def _restore_rollout(
         payload = event.payload
         base_commit_id = payload.get("base_commit_id")
         if base_commit_id != (committed.commit_id if committed is not None else None):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         changes = Changes.read(payload, len(transcript))
         if changes is None:
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         refs = payload["item_event_uuids"]
         if any(ref not in item_events for ref in refs):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         raw_active = payload.get("active_event_uuids", [])
         if not isinstance(raw_active, list) or any(
             not isinstance(item, str) for item in raw_active
         ):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         if version >= 2 and not proofs.valid_commit(event, changes, raw_active):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         origins = tuple(proofs.items[ref][3] for ref in refs) if version >= 2 else ((),) * len(refs)
         item_sources = changes.apply(item_sources, origins)
         if (
@@ -723,28 +766,18 @@ def _restore_rollout(
             and not proofs.active.keep
             and any(uid not in proofs.active_sources for ids in item_sources for uid in ids)
         ):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
-        selected = [item_events.get(ref) for ref in refs]
-        serialized = changes.apply(
-            committed.serialized_messages if committed else (), tuple(raw for raw, _, _ in selected)
-        )
-        messages = changes.apply(
-            committed.messages if committed else (), tuple(message for _, _, message in selected)
-        )
-        transcript = _transcript_hashes(
-            serialized,
-            transcript,
-            changes.edits[0][0],
-            {i: item[1] for i, item in zip(changes.ordinals(), selected, strict=True)},
-            cancel_check,
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
+        candidate = changes.apply(window, tuple(item_events.select(ref) for ref in refs))
+        transcript = _hash_window(
+            len(candidate), encoded, transcript, changes.edits[0][0], cancel_check
         )
         if payload.get("transcript_sha256") != _transcript_digest(transcript):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         if any(
             type(payload.get(key, 0)) is not int or payload.get(key, 0) < 0
             for key in ("history_generation", "provider_request_count")
         ):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         try:
             manifest = payload.get("epoch_manifest")
             snapshot = _replay_manifest_snapshot(manifest)
@@ -756,7 +789,7 @@ def _restore_rollout(
             context = deserialize_model_context(payload.get("model_context"))
             witness = deserialize_witness(payload.get("final_wire_witness"))
         except (TypeError, ValueError):
-            return _degraded_restore(session, committed, "corrupt_committed_history")
+            return _degraded_restore(session, materialized(), "corrupt_committed_history")
         cache_diagnostics = payload.get("cache_diagnostics")
         committed = RolloutCommitState(
             schema_version=version,
@@ -766,11 +799,9 @@ def _restore_rollout(
             rollout_id=str(payload.get("rollout_id", "")),
             segment_id=str(payload.get("segment_id", "")),
             commit_id=str(payload.get("commit_id", "")),
-            messages=messages,
+            messages=(),
             item_sources=item_sources,
-            # Replay only reads these values. Isolate once at the return boundary,
-            # rather than copying every cumulative historical prefix.
-            serialized_messages=serialized,
+            serialized_messages=(),
             active_event_uuids=(
                 proofs.active.ids if proofs.active is not None else tuple(raw_active)
             ),
@@ -792,7 +823,10 @@ def _restore_rollout(
             ),
         )
 
+        window = candidate
         proofs.committed(committed)
+        if version >= 2:
+            item_events.committed()
 
     if saw_rollout and committed is None:
         # Only a provable first intake may be replayed from an interrupted
@@ -811,7 +845,7 @@ def _restore_rollout(
         ):
             return _degraded_restore(session, None, "corrupt_committed_history")
     return finish_rollout_restore(
-        session, committed, cancel_check=cancel_check, reconcile=reconcile
+        session, materialized(), cancel_check=cancel_check, reconcile=reconcile
     )
 
 
@@ -1061,8 +1095,24 @@ class SessionRolloutRecorder:
         ]
         check_cancel(cancel_check)
         with serialized_session(self.session.session_id):
+            advanced = None
             try:
-                append_session_events(self.store, self.session.session_id, encoded)
+                # A recovery fence extends the verified journal but contributes
+                # no business facts. Preserve this projection for the tool
+                # reconciler only with proof of that exact durable extension.
+                before = self.session.loaded_source_version
+                append = getattr(self.store, "append_prepared_event", None)
+                if (
+                    before is not None
+                    and self.session.journal_reader is not None
+                    and len(encoded) == 1
+                    and encoded[0].type == "rollout_segment"
+                    and encoded[0].payload.get("starts_after_corruption") is True
+                    and callable(append)
+                ):
+                    advanced = append(self.session.session_id, encoded[0], before)
+                else:
+                    append_session_events(self.store, self.session.session_id, encoded)
             except SessionWriterConflictError:
                 raise
             except (SessionPersistError, OSError):
@@ -1072,7 +1122,7 @@ class SessionRolloutRecorder:
             for event in events:
                 if self.session.journal_reader is None or event.type not in ROLLOUT_EVENT_TYPES:
                     self.session.append(event)
-            self.session.loaded_source_version = None
+            self.session.loaded_source_version = advanced[0] if advanced is not None else None
 
     def _confirm_append(self, events: list[Event]) -> bool:
         """A notification can fail after durable append. Never retry a batch blindly."""

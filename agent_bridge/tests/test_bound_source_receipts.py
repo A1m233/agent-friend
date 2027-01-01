@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 from unittest.mock import Mock
@@ -256,8 +257,9 @@ def test_scheduled_admission_cannot_start_on_a_later_creation(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows byte-range lock enforcement")
+@pytest.mark.parametrize("full_proof", [False, True])
 def test_confirming_im_receipt_does_not_abort_the_original_execution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_proof: bool
 ) -> None:
     """Recheck the real receipt while the writer verifies its cold execution snapshot."""
     session = seed_committed_conversation(tmp_path, 2)
@@ -267,18 +269,37 @@ def test_confirming_im_receipt_does_not_abort_the_original_execution(
     store.discard_business_index("room")
     service = SessionRequestService(runtime)
     reading, locked, denied, finished = (threading.Event() for _ in range(4))
+    requesting = threading.Event()
     service.add_terminal_listener(lambda *_: finished.set())
     local = threading.local()
     verify = store.revalidate_execution_snapshot
     read = store._read_snapshot_bytes
+    shared = store._read_lock
     lock = store._append_lock
 
     def verifying(*args: Any, **kwargs: Any) -> bool:
+        if full_proof:
+            # Exercise the byte-proof path with a real digest of the same
+            # receipt-bearing journal before introducing contention.
+            args[0].execution_snapshot_digest = sha256(
+                (store.base_dir / "room.jsonl").read_bytes()
+            ).hexdigest()
         local.verifying = True
         try:
             return verify(*args, **kwargs)
         finally:
             local.verifying = False
+
+    @contextmanager
+    def guard(path: Path, cancel: CancelCheck) -> Iterator[BinaryIO]:
+        with shared(path, cancel) as handle:
+            if not full_proof and getattr(local, "verifying", False):
+                # Bounded revision reads hold the shared lock throughout.
+                # Let the receipt confirmation compete for the exclusive lock.
+                reading.set()
+                assert requesting.wait(5)
+                assert not locked.is_set()
+            yield handle
 
     def overlap(binary: BinaryIO, size: int, cancel: CancelCheck) -> Iterator[bytes]:
         if not getattr(local, "verifying", False) or reading.is_set():
@@ -300,13 +321,17 @@ def test_confirming_im_receipt_does_not_abort_the_original_execution(
 
     @contextmanager
     def confirm(path: Path, sid: str) -> Iterator[BinaryIO]:
+        if getattr(local, "confirming", False):
+            requesting.set()
         with lock(path, sid) as handle:
             if getattr(local, "confirming", False):
                 locked.set()
-                assert denied.wait(5)
+                if full_proof:
+                    assert denied.wait(5)
             yield handle
 
     monkeypatch.setattr(store, "revalidate_execution_snapshot", verifying)
+    monkeypatch.setattr(store, "_read_lock", guard)
     monkeypatch.setattr(store, "_read_snapshot_bytes", overlap)
     monkeypatch.setattr(store, "_append_lock", confirm)
     engine.start()
@@ -317,7 +342,8 @@ def test_confirming_im_receipt_does_not_abort_the_original_execution(
         recovered = service.lookup_human_source(
             "room", "caption", expected_session_created_at=session.created_at, message_id="input"
         )
-        assert recovered == receipt and denied.is_set()
+        assert recovered == receipt and locked.is_set()
+        assert denied.is_set() is full_proof
         assert finished.wait(5)
         assert len(model.calls) == 1
         run = engine.get_run_snapshot(receipt.run_id)

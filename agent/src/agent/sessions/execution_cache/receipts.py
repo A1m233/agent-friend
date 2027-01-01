@@ -46,7 +46,7 @@ class ReceiptSuffix:
 
 
 class ReceiptSuffixes:
-    """Hints only. A hit still verifies the entire original journal and suffix."""
+    """Hints only. Verify the journal revision and every receipt before use."""
 
     def __init__(self) -> None:
         self._entries: OrderedDict[str, ReceiptSuffix] = OrderedDict()

@@ -10,23 +10,47 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
-from dataclasses import asdict
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from types import MappingProxyType
 
 import portalocker
-from portalocker.exceptions import LockException
+from portalocker.exceptions import AlreadyLocked, LockException
 
+from ..errors import SessionCorruptError, SessionError
 from ..events import ROLLOUT_EVENT_TYPES, Event
 from ..query import CancelCheck, check_cancel
-from ..store_types import SessionLoadDiagnostics, SourceVersion
+from ..query_observation import (
+    observe_query_maintenance_deferred,
+    observe_query_maintenance_failure,
+)
+from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion
 from .snapshot import SessionRecallSnapshot, conversation_event, inactive_uuids
 
 _SCHEMA = 1
+_TABLES = ("state", "positions", "inactive", "utterances")
+_MESSAGES = frozenset({"user_message", "user_input_received", "assistant_message"})
+_FLUSH = _MESSAGES | {"turn_rewrite", "run_terminal"}
+
+
+@dataclass(frozen=True)
+class _Positions:
+    before: SourceVersion
+    after: SourceVersion
+    ids: tuple[str | None, ...]
+
+
+def _is_corrupt(exc: sqlite3.DatabaseError) -> bool:
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in {
+        sqlite3.SQLITE_CORRUPT,
+        sqlite3.SQLITE_NOTADB,
+        sqlite3.SQLITE_SCHEMA,
+    }
 
 
 class InvalidProjection(ValueError):
@@ -47,6 +71,8 @@ _DDL = (
 class RecallIndex:
     def __init__(self, base_dir: Path) -> None:
         self.root = base_dir / ".recall"
+        self._pending: dict[str, _Positions] = {}
+        self._pending_lock = Lock()
 
     def path(self, session_id: str) -> Path:
         return self.root / (sha256(session_id.encode("utf-8")).hexdigest() + ".sqlite3")
@@ -109,11 +135,8 @@ class RecallIndex:
                         row[0]
                         for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
                     }
-                    if (
-                        version != _SCHEMA
-                        or not {"state", "positions", "inactive", "utterances"} <= tables
-                    ):
-                        for name in ("state", "positions", "inactive", "utterances"):
+                    if version != _SCHEMA or not set(_TABLES) <= tables:
+                        for name in _TABLES:
                             db.execute(f"DROP TABLE IF EXISTS {name}")
                         for statement in _DDL:
                             db.execute(statement)
@@ -130,6 +153,203 @@ class RecallIndex:
         for suffix in ("", "-journal", "-wal", "-shm"):
             Path(str(path) + suffix).unlink(missing_ok=True)
 
+    def _defer_positions(
+        self, session_id: str, before: SourceVersion, after: SourceVersion, events: list[Event]
+    ) -> bool:
+        """Batch only raw offsets. Do not retain events, messages, tools or rollout bodies."""
+        if len(events) > 128 or any(e.type in _FLUSH or len(e.uuid) > 128 for e in events):
+            return False
+        with self._pending_lock:
+            tail = self._pending.get(session_id)
+            if tail is None or tail.after != before:
+                if len(self._pending) >= 8:
+                    return False
+                tail = _Positions(before, before, ())
+            if len(tail.ids) + len(events) > 128:
+                return False
+            ids = tuple(None if e.type in ROLLOUT_EVENT_TYPES else e.uuid for e in events)
+            self._pending[session_id] = _Positions(tail.before, after, tail.ids + ids)
+            return True
+
+    def _sync_state(
+        self, db: sqlite3.Connection, session_id: str, version: SourceVersion
+    ) -> sqlite3.Row | None:
+        """Return this version only, first applying any contiguous position-only tail."""
+        row: sqlite3.Row | None = db.execute(
+            "SELECT * FROM state WHERE id=1 "
+            "AND EXISTS (SELECT 1 FROM positions WHERE uuid=? AND position=0)",
+            (session_id,),
+        ).fetchone()
+        if row is None or row["version"] == json.dumps(version):
+            return row
+        # Complete a contiguous local append batch in this same transaction.
+        # Cancellation, eviction, another process or a crash leaves the older
+        # version distinguishable and eligible for the normal checked rebuild.
+        with self._pending_lock:
+            tail = self._pending.get(session_id)
+            if not tail or tail.after != version or row["version"] != json.dumps(tail.before):
+                return None
+            del self._pending[session_id]
+        try:
+            diagnostics = SessionLoadDiagnostics(**json.loads(row["diagnostics"]))
+        except (TypeError, ValueError):
+            return None
+        if diagnostics.parse_error_count or not isinstance(row["count"], int):
+            return None
+        db.executemany(
+            "INSERT OR REPLACE INTO positions VALUES (?, ?)",
+            ((uid, pos) for pos, uid in enumerate(tail.ids, row["count"]) if uid is not None),
+        )
+        db.execute(
+            "UPDATE state SET version=?, count=count+? WHERE id=1",
+            (json.dumps(version), len(tail.ids)),
+        )
+        row = db.execute("SELECT * FROM state WHERE id=1").fetchone()
+        return row
+
+    def read_ids(
+        self, session_id: str, version: SourceVersion, cancel_check: CancelCheck = None
+    ) -> tuple[str, ...] | None:
+        path = self.path(session_id)
+        if not path.exists():
+            return None
+        try:
+            with self._locked(path, cancel_check), self._database(path, cancel_check) as db:
+                if self._sync_state(db, session_id, version) is None:
+                    return None
+                ids = []
+                for (uid,) in db.execute("SELECT uuid FROM utterances ORDER BY position"):
+                    check_cancel(cancel_check)
+                    ids.append(uid)
+                return tuple(ids)
+        except (sqlite3.Error, LockException, OSError):
+            # The ordinary text reader repairs a corrupt disposable database, or
+            # serves the checked source if the projection cannot be published.
+            check_cancel(cancel_check)
+            return None
+
+    def _current(self, session_id: str, version: SourceVersion, cancel_check: CancelCheck) -> bool:
+        path = self.path(session_id)
+        if not path.exists():
+            return False
+        with self._locked(path, cancel_check, wait=False):
+            try:
+                with self._database(path, cancel_check) as db:
+                    return self._sync_state(db, session_id, version) is not None
+            except sqlite3.DatabaseError as exc:
+                if not _is_corrupt(exc):
+                    raise
+                self._remove_locked(path)
+                return False
+
+    def _publish_stage(
+        self,
+        staged: sqlite3.Connection,
+        session_id: str,
+        version: SourceVersion,
+        is_current: Callable[[], bool],
+        cancel_check: CancelCheck,
+    ) -> None:
+        path = self.path(session_id)
+        with self._locked(path, cancel_check, wait=False):
+            if not is_current():
+                return
+            with self._database(path, cancel_check) as db:
+                if self._sync_state(db, session_id, version) is not None:
+                    return
+                for table in _TABLES:
+                    check_cancel(cancel_check)
+                    db.execute(f"DELETE FROM {table}")
+                    rows = staged.execute(f"SELECT * FROM {table}")
+                    params = ",".join("?" for _ in rows.description)
+                    db.executemany(f"INSERT INTO {table} VALUES ({params})", rows)
+                if not is_current():
+                    db.rollback()
+
+    def prime(
+        self,
+        session_id: str,
+        events: Iterator[Event],
+        state: SessionReadState,
+        *,
+        is_current: Callable[[], bool],
+        cancel_check: CancelCheck,
+    ) -> Iterator[Event]:
+        """Prepare a missing text projection in the same pass as execution recovery.
+
+        Like the receipt builder, stage in a private SQLite temporary database.
+        No shared lock spans journal parsing, and early close cannot publish a
+        partial projection. Errors from the original iterator always propagate.
+        """
+        head = next(events, None)
+        if head is None:
+            return
+        if head.uuid != session_id:
+            raise SessionCorruptError("session recall identity mismatch")
+        yield head
+        version = state.source_version
+        if version is None:
+            yield from events
+            return
+        with ExitStack() as resources:
+            staged = None
+            try:
+                if not self._current(session_id, version, cancel_check):
+                    staged = resources.enter_context(closing(sqlite3.connect("")))
+                    for sql in _DDL:
+                        staged.execute(sql)
+                    self._apply(staged, 0, head)
+            except AlreadyLocked:
+                check_cancel(cancel_check)
+                observe_query_maintenance_deferred(session_id, projection_kind="recall")
+            except (sqlite3.Error, OSError, LockException, UnicodeError) as exc:
+                check_cancel(cancel_check)
+                observe_query_maintenance_failure(session_id, exc)
+                staged = None
+            if staged is None:
+                resources.close()
+                yield from events
+                return
+            updated = head.ts
+            position = 0
+            for position, event in enumerate(events, start=1):
+                try:
+                    self._apply(staged, position, event)
+                    if event.type in _MESSAGES:
+                        updated = event.ts
+                except (sqlite3.Error, OSError, UnicodeError) as exc:
+                    check_cancel(cancel_check)
+                    observe_query_maintenance_failure(session_id, exc)
+                    resources.close()
+                    yield event
+                    yield from events
+                    return
+                yield event
+            check_cancel(cancel_check)
+            try:
+                # The business builder may have supplied a contiguous catch-up
+                # suffix. Only its final count and version describe this stream.
+                version = state.source_version
+                if version is None or state.event_count != position + 1 or not is_current():
+                    return
+                staged.execute(
+                    "INSERT INTO state VALUES (1, ?, ?, ?, ?, ?)",
+                    (
+                        json.dumps(version),
+                        state.event_count,
+                        json.dumps(asdict(state.diagnostics)),
+                        head.ts.isoformat(),
+                        updated.isoformat(),
+                    ),
+                )
+                self._publish_stage(staged, session_id, version, is_current, cancel_check)
+            except AlreadyLocked:
+                check_cancel(cancel_check)
+                observe_query_maintenance_deferred(session_id, projection_kind="recall")
+            except (sqlite3.Error, OSError, LockException, SessionError) as exc:
+                check_cancel(cancel_check)
+                observe_query_maintenance_failure(session_id, exc)
+
     def read(
         self,
         session_id: str,
@@ -144,8 +364,8 @@ class RecallIndex:
         with self._locked(path, cancel_check):
             try:
                 with self._database(path, cancel_check) as db:
-                    row = db.execute("SELECT * FROM state WHERE id=1").fetchone()
-                    if row is None or row["version"] != json.dumps(version):
+                    row = self._sync_state(db, session_id, version)
+                    if row is None:
                         return None
                     positions = {}
                     query = "SELECT * FROM positions"
@@ -192,11 +412,7 @@ class RecallIndex:
                         updated_at=updated,
                     )
             except sqlite3.DatabaseError as exc:
-                if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in {
-                    sqlite3.SQLITE_CORRUPT,
-                    sqlite3.SQLITE_NOTADB,
-                    sqlite3.SQLITE_SCHEMA,
-                }:
+                if not _is_corrupt(exc):
                     raise
                 self._remove_locked(path)
                 return None
@@ -215,7 +431,7 @@ class RecallIndex:
         with self._locked(path, cancel_check), self._database(path, cancel_check) as db:
             if not is_current():
                 return False
-            for table in ("state", "positions", "inactive", "utterances"):
+            for table in _TABLES:
                 db.execute(f"DELETE FROM {table}")
             for uuid, position in snapshot.raw_event_indices.items():
                 check_cancel(cancel_check)
@@ -252,6 +468,20 @@ class RecallIndex:
             ),
         )
 
+    def _apply(self, db: sqlite3.Connection, position: int, event: Event) -> None:
+        if event.type in ROLLOUT_EVENT_TYPES:
+            return
+        db.execute("INSERT OR REPLACE INTO positions VALUES (?, ?)", (event.uuid, position))
+        for uuid in inactive_uuids(event):
+            db.execute("INSERT OR IGNORE INTO inactive VALUES (?)", (uuid,))
+            db.execute("DELETE FROM utterances WHERE uuid=?", (uuid,))
+        lean = conversation_event(event)
+        if (
+            lean is not None
+            and db.execute("SELECT 1 FROM inactive WHERE uuid=?", (event.uuid,)).fetchone() is None
+        ):
+            self._insert_event(db, position, lean)
+
     def advance(
         self,
         session_id: str,
@@ -263,35 +493,19 @@ class RecallIndex:
         path = self.path(session_id)
         if not path.exists():
             return
+        if self._defer_positions(session_id, before, after, events):
+            return
         with self._locked(path, None, wait=False), self._database(path, None) as db:
-            row = db.execute("SELECT * FROM state WHERE id=1").fetchone()
-            if (
-                row is None
-                or row["version"] != json.dumps(before)
-                or not is_current()
-                or json.loads(row["diagnostics"])["parse_error_count"]
-            ):
+            if not is_current():
+                return
+            row = self._sync_state(db, session_id, before)
+            if row is None or json.loads(row["diagnostics"])["parse_error_count"]:
                 return
             updated = row["updated"]
             for position, event in enumerate(events, start=row["count"]):
-                if event.type in ROLLOUT_EVENT_TYPES:
-                    continue
-                db.execute("INSERT OR REPLACE INTO positions VALUES (?, ?)", (event.uuid, position))
-                for uuid in inactive_uuids(event):
-                    db.execute("INSERT OR IGNORE INTO inactive VALUES (?)", (uuid,))
-                    db.execute("DELETE FROM utterances WHERE uuid=?", (uuid,))
-                if event.type in {"user_message", "user_input_received", "assistant_message"}:
+                self._apply(db, position, event)
+                if event.type in _MESSAGES:
                     updated = event.ts.isoformat()
-                lean = conversation_event(event)
-                if (
-                    lean is not None
-                    and db.execute(
-                        "SELECT 1 FROM inactive WHERE uuid=?",
-                        (event.uuid,),
-                    ).fetchone()
-                    is None
-                ):
-                    self._insert_event(db, position, lean)
             db.execute(
                 "UPDATE state SET version=?, count=?, updated=? WHERE id=1",
                 (
@@ -302,6 +516,8 @@ class RecallIndex:
             )
 
     def delete(self, session_id: str) -> None:
+        with self._pending_lock:
+            self._pending.pop(session_id, None)
         path = self.path(session_id)
         if path.exists():
             with self._locked(path, None):

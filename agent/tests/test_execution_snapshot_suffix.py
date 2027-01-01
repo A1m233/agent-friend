@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -91,15 +90,15 @@ def test_terminal_maintenance_skips_verified_prefix(
     assert counts["copied"] == 0 and counts["visits"] <= 16
     assert observed.suffix_bytes > 0
     assert observed.snapshot_bytes < 1_024
-    # A fresh process must still hash the complete source and replay the
-    # changed records. Its cost is independent of the warm-path budget.
+    # A fresh process checks both boundaries and replays only changed records.
     cold = JsonlSessionStore(tmp_path)
     loaded = cold.load_execution(sid)
     assert loaded.restored_rollout is not None
     assert loaded.restored_rollout.commit == recorder.latest_commit
     verification = cold.execution_cache_observation(sid)
     assert verification.status == "hit"
-    assert verification.source_bytes == (tmp_path / f"{sid}.jsonl").stat().st_size
+    assert verification.source_bytes == 2 * 8192 + observed.suffix_bytes
+    assert verification.source_bytes < (tmp_path / f"{sid}.jsonl").stat().st_size
     assert verification.suffix_bytes == observed.suffix_bytes
 
 
@@ -138,11 +137,13 @@ def test_verified_suffix_matches_replay_including_receipts(
     loaded = cold.load_execution(sid)
     assert loaded.restored_rollout == restore_rollout(expected)
     assert loaded.active_events == expected.active_events
-    assert (
-        loaded.execution_snapshot_digest
-        == sha256((tmp_path / f"{sid}.jsonl").read_bytes()).hexdigest()
+    assert loaded.execution_snapshot_digest and loaded.execution_snapshot_digest.startswith(
+        "edges-v1:"
     )
+    assert loaded.loaded_source_version is not None
+    assert cold._source_digests.digest(sid, loaded.loaded_source_version) is None
     assert cold.revalidate_execution_snapshot(loaded)
+    assert cold.execution_cache_observation(sid).lease_source_bytes == 8192
     assert cold.execution_cache_observation(sid).suffix_bytes > 0
     # A verified cold load and the lease recheck preserve the same base.
     marker = Event("run_started", "further", session.created_at, {})

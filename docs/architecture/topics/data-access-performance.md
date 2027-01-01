@@ -12,6 +12,10 @@
 
 [收件路由][input-route]从入场校验起取得[前台优先权][py:SessionManager.foreground_execution]，[执行端][requests]接续保护恢复、绑定和重试。期间轮询不能重启预热。未完成的预读可以取消，仍有效的就绪结果连同写入租约交给前台。
 
+[预热][preparation]只保留一个候选，60 秒过期。[驻留维护][residency]将候选、查询和搜索缓存计入空闲池预算，按对象与版本复核后再释放执行资源。活跃执行、语音、审批、进程和未决工具仍受保护。后台陪伴在本次调度结束后可以释放，下次从原会话唤醒。参见[回收与使用竞态][residency-tests]及[释放后续聊][reopen-tests]。
+
+预热确需完整遍历且缺少收件索引时，沿途记录[物理行位置][admission]，包括未被业务历史采纳的候选。核对完整来源后再尝试发布。前台进场、锁冲突或版本变化时可放弃，不把收件位置当成可展示的消息。正常命中执行缓存时不会为此重读历史。见[原始位置、抢占与失败回归][prepared-receipts]。
+
 [后台工具事务恢复][py:ToolTransactionReconciler.reconcile_known_sessions]按[绑定状态][py:SessionManager.startup_recovery_status]让出只读工作，先查其他会话。只有同一恢复器、同一创建身份的驻留执行者才可接管。未成功绑定仍需补查，进入写入阶段后前台到来不能中断修复。
 
 核对[视图切换与回执乱序][startup-tests]、[前台抢占、绑定失败与退出][contention]。Windows 安装态分段测量见[脚本索引][scripts]的 `startup-profile first-chat` 和 [195 实测边界][measurements]。本机模型替身的请求到达时间不含真实推理耗时。首次缺索引与保留索引重开要分组。
@@ -37,7 +41,11 @@
 
 驻留会话按[采纳顺序增量更新][py:AppliedHistory.extend]压缩来源、目标与审批可见证据。审批取提案当时可见的范围。摘要可复用已核实的业务前缀，每次仍需核对当前模型历史。改写、失效和冷恢复按原始资料重新确认。见[对照全量重放及读取成本回归][projection-cost]，其中的事件访问次数只度量指定内存路径。
 
-模型提交复用已核验的前缀，普通追加只编码新增项。局部修改只保存变化项，从首个变化位置重新计算历史摘要。请求校验证据按消息联合复用摘要、角色和来源域。终态缓存复用基础快照和已验证的日志增量，按基底体积、累计字节和行数限制重放量。冷读仍验证原文件，从同一句柄分块重放，增量不能核实时放弃缓存。见[终态成本与冷恢复对照][snapshot-suffix]和[提交编码回归][rollout-cost]。
+模型提交复用已核验的前缀，普通追加只编码新增项。局部修改只保存变化项，从首个变化位置重新计算历史摘要。请求校验证据按消息联合复用摘要、角色和来源域。首次重放逐条校验，超出内存预算的模型条目在最终采用对应窗口时才重新展开。[历史大字段][cold-history]按原始行位置和摘要取回。用户文本仍用于每轮来源和工具证据核对。见[提交编码回归][rollout-cost]。
+
+[执行快照][execution-cache]分块保存大对象，按基底体积、原文大小、累计字节和行数限制重放量。日常恢复核对来源版本与边界，跨租约再核对。已发布增量逐字节验证，额外业务记录按白名单读取并重新判断能否精确续接。业务变化可复用旧提交，仍需切换缓存代次。无法核实的增量回到主日志。见[终态成本与冷恢复对照][snapshot-suffix]和[追加、替换与中断][revision-tests]。
+
+启用自动召回时，完整执行或业务读取可沿用这次遍历准备[召回索引][recall-index]。版本不符或提前退出时不发布。仅位置变化的追加允许短暂合并，消息、编辑、终态或读取触发核实与推进。专用收件路径不为此建库。见[同源读取与失效回归][recall-tests]。
 
 ## 何时允许完整读取？
 
@@ -45,6 +53,17 @@
 [projection-cost]: ../../../agent/tests/test_session_request_history.py
 [snapshot-suffix]: ../../../agent/tests/test_execution_snapshot_suffix.py
 [rollout-cost]: ../../../agent/tests/test_session_rollout_v2.py
+[preparation]: ../../../agent/src/agent/sessions/preparation.py
+[admission]: ../../../agent/src/agent/sessions/business_index/admission.py
+[prepared-receipts]: ../../../agent/tests/test_prepared_receipts.py
+[residency]: ../../../agent_bridge/src/agent_bridge/session_residency.py
+[residency-tests]: ../../../agent_bridge/tests/test_session_residency.py
+[reopen-tests]: ../../../agent/tests/test_recovery_after_eviction.py
+[execution-cache]: ../../../agent/src/agent/sessions/execution_cache/__init__.py
+[cold-history]: ../../../agent/src/agent/sessions/cold_history.py
+[revision-tests]: ../../../agent/tests/test_execution_recovery_217.py
+[recall-index]: ../../../agent/src/agent/sessions/recall/index.py
+[recall-tests]: ../../../agent/tests/test_execution_recall_projection.py
 
 - 首次建索引、来源变动无法证明前缀连续、损坏核验或执行恢复可能需要扫描日志。把这些成本与健康定点查询分开，取消或失败不能发布不完整结果。
 - 模型提交写入后丢失回执，且写入方能确认文件同步成功时，才用 `rollout_write_confirmation` 回读日志，核对本次完整追加、提交链与文件版本。同步结果仍未知时暂停，不能借重试再次追加。见[丢失回执回归][py:test_lost_write_reply_only_publishes_a_confirmed_identical_commit]。

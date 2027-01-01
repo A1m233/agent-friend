@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 from threading import Event as Signal
 from typing import cast
@@ -115,17 +114,21 @@ def test_verified_receipts_are_restored_from_disk_and_rechecked_under_lease(tmp_
         loaded = manager.open_for_execution(sid)
         assert [e.uuid for e in loaded.events[-2:]] == ["pending", "next-input"]
         assert all(e.payload["content"] == "continue" for e in loaded.events[-2:])
-        assert loaded.execution_snapshot_digest == sha256(path.read_bytes()).hexdigest()
+        assert loaded.execution_snapshot_digest and loaded.execution_snapshot_digest.startswith(
+            "edges-v1:"
+        )
         observed = store.execution_cache_observation(sid)
-        assert observed.status == "hit" and observed.source_bytes == path.stat().st_size
+        assert observed.status == "hit" and observed.suffix_rows == 2
+        assert observed.source_bytes == 16384 + observed.suffix_bytes < path.stat().st_size
         manager.start_conversation(loaded)
         assert store.execution_cache_observation(sid).lease_verified is True
+        assert store.execution_cache_observation(sid).lease_source_bytes == 8192
     finally:
         manager.close()
 
 
 @pytest.mark.parametrize("fault", ["prefix", "receipt", "sync", "no-lease", "other", "fresh"])
-def test_unverified_growth_replays_the_source(
+def test_recovery_distinguishes_failed_writes_from_durable_business_growth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     sid = seed_committed_conversation(tmp_path, 1).session_id
@@ -182,7 +185,21 @@ def test_unverified_growth_replays_the_source(
         else:
             result = store.load_execution(sid)
             assert result.load_diagnostics.unhandled_tail_corruption == (fault == "receipt")
-        assert replayed == [True]
+        if fault in {"sync", "prefix", "receipt"}:
+            # A known fsync failure and damaged bytes still require full recovery.
+            assert replayed == [True]
+        else:
+            # A verified business tail no longer needs the writer's in-memory hint.
+            assert not replayed
+            assert store.execution_cache_observation(sid).status == "hit"
+            assert result.active_events == JsonlSessionStore(store.base_dir).load(sid).active_events
+            assert [row.uuid for row in result.events if row.uuid == "pending"] == ["pending"]
+            assert result.restored_rollout is not None
+            if fault == "other":
+                assert result.restored_rollout.reason == "business_history_changed"
+                assert not result.restored_rollout.exact_continuation_candidate
+            else:
+                assert result.restored_rollout.exact_continuation_candidate
     finally:
         manager.close()
 

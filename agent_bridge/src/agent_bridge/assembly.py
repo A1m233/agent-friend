@@ -92,6 +92,7 @@ from agent import (
     PersonaEditorWorkspace,
     ProposePersonaTool,
     SessionCatalog,
+    SessionChange,
     SessionChangeBroker,
     SessionManager,
     SessionMetadataStore,
@@ -370,6 +371,9 @@ class BridgeRuntime:
         if self.notification_service is not None:
             self.notification_service.stop()
         self.persistent_session_manager.close()
+        self.persistent_session_manager.trim_recovery_caches(0)
+        if self.session_search_service is not None:
+            self.session_search_service.trim(0)
         if self.persona_editor_session_manager is not None:
             self.persona_editor_session_manager.close()
         if self.first_party_skill_updater is not None:
@@ -782,7 +786,9 @@ def _assemble_runtime(
     recall_buffer: RecallBuffer | None = None
     memory_search = MemorySearchService(
         [SessionHistorySource(persistent_store)],
-        source_order_provider=SessionStoreSourceOrderProvider(persistent_store),
+        source_order_provider=SessionStoreSourceOrderProvider(
+            persistent_store, prepare_during_recovery=settings.memory_enabled
+        ),
     )
     if settings.memory_enabled:
         # 048：core 使用独立小预算始终在场，priority / normal 统一走相关性召回；
@@ -939,7 +945,14 @@ def _assemble_runtime(
             )
 
     agent_runtime.register_hook(HookKind.POST_TURN, release_execution_environment)
-    session_change_broker.set_publisher(agent_runtime.listeners.publish_session_change)
+
+    def publish_session_change(change: SessionChange) -> None:
+        if change.change_kind in {"archived", "deleted"}:
+            base_persistent_store.discard_query_cache(change.session_id)
+            session_search_service.discard(change.session_id)
+        agent_runtime.listeners.publish_session_change(change)
+
+    session_change_broker.set_publisher(publish_session_change)
     scheduled_task_service.add_wake_listener(agent_runtime.listeners.publish_scheduled_tasks_change)
     approval_broker.add_listener(agent_runtime.listeners.publish_approval_change)
     command_runtime.add_listener(agent_runtime.listeners.publish_command_process_change)

@@ -32,7 +32,6 @@ import { useStartupTextStore } from "@/stores/startupTextState";
 import { GlobalConversationSearchProvider } from "./components/GlobalConversationSearch";
 import { defaultModelRuntimeConfig, useModelCatalogStore } from "@/lib/model-config";
 import { startDesktopPresenceReporter } from "@/lib/desktop-presence";
-import { retainSessionUsage } from "@/services/sessionUsage";
 import {
   startWorkspaceNavigationSync,
   useWorkspaceNavigationStore,
@@ -161,11 +160,6 @@ export function ChatApp() {
   useEffect(() => {
     void publishActiveChatSession(activeChatSelection());
   }, [currentSessionId, startupTarget]);
-
-  useEffect(
-    () => status === "online" ? retainSessionUsage(currentSessionId) : undefined,
-    [currentSessionId, status],
-  );
 
   useEffect(
     () => startDesktopPresenceReporter(

@@ -130,6 +130,11 @@ class _SessionRuntimeState:
     responses_session: ResponsesSession = dataclasses.field(
         default_factory=ResponsesSession, repr=False, compare=False
     )
+    retire_on_idle: bool = False
+    # This token can remain in idle accounting without retaining the runtime.
+    residency_generation: object = dataclasses.field(
+        default_factory=object, repr=False, compare=False
+    )
 
     def release(self) -> None:
         try:
@@ -367,6 +372,23 @@ class SessionManager:
     def resident_states(self) -> dict[str, object]:
         return dict(self._runtime_states)
 
+    def trim_recovery_caches(self, budget: int) -> int:
+        """Charge speculative reads and immutable query snapshots to the idle pool."""
+        prepared = self._preparation.trim(budget)
+        trim = getattr(self._store, "trim_query_cache", None)
+        return prepared + (int(trim(max(0, budget - prepared))) if callable(trim) else 0)
+
+    @staticmethod
+    def resident_is_background(state: object) -> bool:
+        return (
+            isinstance(state, _SessionRuntimeState)
+            and state.rollout_recorder.session.origin_kind == "inner_world"
+        )
+
+    @staticmethod
+    def retire_on_idle(state: object) -> bool:
+        return isinstance(state, _SessionRuntimeState) and state.retire_on_idle
+
     def has_unresolved_tool_transactions(self, session_id: str) -> bool:
         state = self._runtime_states.get(session_id)
         return (
@@ -377,7 +399,12 @@ class SessionManager:
     def resident_revision(state: object) -> object:
         if not isinstance(state, _SessionRuntimeState):
             raise TypeError("not a session runtime")
-        return (state.rollout_recorder.commit_id, len(state.rollout_recorder.session.events))
+        return (
+            state.residency_generation,
+            state.rollout_recorder.commit_id,
+            len(state.rollout_recorder.session.events),
+            state.retire_on_idle,
+        )
 
     @staticmethod
     def resident_size(state: object) -> int:
@@ -403,10 +430,14 @@ class SessionManager:
         )
 
     @serialized_mutation
-    def release_idle_runtime(self, session_id: str, expected: object) -> bool:
+    def release_idle_runtime(
+        self, session_id: str, expected: object, *, revision: object | None = None
+    ) -> bool:
         """Caller owns the run/turn mutation reservation and current-use guard."""
         state = self._runtime_states.get(session_id)
         if state is None or state is not expected:
+            return False
+        if revision is not None and self.resident_revision(state) != revision:
             return False
         state.release()
         if self._runtime_states.get(session_id) is not state:
@@ -657,14 +688,17 @@ class SessionManager:
             return "resident"
         return "binding" if binding else "idle"
 
-    def prepare_execution(self, session_id: str) -> str:
-        return self._preparation.request(session_id)
+    def prepare_execution(self, session_id: str, *, owner_id: str | None = None) -> str:
+        return self._preparation.request(session_id, owner_id=owner_id)
 
     def preparation_status(self, session_id: str) -> str:
         return self._preparation.status(session_id)
 
     def cancel_preparation(self, session_id: str) -> None:
         self._preparation.cancel(session_id)
+
+    def release_preparation(self, session_id: str, *, owner_id: str | None) -> str:
+        return self._preparation.release_owner(session_id, owner_id)
 
     def composer_session(self, session_id: str, *, cancel_check: CancelCheck = None) -> Session:
         loader = getattr(self._store, "composer_session", None)
@@ -1201,6 +1235,10 @@ class SessionManager:
         check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
             self._metadata_store.set_archived_at(session_id, datetime.now(UTC), check=check)
+        self._preparation.cancel(session_id)
+        state = self._runtime_states.get(session_id)
+        if state is not None:
+            state.retire_on_idle = True
         if self._session_change_broker is not None:
             self._session_change_broker.record_change(
                 session_id, change_kind="archived", origin="session_management"
@@ -1213,6 +1251,9 @@ class SessionManager:
         check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
             self._metadata_store.set_archived_at(session_id, None, check=check)
+        state = self._runtime_states.get(session_id)
+        if state is not None:
+            state.retire_on_idle = False
         if self._session_change_broker is not None:
             self._session_change_broker.record_change(
                 session_id, change_kind="unarchived", origin="session_management"

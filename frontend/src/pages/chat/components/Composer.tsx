@@ -41,6 +41,7 @@ import {
   type AttachmentImagePreview,
 } from "./AttachmentImageViewer";
 import { ChatSenderBox } from "./ChatSenderBox";
+import { trackDraftEdits } from "./composerActivity";
 import { useVoiceDraft } from "./useVoiceDraft";
 import { VoiceInputAction } from "./VoiceInputAction";
 import { ConversationModelSelector } from "./ConversationModelSelector";
@@ -83,6 +84,7 @@ const VOICE_INPUT_PREWARM_MAX_RENEWS = 6;
  * 助手回复和停止状态由运行事件单独更新。
  */
 interface ComposerProps {
+  draftUsageCreatedAt?: string;
   disabled?: boolean;
   disabledReason?: string;
   sendUnavailable?: boolean;
@@ -107,6 +109,7 @@ function effectiveMediaType(file: File): string {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer({
+  draftUsageCreatedAt,
   disabled = false,
   disabledReason,
   sendUnavailable = false,
@@ -185,6 +188,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (disabled) return;
     return observeStartupComposer(() => senderRef.current ? findSenderTextarea(senderRef.current) : null);
   }, [disabled]);
+  useEffect(() => {
+    const sender = senderRef.current;
+    if (draftUsageCreatedAt && sender && currentSessionId && bridgeOnline && !disabled && !startupMode) {
+      return trackDraftEdits(sender, currentSessionId);
+    }
+  }, [draftUsageCreatedAt, currentSessionId, bridgeOnline, disabled, startupMode]);
   const voiceInputDisabled = disabled;
   const voicePrewarmEnabled = bridgeOnline && !voiceInputDisabled && !voiceInputLive;
   const attachmentsDisabled = disabled

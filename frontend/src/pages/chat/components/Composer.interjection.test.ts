@@ -13,6 +13,8 @@ import { selectStartupChatTarget } from "@/stores/startupChatTarget";
 import { useStartupTextStore } from "@/stores/startupText";
 import { HOME_DRAFT_KEY } from "@/stores/drafts";
 import { useConnectionStore } from "@/stores/connection";
+import { sessionsApi } from "@/services/api/sessions";
+import * as sessionUsage from "@/services/sessionUsage";
 
 vi.hoisted(() => {
   Object.defineProperty(document, "adoptedStyleSheets", { value: [], configurable: true });
@@ -22,6 +24,66 @@ vi.mock("./SessionApprovalModeControl", () => ({ SessionApprovalModeControl: () 
 vi.mock("./ConversationModelSelector", () => ({ ConversationModelSelector: () => null }));
 const voiceAction = vi.hoisted(() => vi.fn((_props: { onToggle: () => void }) => null));
 vi.mock("./VoiceInputAction", () => ({ VoiceInputAction: voiceAction }));
+
+it("releases the draft pin on session, workspace, voice and bridge changes without clearing text", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const saved = useConversationStore.getState();
+  const connection = useConnectionStore.getState();
+  const voice = useVoiceInputStore.getState();
+  useConversationStore.setState({ currentSessionId: "one", currentModel: "test-model", runCalibrationPhase: "ready" });
+  useConnectionStore.setState({ status: "online" });
+  useVoiceInputStore.setState({ prewarm: vi.fn() });
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const release = vi.fn();
+  const retain = vi.spyOn(sessionUsage, "retainSessionUsage").mockReturnValue(release);
+  const prepare = vi.spyOn(sessionsApi, "prepare").mockImplementation(async id => ({ session_id: id, state: "preparing" as const }));
+  vi.spyOn(sessionsApi, "cancelPreparation").mockImplementation(async id => ({ session_id: id, state: "idle" as const }));
+  const node = document.createElement("div");
+  document.body.append(node);
+  const root = createRoot(node);
+  const render = (active: boolean, disabled = false) =>
+    act(async () => root.render(createElement(Composer, { draftUsageCreatedAt: active ? "created" : undefined, disabled })));
+  const input = (text: string) => act(async () => {
+    const textarea = findSenderTextarea(node.querySelector<HTMLElement>("t-chat-sender")!)!;
+    textarea.value = text;
+    textarea.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+  });
+  try {
+    await render(true);
+    expect(prepare).not.toHaveBeenCalled();
+    await input("保留原文");
+    expect(retain).toHaveBeenCalledExactlyOnceWith("one", "draft");
+    await act(async () => useConversationStore.setState({ currentSessionId: "two" }));
+    expect(release).toHaveBeenCalledOnce();
+    expect(useDraftStore.getState().workspaces.one?.text).toBe("保留原文");
+    await input("新的草稿");
+    expect(retain).toHaveBeenLastCalledWith("two", "draft");
+    await render(false);
+    expect(release).toHaveBeenCalledTimes(2);
+    await render(true);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    await input("继续编辑");
+    await render(true, true);
+    expect(release).toHaveBeenCalledTimes(3);
+    await render(true);
+    await input("离线前");
+    await act(async () => useConnectionStore.setState({ status: "offline" }));
+    expect(release).toHaveBeenCalledTimes(4);
+    await act(async () => useConnectionStore.setState({ status: "online" }));
+    expect(prepare).toHaveBeenCalledTimes(4);
+    expect(useDraftStore.getState().workspaces.two?.text).toBe("离线前");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+    useConversationStore.setState(saved);
+    useConnectionStore.setState(connection);
+    useVoiceInputStore.setState(voice);
+    useDraftStore.setState(useDraftStore.getInitialState());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("defers speculative speech until the bridge is online and the chat is visible", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any, cast
 
+from ..cold_history import ColdHistory, encode_event
 from ..events import ROLLOUT_EVENT_TYPES, Event
 from ..rollout_integrity import ROLLOUT_SCHEMA_VERSION
 from ..session import Session
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 
 # Even an exact v2 parent may now cover uncommitted v3 records. Force older
 # binaries to check the journal, where they will reject the unknown format.
-RECOVERY_SEMANTICS_VERSION = 3
+RECOVERY_SEMANTICS_VERSION = 4
 SNAPSHOT_SCHEMA_VERSION = 2
 
 
@@ -31,7 +32,7 @@ def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]
         # Detach mutable fields before publishing, without a JSON round trip
         # for every event. The entire snapshot is canonically encoded once.
         "events": [
-            copy.deepcopy(event.to_json_object())
+            copy.deepcopy(encode_event(event))
             for event in session.events
             if event.type not in ROLLOUT_EVENT_TYPES
         ],
@@ -63,7 +64,7 @@ def encode_state(session: Session, commit: RolloutCommitState) -> dict[str, Any]
     }
 
 
-def decode_state(value: object, session_id: str) -> Session:
+def decode_state(value: object, session_id: str, *, history: ColdHistory | None = None) -> Session:
     from ..rollout import (
         RolloutCommitState,
         deserialize_epoch,
@@ -78,7 +79,12 @@ def decode_state(value: object, session_id: str) -> Session:
     raw_events, raw = value.get("events"), value.get("commit")
     if not isinstance(raw_events, list) or not isinstance(raw, dict):
         raise ValueError("invalid snapshot events/commit")
-    events = [Event.from_json_object(item) for item in raw_events]
+    if history is None and any(isinstance(item, dict) and "cold" in item for item in raw_events):
+        raise ValueError("missing journal for located fields")
+    events = [
+        history.decode_event(item) if history else Event.from_json_object(item)
+        for item in raw_events
+    ]
     if any(event.type in ROLLOUT_EVENT_TYPES for event in events):
         raise ValueError("snapshot is not a business projection")
     session = Session.from_events(events)
@@ -159,7 +165,10 @@ def decode_state(value: object, session_id: str) -> Session:
         exact_ineligibility_reason=None,
     )
     restored = finish_rollout_restore(session, commit)
-    if not restored.exact_continuation_candidate:
+    if value.get("business_tail") is True:
+        if restored.runtime_blocked or restored.reason != "business_history_changed":
+            raise ValueError("unverified snapshot business suffix")
+    elif not restored.exact_continuation_candidate:
         raise ValueError("snapshot recovery eligibility changed")
     session.restored_rollout = restored
     return session

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../http", () => ({
   http: {
     get: vi.fn(),
+    post: vi.fn(),
     delete: vi.fn(),
   },
 }));
@@ -21,6 +22,16 @@ it("binds deletes to an optional operation ID and queries original receipts usin
   expect(http.delete).toHaveBeenNthCalledWith(3, "/v1/sessions/archived?q=a&operation_id=batch");
   expect(http.get).toHaveBeenCalledWith("/v1/session-deletions?kind=single&selection=im%3Ag%2Fa");
   expect(http.get).toHaveBeenCalledWith("/v1/session-deletions/batch");
+});
+
+it("scopes prepare and cancellation to the same window's edit without renewing on GET", () => {
+  sessionsApi.prepare("im:g/a", undefined, "draft+1");
+  sessionsApi.cancelPreparation("im:g/a", "draft+1");
+  sessionsApi.preparation("im:g/a");
+  const path = "/v1/sessions/im%3Ag%2Fa/prepare";
+  expect(http.post).toHaveBeenCalledWith(`${path}?owner_id=draft%2B1`, {}, { signal: undefined });
+  expect(http.delete).toHaveBeenCalledWith(`${path}?owner_id=draft%2B1`);
+  expect(http.get).toHaveBeenCalledWith(path, { signal: undefined });
 });
 
 describe("sessionsApi.get", () => {

@@ -5,13 +5,15 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import fields, is_dataclass
-from threading import RLock
+from dataclasses import dataclass, fields, is_dataclass
+from threading import Lock, RLock
 from time import monotonic
 
 
 def retained_bytes(value: object) -> int:
     """Approximate owned Python data; functions, stores and locks are opaque."""
+    from .cold_history import _Fields
+
     seen: set[int] = set()
     pending = [value]
     total = 0
@@ -24,7 +26,11 @@ def retained_bytes(value: object) -> int:
         total += sys.getsizeof(item)
         if isinstance(item, dict):
             pending.extend(item.keys())
-            pending.extend(item.values())
+            # Count only resident fields. A cold event's public values() would
+            # fault in the full record and defeat the purpose of this sweep.
+            pending.extend(dict.values(item))
+            if isinstance(item, _Fields):
+                pending.extend((item.row, item.section, item.cold))
         elif isinstance(item, (tuple, list, set, frozenset)):
             pending.extend(item)
         elif is_dataclass(item) and not isinstance(item, type):
@@ -34,6 +40,14 @@ def retained_bytes(value: object) -> int:
             else:
                 pending.extend(getattr(item, field.name) for field in fields(item))
     return total
+
+
+@dataclass
+class _Idle:
+    identity: int
+    since: float
+    revision: object
+    size: int | None = None
 
 
 class SessionResidency:
@@ -46,16 +60,23 @@ class SessionResidency:
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self._lock = RLock()
-        self._users: dict[str, set[object]] = {}
-        self._idle: dict[str, tuple[object, float, int, object]] = {}
+        self._sweep_lock = Lock()
+        self._users: dict[str, dict[object, float | None]] = {}
+        # Accounting must not keep a deleted or replaced runtime alive.
+        self._idle: dict[str, _Idle] = {}
         self._max_bytes, self._max_entries = max_bytes, max_entries
         self._idle_seconds, self._clock = idle_seconds, clock
 
+    @property
+    def budget(self) -> int:
+        return self._max_bytes
+
     @contextmanager
-    def using(self, session_id: str) -> Iterator[None]:
+    def using(self, session_id: str, *, draft: bool = False) -> Iterator[None]:
         token = object()
         with self._lock:
-            self._users.setdefault(session_id, set()).add(token)
+            # Draft editors renew on real input, never on the transport's heartbeat.
+            self._users.setdefault(session_id, {})[token] = self._clock() + 90 if draft else None
             self._idle.pop(session_id, None)
         try:
             yield
@@ -63,9 +84,35 @@ class SessionResidency:
             with self._lock:
                 users = self._users.get(session_id)
                 if users is not None:
-                    users.discard(token)
+                    users.pop(token, None)
                     if not users:
                         self._users.pop(session_id, None)
+
+    def _candidates(
+        self, residents: Mapping[str, object], revision: Callable[[object], object], now: float
+    ) -> dict[str, _Idle]:
+        with self._lock:
+            for sid, users in tuple(self._users.items()):
+                for token, deadline in tuple(users.items()):
+                    if deadline is not None and deadline <= now:
+                        del users[token]
+                if not users:
+                    del self._users[sid]
+            pending: dict[str, _Idle] = {}
+            for sid, state in residents.items():
+                if sid in self._users:
+                    continue
+                previous = self._idle.get(sid)
+                current = revision(state)
+                if (
+                    previous is None
+                    or previous.identity != id(state)
+                    or previous.revision != current
+                ):
+                    previous = _Idle(id(state), now, current)
+                pending[sid] = previous
+            self._idle = pending
+            return pending.copy()
 
     def sweep(
         self,
@@ -75,42 +122,45 @@ class SessionResidency:
         size: Callable[[object], int],
         release: Callable[[str, object], bool],
         revision: Callable[[object], object] = lambda state: None,
+        extra_bytes: int = 0,
+        retire: Callable[[object], bool] = lambda _: False,
     ) -> tuple[str, ...]:
         """release must recheck backend activity under its mutation reservation."""
         released: list[str] = []
-        with self._lock:
+        with self._sweep_lock:
             now = self._clock()
-            for sid in tuple(self._idle):
-                if sid not in residents:
-                    self._idle.pop(sid)
-            for sid, state in residents.items():
-                if self._users.get(sid) or protected(sid):
-                    self._idle.pop(sid, None)
-                    continue
-                previous = self._idle.get(sid)
-                current_revision = revision(state)
-                if previous is None or previous[0] is not state or previous[3] != current_revision:
-                    self._idle[sid] = (state, now, size(state), current_revision)
-            total = sum(entry[2] for entry in self._idle.values())
-            count = len(self._idle)
-            for sid, (state, since, estimated, _revision) in sorted(
-                self._idle.items(), key=lambda item: item[1][1]
+            candidates = self._candidates(residents, revision, now)
+            # Never block a real editor or voice user while walking a large
+            # object graph. using() invalidates the candidate even on a short
+            # connect/disconnect before this sweep reaches the release step.
+            for sid, candidate in candidates.items():
+                if protected(sid):
+                    with self._lock:
+                        self._idle.pop(sid, None)
+                elif candidate.size is None:
+                    candidate.size = size(residents[sid])
+            with self._lock:
+                remaining = self._idle.copy()
+            total = extra_bytes + sum(item.size or 0 for item in remaining.values())
+            count = len(remaining)
+            for sid, idle in sorted(
+                remaining.items(), key=lambda item: (not retire(residents[item[0]]), item[1].since)
             ):
+                state = residents[sid]
                 if (
                     total <= self._max_bytes
                     and count <= self._max_entries
-                    and now - since < self._idle_seconds
+                    and now - idle.since < self._idle_seconds
+                    and not retire(state)
                 ):
                     continue
-                if release(sid, state):
-                    released.append(sid)
-                    self._idle.pop(sid)
-                    total -= estimated
-                    count -= 1
-                else:
-                    # A racing activity wins. Its eventual completion starts a new
-                    # idle interval, rather than inheriting an expired deadline.
-                    self._idle.pop(sid)
-                    total -= estimated
-                    count -= 1
+                with self._lock:
+                    if (
+                        self._idle.pop(sid, None) is idle
+                        and revision(state) == idle.revision
+                        and release(sid, state)
+                    ):
+                        released.append(sid)
+                total -= idle.size or 0
+                count -= 1
         return tuple(released)
