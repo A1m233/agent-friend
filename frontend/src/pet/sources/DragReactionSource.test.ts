@@ -74,6 +74,25 @@ describe("DragReactionSource", () => {
     expect(src.active).toBe(false);
   });
 
+  it("uses elapsed time at 15 fps and settles instead of replaying after sleep", () => {
+    function angleAfter(frames: number) {
+      const src = new DragReactionSource();
+      const sp = makeMockSprite();
+      src.setDragging(true, 1, 0);
+      for (let i = 0; i <= frames; i++) {
+        nowMs = (i * 200) / frames;
+        src.apply(sp as unknown as import("easy-live2d").Live2DSprite);
+      }
+      const angle = getLastParamValue(sp.setParameterValueById, "ParamAngleZ");
+      src.setDragging(false);
+      nowMs += 60_000;
+      src.apply(sp as unknown as import("easy-live2d").Live2DSprite);
+      expect(src.active).toBe(false);
+      return angle;
+    }
+    expect(Math.abs(angleAfter(3) - angleAfter(12))).toBeLessThan(1.5);
+  });
+
   it("updateDragDirection 在 dragging 期间更新方向；非 dragging 期间不改变状态", () => {
     const src = new DragReactionSource();
 

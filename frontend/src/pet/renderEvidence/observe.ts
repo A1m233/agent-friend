@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "@/utils/tauri";
 import { RenderStatistics } from "./statistics";
+import { isDrivenTicker, isPetDrawable } from "@/pet/renderClock";
 
 interface Runner { add(listener: object): unknown; remove(listener: object): unknown }
 interface ObservableRenderer {
@@ -49,7 +50,9 @@ export function observePetRenderer(
     const now = performance.now();
     const sample = { pageId: page, rendererId, backend, kind, sequence: ++sequence,
       elapsedMs: now - started, intervalMs: now - lastReport, ...stats.take(),
-      visible: document.visibilityState === "visible", tickerStarted: ticker?.started === true,
+      visible: document.visibilityState === "visible",
+      // A private ticker driven by the frame clock has no automatic rAF of its own.
+      tickerStarted: ticker?.started === true || (isDrivenTicker(ticker) && isPetDrawable()),
       contextLost, width: canvas.width, height: canvas.height, dpr: window.devicePixelRatio || 1, dropped };
     dropped = 0; lastReport = now; queue.push(sample); pump();
   };

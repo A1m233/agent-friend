@@ -2,7 +2,7 @@ use super::pet_display_topology::DisplayTopologySnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{fs, path::Path, time::Duration};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub const RECOVERY_POLL_INTERVAL_MS: u64 = 250;
 const DISPLAY_REFRESH_HIDDEN_MS: u64 = 250;
@@ -171,16 +171,27 @@ fn decide_presented_probe_action(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct PetRenderState {
+    pub(crate) revision: u64,
+    pub(crate) drawable: bool,
+}
+
 #[derive(Debug)]
 pub struct PetDisplayRecoveryState {
     last_display_state: Option<SessionDisplayState>,
     session_locked: bool,
+    // macOS lock hints only pause the NSPanel. They must not queue HWND
+    // restoration (or consume a user show request while the screen sleeps).
+    panel_paused: bool,
     pending_display_resume: bool,
     protection_enabled: bool,
     desired_visible: bool,
     next_generation: u64,
     active_recovery: Option<ActiveRecovery>,
     safety_suppressed: Option<RecoveryCause>,
+    shown_generation: Option<u64>,
+    render: PetRenderState,
 }
 
 impl Default for PetDisplayRecoveryState {
@@ -188,17 +199,48 @@ impl Default for PetDisplayRecoveryState {
         Self {
             last_display_state: None,
             session_locked: false,
+            panel_paused: false,
             pending_display_resume: false,
             protection_enabled: true,
             desired_visible: true,
             next_generation: 0,
             active_recovery: None,
             safety_suppressed: None,
+            shown_generation: None,
+            render: PetRenderState::default(),
         }
     }
 }
 
 impl PetDisplayRecoveryState {
+    pub(crate) fn render_state(&self) -> PetRenderState {
+        self.render
+    }
+
+    // A powered-off session may leave the HWND visible. Conversely, a user
+    // can want a visible pet while recovery deliberately keeps it hidden.
+    // Only an acknowledged show in this generation may drive the probe.
+    fn refresh_render_state(&mut self, visible: Option<bool>) -> Option<PetRenderState> {
+        if let Some(visible) = visible {
+            self.shown_generation = visible.then_some(self.next_generation);
+        }
+        let drawable = self.shown_generation == Some(self.next_generation)
+            && self.desired_visible
+            && !self.session_locked
+            && !self.panel_paused
+            && self.last_display_state != Some(SessionDisplayState::Off)
+            && self.safety_suppressed.is_none()
+            && !self
+                .active_recovery
+                .is_some_and(|active| active.cause == RecoveryCause::WebView2GpuProcessExit);
+        if self.render.drawable == drawable {
+            return None;
+        }
+        self.render.drawable = drawable;
+        self.render.revision = self.render.revision.saturating_add(1);
+        Some(self.render)
+    }
+
     pub fn observe_display_state(&mut self, state: SessionDisplayState) -> DisplayObservation {
         let previous = self.last_display_state.replace(state);
 
@@ -432,6 +474,34 @@ fn should_present(app: &tauri::AppHandle, generation: u64) -> bool {
         .unwrap_or(false)
 }
 
+#[tauri::command]
+pub(crate) fn get_pet_render_state(app: tauri::AppHandle) -> Result<PetRenderState, String> {
+    app.state::<crate::PetOverlayState>()
+        .inner
+        .lock()
+        .map(|inner| inner.display_recovery.render_state())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn refresh_render_state(app: &tauri::AppHandle, visible: Option<bool>) {
+    let Some(overlay) = app.try_state::<crate::PetOverlayState>() else {
+        return;
+    };
+    let changed = overlay
+        .inner
+        .lock()
+        .ok()
+        .and_then(|mut inner| inner.display_recovery.refresh_render_state(visible));
+    if let Some(snapshot) = changed {
+        if snapshot.drawable {
+            overlay.cursor_wake.notify_one();
+        }
+        if let Err(error) = app.emit_to("pet", "pet://render-state", snapshot) {
+            log::warn!("could not publish pet render state: {error}");
+        }
+    }
+}
+
 fn apply_visibility_command(
     app: &tauri::AppHandle,
     command: VisibilityCommand,
@@ -449,6 +519,12 @@ fn apply_visibility_command(
         }
         VisibilityCommand::Hide => pet.hide().map_err(|error| error.to_string()),
     };
+    let visible = if result.is_ok() {
+        Some(command == VisibilityCommand::Show)
+    } else {
+        pet.is_visible().ok()
+    };
+    refresh_render_state(app, visible);
     crate::pet_render_evidence::operation(&pet, "visibility", reason, before, result.is_ok());
     result
 }
@@ -1289,7 +1365,7 @@ fn display_protection_enabled(app: &tauri::AppHandle) -> bool {
 pub(crate) fn handle_session_locked(app: &tauri::AppHandle, locked: bool, source: &str) {
     let protection_enabled = display_protection_enabled(app);
     log::info!(
-        "windows session lock state observed: locked={} source={} protection_enabled={}",
+        "session lock state observed: locked={} source={} protection_enabled={}",
         locked,
         source,
         protection_enabled
@@ -1298,6 +1374,10 @@ pub(crate) fn handle_session_locked(app: &tauri::AppHandle, locked: bool, source
         .try_state::<crate::PetOverlayState>()
         .and_then(|state| {
             state.inner.lock().ok().map(|mut guard| {
+                if cfg!(target_os = "macos") {
+                    guard.display_recovery.panel_paused = locked;
+                    return DisplayObservation::None;
+                }
                 guard.display_recovery.protection_enabled = protection_enabled;
                 guard.display_recovery.observe_session_locked(locked)
             })
@@ -1311,7 +1391,7 @@ pub(crate) fn handle_session_display_state(app: &tauri::AppHandle, raw_state: u3
     crate::pet_render_evidence::record(app, json!({"kind":"display-state","state":state.label()}));
     let protection_enabled = display_protection_enabled(app);
     log::info!(
-        "windows session display state observed: state={} raw={} protection_enabled={}",
+        "session display state observed: state={} raw={} protection_enabled={}",
         state.label(),
         raw_state,
         protection_enabled
@@ -1320,6 +1400,10 @@ pub(crate) fn handle_session_display_state(app: &tauri::AppHandle, raw_state: u3
         .try_state::<crate::PetOverlayState>()
         .and_then(|overlay_state| {
             overlay_state.inner.lock().ok().map(|mut guard| {
+                if cfg!(target_os = "macos") {
+                    guard.display_recovery.last_display_state = Some(state);
+                    return DisplayObservation::None;
+                }
                 guard.display_recovery.protection_enabled = protection_enabled;
                 guard.display_recovery.observe_display_state(state)
             })
@@ -1329,6 +1413,7 @@ pub(crate) fn handle_session_display_state(app: &tauri::AppHandle, raw_state: u3
 }
 
 fn apply_display_observation(app: &tauri::AppHandle, observation: DisplayObservation) {
+    refresh_render_state(app, None);
     match observation {
         DisplayObservation::WaitForUnlock => {
             if let Err(error) =
@@ -1372,6 +1457,122 @@ mod tests {
                 height: 1080,
             },
         }
+    }
+
+    #[test]
+    fn render_state_starts_hidden_and_only_publishes_transitions() {
+        let mut state = PetDisplayRecoveryState::default();
+        assert_eq!(state.refresh_render_state(None), None);
+        assert_eq!(state.refresh_render_state(Some(false)), None);
+        let visible = state.refresh_render_state(Some(true)).unwrap();
+        assert_eq!(
+            serde_json::to_value(visible).unwrap(),
+            json!({"revision":1, "drawable":true})
+        );
+        assert_eq!(state.refresh_render_state(Some(true)), None);
+        state.observe_display_state(SessionDisplayState::Dimmed);
+        assert_eq!(state.refresh_render_state(None), None);
+        state.observe_display_state(SessionDisplayState::Off);
+        let paused = state.refresh_render_state(None).unwrap();
+        assert!(!paused.drawable);
+        assert_eq!(paused.revision, visible.revision + 1);
+        assert_eq!(state.refresh_render_state(Some(true)), None);
+        state.observe_display_state(SessionDisplayState::Unknown(123));
+        assert!(state.refresh_render_state(None).unwrap().drawable);
+    }
+
+    #[test]
+    fn panel_lock_hint_only_pauses_drawing_and_respects_hidden_intent() {
+        let mut state = PetDisplayRecoveryState::default();
+        state.panel_paused = true;
+        assert_eq!(state.set_desired_visible(true), VisibilityCommand::Show);
+        assert_eq!(state.refresh_render_state(Some(true)), None);
+        assert!(!state.pending_display_resume);
+        state.last_display_state = Some(SessionDisplayState::Off);
+        state.panel_paused = false;
+        assert_eq!(state.refresh_render_state(None), None);
+        state.last_display_state = Some(SessionDisplayState::On);
+        assert!(state.refresh_render_state(None).unwrap().drawable);
+        state.panel_paused = true;
+        assert!(!state.refresh_render_state(None).unwrap().drawable);
+        state.set_desired_visible(false);
+        state.panel_paused = false;
+        assert_eq!(state.refresh_render_state(None), None);
+        assert!(!state.render_state().drawable);
+    }
+
+    #[test]
+    fn resume_waits_for_probe_show_and_does_not_wake_after_user_hide() {
+        let mut state = PetDisplayRecoveryState::default();
+        state.refresh_render_state(Some(true));
+        state.observe_display_state(SessionDisplayState::Off);
+        assert!(!state.refresh_render_state(None).unwrap().drawable);
+        let DisplayObservation::BeginRecovery { generation } =
+            state.observe_display_state(SessionDisplayState::On)
+        else {
+            panic!("expected protected recovery");
+        };
+        // A still-visible HWND from the previous session cannot count as a probe.
+        assert_eq!(state.refresh_render_state(None), None);
+        assert_eq!(state.refresh_render_state(Some(false)), None);
+        assert!(state.refresh_render_state(Some(true)).unwrap().drawable);
+        assert!(!state.refresh_render_state(Some(false)).unwrap().drawable);
+        assert!(state.refresh_render_state(Some(true)).unwrap().drawable);
+        state.set_desired_visible(false);
+        assert!(!state.refresh_render_state(Some(false)).unwrap().drawable);
+        assert_eq!(state.complete(generation), None);
+        state.observe_session_locked(true);
+        state.observe_session_locked(false);
+        assert_eq!(state.refresh_render_state(Some(true)), None);
+        assert!(!state.render_state().drawable);
+    }
+
+    #[test]
+    fn lock_pause_and_failed_probe_cannot_be_overridden_by_a_late_show() {
+        let mut state = PetDisplayRecoveryState::default();
+        state.refresh_render_state(Some(true));
+        state.observe_session_locked(true);
+        assert!(!state.refresh_render_state(Some(true)).unwrap().drawable);
+        state.observe_display_state(SessionDisplayState::Off);
+        state.observe_session_locked(false);
+        assert_eq!(state.refresh_render_state(None), None);
+        state.observe_display_state(SessionDisplayState::On);
+        assert!(state.refresh_render_state(Some(true)).unwrap().drawable);
+        assert!(state.timeout(1));
+        assert!(!state.refresh_render_state(Some(true)).unwrap().drawable);
+        assert_eq!(state.toggle_requested(false), VisibilityCommand::Show);
+        assert!(state.refresh_render_state(Some(true)).unwrap().drawable);
+        let gpu = state.begin_gpu_process_recovery().unwrap();
+        assert!(!state.refresh_render_state(Some(true)).unwrap().drawable);
+        assert!(state.timeout(gpu));
+        state.disable_protection();
+        assert_eq!(state.refresh_render_state(Some(true)), None);
+        assert!(!state.render_state().drawable);
+    }
+
+    #[test]
+    fn cursor_uses_current_render_revision_and_can_stop_while_hidden() {
+        let overlay = crate::PetOverlayState::default();
+        let set_visible = |visible| {
+            let mut state = overlay.inner.lock().unwrap();
+            state.display_recovery.refresh_render_state(Some(visible));
+            overlay.cursor_wake.notify_one();
+        };
+        assert!(!overlay.cursor_current(0));
+        set_visible(true);
+        let sampled = overlay.wait_for_cursor().unwrap();
+        assert!(overlay.cursor_current(sampled));
+        set_visible(false);
+        assert!(!overlay.cursor_current(sampled));
+        set_visible(true);
+        assert!(!overlay.cursor_current(sampled));
+        assert!(overlay.cursor_current(overlay.wait_for_cursor().unwrap()));
+        set_visible(false);
+        std::thread::scope(|threads| {
+            let worker = threads.spawn(|| overlay.wait_for_cursor());
+            overlay.stop_cursor();
+            assert_eq!(worker.join().unwrap(), None);
+        });
     }
 
     #[test]

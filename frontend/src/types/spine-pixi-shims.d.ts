@@ -8,7 +8,12 @@ declare module "pixi7" {
     screen: { width: number; height: number };
     ticker: {
       FPS: number;
-      add(callback: (ticker: unknown) => void): void;
+      stop(): void;
+      lastTime: number;
+      minFPS: number;
+      autoStart: boolean;
+      update(time: number): void;
+      add(callback: (ticker: unknown) => void, context?: unknown, priority?: number): void;
     };
     renderer: unknown;
     destroy(removeView?: boolean, options?: Record<string, unknown>): void;
@@ -73,6 +78,7 @@ declare module "pixi-spine" {
   export class Spine {
     [key: string]: unknown;
     constructor(spineData: unknown);
+    autoUpdate: boolean;
     eventMode: string;
     x: number;
     y: number;

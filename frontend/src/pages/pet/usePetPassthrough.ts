@@ -1,3 +1,4 @@
+import { subscribePetDrawable } from "@/pet/renderClock/drawable";
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -181,8 +182,18 @@ export function usePetPassthrough({
 
     apply(true, "initial"); // 初始默认穿透：空白处不挡桌面
 
+    // Cursor sampling stops while paused. Release a drag/hover capture even
+    // when the last sample was on the model and reject any queued old samples.
+    let drawable = false;
+    const stopVisibility = subscribePetDrawable((visible) => {
+      drawable = visible;
+      if (!visible && ignored === false) {
+        latestRef.current.setCursorOnSprite(false);
+        apply(true, "initial");
+      }
+    });
     const unlisten = listen<InputCursor>("pet://cursor", (e) => {
-      if (disposed) return;
+      if (disposed || !drawable) return;
       const latest = latestRef.current;
       // (1) drag 期间锁定 false；hover 状态从 cursorOnSprite 维度看是 "不算 hover"
       //     （但 ActionBar 显隐由 App.tsx 综合 isDragging || cursorOnSprite || hoverActionBarDom 决定）
@@ -228,6 +239,7 @@ export function usePetPassthrough({
 
     return () => {
       disposed = true;
+      stopVisibility();
       void unlisten.then((f) => f());
       // Fail open: cleanup 可能来自 React error boundary / HMR，而 pet 窗是整屏透明 overlay。
       // `true` = 忽略鼠标事件，让点击穿透到桌面，避免异常退出后锁住其它应用窗口。

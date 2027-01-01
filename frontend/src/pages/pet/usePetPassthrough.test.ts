@@ -6,9 +6,17 @@ import type { InputCursor } from "./inputEvidence/types";
 import { usePetPassthrough } from "./usePetPassthrough";
 
 const mocks = vi.hoisted(() => ({
+  visible: null as ((drawable: boolean) => void) | null,
   invoke: vi.fn(),
   listeners: [] as Array<(event: { payload: InputCursor }) => void>,
   unlisten: vi.fn(),
+}));
+vi.mock("@/pet/renderClock/drawable", () => ({
+  subscribePetDrawable: (notify: (drawable: boolean) => void) => {
+    mocks.visible = notify;
+    notify(true);
+    return () => { mocks.visible = null; };
+  },
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -69,6 +77,17 @@ afterEach(async () => {
 });
 
 describe("usePetPassthrough evidence is observation only", () => {
+  it("releases capture on pause and ignores old samples until resumed", async () => {
+    await render({ isDragging: true });
+    await move(20, 30);
+    mocks.visible!(false);
+    await move(20, 30);
+    expect(businessCalls().map(([, args]) => args.ignore)).toEqual([true, false, true]);
+    mocks.visible!(true);
+    await move(20, 30);
+    expect(businessCalls().at(-1)![1].ignore).toBe(false);
+  });
+
   it("keeps native ignore deduplication, performs exactly the original alpha/DOM checks, and fail-opens on cleanup", async () => {
     const alpha = vi.fn(() => true);
     const props = await render({ alphaHitTest: alpha });

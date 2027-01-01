@@ -20,6 +20,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { CubismSetting, Live2DSprite, Config, Priority, LogLevel } from "easy-live2d";
 import type { Live2DAvatarModelEntry } from "@/avatar-models";
 import { usePetStateStore } from "@/stores/petState";
+import { subscribePetDrawable } from "./renderClock";
 
 // easy-live2d 是全局 singleton config；模型切换时在 hook effect 内按 entry 同步 idle group。
 Config.MouseFollow = false; // 17b 不用 mouse-follow，跟随由状态机驱动
@@ -111,15 +112,46 @@ export function usePetLive2D(
 
     let cancelled = false;
     let sprite: Live2DSprite | null = null;
+    let stopClockSync = () => {};
+
+    function disposeSprite() {
+      stopClockSync();
+      spriteRef.current = null;
+      if (!sprite || sprite.destroyed) return;
+      if (sprite.parent === slot) sprite.parent?.removeChild(sprite);
+      sprite.destroy({ children: true });
+    }
 
     void (async () => {
       try {
         Config.MotionGroupIdle = entry.live2d.motionGroups.idle ?? "Idle";
+        const installedSetting = await createInstalledLive2DSetting(entry);
+        if (cancelled) return;
         sprite = new Live2DSprite();
         sprite.ticker = app.ticker;
         sprite.renderer = app.renderer;
-        const installedSetting = await createInstalledLive2DSetting(entry);
-        if (cancelled) return;
+
+        // easy-live2d 0.4.4 samples Date.now() independently of Pixi on each
+        // render. Prime its own clock immediately before the first model update
+        // and on resume so physics never integrates time spent hidden.
+        let canSyncClock = true;
+        const primeClock = () => {
+          if (!canSyncClock || !sprite || cancelled || sprite.destroyed) return;
+          const sdk = sprite as unknown as { _ctx?: { timeManager?: { update?: () => void } } };
+          try {
+            const clock = sdk._ctx?.timeManager;
+            if (typeof clock?.update === "function") clock.update();
+          } catch (error) {
+            // Future SDKs may change their internal clock. Let them render with
+            // native timing rather than interrupting the shared visibility event.
+            canSyncClock = false;
+            console.warn("[usePetLive2D] using the model's native clock", error);
+          }
+        };
+        sprite.onLive2D("ready", primeClock);
+        stopClockSync = subscribePetDrawable((drawable) => {
+          if (drawable) primeClock();
+        });
         if (installedSetting) {
           sprite.modelSetting = installedSetting;
         } else {
@@ -129,22 +161,13 @@ export function usePetLive2D(
         // 在 slot.hitArea 矩形内被命中触发（17a 拖拽 plumbing 不动）
         sprite.eventMode = "none";
 
-        if (cancelled) {
-          sprite.destroy({ children: true });
-          return;
-        }
-
         // 启动阶段 slot 为空；sprite 上场前不绘制可见占位，避免模型 ready 前闪一下。
         slot.removeChildren();
         slot.addChild(sprite);
 
         await sprite.ready;
 
-        if (cancelled) {
-          slot.removeChild(sprite);
-          sprite.destroy({ children: true });
-          return;
-        }
+        if (cancelled) return;
 
         // 按模型实际比例算 sprite 尺寸：让 sprite._bounds 跟 Live2D 渲染区域一致，
         // 否则 setSize({w, h}) 锁死 viewport 320×320 但 Live2D 内部按模型比例渲染（Hiyori
@@ -183,17 +206,11 @@ export function usePetLive2D(
           }
         }
       } catch (e) {
+        if (cancelled) return;
         console.warn("[usePetLive2D] load failed; showing fallback avatar:", e);
         usePetStateStore.getState().raiseError();
-        if (sprite) {
-          try {
-            slot.removeChild(sprite);
-          } catch {
-            /* ignore */
-          }
-          sprite.destroy({ children: true });
-          sprite = null;
-        }
+        disposeSprite();
+        sprite = null;
         slot.removeChildren();
         slot.addChild(createFallbackAvatar());
         invalidateAnchor();
@@ -203,15 +220,7 @@ export function usePetLive2D(
     return () => {
       cancelled = true;
       setSpriteReady(false);
-      if (sprite) {
-        try {
-          slot.removeChild(sprite);
-        } catch {
-          /* ignore */
-        }
-        sprite.destroy({ children: true });
-      }
-      spriteRef.current = null;
+      disposeSprite();
     };
   }, [slotRef, app, entry, invalidateAnchor]);
 

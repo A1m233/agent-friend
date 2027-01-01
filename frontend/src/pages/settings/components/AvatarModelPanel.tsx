@@ -32,6 +32,7 @@ import { SettingsPageLayout } from "./SettingsPageLayout";
 import { SettingsRow } from "./SettingsRow";
 import { createAvatarScalePreviewScheduler } from "./avatarScalePreview";
 import { DisplayRecoveryProtectionSetting } from "./DisplayRecoveryProtectionSetting";
+import { PetFrameRateSetting } from "./PetFrameRateSetting";
 
 function backendLabel(backend: string): string {
   return backend === "live2d" ? "Live2D" : "Spine";
@@ -152,6 +153,7 @@ export function AvatarModelPanel() {
             </span>
           </div>
         </SettingsRow>
+        <PetFrameRateSetting />
       </SettingsGroup>
 
       <SettingsGroup
