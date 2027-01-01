@@ -95,6 +95,98 @@ describe("pet input evidence collector", () => {
     }
   });
 
+  it("summarizes a minute of matching 60 Hz input without losing sample counts, ranges or anchors", async () => {
+    const f = fixture();
+    for (let sample = 0; sample < 3600; sample++) {
+      f.setTime(sample * 1000 / 60);
+      f.collector.observeHit(hit(sample), 1.75);
+      if (sample % 15 === 0) {
+        f.collector.flush();
+        await settle();
+      }
+    }
+    f.setTime(60_000);
+    f.collector.flush();
+    await settle();
+    const events = f.events();
+    const samples = events.filter(e => e.kind === "hit-decision" || e.kind === "cursor-observed");
+    const summaries = events.filter(e => e.kind === "hit-summary");
+    expect(samples[0]).toMatchObject({ kind: "hit-decision", reason: "outside", sampleId: 0 });
+    // Previously up to 240 full samples were written even for a stationary cursor.
+    expect(samples).toHaveLength(20);
+    expect(samples.at(-1)).toMatchObject({ monotonicMs: 57_000, sampleId: 3420 });
+    expect(samples.filter(e => e.css !== undefined)).toHaveLength(1);
+    expect(summaries).toHaveLength(60);
+    expect(summaries.reduce((sum, e) => sum + e.count!, 0)).toBe(3600);
+    let firstSeq = 2; // page-start owns sequence 1
+    for (const e of summaries) {
+      expect(e).toMatchObject({ reason: "outside", firstSeq, lastSeq: firstSeq + e.count! - 1 });
+      expect(e.frontendSeq).toBe(e.lastSeq! + 1);
+      firstSeq = e.frontendSeq + 1;
+    }
+    expect(f.send.mock.calls.length).toBeLessThanOrEqual(68);
+    expect(f.collector.budget.dropped).toBe(0);
+  });
+
+  it("retains the mismatch detector's three samples and the complete two-second recovery", async () => {
+    const f = fixture();
+    for (let i = 0; i <= 27; i++) {
+      f.setTime(i * 250);
+      f.collector.observeHit(hit(i), i >= 14 && i <= 16 ? 1.25 : 1.75);
+      f.collector.flush();
+      await settle();
+    }
+    const samples = f.events().filter(e => e.kind === "cursor-observed" && e.sampleId! > 8);
+    expect(samples.map(e => e.sampleId)).toEqual([14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]);
+    expect(samples.slice(0, 3).every(e => e.actualDpr !== e.scale)).toBe(true);
+    expect(samples[2].monotonicMs - samples[0].monotonicMs).toBe(500);
+    expect(samples.at(-1)!.monotonicMs - samples[3].monotonicMs).toBe(2000);
+    expect(samples.every(e => !e.css && !e.physical)).toBe(true);
+  });
+
+  it("keeps state, scale source and command changes between stable samples", async () => {
+    const f = fixture();
+    for (let i = 0; i <= 14; i++) {
+      f.setTime(i * 250);
+      const observation = hit(i, i >= 13 ? "sprite-hit" : "outside");
+      if (i === 10) observation.cursor!.diagnostic!.scaleSource = "fallback";
+      if (i === 12) observation.commandSent = true;
+      if (i === 14) observation.alphaTested = observation.alphaHit = true;
+      f.collector.observeHit(observation, 1.75);
+      f.collector.flush();
+      await settle();
+    }
+    const samples = f.events().filter(e => e.sampleId! > 8);
+    expect(samples.map(e => e.sampleId)).toEqual([10, 11, 12, 13, 14]);
+    expect(samples[0].scaleSource).toBe("fallback");
+    expect(samples[2].commandIssued).toBe(true);
+    expect(samples[3]).toMatchObject({ kind: "hit-decision", reason: "sprite-hit" });
+    expect(samples[4].alphaHit).toBe(true);
+    expect(samples.filter(e => e.css)).toEqual([samples[3]]);
+  });
+
+  it("resumes fresh comparisons after partial acceptance without replaying coordinates", async () => {
+    let accepted = true;
+    const f = fixture(async () => accepted);
+    for (let i = 0; i <= 12; i++) {
+      f.setTime(i * 250);
+      f.collector.observeHit(hit(i), 1.75);
+      accepted = i !== 12;
+      f.collector.flush();
+      await settle();
+    }
+    accepted = true;
+    f.setTime(3250);
+    f.collector.observeHit(hit(13), 1.75);
+    f.collector.flush();
+    await settle();
+    const batch = f.send.mock.lastCall![0];
+    expect(batch).toHaveLength(1);
+    expect(batch[0]).toMatchObject({ kind: "cursor-observed", sampleId: 13 });
+    expect(batch[0].css).toBeUndefined();
+    expect(f.collector.budget.dropped).toBe(0);
+  });
+
   it("never samples transition coordinates more than once per second", async () => {
     const f = fixture();
     for (let sample = 0; sample < 20; sample++) {

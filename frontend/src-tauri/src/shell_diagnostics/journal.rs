@@ -1,8 +1,10 @@
+use super::codec::{expand_segment, Encoder};
 use super::model::{ShellDiagnosticArtifact, ShellJournalRecord};
+use fs4::fs_std::FileExt;
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::PathBuf,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -31,7 +33,58 @@ impl Default for JournalLimits {
 pub(crate) struct ShellJournal {
     directory: PathBuf,
     limits: JournalLimits,
-    next_sequence: u64,
+    active: Option<ActiveSegment>,
+    _writer: File,
+    #[cfg(test)]
+    opens: usize,
+}
+
+struct ActiveSegment {
+    file: File,
+    physical: u64,
+    expanded: u64,
+    encoder: Encoder,
+}
+
+// Freeze bounded bytes at the export barrier. Expansion can then run off the
+// writer thread without observing a later append or a recycled file name.
+pub(super) struct FrozenJournal {
+    segments: Vec<(String, Vec<u8>)>,
+    failures: Vec<String>,
+    limit: usize,
+}
+
+impl FrozenJournal {
+    pub(super) fn expand(mut self) -> (Vec<ShellDiagnosticArtifact>, Vec<String>) {
+        let mut artifacts = Vec::new();
+        for (name, raw) in self.segments {
+            let (bytes, gaps) = expand_segment(&raw, self.limit);
+            if gaps > 0 {
+                self.failures.push(format!(
+                    "shell history incomplete in {name}: {gaps} invalid or unavailable records"
+                ));
+            }
+            if !bytes.is_empty() {
+                artifacts.push(ShellDiagnosticArtifact { name, bytes });
+            }
+        }
+        (artifacts, self.failures)
+    }
+}
+
+fn regular_segment(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(io::Error::other("not a regular journal file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_segment(file: &File, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 impl ShellJournal {
@@ -42,41 +95,139 @@ impl ShellJournal {
     fn open_with_limits(directory: PathBuf, limits: JournalLimits) -> Result<Self, String> {
         fs::create_dir_all(&directory)
             .map_err(|error| format!("create shell diagnostics log directory failed: {error}"))?;
+        // Persistent handles, rotation and snapshot bases must have one owner,
+        // even when two runtime variants share a log root.
+        let lock_path = directory.join("writer.lock");
+        regular_segment(&lock_path).map_err(|e| format!("check shell writer lock: {e}"))?;
+        let writer = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(|e| format!("open shell writer lock: {e}"))?;
+        if !writer
+            .try_lock_exclusive()
+            .map_err(|e| format!("lock shell journal: {e}"))?
+        {
+            return Err("shell diagnostics journal has another writer".into());
+        }
         let journal = Self {
             directory,
             limits,
-            next_sequence: 1,
+            _writer: writer,
+            active: None,
+            #[cfg(test)]
+            opens: 0,
         };
         journal.prune_expired()?;
         Ok(journal)
     }
 
-    pub(crate) fn next_sequence(&mut self) -> u64 {
-        let sequence = self.next_sequence;
-        self.next_sequence = self.next_sequence.saturating_add(1);
-        sequence
+    pub(crate) fn append(&mut self, record: &ShellJournalRecord) -> Result<(), String> {
+        // Commit reference state only after a complete write. An error drops
+        // the handle, the base snapshot and both byte counters together.
+        let mut segment = match self.active.take() {
+            Some(active) => active,
+            None => self.open_segment()?,
+        };
+        let (mut bytes, mut full_len) = segment.encoder.encode(record)?;
+        let limit = self.limits.max_segment_bytes;
+        if full_len as u64 > limit || bytes.len() as u64 > limit {
+            return Err("shell diagnostics record exceeds segment limit".into());
+        }
+        if segment.physical + bytes.len() as u64 > limit
+            || segment.expanded + full_len as u64 > limit
+        {
+            drop(segment);
+            // The new segment must start with a full snapshot.
+            let mut encoder = Encoder::default();
+            (bytes, full_len) = encoder.encode(record)?;
+            if bytes.len() as u64 > limit || full_len as u64 > limit {
+                return Err("shell diagnostics snapshot exceeds segment limit".into());
+            }
+            self.rotate()?;
+            segment = self.open_segment()?;
+            if segment.physical > 0 {
+                return Err("shell diagnostics segment changed during rotation".into());
+            }
+            segment.encoder = encoder;
+        }
+        segment
+            .file
+            .write_all(&bytes)
+            .and_then(|_| segment.file.flush())
+            .map_err(|error| format!("write shell diagnostics journal failed: {error}"))?;
+        segment.physical += bytes.len() as u64;
+        segment.expanded += full_len as u64;
+        self.active = Some(segment);
+        Ok(())
     }
 
-    pub(crate) fn append(&self, record: &ShellJournalRecord) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(record)
-            .map_err(|error| format!("serialize shell diagnostics record failed: {error}"))?;
-        bytes.push(b'\n');
-        self.append_bytes(&bytes)
+    fn open_segment(&mut self) -> Result<ActiveSegment, String> {
+        let path = self.active_path();
+        regular_segment(&path).map_err(|e| format!("check shell journal: {e}"))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| format!("open shell diagnostics journal failed: {error}"))?;
+        #[cfg(test)]
+        {
+            self.opens += 1;
+        }
+        // Only on startup or reopen. Keep a torn tail separate from the next
+        // good line. No previous writer's snapshot can become our base.
+        let limit = self.limits.max_segment_bytes;
+        let raw = read_segment(&file, limit).map_err(|e| format!("read shell journal: {e}"))?;
+        let physical = raw.len() as u64;
+        let expanded = if physical == 0 {
+            0
+        } else if physical >= limit || !raw.ends_with(b"\n") {
+            limit
+        } else {
+            let (lines, gaps) = expand_segment(&raw, limit as usize);
+            if gaps == 0 {
+                lines.len() as u64
+            } else {
+                limit
+            }
+        };
+        Ok(ActiveSegment {
+            file,
+            physical,
+            expanded,
+            encoder: Encoder::default(),
+        })
     }
 
-    pub(crate) fn export_artifacts(&self) -> (Vec<ShellDiagnosticArtifact>, Vec<String>) {
-        let mut artifacts = Vec::new();
-        let mut failures = Vec::new();
-        let mut paths = self.paths_oldest_first();
-        paths.retain(|path| path.is_file());
-
-        for (index, path) in paths.into_iter().enumerate() {
-            match fs::read(&path) {
-                Ok(bytes) => artifacts.push(ShellDiagnosticArtifact {
-                    name: format!("diagnostics/windows-shell/events-{:03}.jsonl", index + 1),
-                    bytes,
-                }),
-                Err(error) => failures.push(format!(
+    pub(super) fn freeze(&self) -> FrozenJournal {
+        let limit = self.limits.max_segment_bytes;
+        let mut frozen = FrozenJournal {
+            segments: Vec::new(),
+            failures: Vec::new(),
+            limit: limit as usize,
+        };
+        for path in self.paths_oldest_first() {
+            let read = match regular_segment(&path) {
+                Ok(false) => continue,
+                Ok(true) => File::open(&path).and_then(|f| read_segment(&f, limit)),
+                Err(e) => Err(e),
+            };
+            match read {
+                Ok(mut bytes) => {
+                    let index = frozen.segments.len() + 1;
+                    let name = format!("diagnostics/windows-shell/events-{index:03}.jsonl");
+                    if bytes.len() > frozen.limit {
+                        frozen
+                            .failures
+                            .push(format!("shell history truncated at segment limit: {name}"));
+                        bytes.truncate(frozen.limit);
+                    }
+                    frozen.segments.push((name, bytes));
+                }
+                Err(error) => frozen.failures.push(format!(
                     "read shell diagnostics journal segment {} failed: {error}",
                     path.file_name()
                         .and_then(|name| name.to_str())
@@ -84,30 +235,7 @@ impl ShellJournal {
                 )),
             }
         }
-
-        (artifacts, failures)
-    }
-
-    fn append_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        let active = self.active_path();
-        let current_bytes = active
-            .metadata()
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-        if current_bytes > 0
-            && current_bytes.saturating_add(bytes.len() as u64) > self.limits.max_segment_bytes
-        {
-            self.rotate()?;
-        }
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&active)
-            .map_err(|error| format!("open shell diagnostics journal failed: {error}"))?;
-        file.write_all(bytes)
-            .and_then(|_| file.flush())
-            .map_err(|error| format!("write shell diagnostics journal failed: {error}"))
+        frozen
     }
 
     fn rotate(&self) -> Result<(), String> {
@@ -123,17 +251,13 @@ impl ShellJournal {
 
         for index in (1..self.limits.max_files).rev() {
             let destination = self.segment_path(index);
-            if index == self.limits.max_files - 1 && destination.exists() {
-                fs::remove_file(&destination).map_err(|error| {
-                    format!("remove oldest shell diagnostics journal failed: {error}")
-                })?;
-            }
             let source = if index == 1 {
                 self.active_path()
             } else {
                 self.segment_path(index - 1)
             };
-            if source.exists() {
+            if regular_segment(&source).map_err(|e| format!("check rotation source: {e}"))? {
+                regular_segment(&destination).map_err(|e| format!("check rotation target: {e}"))?;
                 fs::rename(&source, &destination)
                     .map_err(|error| format!("rotate shell diagnostics journal failed: {error}"))?;
             }
@@ -177,53 +301,5 @@ impl ShellJournal {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn test_directory(name: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "agent-friend-shell-diagnostics-{name}-{}-{nonce}",
-            std::process::id()
-        ))
-    }
-
-    #[test]
-    fn rotation_is_bounded_and_exported_oldest_first() {
-        let directory = test_directory("rotation");
-        let journal = ShellJournal::open_with_limits(
-            directory.clone(),
-            JournalLimits {
-                max_segment_bytes: 18,
-                max_files: 3,
-                max_age: Duration::from_secs(60),
-            },
-        )
-        .expect("open journal");
-
-        for value in [
-            "record-one\n",
-            "record-two\n",
-            "record-three\n",
-            "record-four\n",
-        ] {
-            journal.append_bytes(value.as_bytes()).expect("append");
-        }
-
-        let (artifacts, failures) = journal.export_artifacts();
-        assert!(failures.is_empty());
-        assert_eq!(artifacts.len(), 3);
-        let combined = artifacts
-            .iter()
-            .map(|artifact| String::from_utf8_lossy(&artifact.bytes))
-            .collect::<String>();
-        assert!(!combined.contains("record-one"));
-        assert!(combined.find("record-two") < combined.find("record-four"));
-
-        fs::remove_dir_all(directory).expect("cleanup test journal");
-    }
-}
+#[path = "journal_tests.rs"]
+mod tests;

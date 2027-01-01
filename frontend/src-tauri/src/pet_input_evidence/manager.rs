@@ -404,7 +404,7 @@ fn worker(
                     journal.bump("aggregated", item.event["count"].as_u64().unwrap_or(0));
                 }
                 if item.utc < previous_utc {
-                    journal.state["clockUncertain"] = json!(true);
+                    journal.note_clock_change();
                 }
                 previous_utc = item.utc;
                 if journal
@@ -454,17 +454,15 @@ fn worker(
                 if detector.tick(journal, mono, now).is_err() {
                     counters.write_failed.fetch_add(1, Ordering::Relaxed);
                 }
-                let sync = mono.saturating_sub(last_sync) >= 5000 || shutting_down;
-                if journal
-                    .flush(sync)
-                    .and_then(|_| journal.persist_state(sync))
-                    .is_err()
-                {
-                    counters.write_failed.fetch_add(1, Ordering::Relaxed);
-                }
                 last_flush = mono;
-                if sync {
-                    last_sync = mono;
+                // Finalization below already publishes a synchronized end marker.
+                if !shutting_down {
+                    let sync = mono.saturating_sub(last_sync) >= 5000;
+                    if journal.checkpoint(sync).is_err() {
+                        counters.write_failed.fetch_add(1, Ordering::Relaxed);
+                    } else if sync {
+                        last_sync = mono;
+                    }
                 }
             }
             if shutting_down {

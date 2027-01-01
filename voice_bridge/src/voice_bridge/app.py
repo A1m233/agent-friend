@@ -13,12 +13,12 @@ import os
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import platformdirs
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from runtime_config.file_logging import RuntimeLogHandler
 
 from runtime_config import (
     config_mode_from_env,
@@ -65,31 +65,29 @@ def _voice_log_path() -> Path:
 
 
 def _configure_logging(level: str, *, file_log: bool = False) -> None:
+    root_logger = logging.getLogger()
+    log_path = _voice_log_path() if file_log else None
+    for old in list(root_logger.handlers):
+        if not getattr(old, "_agent_friend_voice_bridge_file", False):
+            continue
+        if isinstance(old, RuntimeLogHandler) and old.baseFilename == str(log_path):
+            old.setLevel(level.upper())
+            root_logger.setLevel(level.upper())
+            return
+        root_logger.removeHandler(old)
+        old.close()
     logging.basicConfig(
         level=level.upper(),
         format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
     )
-    root_logger = logging.getLogger()
     root_logger.setLevel(level.upper())
 
-    if not file_log:
-        return
-
-    if any(
-        getattr(handler, "_agent_friend_voice_bridge_file", False)
-        for handler in root_logger.handlers
-    ):
+    if log_path is None:
         return
 
     try:
-        log_path = _voice_log_path()
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(
-            log_path,
-            maxBytes=10 * 1024 * 1024,
-            backupCount=5,
-            encoding="utf-8",
-        )
+        handler = RuntimeLogHandler(log_path)
         handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s %(name)s: %(message)s"))
         handler.setLevel(level.upper())
         handler._agent_friend_voice_bridge_file = True  # type: ignore[attr-defined]
@@ -99,8 +97,8 @@ def _configure_logging(level: str, *, file_log: bool = False) -> None:
                 if type(console) is logging.StreamHandler:
                     root_logger.removeHandler(console)
                     console.close()
-    except OSError as e:
-        logging.getLogger(__name__).warning("voice_bridge file log disabled: %s", e)
+    except OSError:
+        logging.getLogger(__name__).warning("voice_bridge file log unavailable")
 
 
 def _add_local_smoke_cors(app: FastAPI) -> None:

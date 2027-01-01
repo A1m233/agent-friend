@@ -1,3 +1,4 @@
+mod codec;
 mod journal;
 mod manager;
 mod model;
@@ -8,7 +9,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 
+#[cfg(test)]
+pub(crate) use manager::synthetic_shell_export;
 pub(crate) use manager::ShellDiagnosticsManager;
+pub(crate) use model::ShellDiagnosticsExport;
 
 pub(crate) fn create_manager() -> Arc<ShellDiagnosticsManager> {
     Arc::new(ShellDiagnosticsManager::new(paths::shell_diagnostics_dir()))

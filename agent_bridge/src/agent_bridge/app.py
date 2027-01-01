@@ -22,7 +22,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager, suppress
 from datetime import datetime
-from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from threading import Event as ThreadEvent
 from threading import Thread
 from time import perf_counter
@@ -31,6 +31,7 @@ from agent.paths import log_dir, user_data_dir
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from runtime_config.file_logging import RuntimeLogHandler
 from runtime_config.maintenance import bridge_access
 
 from runtime_config import (
@@ -497,6 +498,17 @@ class IsoLocalFormatter(logging.Formatter):
         return super().format(record)
 
 
+def _install_file_log(logger: logging.Logger, path: Path, formatter: logging.Formatter) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RuntimeLogHandler(path)
+    except OSError:
+        return False
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+    return True
+
+
 def _configure_logging(level: str, *, console: bool = True) -> None:
     """配置 root + memory 双 handler 树，统一格式写到 ``log_dir()`` 下。
 
@@ -508,36 +520,25 @@ def _configure_logging(level: str, *, console: bool = True) -> None:
     level_int = logging.getLevelName(level.upper())
     formatter = IsoLocalFormatter()
     target_dir = log_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-
     root = logging.getLogger()
-    for h in list(root.handlers):
-        root.removeHandler(h)
+    memory_logger = logging.getLogger("memory")
+    for logger in (root, memory_logger):
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            if isinstance(handler, RuntimeLogHandler):
+                handler.close()
     root.setLevel(level_int)
 
-    if console:
+    bridge_file = _install_file_log(root, target_dir / "agent_bridge.log", formatter)
+    if console or not bridge_file:
         stream = logging.StreamHandler()
         stream.setFormatter(formatter)
         root.addHandler(stream)
+    if not bridge_file:
+        root.warning("agent_bridge file log unavailable; using standard error")
 
-    bridge_file = RotatingFileHandler(
-        target_dir / "agent_bridge.log",
-        maxBytes=10 * 1024 * 1024,
-        backupCount=5,
-        encoding="utf-8",
-    )
-    bridge_file.setFormatter(formatter)
-    root.addHandler(bridge_file)
-
-    memory_logger = logging.getLogger("memory")
     memory_logger.propagate = False
-    for h in list(memory_logger.handlers):
-        memory_logger.removeHandler(h)
-    memory_file = RotatingFileHandler(
-        target_dir / "memory.log",
-        maxBytes=10 * 1024 * 1024,
-        backupCount=5,
-        encoding="utf-8",
-    )
-    memory_file.setFormatter(formatter)
-    memory_logger.addHandler(memory_file)
+    if not _install_file_log(memory_logger, target_dir / "memory.log", formatter):
+        # Keep memory output isolated, even from logging.lastResort.
+        memory_logger.addHandler(logging.NullHandler())
+        root.warning("memory file log unavailable")

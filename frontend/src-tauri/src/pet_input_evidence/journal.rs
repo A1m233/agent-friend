@@ -102,6 +102,8 @@ pub(super) fn scan(directory: &Path) -> Result<Vec<OwnedFile>, &'static str> {
         return Err("unsafe-directory");
     }
     let mut result = Vec::new();
+    #[cfg(test)]
+    costs::note(|c| c.directory_reads += 1);
     for (count, entry) in fs::read_dir(directory)
         .map_err(|_| "directory-unreadable")?
         .enumerate()
@@ -119,6 +121,8 @@ pub(super) fn scan(directory: &Path) -> Result<Vec<OwnedFile>, &'static str> {
             return Err("unsafe-file");
         }
         // Windows enumeration metadata can retain an old length while a writer is open.
+        #[cfg(test)]
+        costs::note(|c| c.metadata_opens += 1);
         let metadata = File::open(entry.path())
             .and_then(|file| file.metadata())
             .map_err(|_| "file-unreadable")?;
@@ -145,6 +149,21 @@ pub(super) fn scan(directory: &Path) -> Result<Vec<OwnedFile>, &'static str> {
     Ok(result)
 }
 
+// The exclusive writer is the only process allowed to change owned segments.
+// Between two reconciliations the only capacity change is appending to this file.
+struct HistoryRoom {
+    remaining: u64,
+    oldest_ms: i64,
+    last_ms: i64,
+}
+
+#[derive(PartialEq)]
+enum PendingState {
+    Clean,
+    Progress,
+    Urgent,
+}
+
 pub(super) struct Journal {
     pub directory: PathBuf,
     pub process_session_id: String,
@@ -153,6 +172,10 @@ pub(super) struct Journal {
     _lock: File,
     active: Option<(PathBuf, File, u64)>,
     active_created_ms: i64,
+    history: Option<HistoryRoom>,
+    unsynced: bool,
+    pending: PendingState,
+    check_temps: bool,
     sequence: u64,
     pub state: Value,
 }
@@ -262,6 +285,10 @@ impl Journal {
             _lock: lock,
             active: None,
             active_created_ms: 0,
+            history: None,
+            unsynced: false,
+            pending: PendingState::Clean,
+            check_temps: false,
             sequence: 0,
             state,
         };
@@ -272,8 +299,27 @@ impl Journal {
         Ok(journal)
     }
     pub fn bump(&mut self, key: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
         let old = self.state["counters"][key].as_u64().unwrap_or(0);
         self.state["counters"][key] = json!(old.saturating_add(count));
+        if key != "aggregated" {
+            self.pending = PendingState::Urgent;
+        } else {
+            self.note_progress();
+        }
+    }
+    fn note_progress(&mut self) {
+        if self.pending == PendingState::Clean {
+            self.pending = PendingState::Progress;
+        }
+    }
+    pub fn note_clock_change(&mut self) {
+        if self.state["clockUncertain"] != true {
+            self.state["clockUncertain"] = json!(true);
+            self.pending = PendingState::Urgent;
+        }
     }
     fn eviction(&mut self, file: &OwnedFile, reason: &str) {
         self.bump(reason, 1);
@@ -293,6 +339,10 @@ impl Journal {
         now: i64,
         protect: Option<&Path>,
     ) -> Result<(), &'static str> {
+        if kind == "history" {
+            // A failed scan or partial reclamation must not authorize a later append.
+            self.history = None;
+        }
         let files = scan(&self.directory)?;
         let mut relevant = files
             .into_iter()
@@ -303,7 +353,11 @@ impl Journal {
                 active.bytes = *written_bytes;
             }
         }
-        let mut total = relevant.iter().map(|f| f.bytes).sum::<u64>();
+        let mut total = relevant
+            .iter()
+            .try_fold(0u64, |total, f| total.checked_add(f.bytes))
+            .ok_or("capacity-unavailable")?;
+        let mut oldest_ms = now;
         let mut count = relevant.len();
         let (budget, max_count, age) = if kind == "history" {
             (self.limits.history, 256, self.limits.history_age_ms)
@@ -317,18 +371,19 @@ impl Journal {
         for file in relevant.drain(..) {
             let expired = now.saturating_sub(file.created_ms) > age;
             if file.created_ms > now {
-                self.state["clockUncertain"] = json!(true);
+                self.note_clock_change();
             }
-            if !expired
-                && total.saturating_add(additional) <= budget
-                && count.saturating_add(extra_count) <= max_count
+            if protect == Some(file.path.as_path())
+                || (!expired
+                    && total.saturating_add(additional) <= budget
+                    && count.saturating_add(extra_count) <= max_count)
             {
+                oldest_ms = oldest_ms.min(file.created_ms);
                 continue;
             }
-            if protect == Some(file.path.as_path()) {
-                continue;
-            }
-            if !safe_regular(&file.path).map_err(|_| "reclaim-failed")? {
+            if !safe_directory(&self.directory).map_err(|_| "reclaim-failed")?
+                || !safe_regular(&file.path).map_err(|_| "reclaim-failed")?
+            {
                 return Err("unsafe-file");
             }
             fs::remove_file(&file.path).map_err(|_| "reclaim-failed")?;
@@ -341,9 +396,21 @@ impl Journal {
         {
             return Err("capacity-unavailable");
         }
+        if kind == "history" {
+            self.history = Some(HistoryRoom {
+                remaining: budget - total,
+                oldest_ms,
+                last_ms: now,
+            });
+        }
         Ok(())
     }
-    fn new_segment(&mut self, now: i64, first: &Value) -> Result<(), &'static str> {
+    fn new_segment(
+        &mut self,
+        now: i64,
+        first: &Value,
+        first_bytes: u64,
+    ) -> Result<(), &'static str> {
         self.flush(true)?;
         self.active = None;
         self.sequence = self.sequence.saturating_add(1);
@@ -358,14 +425,26 @@ impl Journal {
             "identity":self.identity,"createdAtMs":now,"recordedAt":first["recordedAt"],"recordSeq":first["recordSeq"]});
         let mut bytes = serde_json::to_vec(&header).map_err(|_| "serialize-failed")?;
         bytes.push(b'\n');
-        self.prune("history", bytes.len() as u64, 1, now, None)?;
+        let required = (bytes.len() as u64).saturating_add(first_bytes);
+        if required > self.limits.segment || required > self.limits.history {
+            return Err("event-too-large");
+        }
+        self.prune("history", required, 1, now, None)?;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .read(true)
             .open(&path)
             .map_err(|_| "segment-create-failed")?;
-        file.write_all(&bytes).map_err(|_| "write-failed")?;
+        if file.write_all(&bytes).is_err() {
+            self.history = None;
+            return Err("write-failed");
+        }
+        self.history
+            .as_mut()
+            .ok_or("capacity-unavailable")?
+            .remaining -= bytes.len() as u64;
+        self.unsynced = true;
         self.active = Some((path, file, bytes.len() as u64));
         self.active_created_ms = now;
         Ok(())
@@ -373,31 +452,42 @@ impl Journal {
     pub fn append(&mut self, event: &Value, now: i64) -> Result<(), &'static str> {
         let mut bytes = serde_json::to_vec(event).map_err(|_| "serialize-failed")?;
         bytes.push(b'\n');
-        if bytes.len() as u64 > self.limits.segment {
+        let len = bytes.len() as u64;
+        if len > self.limits.segment {
             return Err("event-too-large");
         }
+        if self.active.is_some() && self.history.as_ref().is_some_and(|room| now < room.last_ms) {
+            self.note_clock_change();
+            self.history = None;
+        }
         if self.active.as_ref().map_or(true, |(_, _, size)| {
-            size.saturating_add(bytes.len() as u64) > self.limits.segment
+            size.saturating_add(len) > self.limits.segment
         }) || now.saturating_sub(self.active_created_ms) > self.limits.history_age_ms
         {
-            self.new_segment(now, event)?;
+            self.new_segment(now, event, len)?;
+        } else if self.history.as_ref().map_or(true, |room| {
+            room.remaining < len || now.saturating_sub(room.oldest_ms) > self.limits.history_age_ms
+        }) {
+            let active_path = self.active.as_ref().map(|(path, _, _)| path.clone());
+            self.prune("history", len, 0, now, active_path.as_deref())?;
         }
-        let active_path = self.active.as_ref().map(|(path, _, _)| path.clone());
-        self.prune(
-            "history",
-            bytes.len() as u64,
-            0,
-            now,
-            active_path.as_deref(),
-        )?;
+        let room = self.history.as_mut().ok_or("capacity-unavailable")?;
         let Some((_, file, size)) = self.active.as_mut() else {
             return Err("writer-unavailable");
         };
         if file.write_all(&bytes).is_err() {
+            // write_all can leave a partial line. Recover in a new segment after recounting.
             self.active = None;
+            self.history = None;
             return Err("write-failed");
         }
-        *size += bytes.len() as u64;
+        *size += len;
+        room.remaining -= len;
+        room.last_ms = now;
+        self.unsynced = true;
+        self.note_progress();
+        #[cfg(test)]
+        costs::note(|c| c.appends += 1);
         self.state["lastWritten"] = json!({"processSessionId":self.process_session_id,"recordSeq":event["recordSeq"],"recordedAt":event["recordedAt"]});
         Ok(())
     }
@@ -459,24 +549,57 @@ impl Journal {
         serde_json::from_slice(&bytes).map_err(|_| "read-failed")
     }
     pub fn flush(&mut self, sync: bool) -> Result<(), &'static str> {
+        if !self.unsynced {
+            return Ok(());
+        }
         if let Some((_, file, _)) = self.active.as_mut() {
             file.flush().map_err(|_| "flush-failed")?;
+            #[cfg(test)]
+            costs::note(|c| c.flushes += 1);
             if sync {
                 file.sync_data().map_err(|_| "sync-failed")?;
+                #[cfg(test)]
+                costs::note(|c| c.syncs += 1);
+                self.unsynced = false;
                 self.state["lastSyncRequested"] = self.state["lastWritten"].clone();
+                self.note_progress();
             }
         }
         Ok(())
     }
+
+    // Refresh history each second. Publish progress with the sync checkpoint;
+    // errors and gaps are visible at the next refresh even between syncs.
+    pub fn checkpoint(&mut self, sync: bool) -> Result<(), &'static str> {
+        self.flush(sync)?;
+        if self.pending == PendingState::Urgent || (sync && self.pending == PendingState::Progress)
+        {
+            self.persist_state(sync)?;
+        }
+        Ok(())
+    }
+
     pub fn persist_state(&mut self, sync: bool) -> Result<(), &'static str> {
+        // Keep the existing atomic coverage format for old readers. Do not
+        // reserialize accumulated eviction history at every normal flush.
+        self.pending = PendingState::Urgent;
         self.state["processSessionId"] = json!(self.process_session_id);
         let bytes = serde_json::to_vec(&self.state).map_err(|_| "serialize-failed")?;
         if bytes.len() > STATE_BYTES {
             return Err("metadata-too-large");
         }
-        self.atomic_write(&self.directory.join("coverage-state.json"), &bytes, sync)
+        self.atomic_write(&self.directory.join("coverage-state.json"), &bytes, sync)?;
+        self.pending = PendingState::Clean;
+        #[cfg(test)]
+        costs::note(|c| {
+            c.replacements += 1;
+            c.state_bytes += bytes.len();
+        });
+        Ok(())
     }
     fn reclaim_temps(&self) -> Result<(), &'static str> {
+        #[cfg(test)]
+        costs::note(|c| c.directory_reads += 1);
         for (count, entry) in fs::read_dir(&self.directory)
             .map_err(|_| "directory-unreadable")?
             .enumerate()
@@ -500,8 +623,15 @@ impl Journal {
         Ok(())
     }
     fn atomic_write(&mut self, path: &Path, bytes: &[u8], sync: bool) -> Result<(), &'static str> {
-        // A previous failure may have left a temporary file. Never accumulate retry files.
-        self.reclaim_temps()?;
+        if !safe_directory(&self.directory).map_err(|_| "directory-unreadable")? {
+            return Err("unsafe-directory");
+        }
+        // The lock owner reclaimed leftovers at startup. Only a failed
+        // attempt can leave another temporary file during this ownership.
+        if self.check_temps {
+            self.reclaim_temps()?;
+            self.check_temps = false;
+        }
         if path.exists() && !safe_regular(path).unwrap_or(false) {
             return Err("unsafe-file");
         }
@@ -514,27 +644,28 @@ impl Journal {
         if bytes.len() as u64 + STATE_BYTES as u64 > METADATA_BYTES {
             return Err("metadata-capacity");
         }
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)
-                .map_err(|_| "temp-create-failed")?;
-            file.write_all(bytes)
-                .and_then(|_| file.flush())
-                .map_err(|_| "write-failed")?;
-            if sync {
-                file.sync_data().map_err(|_| "sync-failed")?;
-            }
-            drop(file);
-            atomic_replace(&temporary, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
+        self.check_temps = true;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|_| "temp-create-failed")?;
+        file.write_all(bytes)
+            .and_then(|_| file.flush())
+            .map_err(|_| "write-failed")?;
+        if sync {
+            file.sync_data().map_err(|_| "sync-failed")?;
         }
-        result
+        drop(file);
+        atomic_replace(&temporary, path)?;
+        self.check_temps = false;
+        Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "journal_tests.rs"]
+mod costs;
 
 #[cfg(not(windows))]
 fn atomic_replace(source: &Path, destination: &Path) -> Result<(), &'static str> {

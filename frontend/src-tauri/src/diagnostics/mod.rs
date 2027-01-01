@@ -462,33 +462,7 @@ async fn run_bundle(
 
     control.stage("incident-evidence")?;
     let shell_export = shell_diagnostics_manager.export_for_bundle().await;
-    let shell_artifact_names = shell_export
-        .artifacts
-        .iter()
-        .map(|artifact| artifact.name.clone())
-        .collect::<Vec<_>>();
-    for artifact in shell_export.artifacts {
-        entries.push(ArchiveEntry {
-            name: artifact.name,
-            source: ArchiveEntrySource::Bytes(artifact.bytes),
-        });
-    }
-    let shell_failure_count = shell_export.failures.len();
-    failures.extend(
-        shell_export
-            .failures
-            .into_iter()
-            .map(|message| CollectionFailure {
-                collection: "windows-shell".into(),
-                item: None,
-                message,
-            }),
-    );
-    let shell_summary = json!({
-        "supported": shell_export.supported,
-        "artifacts": shell_artifact_names,
-        "failureCount": shell_failure_count,
-    });
+    let shell_summary = append_shell_export(shell_export, &mut entries, &mut failures);
 
     // The pet may be unresponsive or gone. This collector reads retained disk facts only,
     // with its own budget, and never waits for a renderer response or a writer flush.
@@ -592,6 +566,40 @@ async fn run_bundle(
         failures,
         warnings,
         metrics: Value::Null, // Filled by the task owner after publication and cleanup.
+    })
+}
+
+fn append_shell_export(
+    shell_export: shell_diagnostics::ShellDiagnosticsExport,
+    entries: &mut Vec<ArchiveEntry>,
+    failures: &mut Vec<CollectionFailure>,
+) -> Value {
+    let shell_artifact_names = shell_export
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.name.clone())
+        .collect::<Vec<_>>();
+    for artifact in shell_export.artifacts {
+        entries.push(ArchiveEntry {
+            name: artifact.name,
+            source: ArchiveEntrySource::Bytes(artifact.bytes),
+        });
+    }
+    let shell_failure_count = shell_export.failures.len();
+    failures.extend(
+        shell_export
+            .failures
+            .into_iter()
+            .map(|message| CollectionFailure {
+                collection: "windows-shell".into(),
+                item: None,
+                message,
+            }),
+    );
+    json!({
+        "supported": shell_export.supported,
+        "artifacts": shell_artifact_names,
+        "failureCount": shell_failure_count,
     })
 }
 
@@ -1825,8 +1833,10 @@ mod tests {
                 source: ArchiveEntrySource::Bytes(bytes),
             });
         }
-        // Other evidence families are unrelated fixtures; the pet files above come from the
-        // real queue/journal/export producer, not hand-built idealized JSON.
+        let shell = shell_diagnostics::synthetic_shell_export(root.join("windows-shell"));
+        let shell_summary = append_shell_export(shell, &mut entries, &mut failures);
+        assert_eq!(shell_summary["failureCount"], 0);
+        // Supply placeholders for unrelated families only.
         let definition: Value =
             serde_json::from_str(include_str!("bundle-contract-v1.json")).unwrap();
         let families = std::iter::once(&definition["core"])
@@ -1849,7 +1859,7 @@ mod tests {
                 failures: &failures,
                 warnings: &[],
                 logs: &[],
-                windows_shell: &json!({}),
+                windows_shell: &shell_summary,
                 attachments: &json!({}),
                 render_evidence: &json!({}),
                 pet_input_evidence: &pet_summary,
@@ -1898,6 +1908,15 @@ mod tests {
         );
         let summary: Value = serde_json::from_slice(&output.stdout).expect("consumer JSON");
         assert_eq!(summary["manifest"]["unhandledCapabilities"], json!([]));
+        let shell = &summary["windowsShell"]["journal"];
+        assert_eq!(shell["recordCount"], 8);
+        assert_eq!(shell["eventCount"], 8);
+        assert_eq!(shell["processSessionCount"], 1);
+        assert_eq!(shell["malformedRecordCount"], 0);
+        assert_eq!(shell["droppedEventCount"], 2);
+        assert_eq!(shell["truncatedEventCount"], 1);
+        assert_eq!(shell["snapshotsWithTaskbarAboveFullscreen"], 5);
+        assert_eq!(shell["snapshotProbeErrorCount"], 3);
         let startup = &summary["startupTimeline"];
         assert_eq!(startup["gaps"], json!([]));
         let phase = &startup["processes"][0]["phases"][0];

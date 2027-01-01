@@ -1,9 +1,9 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const SHELL_DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RawShellEvent {
     pub received_at: String,
     pub source: String,
@@ -60,8 +60,8 @@ impl RawShellEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RectSnapshot {
     pub left: i32,
     pub top: i32,
@@ -78,8 +78,8 @@ impl RectSnapshot {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WindowSnapshot {
     pub hwnd: String,
     pub roles: Vec<String>,
@@ -114,12 +114,12 @@ pub(crate) struct WindowSnapshot {
     pub fullscreen_geometry_candidate: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ShellSnapshot {
     pub schema_version: u32,
     pub captured_at: String,
-    pub capability: &'static str,
+    pub capability: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreground_hwnd: Option<String>,
     pub windows: Vec<WindowSnapshot>,
@@ -137,7 +137,7 @@ impl ShellSnapshot {
         Self {
             schema_version: SHELL_DIAGNOSTICS_SCHEMA_VERSION,
             captured_at: now_rfc3339(),
-            capability: "unsupported",
+            capability: "unsupported".into(),
             foreground_hwnd: None,
             windows: Vec::new(),
             taskbar_auto_hide: None,
@@ -148,9 +148,9 @@ impl ShellSnapshot {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ShellJournalRecord {
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ShellJournalRecord<S = ShellSnapshot> {
     pub schema_version: u32,
     pub sequence: u64,
     pub process_session_id: String,
@@ -158,7 +158,7 @@ pub(crate) struct ShellJournalRecord {
     pub events: Vec<RawShellEvent>,
     pub truncated_event_count: u64,
     pub dropped_event_count: u64,
-    pub snapshot: ShellSnapshot,
+    pub snapshot: S,
 }
 
 #[derive(Debug)]
