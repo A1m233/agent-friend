@@ -1,4 +1,4 @@
-use super::super::state::{Trigger, MANUAL_LIMIT};
+use super::super::{manual::Manual, state::MANUAL_LIMIT};
 use super::*;
 
 #[test]
@@ -83,18 +83,17 @@ fn stale_request_keeps_downloading_but_retries_cannot_extend_settings_authority(
     let deadline = start + MANUAL_LIMIT;
     s.set_target(Some(target.clone()), false);
     s.record.request_download(&target);
-    s.manual = Some(Trigger::Manual(None));
-    s.manual_deadline = Some(deadline);
+    s.manual = Some(Manual::new(&target.version, None, start));
     s.phase("waiting", Some("download_stalled"));
     assert!(s.can_retry_download());
     s.transfer.resume(1, Some(Status::Unrestricted));
-    assert_eq!(s.manual_deadline, Some(deadline));
+    assert_eq!(s.expires(), Some(deadline));
     assert!(!s.expire_at(deadline - Duration::from_nanos(1)));
     assert!(s.expire_at(deadline));
     assert!(s.can_retry_download());
     s.transfer.resume(2, Some(Status::Metered));
     assert!(s.transferring(&target));
-    assert!(s.manual.is_none() && s.manual_deadline.is_none());
+    assert!(s.manual.is_none() && s.expires().is_none());
     s.set_target(None, false);
     assert!(!s.transferring(&target));
     assert!(!s.can_retry_download());

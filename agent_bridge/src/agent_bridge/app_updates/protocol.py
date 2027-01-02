@@ -18,6 +18,24 @@ class UpdateEvent(_WireModel):
     reason: str | None = None
 
 
+class ManualRequest(_WireModel):
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    version: str
+    state: Literal[
+        "awaiting_reply",
+        "downloading",
+        "waiting",
+        "paused",
+        "preparing",
+        "installing",
+        "cancelled",
+        "expired",
+        "failed",
+        "superseded",
+    ]
+    reason: str | None = None
+
+
 class Snapshot(_WireModel):
     revision: int = Field(ge=0)
     supported: bool
@@ -44,9 +62,10 @@ class Snapshot(_WireModel):
     lastCheckedAt: str | None = None
     autoUpdate: bool
     notify: bool
-    manualPending: bool = False
     events: list[UpdateEvent]
     lastResult: UpdateEvent | None = None
+    manualPending: bool = False
+    manualRequest: ManualRequest | None = None
 
 
 class Instance(_WireModel):

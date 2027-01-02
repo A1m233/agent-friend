@@ -191,7 +191,7 @@ impl State {
     }
 
     fn wake_in(&self, max: Duration) -> Duration {
-        self.manual_deadline.map_or(max, |d| {
+        self.expires().map_or(max, |d| {
             max.min(d.saturating_duration_since(Instant::now()))
         })
     }
@@ -332,7 +332,8 @@ pub(super) async fn fetch(app: &AppHandle, u: &Updates, target: Candidate) {
             Ok(()) => {
                 s.ready = true;
                 s.view.downloaded = target.size;
-                let confirm = s.manual.is_none() && !s.view.auto_update;
+                let confirm =
+                    s.manual.is_none() && !s.view.auto_update && s.view.manual_request.is_none();
                 s.phase("ready", confirm.then_some("install_confirmation_required"));
             }
             Err(error) if error == CANCELLED => {
@@ -340,7 +341,7 @@ pub(super) async fn fetch(app: &AppHandle, u: &Updates, target: Candidate) {
                 s.phase("available", None);
             }
             Err(error) => {
-                s.clear_manual();
+                s.finish_manual(super::manual::ManualState::Failed, Some(&error));
                 s.suppress_download = true;
                 s.phase("failed", Some(&error));
             }

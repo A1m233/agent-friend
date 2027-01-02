@@ -1,0 +1,25 @@
+{
+  "pending": {
+    "manualPending": true,
+    "manualRequest": {
+      "id": "1234567890abcdef1234567890abcdef",
+      "version": "0.4.8",
+      "state": "awaiting_reply",
+      "reason": "delivery_pending"
+    }
+  },
+  "cancel": {
+    "action": "cancel",
+    "targetVersion": "0.4.8",
+    "requestId": "1234567890abcdef1234567890abcdef"
+  },
+  "cancelled": {
+    "manualPending": false,
+    "manualRequest": {
+      "id": "1234567890abcdef1234567890abcdef",
+      "version": "0.4.8",
+      "state": "cancelled",
+      "reason": "install_cancelled"
+    }
+  }
+}

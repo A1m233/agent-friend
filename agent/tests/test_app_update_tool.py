@@ -39,6 +39,8 @@ def test_update_provider_definitions_hide_authority_and_location() -> None:
             "status",
             "check",
             "install",
+            "cancel",
+            "resume",
             "set_auto_update",
             "set_notify",
         ]
@@ -53,6 +55,10 @@ def test_update_provider_definitions_hide_authority_and_location() -> None:
         {"action": "install", "url": "https://example.invalid"},
         {"action": "install", "targetVersion": "1.0.0"},
         {"action": "install", "enabled": True},
+        {"action": "cancel", "requestId": "0" * 32},
+        {"action": "resume", "targetVersion": "0.4.8"},
+        {"action": "resume", "enabled": False},
+        {"action": "cancel", "enabled": True},
         {"action": "status", "enabled": False},
         {"action": "check", "enabled": None},
         {"action": "set_auto_update"},
@@ -77,6 +83,8 @@ def test_reject_invalid_update_before_dispatch(invalid: dict[str, Any]) -> None:
         ("status", None),
         ("check", None),
         ("install", None),
+        ("cancel", None),
+        ("resume", None),
         ("set_auto_update", True),
         ("set_auto_update", False),
         ("set_notify", True),
@@ -91,7 +99,7 @@ def test_only_explicit_check_resolves_host_target(action: str, enabled: bool | N
     }
     tool = ManageAppUpdateTool(service)
     state = {
-        "status": "accepted" if action == "install" else "ok",
+        "status": "accepted" if action in ("install", "resume") else "ok",
         "snapshot": {"targetVersion": "0.4.8", "notes": "仅单版"},
     }
     dispatch = Mock(return_value=state)
@@ -112,6 +120,17 @@ def test_only_explicit_check_resolves_host_target(action: str, enabled: bool | N
     else:
         service.available_changes.assert_not_called()
         assert json.loads(result.text) == state
+
+
+@pytest.mark.parametrize("action", ["cancel", "resume"])
+def test_update_controls_never_borrow_authority_from_a_pending_request(action: str) -> None:
+    tool = ManageAppUpdateTool(Mock(spec=ProductInfoService))
+    dispatch = Mock()
+    tool.handler = dispatch
+    result = ToolRegistry([tool]).invoke(tool.name, {"action": action})
+    assert result.is_error and result.meta["executed"] is False
+    assert json.loads(result.text)["error"] == "app_update_not_authorized"
+    dispatch.assert_not_called()
 
 
 def test_unavailable_and_denied_updates_do_not_escalate_or_leak_host_errors() -> None:

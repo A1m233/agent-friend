@@ -6,6 +6,14 @@ interface ReleaseNotes {
   url: string | null;
 }
 
+export interface ManualUpdateRequest {
+  id: string;
+  version: string;
+  state: "awaiting_reply" | "downloading" | "waiting" | "paused" | "preparing"
+    | "installing" | "cancelled" | "expired" | "failed" | "superseded";
+  reason: string | null;
+}
+
 export interface AppUpdateSnapshot extends ReleaseNotes {
   revision: number;
   supported: boolean;
@@ -22,6 +30,7 @@ export interface AppUpdateSnapshot extends ReleaseNotes {
   autoUpdate: boolean;
   notify: boolean;
   manualPending: boolean;
+  manualRequest: ManualUpdateRequest | null;
   lastResult: (ReleaseNotes & {
     kind: "installed" | "failed";
     version: string;
@@ -33,6 +42,7 @@ export interface AppUpdateSnapshot extends ReleaseNotes {
 export type AppUpdateAction =
   | { action: "check" }
   | { action: "install" | "retry"; version: string }
+  | { action: "resume" | "cancel"; version: string; requestId: string }
   | { action: "set_auto_update" | "set_notify"; enabled: boolean };
 
 export function getAppUpdateStatus(): Promise<AppUpdateSnapshot> {
@@ -51,6 +61,15 @@ export function listenAppUpdates(receive: (snapshot: AppUpdateSnapshot) => void)
 export function canInstall(snapshot: AppUpdateSnapshot): boolean {
   return snapshot.supported && !snapshot.manualPending && !!snapshot.targetVersion && !canRetryDownload(snapshot)
     && ["available", "downloading", "ready", "waiting", "failed"].includes(snapshot.phase);
+}
+
+// A newer request can target the very same version. Only control the displayed one.
+export function canControlRequest(snapshot: AppUpdateSnapshot, action: "resume" | "cancel"): boolean {
+  const task = snapshot.manualRequest;
+  if (!snapshot.supported || !snapshot.manualPending || !task || task.version !== snapshot.targetVersion
+    || snapshot.phase === "installing") return false;
+  if (action === "resume") return task.state === "paused";
+  return ["awaiting_reply", "downloading", "waiting", "paused", "preparing"].includes(task.state);
 }
 
 const downloadReasons = {
@@ -107,6 +126,10 @@ const reasons: Record<string, string> = {
   data_maintenance_busy: "本机数据仍在使用，请稍后重试。",
   settings_unavailable: "暂时无法读取更新偏好，请稍后重试。",
   settings_lock_failed: "暂时无法读取更新偏好，请稍后重试。",
+  input_changed: "收到新消息，已暂停重启。准备好后可继续更新。",
+  reply_timeout: "等待更新回复送达超时，请重新发起更新。",
+  source_invalid: "原请求已失效，请重新发起更新。",
+  install_expired: "已超过 30 分钟，需重新发起更新。",
   install_cancelled: "本次安装已取消。",
   verification_failed: "安装包校验失败，请重新检查更新。",
   insufficient_space: "磁盘空间不足，请释放空间后重试。",
