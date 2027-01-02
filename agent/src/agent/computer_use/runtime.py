@@ -30,10 +30,10 @@ from ..tools.protocol import IMAGE_INPUT_SUPPORTED_ARG, ToolResult
 from .approval import request_approval
 from .observation import DesktopState, Observation
 from .outcomes import BatchProgress, result
-from .transport import CuaTransport, DriverError
+from .transport import CuaTransport, DriverError, DriverRefusal
 from .vendor import driver_executable
 from .win32 import list_windows
-from .windows import Frame, WindowsDriver, preflight_action
+from .windows import Frame, WindowsDriver, driver_tool, preflight_action
 
 _FOREGROUND = Lock()
 
@@ -186,7 +186,7 @@ class ComputerRuntime:
             path,
             pid=window.pid,
             window_id=window.window_id,
-            actions=frozenset(item["type"] for item in actions),
+            actions=frozenset(driver_tool(item["type"]) for item in actions),
             before_input=before_input,
             before_activate=check if foreground else None,
         ) as transport:
@@ -242,6 +242,12 @@ def _dispatch(
                 raise DriverError("target_changed")
             resolved = latest.resolve(action, frame, foreground=foreground)
             check()
-            progress.received(driver.act(frame, resolved, foreground=foreground))
+            try:
+                effect = driver.act(frame, resolved, foreground=foreground)
+            except DriverRefusal:
+                # Only this input was refused. Never restore the consumed observation.
+                progress.refused()
+                raise
+            progress.received(effect)
         check()
         return driver.observe(window, screenshot=screenshot)

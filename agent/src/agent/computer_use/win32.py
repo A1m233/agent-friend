@@ -154,18 +154,21 @@ def verify_foreground(window: Window, points: tuple[tuple[int, int], ...]) -> No
     # DPI-virtualized worker. Match the driver for the hit test, then restore.
     set_dpi = api.thread_dpi
     if set_dpi is None:
-        raise DriverError("foreground_unavailable")
+        raise DriverError("hit_test_unavailable")
     previous = set_dpi(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
     if not previous:
-        raise DriverError("foreground_unavailable")
+        raise DriverError("hit_test_unavailable")
     try:
         for x, y in points:
             hit = api.hit_test(w.POINT(x, y))
-            if not hit or api.ancestor(hit, 2) != hwnd:  # GA_ROOT, not GA_ROOTOWNER
-                raise DriverError("foreground_unavailable")
+            root = api.ancestor(hit, 2) if hit else None  # GA_ROOT, not GA_ROOTOWNER
+            if not root:
+                raise DriverError("hit_test_unavailable")
+            if root != hwnd:
+                raise DriverError("target_occluded")
     finally:
         if not set_dpi(previous):
-            raise DriverError("foreground_unavailable")
+            raise DriverError("hit_test_unavailable")
 
 
 def physical_bounds(window: Window) -> tuple[int, int, int, int]:
@@ -173,5 +176,5 @@ def physical_bounds(window: Window) -> tuple[int, int, int, int]:
     rect = w.RECT()
     status = _api_set().dwm_attribute(window.window_id, 9, ctypes.byref(rect), ctypes.sizeof(rect))
     if status != 0 or rect.right <= rect.left or rect.bottom <= rect.top:
-        raise DriverError("foreground_unavailable")
+        raise DriverError("hit_test_unavailable")
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top

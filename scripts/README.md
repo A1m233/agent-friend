@@ -318,6 +318,11 @@ Python通知代码调整后可显式执行 `restart-bridge`，复用前端的 `r
 
 Windows x64 打包按 [Cua Driver 锁文件](package/vendor/cua_driver.lock.json) 校验官方归档、MIT 许可和第三方声明。仅将固定的驱动主程序、声明和锁文件放入 `runtime/vendor/cua-driver`，不注册系统服务。冻结 doctor 在本地启动该程序，验证 MCP 握手、版本和必需工具清单，不读取用户窗口或发出桌面输入。
 
+验证 Windows 实际投递时，先将 `AGENT_FRIEND_EXECUTION_ENVIRONMENT_ROOT` 指向 `execution-environment` 准备好的根目录。以下开关相互独立，限本次测试进程使用。
+
+- 后台专项设 `AGENT_FRIEND_RUN_COMPUTER_SMOKE=1`，运行 `.\scripts\test\run.ps1 agent/tests/test_computer_windows_smoke.py`。使用非活动私有桌面。
+- 前台专项设 `AGENT_FRIEND_RUN_COMPUTER_FOREGROUND_SMOKE=1`，运行 `.\scripts\test\run.ps1 agent/tests/test_computer_foreground_smoke.py`。会移动真实鼠标、发送按键并切换测试窗口。只在获准使用的空闲、已解锁桌面上单独执行。
+
 ## ⚠️ Windows PowerShell 第一次运行
 
 `package/` 的 runtime doctor 同时执行离线沙箱恢复故障注入，验证有界续接与未知启动结果不重放；该注入本身不提权、不调用 LLM。

@@ -25,7 +25,8 @@ _HINTS = {
     "images_unsupported": "当前请求无法接收图片，请只读控件。纯视觉目标无法定位。",
     "window_blocked": "窗口不可用或弹窗变化，请列出窗口并核对。",
     "foreground_busy": "其他任务正在使用前台，请等其释放后重新观察。",
-    "foreground_unavailable": "目标未取得前台或已被遮挡。停止前台操作，待窗口可用后重新观察。",
+    "target_occluded": "目标位置被其他窗口遮挡，本次动作未执行。请重新观察目标窗口，确认遮挡解除后再操作。",
+    "foreground_unavailable": "未能确认目标窗口处于前台。停止前台操作，重新观察后再决定是否继续。",
     "background_unavailable": "后台无法执行该操作。先核实当前结果，确需前台时提前告知用户。",
     "approval_denied": "用户或当前策略未允许该操作，停止相关操作。",
     "approval_changed": "授权已失效，停止相关操作。",
@@ -68,6 +69,10 @@ class BatchProgress:
         with self._lock:
             self._pending = False
             self._effects.append(effect)
+
+    def refused(self) -> None:
+        with self._lock:
+            self._pending = False
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

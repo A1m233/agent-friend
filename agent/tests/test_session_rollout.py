@@ -14,6 +14,8 @@ from typing import Any, ClassVar, cast
 from unittest.mock import create_autospec
 
 import pytest
+from agent.computer_use.outcomes import BatchProgress
+from agent.conversation_events import ToolCallResult
 from agent.messages import Message
 from agent.sessions import (
     CacheEnvelopeState,
@@ -1218,6 +1220,73 @@ def test_tool_transaction_restores_in_order_without_reinvoking_tool(tmp_path: Pa
     assert restarted_llm.received[0][: len(previous_wire)] == previous_wire
     roles = [item.get("role") for item in restarted_llm.received[0]]
     assert roles.index("assistant") < roles.index("tool")
+
+
+@pytest.mark.parametrize(
+    ("total", "confirmed", "code", "unknown_index", "unattempted", "executed"),
+    [
+        (1, 0, "target_occluded", None, 1, False),
+        (2, 0, "driver_disconnected", 1, 1, "unknown"),
+        (3, 1, "target_occluded", None, 2, "unknown"),
+        (3, 1, "driver_disconnected", 2, 1, "unknown"),
+    ],
+)
+def test_computer_failure_survives_cold_restart_without_replaying_batch(
+    tmp_path: Path,
+    total: int,
+    confirmed: int,
+    code: str,
+    unknown_index: int | None,
+    unattempted: int,
+    executed: bool | str,
+) -> None:
+    class ComputerBatch(_CountingEcho):
+        def invoke(self, args: dict[str, Any]) -> ToolResult:
+            self.invocations += 1
+            progress = BatchProgress(total)
+            for _ in range(confirmed):
+                progress.received("confirmed")
+            if code == "driver_disconnected":
+                progress.sending()
+            return progress.failure(code)
+
+    tool = ComputerBatch()
+    registry = ToolRegistry([tool])
+    first = _manager(tmp_path, _ToolLoopLLM(), registry=registry)
+    try:
+        sid = _create(first)
+        conversation = first.start_conversation(first.open(sid))
+        stream = list(conversation.stream("run the batch", surface=DESKTOP_CHAT_SURFACE))
+        (live,) = [event for event in stream if isinstance(event, ToolCallResult)]
+        assert live.executed == executed and live.error_code == code
+        assert tool.invocations == 1
+    finally:
+        first.close()
+
+    llm = _RecordingLLM()
+    restarted = _manager(tmp_path, llm, registry=registry)
+    try:
+        conversation = restarted.start_conversation(_open_cached(restarted, sid))
+        list(conversation.stream("continue", surface=DESKTOP_CHAT_SURFACE))
+    finally:
+        restarted.close()
+
+    assert tool.invocations == 1
+    events = JsonlSessionStore(tmp_path / "sessions").load(sid).events
+    (result,) = [event.payload for event in events if event.type == "tool_call_result"]
+    assert result["is_error"] is True
+    assert result["executed"] == executed
+    assert result["error_code"] == code
+    (receipt,) = [item for item in llm.received[0] if item["role"] == "tool"]
+    assert receipt["tool_call_id"] == "call-1"
+    assert receipt["content"] == result["content"]
+    body = json.loads(receipt["content"])
+    assert body["code"] == code
+    assert body["status"] == ("failed" if executed is False else "interrupted")
+    assert body["sent_count"] == confirmed
+    assert body["effects"] == ["confirmed"] * confirmed
+    assert body["unknown_index"] == unknown_index
+    assert body["unattempted_count"] == unattempted
 
 
 def test_cancelled_tool_result_and_turn_marker_restore_before_followup(tmp_path: Path) -> None:

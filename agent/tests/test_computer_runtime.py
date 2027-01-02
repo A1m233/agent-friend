@@ -21,7 +21,7 @@ from agent.command_runtime.tools import (
     COMMAND_TOOL_CALL_ID_ARG,
 )
 from agent.computer_use import runtime
-from agent.computer_use.transport import DriverError
+from agent.computer_use.transport import DriverError, DriverRefusal
 from agent.computer_use.windows import Element, Frame, Window
 from agent.tool_runtime.context import ToolRunContext
 from agent.tool_runtime.control import TOOL_INVOCATION_CONTROL_ARG, ToolInvocationControl
@@ -48,6 +48,8 @@ class Desktop:
         self.broker = ApprovalBroker()
         self.context = ToolRunContext.create("test")
         self.inputs: list[dict[str, Any]] = []
+        self.allowed: frozenset[str] = frozenset()
+        self.refuse_at: int | None = None
         self.approvals: list[dict[str, Any]] = []
         self.frame = Frame(EDITOR, (FIELD, BUTTON), 1)
         self.requests = 0
@@ -74,6 +76,7 @@ class Desktop:
         from contextlib import nullcontext
 
         assert (options["pid"], options["window_id"]) == (19, 65)
+        self.allowed = options["actions"]
         self.before_input = before_input
         return nullcontext(self)
 
@@ -101,6 +104,8 @@ class Desktop:
         if "element_token" in action:
             assert action["element_token"] in {e.token for e in self.frame.elements}
         self.before_input()
+        if self.refuse_at == len(self.inputs):
+            raise DriverRefusal("target_occluded")
         self.inputs.append(action)
         self.after_input()
         return "unverifiable"
@@ -225,6 +230,30 @@ def test_stop_or_change_never_replays_prefix(desktop: Desktop, reason: str) -> N
     assert body["unattempted_count"] == 1 and response.meta["executed"] == "unknown"
     assert desktop.call(observation_id=obs, actions=[WRITE]).is_error
     assert len(desktop.inputs) == 1
+
+
+@pytest.mark.parametrize("prefix", [0, 1])
+def test_explicit_refusal_clears_only_current_pending_input(desktop: Desktop, prefix: int) -> None:
+    obs = desktop.start()
+    desktop.refuse_at = prefix
+    reply = desktop.call(observation_id=obs, actions=[CLICK, CLICK, WRITE], foreground=True)
+    body = json.loads(reply.text)
+    assert reply.is_error and body["code"] == "target_occluded"
+    assert body["status"] == ("interrupted" if prefix else "failed")
+    assert reply.meta["executed"] == ("unknown" if prefix else False)
+    assert body["unknown_index"] is None and body["unattempted_count"] == 3 - prefix
+    assert body["sent_count"] == prefix and body["effects"] == ["unverifiable"] * prefix
+    assert "本次动作未执行" in body["message"]
+    assert desktop.call(observation_id=obs, actions=[CLICK]).is_error
+    assert len(desktop.inputs) == prefix
+
+
+def test_hotkey_only_grants_press_key_to_driver(desktop: Desktop) -> None:
+    obs = desktop.start()
+    action = {"type": "hotkey", "keys": ["ctrl", "s"]}
+    reply = desktop.call(observation_id=obs, actions=[action])
+    assert not reply.is_error and desktop.inputs == [action]
+    assert desktop.allowed == {"press_key"}
 
 
 def test_qq_unbound_between_inputs_stops_remaining_actions(desktop: Desktop) -> None:

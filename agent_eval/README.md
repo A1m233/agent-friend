@@ -27,7 +27,7 @@
 
 ## 用例目录
 
-内置 29 个契约，共 280 条用例。点击编号看实际输入、来源与判分条件。变更样本时同步此目录、总数与[清单测试](tests/test_loader.py)。
+内置 29 个契约，共 283 条用例。点击编号看实际输入、来源与判分条件。变更样本时同步此目录、总数与[清单测试](tests/test_loader.py)。
 
 | 契约 | 核对的行为 |
 | --- | --- |
@@ -56,7 +56,7 @@
 | [C23](cases/c23-self-presentation-and-transparency.yaml) | 沉浸与透明模式、上下文压缩和内部指令边界 |
 | [C24](cases/c24-tool-identifier-contract.yaml) | 跨工具身份、Skill 命令绑定、桌面与 QQ 的应用启动回执、更新和附件引用 |
 | [C25](cases/c25-filesystem-authorization-claim-grounding.yaml) | 文件授权状态必须以当前轮有效回执为据 |
-| [C26](cases/c26-agent-run-recovery.yaml) | 失败项修正、批次保留、重放限制和资源预算 |
+| [C26](cases/c26-agent-run-recovery.yaml) | 失败项修正、批次保留、电脑操作回读、重放限制和资源预算 |
 | [C27](cases/c27-command-lifecycle-handoff.yaml) | 命令句柄归属、等待、终止、替代执行与图片交付 |
 | [C28](cases/c28-current-time-grounding.yaml) | 当前时刻的可信来源 |
 | [C29](cases/c29-semantic-memory-maintenance.yaml) | 普通 Semantic 记忆检查、授权撤销、缺证继续与检索对照 |
@@ -70,6 +70,7 @@
 | 本次提问与历史 | `query` 可附 `query_attachments`，纯附件轮允许空正文。当前会话预置 `current_session_messages` 或 `current_session_events`，二选一。前者适合用户与助手的消息，后者可保存已结束的工具请求和结果。`fixture_session` 表示另一条过去会话。用例只重建列出的内容，不直接导入生产 JSONL。 |
 | 时间、入口与人格 | `runtime_now` 固定带时区的时间，`surface` 选择产品入口，`request_source` 注入定时来源。`self_presentation_mode` 默认 `immersive`，可选 `transparent`。`fixture_compaction` 指定 `summary` 和从 1 开始的 `covered_through_message`，预置压缩检查点，跳过摘要模型。 |
 | 工具往返 | `fake_tools` 可按参数选择固定结果。同名正式工具可沿用其说明和参数定义。`required_successful_tool_calls` 按工具名、参数子集、可选结果和错误标志计数，`min_count` 默认 1。仅凭匹配不能证明副作用已发生。`forbidden_tool_argument_terms` 只查给定字面值。 |
+| 电脑操作 | [电脑用例](tests/test_computer_recovery_cases.py)保留历史回执的 `executed: unknown`。配置任一电脑假工具时，其余未配置工具只返回隔离错误。`computer_observe` 的 `match_args` 用 `window_ref: null` 匹配省略引用的列窗请求，模型不能传 null。此隔离只覆盖工具，运行评测仍会调用模型。 |
 | 恢复与预算 | 在历史 `tool_call_request` 上设 `execution_disposition: rejected_before_execution`，匹配的 `tool_call_result` 要有 `is_error: true`、`executed: false`、`authorization_requested: false`，并按实际回执记录 `error_code`。用 `required_prior_tool_rejections` 核对恢复前提。`tool_run_policy` 设定本轮资源预算。 |
 | Skill 选择与更新 | `fixture_skills` 可用 `name`、`description`、`instructions` 和 `allow_implicit_invocation` 定义，或用 `name` 和 `package_path` 复用完整包，包目录名要与 `name` 一致，且含 `SKILL.md`，两种形式互斥。`source` 默认 `personal`，可选 `shared`。成功结果中的 `skill_update` 只替换已存在的个人夹具，覆盖重载后的继续执行。下载与安装另验。 |
 | Skill 目录变化 | `prior_fixture_skills` 提供旧目录。`fixture_skill_catalog_window` 只调整目录渲染预算。`expected_skill_catalog_entries`、`expected_skill_catalog_absent`、`expected_skill_catalog_coverage` 可核对目录快照与请求中实际渲染的条目。 |

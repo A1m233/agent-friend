@@ -199,7 +199,9 @@ def test_refuse_invalid_observation(
         driver.observe(WINDOW, screenshot=False)
 
 
-def test_match_the_attached_image_not_the_desktop(driver: WindowsDriver, call: Mock) -> None:
+def test_match_the_attached_image_not_the_desktop(
+    driver: WindowsDriver, call: Mock, native: Mock
+) -> None:
     call.side_effect = [DriverReply(_state()), _pixels(), DriverReply({"effect": "confirmed"})]
     text_frame = driver.observe(WINDOW, screenshot=False)
     frame = driver.observe(WINDOW, screenshot=True)
@@ -208,6 +210,8 @@ def test_match_the_attached_image_not_the_desktop(driver: WindowsDriver, call: M
     assert (frame.width, frame.height) == (10, 6)
     action = {"type": "click", "x": 9, "y": 5, "button": "left", "count": 2}
     assert driver.act(frame, action, foreground=True) == "confirmed"
+    native.hit_test.assert_not_called()
+    native.dwm_attribute.assert_not_called()
     call.assert_called_with(
         "click",
         {
@@ -222,6 +226,14 @@ def test_match_the_attached_image_not_the_desktop(driver: WindowsDriver, call: M
             "count": 2,
         },
     )
+
+
+def test_no_legacy_click_fallback_without_capture_id(driver: WindowsDriver, call: Mock) -> None:
+    call.return_value = _pixels()
+    frame = replace(driver.observe(WINDOW, screenshot=True), capture_id="")
+    with pytest.raises(DriverError, match="screenshot_unavailable"):
+        driver.act(frame, {"type": "click", "x": 1, "y": 1}, foreground=True)
+    assert call.call_count == 1
 
 
 def test_missing_or_mismatched_image_is_not_a_pixel_reference(
@@ -245,7 +257,7 @@ def test_missing_or_mismatched_image_is_not_a_pixel_reference(
         {"type": "click", "element_token": TOKEN},
         {"type": "type_text", "element_token": TOKEN, "text": "春天 AF 206"},
         {"type": "press_key", "key": "return"},
-        {"type": "hotkey", "keys": ["ctrl", "s"]},
+        {"type": "hotkey", "keys": ["Control", "SHIFT", "s"]},
         {"type": "drag", "from_x": 0, "from_y": 0, "to_x": 9, "to_y": 5},
         {"type": "scroll", "direction": "down", "amount": 3},
     ],
@@ -259,8 +271,12 @@ def test_forward_one_action_without_retry(
     forwarded = {k: v for k, v in action.items() if k != "type"}
     if action["type"] == "type_text":
         forwarded["literal"] = True
+    elif action["type"] == "hotkey":
+        forwarded = {"key": "s", "modifiers": ["ctrl", "shift"]}
+    elif action["type"] == "drag":
+        forwarded["capture_id"] = "shot"
     call.assert_called_with(
-        action["type"],
+        "press_key" if action["type"] == "hotkey" else action["type"],
         {
             "pid": WINDOW.pid,
             "window_id": WINDOW.window_id,
@@ -353,9 +369,12 @@ def test_preflight_rejects_lossy_or_ambiguous_inputs(action: dict[str, Any]) -> 
 def _activation(**extra: Any) -> DriverReply:
     return DriverReply(
         {
-            "landed_on_target": True,
-            "target_hwnd": hex(WINDOW.window_id),
-            "now_fg_hwnd": hex(WINDOW.window_id),
+            "status": "activated",
+            "activated": True,
+            "pid": WINDOW.pid,
+            "window_id": WINDOW.window_id,
+            "front_window_id": WINDOW.window_id,
+            "exact_window_effect": {"verified": True},
             **extra,
         }
     )
@@ -389,7 +408,18 @@ def test_initial_focus_needs_no_activation_and_must_not_be_reclaimed(
 
 @pytest.mark.parametrize(
     "failure",
-    ["minimized", "minimized_after", "denied", "unconfirmed", "missing", "wrong", "redirected"],
+    [
+        "minimized",
+        "minimized_after",
+        "denied",
+        "unconfirmed",
+        "missing",
+        "wrong",
+        "redirected",
+        "wrong_pid",
+        "unverified",
+        "failed",
+    ],
 )
 def test_unavailable_foreground_does_not_send_input(
     failure: str, native: Mock, driver: WindowsDriver, call: Mock
@@ -398,9 +428,12 @@ def test_unavailable_foreground_does_not_send_input(
     native.iconic.side_effect = [failure == "minimized", failure == "minimized_after"]
     call.return_value = {
         "missing": DriverReply({}),
-        "wrong": _activation(target_hwnd="0x2a"),
-        "redirected": _activation(now_fg_hwnd="0x2a"),
-        "denied": _activation(landed_on_target=False),
+        "wrong": _activation(window_id=42),
+        "redirected": _activation(front_window_id=42),
+        "denied": _activation(activated=False),
+        "wrong_pid": _activation(pid=42),
+        "unverified": _activation(exact_window_effect={"verified": False}),
+        "failed": _activation(status="failed"),
     }.get(failure, _activation())
     with pytest.raises(DriverError, match="foreground_unavailable"):
         driver.activate(WINDOW)
@@ -426,10 +459,9 @@ def test_process_identity_rechecked_after_activation(
             {"type": "scroll", "direction": "down", "amount": 1, "x": 7, "y": 4},
             [(-86, 108)],
         ),
-        ({"type": "click", "x": 1, "y": 1}, [(-98, 102)]),
         (
             {"type": "drag", "from_x": 0, "from_y": 0, "to_x": 9, "to_y": 5},
-            [(-100, 100), (-82, 110)],
+            [(-82, 110)],
         ),
     ],
 )
@@ -447,6 +479,22 @@ def test_foreground_verifies_physical_target_not_dpi_virtualized_point(
     assert [(p.x, p.y) for p in received] == points
     native.ancestor.assert_called_with(7, 2)
     assert call.call_args.args[1].get("x") == action.get("x")
+    bound = "x" in action or action["type"] == "drag"
+    assert call.call_args.args[1].get("capture_id") == ("shot" if bound else None)
+
+
+def test_wheel_scales_axes_independently_before_truncating(
+    native: Mock, driver: WindowsDriver, call: Mock
+) -> None:
+    call.side_effect = [_pixels(), DriverReply({"effect": "unverifiable"})]
+    frame = replace(driver.observe(WINDOW, screenshot=True), width=7, height=4)
+    driver.act(
+        frame,
+        {"type": "scroll", "direction": "down", "amount": 1, "x": 2, "y": 3},
+        foreground=True,
+    )
+    point = native.hit_test.call_args.args[0]
+    assert (point.x, point.y) == (-95, 109)
 
 
 @pytest.mark.parametrize("failure", ["covered", "miss", "moved", "no_bounds", "wrong_root"])
@@ -467,7 +515,8 @@ def test_foreground_scroll_fails_closed_on_uncertain_target(
     call.return_value = reply
     frame = driver.observe(WINDOW, screenshot=True)
     action = {"type": "scroll", "direction": "down", "amount": 1, "x": 2, "y": 2}
-    with pytest.raises(DriverError, match="foreground_unavailable"):
+    code = {"covered": "target_occluded", "moved": "stale_pixels", "no_bounds": "stale_pixels"}
+    with pytest.raises(DriverError, match=code.get(failure, "hit_test_unavailable")):
         driver.act(frame, action, foreground=True)
     assert call.call_count == 1
 
@@ -510,7 +559,7 @@ def test_hit_testing_uses_per_monitor_dpi_and_restores_thread_context(
     native.hit_test.side_effect = hit
     if covered:
         native.ancestor.return_value = 42
-        with pytest.raises(DriverError, match="foreground_unavailable"):
+        with pytest.raises(DriverError, match="target_occluded"):
             win32.verify_foreground(WINDOW, ((1469, 667),))
     else:
         win32.verify_foreground(WINDOW, ((1469, 667),))
@@ -529,8 +578,8 @@ def test_thread_dpi_failures_block_pointer_input(
         native.thread_dpi = None
     else:
         native.thread_dpi.side_effect = [None] if failure == "switch" else [33, None]
-    with pytest.raises(DriverError, match="foreground_unavailable"):
-        driver.act(frame, {"type": "click", "x": 1, "y": 1}, foreground=True)
+    with pytest.raises(DriverError, match="hit_test_unavailable"):
+        driver.act(frame, {"type": "scroll", "amount": 1, "direction": "up"}, foreground=True)
     assert native.hit_test.call_count == int(failure == "restore")
     assert call.call_count == 1
 

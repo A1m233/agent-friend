@@ -215,7 +215,7 @@ class ToolCallResult(ConversationEventContext):
     tool_name: str = ""
     text: str = ""
     is_error: bool = False
-    executed: bool = True
+    executed: bool | Literal["unknown"] = True
     authorization_requested: bool = False
     error_code: str = ""
     duration_seconds: float = 0.0

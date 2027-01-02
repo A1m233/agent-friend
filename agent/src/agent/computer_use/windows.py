@@ -10,7 +10,7 @@ from ..image_reading.service import validate_image
 from .transport import CuaTransport, DriverError, DriverReply
 from .win32 import Window, is_foreground, physical_bounds, verify_foreground, verify_window
 
-__all__ = ["Element", "Frame", "Window", "WindowsDriver", "preflight_action"]
+__all__ = ["Element", "Frame", "Window", "WindowsDriver", "driver_tool", "preflight_action"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,32 +273,26 @@ def _check_point(frame: Frame, x: object, y: object) -> None:
         raise DriverError("invalid_action")
 
 
+def driver_tool(name: str) -> str:
+    return "press_key" if name == "hotkey" else name
+
+
 def _physical_points(frame: Frame, name: str, args: dict[str, Any]) -> tuple[tuple[int, int], ...]:
-    """Mirror the pinned driver's screen hit points, without rescaling its input arguments."""
-    if name == "scroll" and "x" not in args:
-        # The driver's fallback wheel path uses the native window center.
-        left, top, width, height = physical_bounds(frame.window)
-        return ((left + width // 2, top + height // 2),)
-    if "x" not in args and name != "drag":
-        # A foreground element click is centered and checked for coverage by Cua.
+    """Cua checks clicks and drag starts itself, including transient occlusion."""
+    if name not in ("scroll", "drag"):
         return ()
     left, top, width, height = physical_bounds(frame.window)
-    # Pixel actions use the DWM frame cropped by one physical pixel on each side.
-    # An unexpected mapping or movement invalidates the observation before dispatch.
+    if name == "scroll" and "x" not in args:
+        return ((left + width // 2, top + height // 2),)
+    # Refuse movement or an unfamiliar crop. With capture_id Cua scales each
+    # axis independently and truncates before adding the physical origin.
     if frame.window_bounds != (left + 1, top + 1, width - 2, height - 2):
-        raise DriverError("foreground_unavailable")
+        raise DriverError("stale_pixels")
     origin_x, origin_y, native_w, native_h = frame.window_bounds
-    scale = native_w / frame.width
-    if name == "click" and frame.capture_id:
-        # Capture admission rounds each axis separately. The legacy pixel path
-        # uses the width ratio for both axes and truncates, including scroll/drag.
-        x = int(args["x"] * scale + 0.5)
-        y = int(args["y"] * (native_h / frame.height) + 0.5)
-        return ((origin_x + x, origin_y + y),)
-    return tuple(
-        (origin_x + int(args[p + "x"] * scale), origin_y + int(args[p + "y"] * scale))
-        for p in (("from_", "to_") if name == "drag" else ("",))
-    )
+    prefix = "to_" if name == "drag" else ""
+    x = int(args[prefix + "x"] * (native_w / frame.width))
+    y = int(args[prefix + "y"] * (native_h / frame.height))
+    return ((origin_x + x, origin_y + y),)
 
 
 class WindowsDriver:
@@ -322,11 +316,15 @@ class WindowsDriver:
         if not first:
             raise DriverError("foreground_unavailable")
         reply = self.transport.call("bring_to_front", target).data
-        hwnd = hex(window.window_id)
+        exact = reply.get("exact_window_effect")
         if (
-            reply.get("landed_on_target") is not True
-            or reply.get("target_hwnd") != hwnd
-            or reply.get("now_fg_hwnd") != hwnd
+            reply.get("status") != "activated"
+            or reply.get("activated") is not True
+            or reply.get("pid") != window.pid
+            or reply.get("window_id") != window.window_id
+            or reply.get("front_window_id") != window.window_id
+            or not isinstance(exact, dict)
+            or exact.get("verified") is not True
         ):
             raise DriverError("foreground_unavailable")
         verify_window(window, for_input=True)
@@ -359,11 +357,17 @@ class WindowsDriver:
             _check_point(frame, args.get("to_x"), args.get("to_y"))
         elif "x" in args or "y" in args:
             _check_point(frame, args.get("x"), args.get("y"))
-            if name == "click" and frame.capture_id:
-                args["capture_id"] = frame.capture_id
             if name == "scroll" and not foreground:
-                # The driver's background WM_VSCROLL ignores the requested point.
+                # Point-specific background delivery isn't guaranteed across apps.
                 raise DriverError("background_unavailable")
+        if name == "drag" or "x" in args:
+            if not frame.capture_id:
+                raise DriverError("screenshot_unavailable")
+            args["capture_id"] = frame.capture_id
+        if name == "hotkey":
+            keys = args.pop("keys")
+            args["key"] = keys[-1]
+            args["modifiers"] = [_MODIFIERS[key.lower()] for key in keys[:-1]]
         if name == "type_text":
             args["literal"] = True
         args.update(self._target(frame.window, for_input=True))
@@ -373,7 +377,7 @@ class WindowsDriver:
         )
         if foreground:
             verify_foreground(frame.window, _physical_points(frame, name, args))
-        reply = self.transport.call(name, args)
+        reply = self.transport.call(driver_tool(name), args)
         effect = reply.data.get("effect")
         if effect == "refused":
             raise DriverError("driver_rejected")

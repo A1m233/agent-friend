@@ -41,7 +41,9 @@
 
 [电脑工具][computer-tools]用本次运行内的窗口引用找到目标。查看控件或截图后，动作工具可以提交一个或多个已确定的输入。宿主校验整批，再把目标、前后台方式和动作明细交给审批中心。选择本次任务允许时，[授权范围][computer-approval]限于同一会话和运行、同一应用实例及已允许的操作类别和能力。前台占用和截图不能靠后台纯文本授权获得。列出窗口和自动审查转人工不提供任务内复用。
 
-获准后[执行器][computer-runtime]重新定位目标，逐项核对授权和停止状态。派发会消耗旧观察，批次末尾回读。中断记录区分已返回回执的前缀、可能已经发出的当前项和未尝试的后缀。回执不能证明目标达成，恢复时先核实界面。可用[批次回归][computer-tests]与[隔离桌面实测][computer-smoke]核对。
+获准后[执行器][computer-runtime]重新定位目标，逐项核对授权和停止状态。后台操作不升级为前台。前台批次至多申请激活一次，失焦后停止。[Windows 适配层][computer-windows]将坐标绑定到本次截图，由 Cua 检查点击和拖拽起点，允许短暂遮挡自行消失。滚轮落点及拖拽终点仍由宿主检查。组合键沿用原动作审批，仅在交给驱动时转换为带修饰键的按键。
+
+派发会消耗旧观察，批次末尾回读。中断时保留已收到回执的前缀。驱动明确拒绝且确认未投递时，当前项计入未执行范围。断联、部分输入或回执矛盾时，当前项标为效果未知，后续输入停止。恢复时先核实界面，不重放整批。可用[批次回归][computer-tests]、[隔离桌面实测][computer-smoke]和[前台接收窗口计数][computer-foreground]核对。
 
 [文件审批][file-route]可以只批准部分权限。[文件访问工具][py:RequestFilesystemAccessTool.invoke]将获准范围写入本次工具上下文，后续写入仍须匹配目标和权限。批量操作要逐项核对[授权动作与文件结果][workspace]，部分文件可能已成功。
 
@@ -96,6 +98,8 @@
 [computer-approval]: ../../../agent/src/agent/computer_use/approval.py
 [computer-tests]: ../../../agent/tests/test_computer_runtime.py
 [computer-smoke]: ../../../agent/tests/test_computer_windows_smoke.py
+[computer-windows]: ../../../agent/src/agent/computer_use/windows.py
+[computer-foreground]: ../../../agent/tests/test_computer_foreground_smoke.py
 [py:AutomaticApprovals.reauthorize]: ../../../agent/src/agent/approvals/automatic.py
 [file-route]: ../../../agent_bridge/src/agent_bridge/routes/filesystem.py
 [py:RequestFilesystemAccessTool.invoke]: ../../../agent/src/agent/filesystem/tools.py

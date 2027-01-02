@@ -477,8 +477,8 @@ def _parse_current_session_events(
                 raise ValueError(f"{item_label}.content 必须是字符串")
             is_error = _bool(event.get("is_error"), label=f"{item_label}.is_error")
             executed = event.get("executed", True)
-            if not isinstance(executed, bool):
-                raise ValueError(f"{item_label}.executed 必须是 bool")
+            if not isinstance(executed, bool) and executed != "unknown":
+                raise ValueError(f"{item_label}.executed 必须是 bool 或 unknown")
             authorization_requested = _bool(
                 event.get("authorization_requested"),
                 label=f"{item_label}.authorization_requested",

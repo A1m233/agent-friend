@@ -25,6 +25,7 @@ from agent.command_runtime.tools import (
 )
 from agent.system_prompt import InteractionSurfaceId
 from agent.tool_runtime import ToolRunContext, ToolRunPolicy
+from agent.tools.builtin.computer_use.tool import ComputerActTool, ComputerObserveTool
 from agent.tools.builtin.skills import SkillReadTool
 from agent.tools.builtin.social_platforms import SocialReadTool, SocialSearchTool
 from agent.tools.builtin.social_platforms.bilibili_interactions.tool import (
@@ -96,6 +97,11 @@ from .schema import (
 )
 
 ResolveAttachments = Callable[[list[FixtureAttachment]], list[AttachmentRef]]
+
+_COMPUTER_TOOLS: dict[str, type[ComputerObserveTool] | type[ComputerActTool]] = {
+    ComputerObserveTool.name: ComputerObserveTool,
+    ComputerActTool.name: ComputerActTool,
+}
 
 _CATALOG_ENTRY_RE = re.compile(
     r"^- (?P<name>[a-z0-9]+(?:-[a-z0-9]+)*): .*?"
@@ -334,6 +340,10 @@ class _FixtureTool:
         if template is not None:
             self.description = template.description
             self.parameters_schema = template.parameters_schema
+        elif fixture.name in _COMPUTER_TOOLS:
+            definition = _COMPUTER_TOOLS[fixture.name]
+            self.description = definition.description
+            self.parameters_schema = definition.parameters_schema
         elif fixture.name == "web_search":
             self.description = WebSearchTool.description
             self.parameters_schema = WebSearchTool.parameters_schema
@@ -404,6 +414,10 @@ class _FixtureTool:
     def invoke(self, args: dict[str, Any]) -> ToolResult:
         selected: FakeTool | FakeToolResponse = self._fixture
         if self._fixture.responses:
+            if self.name == ComputerObserveTool.name:
+                # Match discovery without prescribing the caller's reason. A null
+                # window_ref is a fixture marker only, never a valid wire argument.
+                args = {"window_ref": None, "screenshot": False, **args}
             matches = [
                 response
                 for response in self._fixture.responses
@@ -497,15 +511,16 @@ def _build_manager(
         memory_maintenance=memory_maintenance,
         approval_broker=approval_broker,
     )
-    if memory_maintenance is not None:
+    computer_fixture = any(tool.name in _COMPUTER_TOOLS for tool in fake_tools or ())
+    if memory_maintenance is not None or computer_fixture:
         from .maintenance_fixture import LOCAL_TOOL_NAMES
 
-        # Preserve the production catalog while keeping this fixture offline.
-        # Maintenance, Skill reading and conversation search use real services.
+        # Preserve the catalog but never let a desktop fixture fall back to a
+        # real tool (including a shell command) when a call goes off script.
         registry = ToolRegistry(
             [
                 tool
-                if tool.name in LOCAL_TOOL_NAMES
+                if not computer_fixture and tool.name in LOCAL_TOOL_NAMES
                 else cast(
                     Any,
                     _FixtureTool(

@@ -49,7 +49,7 @@ class FixtureToolCallResult:
     tool_name: str
     content: str
     is_error: bool = False
-    executed: bool = True
+    executed: bool | Literal["unknown"] = True
     authorization_requested: bool = False
     error_code: str = ""
 
@@ -253,7 +253,7 @@ class ToolCallTrace:
     result_text: str
     is_error: bool
     duration_seconds: float | None = None
-    executed: bool | None = None
+    executed: bool | Literal["unknown"] | None = None
     authorization_requested: bool | None = None
     error_code: str = ""
 
