@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { drivePetTicker, isDrivenTicker, isPetDrawable, notifyPetDrag, subscribePetDrawable } from "./index";
+import { startDprSync } from "@/pages/pet/dprSync";
+import { capturePetRenderSync, getPetRenderRevision, subscribePetRenderEpoch } from "./drawable";
 
 type State = { revision: number; drawable: boolean };
 type Settings = { petFrameRateLimit: number };
@@ -83,6 +85,198 @@ afterEach(() => {
 });
 
 describe("pet application clock", () => {
+  it("repairs missed startup, pause and resume events on existing window round trips", async () => {
+    shell.invoke.mockResolvedValue({ revision: 0, drawable: false });
+    const cursor = vi.fn();
+    cleanup.push(subscribePetDrawable(cursor));
+    const original = fixture();
+    let state: State | null = null;
+    const send = vi.fn(async (_dpr: number, _version: unknown, _applied?: number) => state);
+    cleanup.push(startDprSync(() => 1.25, send));
+    await vi.advanceTimersByTimeAsync(0);
+    original.dispose();
+    const { frames, onFrame } = fixture();
+    present(75);
+    state = { revision: 1, drawable: true };
+    await vi.advanceTimersByTimeAsync(1925);
+    now = 2000;
+    present(2001);
+    expect(frames).toEqual([2001]);
+    state = { revision: 2, drawable: false };
+    await vi.advanceTimersByTimeAsync(2000);
+    now = 4001;
+    present(4002);
+    expect(callbacks.size).toBe(0);
+    expect(frames).toEqual([2001]);
+    state = { revision: 3, drawable: true };
+    await vi.advanceTimersByTimeAsync(2000);
+    now = 6002;
+    present(6003);
+    expect(onFrame).toHaveBeenLastCalledWith(1000 / 60);
+    expect(frames).toEqual([2001, 6003]);
+    expect(cursor.mock.calls.flat()).toEqual([false, true, false, true]);
+    expect(send.mock.calls.map(call => call[2])).toEqual([undefined, undefined, 1, 2]);
+    expect(shell.invoke).toHaveBeenCalledOnce();
+  });
+
+  it("does not let late replies from an old page, effect or render revision resume a hidden pet", async () => {
+    const { dispose } = fixture();
+    await vi.advanceTimersByTimeAsync(0);
+    const old = capturePetRenderSync()!;
+    dispose();
+    const { frames } = fixture();
+    let finish!: (s: State) => void;
+    const stop = startDprSync(() => 1, () => new Promise<State>(resolve => { finish = resolve; }));
+    stop();
+    await vi.advanceTimersByTimeAsync(0);
+    event(3, false);
+    old.accept({ revision: 99, drawable: true });
+    finish({ revision: 100, drawable: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const sync = capturePetRenderSync()!;
+    for (const revision of [0, 1, 2, 3, -1, NaN, 3.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      sync.accept({ revision, drawable: true });
+    }
+    sync.accept({ revision: 10, drawable: "true" });
+    sync.accept(null);
+    expect(getPetRenderRevision()).toBe(3);
+    present(30_000);
+    expect(frames).toEqual([]);
+    event(4, true);
+    present(30_001);
+    expect(frames).toEqual([30_001]);
+  });
+
+  it("keeps working if the initial query and event registration never finish", async () => {
+    shell.listen.mockImplementationOnce(() => new Promise(() => {}));
+    const { frames } = fixture();
+    const send = vi.fn().mockRejectedValueOnce(new Error("IPC unavailable"))
+      .mockResolvedValueOnce(null).mockResolvedValue({ revision: 2, drawable: true });
+    cleanup.push(startDprSync(() => 1, send));
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(isPetDrawable()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    now = 4000;
+    present(4001);
+    expect(frames).toEqual([4001]);
+    expect(shell.invoke).not.toHaveBeenCalled();
+  });
+
+  it("rechecks actual page visibility on equal snapshots without restarting a healthy renderer", async () => {
+    const epoch = vi.fn();
+    cleanup.push(subscribePetRenderEpoch(epoch));
+    const { frames } = fixture();
+    await vi.advanceTimersByTimeAsync(0);
+    const reply = capturePetRenderSync()!.accept;
+    const same = { revision: 1, drawable: true };
+    present(1);
+    visible = false;
+    reply(same);
+    present(100);
+    visible = true;
+    reply(same);
+    present(101);
+    for (let i = 0; i < 10_000; i++) reply(same);
+    expect(frames).toEqual([1, 101]);
+    expect(epoch.mock.calls.flat()).toEqual([false, true, false, true]);
+    expect(shell.invoke).toHaveBeenCalledOnce();
+    expect(shell.listen).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the DPR cadence and parks all frame work for 10 minutes of native pause", async () => {
+    const logged = vi.spyOn(console, "info").mockImplementation(() => {});
+    const observer = vi.fn();
+    const release = subscribePetDrawable(observer);
+    const { frames, dispose } = fixture();
+    await vi.advanceTimersByTimeAsync(0);
+    event(2, false);
+    const send = vi.fn().mockResolvedValue({ revision: 2, drawable: false });
+    const stop = startDprSync(() => 1.5, send);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(frames).toEqual([]);
+    expect(callbacks.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(observer.mock.calls.flat()).toEqual([false, true, false]);
+    expect(send).toHaveBeenCalledTimes(301);
+    expect(logged).not.toHaveBeenCalled();
+    expect(shell.invoke).toHaveBeenCalledOnce();
+    expect(shell.listen).toHaveBeenCalledOnce();
+    stop();
+    dispose();
+    release();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(capturePetRenderSync()).toBeUndefined();
+  });
+
+  it("accepts only the newest state across reordered DPR replies and a lock during drag", async () => {
+    const pending: Array<(s: State) => void> = [];
+    const { ticker, frames } = fixture();
+    const logged = vi.spyOn(console, "info").mockImplementation(() => {});
+    cleanup.push(startDprSync(() => 1.25, () => new Promise<State>(resolve => pending.push(resolve))));
+    await vi.advanceTimersByTimeAsync(0);
+    present(1);
+    notifyPetDrag(ticker, "move");
+    present(3);
+    event(2, false);
+    await vi.advanceTimersByTimeAsync(4000);
+    now = 4003;
+    pending[1]({ revision: 2, drawable: false });
+    pending[0]({ revision: 1, drawable: true });
+    await vi.advanceTimersByTimeAsync(0);
+    present(4004);
+    expect(frames).toEqual([1, 3]);
+    expect(logged).not.toHaveBeenCalled();
+    pending[2]({ revision: 3, drawable: true });
+    await vi.advanceTimersByTimeAsync(0);
+    present(4005);
+    present(4007);
+    expect(frames).toEqual([1, 3, 4005]);
+    expect(logged).toHaveBeenCalledOnce();
+    expect(capturePetRenderSync()?.appliedRevision).toBe(3);
+  });
+
+  it("keeps a single clock through 100 rapid hide, lock and resume cycles", async () => {
+    const { frames, onFrame } = fixture();
+    await vi.advanceTimersByTimeAsync(0);
+    for (let cycle = 0; cycle < 100; cycle++) {
+      const paused = 2 + 2 * cycle;
+      event(paused, false);
+      event(paused - 1, true);
+      present(cycle * 100 + 30);
+      expect(callbacks.size).toBe(0);
+      event(paused + 1, true);
+      event(paused + 1, true);
+      expect(callbacks.size).toBe(1);
+      present(cycle * 100 + 50);
+      expect(onFrame).toHaveBeenLastCalledWith(1000 / 60);
+    }
+    expect(frames).toHaveLength(100);
+    expect(shell.listen).toHaveBeenCalledOnce();
+    expect(shell.invoke).toHaveBeenCalledOnce();
+  });
+
+  it("isolates a failing observer and retries it before reporting the applied version", async () => {
+    let broken = true;
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    cleanup.push(subscribePetDrawable(drawable => {
+      if (drawable && broken) throw new Error("unavailable");
+    }));
+    const healthy = vi.fn();
+    cleanup.push(subscribePetDrawable(healthy));
+    const { frames } = fixture();
+    await vi.advanceTimersByTimeAsync(0);
+    present(1);
+    expect(frames).toEqual([1]);
+    const sync = capturePetRenderSync()!;
+    expect(sync.appliedRevision).toBeUndefined();
+    sync.accept({ revision: 1, drawable: true });
+    broken = false;
+    sync.accept({ revision: 1, drawable: true });
+    expect(capturePetRenderSync()?.appliedRevision).toBe(1);
+    expect(healthy.mock.calls.flat()).toEqual([false, true]);
+    expect(log).toHaveBeenCalledOnce();
+  });
+
   it.each([60, 144, 240, 300])("draws once per available %i Hz frame during movement", async hz => {
     shell.fps = 1;
     const { ticker, frames } = fixture();
@@ -307,13 +501,28 @@ describe("pet application clock", () => {
     expect(shell.unlisten).toHaveBeenCalledOnce();
   });
 
-  it("uses page visibility on IPC timeout but still accepts a subsequent native pause", () => {
+  it("does not override a possible startup lock while the listener is pending", () => {
     shell.listen.mockImplementationOnce(() => new Promise(() => {}));
     const { frames } = fixture();
     present(1001);
+    expect(frames).toHaveLength(0);
     event(1, false);
     present(1011);
-    expect(frames).toEqual([1001]);
+    expect(frames).toHaveLength(0);
+    event(2, true);
+    present(1021);
+    expect(frames).toEqual([1021]);
+  });
+
+  it("does not infer permission from the page if the first snapshot fails", async () => {
+    shell.invoke.mockRejectedValueOnce(new Error("cold start"));
+    const { frames } = fixture();
+    await vi.advanceTimersByTimeAsync(0);
+    present(10_000);
+    expect(frames).toHaveLength(0);
+    event(1, true);
+    present(10_001);
+    expect(frames).toEqual([10_001]);
   });
 
   it("retains a known native pause if refreshing after page visibility fails", async () => {

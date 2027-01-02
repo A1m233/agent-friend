@@ -87,13 +87,13 @@ export function Live2DAvatarSurface({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const interactionsRef = useRef<PetInteractionCallbacks | null>(null);
 
-  const { slotRef, app, invalidateAnchor, alphaScanGivenUpRef } = usePixiAvatarSlot(
+  const { slotRef, app, modelReady, invalidateAnchor, alphaScanGivenUpRef } = usePixiAvatarSlot(
     stageRef,
     setSpriteScreen,
     setIsDragging,
     { interactionsRef, initialAnchorPoint, displayProfile, displayContext },
   );
-  const { spriteRef, spriteReady } = usePetLive2D(slotRef, app, entry, invalidateAnchor);
+  const { spriteRef, spriteReady } = usePetLive2D(slotRef, app, entry, invalidateAnchor, modelReady);
   const driver = useMemo(() => new TextCadenceMouthDriver(), []);
 
   useEffect(() => {

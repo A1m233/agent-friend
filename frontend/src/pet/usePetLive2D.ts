@@ -102,6 +102,7 @@ export function usePetLive2D(
    * 的 bounds（占位 ~160 圆 + 字 vs Hiyori 全身）→ ActionBar / bubble 锚错位。
    */
   invalidateAnchor: () => void,
+  modelReady?: () => () => void,
 ): UsePetLive2DHandle {
   const spriteRef = useRef<Live2DSprite | null>(null);
   const [spriteReady, setSpriteReady] = useState(false);
@@ -113,8 +114,11 @@ export function usePetLive2D(
     let cancelled = false;
     let sprite: Live2DSprite | null = null;
     let stopClockSync = () => {};
+    let releaseModel: (() => void) | undefined;
 
     function disposeSprite() {
+      releaseModel?.();
+      releaseModel = undefined;
       stopClockSync();
       spriteRef.current = null;
       if (!sprite || sprite.destroyed) return;
@@ -190,6 +194,7 @@ export function usePetLive2D(
         // 通知 usePixiAvatarSlot 重新 alpha-scan：Live2DSprite ready 后 visible bounds
         // 才可靠，清掉旧 cache 后下一帧重扫当前真实像素范围。
         invalidateAnchor();
+        releaseModel = modelReady?.();
 
         // 默认播 idle motion；模型 motion group 不存在时 try/catch 吃掉
         const idleGroup = entry.live2d.motionGroups.idle;
@@ -222,7 +227,7 @@ export function usePetLive2D(
       setSpriteReady(false);
       disposeSprite();
     };
-  }, [slotRef, app, entry, invalidateAnchor]);
+  }, [slotRef, app, entry, invalidateAnchor, modelReady]);
 
   return { spriteRef, spriteReady };
 }

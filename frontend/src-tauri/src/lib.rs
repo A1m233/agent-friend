@@ -1025,7 +1025,8 @@ fn set_pet_webview_dpr(
     dpr: f64,
     version: pet_input_evidence::integration::DprVersion,
     diagnostic: Option<serde_json::Value>,
-) {
+    applied_revision: Option<u64>,
+) -> Option<pet_display_recovery::PetRenderState> {
     let manager = app.try_state::<pet_input_evidence::PetInputEvidence>();
     pet_input_evidence::integration::record_dpr(
         manager.as_deref(),
@@ -1034,6 +1035,9 @@ fn set_pet_webview_dpr(
         version,
         diagnostic.as_ref(),
     );
+    // Even an unchanged DPR is a live round trip. Return the current decision
+    // after releasing the DPR lock, independently of evidence collection.
+    pet_display_recovery::sync_render_state(&app, version.page_started_at, applied_revision)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2180,6 +2184,7 @@ pub fn run() {
             windows_display_state::install(app.handle());
             #[cfg(target_os = "macos")]
             macos_display_state::install(app.handle());
+            pet_display_recovery::finish_render_startup(app.handle());
             #[cfg(debug_assertions)]
             setup_live2d_debugger_window(app.handle())?;
             #[cfg(debug_assertions)]

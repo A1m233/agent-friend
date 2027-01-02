@@ -760,10 +760,13 @@ export function PetApp() {
   // Display context 变化时立即同步；定时读取实际 DPR，恢复漏报或失败的 IPC。
   useEffect(() => {
     if (!isTauri()) return;
-    return startDprSync(() => window.devicePixelRatio, (dpr, version) => {
+    return startDprSync(() => window.devicePixelRatio, (dpr, version, appliedRevision) => {
       const diagnostic = petInputEvidence.dprReport(dpr);
-      return invoke("set_pet_webview_dpr", { dpr, version, diagnostic })
-        .then(() => petInputEvidence.acknowledge("dpr-ack", diagnostic, true))
+      return invoke("set_pet_webview_dpr", { dpr, version, diagnostic, appliedRevision })
+        .then(state => {
+          petInputEvidence.acknowledge("dpr-ack", diagnostic, true);
+          return state;
+        })
         .catch((e: unknown) => {
           petInputEvidence.acknowledge("dpr-ack", diagnostic, false);
           console.warn("[pet] set_pet_webview_dpr failed:", e);
