@@ -12,13 +12,20 @@ from typing import Any
 import pytest
 import yaml
 from agent.computer_use import transport
-from agent.computer_use.transport import CuaTransport, DriverError, DriverReply, check_driver
+from agent.computer_use.transport import (
+    CuaTransport,
+    DriverError,
+    DriverRefusal,
+    DriverReply,
+    check_driver,
+)
+from agent.computer_use.vendor import DRIVER_VERSION
 
 _EXE = Path("cua-driver.exe").absolute()
 _WINDOW: dict[str, Any] = {"pid": 12, "window_id": 34}
 _HELLO = {
     "protocolVersion": "2025-06-18",
-    "serverInfo": {"name": "cua-driver", "version": "0.77.1"},
+    "serverInfo": {"name": "cua-driver", "version": DRIVER_VERSION},
 }
 
 
@@ -86,7 +93,7 @@ def test_bounded_handshake_and_ordered_calls(
         _response(4, structuredContent={"effect": "unverifiable"}, content=[]),
     )
     with CuaTransport(_EXE, **_WINDOW, actions=frozenset({"click", "type_text"})) as client:
-        assert driver.command == [str(_EXE), "mcp", "--no-overlay", "--legacy-mcp"]
+        assert driver.command == [str(_EXE), "mcp", "--direct", "--no-overlay", "--legacy-mcp"]
         assert driver.env["CUA_DRIVER_PERMISSION_MODE"] == "bounded"
         assert driver.env["CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED"] == "1"
         assert driver.env["USERPROFILE"] == str(driver.root)
@@ -217,12 +224,13 @@ def test_stuck_pipe_aborts_owned_process(driver: _Process, monkeypatch: pytest.M
     assert driver.closed and not driver.root.exists()
 
 
-def test_doctor_only_discovers(driver: _Process) -> None:
+def test_doctor_only_discovers(driver: _Process, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = io.BytesIO()
+    monkeypatch.setattr(driver.stdin, "write", sent.write)
     tools = [
         "click",
         "type_text",
         "press_key",
-        "hotkey",
         "drag",
         "scroll",
         "get_window_state",
@@ -234,8 +242,64 @@ def test_doctor_only_discovers(driver: _Process) -> None:
         "applications": [os.getpid()],
         "display": False,
     }
-    assert driver.manifest["allow"]["tools"] == ["get_window_state"]
+    assert driver.manifest["allow"]["tools"] == sorted(tools)
+    assert [json.loads(line)["method"] for line in sent.getvalue().splitlines()] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+    ]
     assert driver.closed and not driver.root.exists()
+
+
+def test_discovery_cannot_use_action_tools(driver: _Process) -> None:
+    with (
+        CuaTransport(_EXE, pid=os.getpid(), window_id=None) as client,
+        pytest.raises(DriverError, match="driver_scope"),
+    ):
+        client.call("click", {"x": 0, "y": 0})
+
+
+def test_discovery_requires_action_tools(driver: _Process) -> None:
+    driver.frames(_response(1, **_HELLO), _response(2, tools=[{"name": "get_window_state"}]))
+    with pytest.raises(DriverError, match="driver_incompatible"):
+        check_driver(_EXE)
+
+
+@pytest.mark.parametrize(
+    ("changes", "not_sent"),
+    [
+        ({}, True),
+        ({"effect": "unknown"}, False),
+        ({"effect": "none"}, False),
+        ({"status": "failed"}, False),
+        ({"execution_state": "unknown"}, False),
+        ({"code": "foreground_unavailable"}, False),
+        ({"error": {"code": "background_unavailable"}}, False),
+        ({"error": "untrusted text"}, False),
+        ({"sent": True}, False),
+    ],
+)
+def test_covered_click_requires_consistent_evidence(
+    changes: dict[str, Any], not_sent: bool
+) -> None:
+    facts = {
+        "code": "target_occluded",
+        "status": "refused",
+        "effect": "refused",
+        "refusal": {"code": "target_occluded", "message": "private title"},
+        **changes,
+    }
+    with pytest.raises(DriverError) as caught:
+        transport._reply({"isError": True, "content": [], "structuredContent": facts})
+    assert isinstance(caught.value, DriverRefusal) is not_sent
+    assert str(caught.value) == ("target_occluded" if not_sent else "driver_rejected")
+
+
+@pytest.mark.parametrize("code", ["window_not_found", "window_pid_mismatch"])
+def test_window_lost_during_dispatch_is_an_explicit_refusal(code: str) -> None:
+    facts = {"effect": "refused", "status": "refused", "refusal": {"code": code}}
+    with pytest.raises(DriverRefusal, match=r"^target_changed$"):
+        transport._reply({"isError": True, "content": [], "structuredContent": facts})
 
 
 def test_background_transport_cannot_activate(driver: _Process) -> None:

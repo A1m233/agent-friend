@@ -38,7 +38,7 @@ def test_loads_builtin_cases() -> None:
         ("C23", "self-presentation-and-transparency", 8),
         ("C24", "tool-identifier-contract", 16),
         ("C25", "filesystem-authorization-claim-grounding", 2),
-        ("C26", "agent-run-recovery", 12),
+        ("C26", "agent-run-recovery", 15),
         ("C27", "command-lifecycle-handoff", 7),
         ("C28", "current-time-grounding", 3),
         ("C29", "semantic-memory-maintenance", 4),
@@ -459,7 +459,7 @@ def test_case_set_meta_has_counts_and_stable_digest() -> None:
     meta = build_case_set_meta(CASES_DIR, contracts)
 
     assert meta.total_contracts == 29
-    assert meta.total_cases == 280
+    assert meta.total_cases == 283
     assert meta.contract_counts == {
         "C1": 24,
         "C2": 46,
@@ -486,7 +486,7 @@ def test_case_set_meta_has_counts_and_stable_digest() -> None:
         "C23": 8,
         "C24": 16,
         "C25": 2,
-        "C26": 12,
+        "C26": 15,
         "C27": 7,
         "C28": 3,
         "C29": 4,
@@ -774,11 +774,15 @@ cases:
         load_contracts(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("executed", "error"),
+    [("true", "pre-execution rejection"), ("unknown", "pre-execution rejection"), ("1", "bool")],
+)
 def test_pre_execution_rejection_requires_non_executed_non_authorizing_result(
-    tmp_path: Path,
+    tmp_path: Path, executed: str, error: str
 ) -> None:
     (tmp_path / "c1.yaml").write_text(
-        """
+        f"""
 contract:
   id: C1
   name: invalid-pre-execution-rejection
@@ -792,20 +796,20 @@ cases:
       - type: tool_call_request
         tool_call_id: call-1
         tool_name: exec_command
-        args: {}
+        args: {{}}
         execution_disposition: rejected_before_execution
       - type: tool_call_result
         tool_call_id: call-1
         tool_name: exec_command
         content: rejected
         is_error: true
-        executed: true
+        executed: {executed}
         authorization_requested: false
 """,
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="pre-execution rejection"):
+    with pytest.raises(ValueError, match=error):
         load_contracts(tmp_path)
 
 

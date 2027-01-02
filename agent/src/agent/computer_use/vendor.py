@@ -8,10 +8,10 @@ import platform
 import sys
 from pathlib import Path
 
-DRIVER_VERSION = "0.77.1"
+DRIVER_VERSION = "0.89.0"
 DRIVER_FILENAME = "cua-driver.exe"
-DRIVER_SIZE = 35_224_912
-DRIVER_SHA256 = "87f39b2c08dae07ef3e4a228666942a90e96d7cb63ca5e884d4a1d1fece4aee8"
+DRIVER_SIZE = 29_015_888
+DRIVER_SHA256 = "2dbad82ecbec42b1a75a8c57fe9777f827fe2a548f7d52b18796c768f5dd6346"
 
 
 def source_payload(environment: Path) -> Path:

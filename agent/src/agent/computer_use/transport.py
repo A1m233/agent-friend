@@ -20,7 +20,8 @@ from .vendor import DRIVER_VERSION
 
 _OBSERVE = "get_window_state"
 _ACTIVATE = "bring_to_front"
-_INPUTS = frozenset({"click", "type_text", "press_key", "hotkey", "drag", "scroll"})
+_INPUTS = frozenset({"click", "type_text", "press_key", "drag", "scroll"})
+_DRIVER_TOOLS = _INPUTS | {_OBSERVE, _ACTIVATE}
 _MAX_FRAME = 32 * 1024 * 1024
 _TIMEOUT_SECONDS = 20.0
 
@@ -31,6 +32,46 @@ class DriverError(RuntimeError):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+class DriverRefusal(DriverError):
+    """The driver explicitly ruled out dispatch of this action."""
+
+
+_REFUSAL_CODES = {
+    "permission_denied": "permission_denied",
+    "stale_element_token": "stale_element_token",
+    "stale_revision": "stale_revision",
+    "background_unavailable": "background_unavailable",
+    "foreground_unavailable": "foreground_unavailable",
+    "target_occluded": "target_occluded",
+    "window_not_found": "target_changed",
+    "window_pid_mismatch": "target_changed",
+    "window_minimized": "window_blocked",
+}
+
+
+def _refusal(data: dict[str, Any]) -> DriverError:
+    # Cua can include a refusal even AFTER sending input. Only the structured
+    # dispatch evidence can clear a pending action. Never expose window titles.
+    code = data.get("code")
+    for key in ("refusal", "error"):
+        if key not in data:
+            continue
+        detail = data[key]
+        if not isinstance(detail, dict) or (code is not None and detail.get("code") != code):
+            return DriverError("driver_rejected")
+        code = detail.get("code")
+    if not isinstance(code, str) or code not in _REFUSAL_CODES:
+        return DriverError("driver_rejected")
+    effect, status = data.get("effect"), data.get("status")
+    refused = (effect == "refused" and status in (None, "refused")) or (
+        status == "refused" and effect is None and code in ("permission_denied", "stale_revision")
+    )
+    if refused and "execution_state" not in data and "sent" not in data:
+        return DriverRefusal(_REFUSAL_CODES[code])
+    # The occlusion message specifically promises that the action was not sent.
+    return DriverError("driver_rejected" if code == "target_occluded" else _REFUSAL_CODES[code])
 
 
 @dataclass(frozen=True, repr=False)
@@ -51,18 +92,15 @@ def _reply(result: dict[str, Any]) -> DriverReply:
         raise DriverError("driver_protocol")
     # Policy errors use refusal.code. ActionResult uses error.code, and may
     # report a refusal without setting MCP isError.
-    refusal = data.get("refusal") or data.get("error")
-    if result.get("isError") or refusal or data.get("effect") == "refused":
-        code = refusal.get("code") if isinstance(refusal, dict) else data.get("code")
-        if code in (
-            "permission_denied",
-            "stale_element_token",
-            "stale_revision",
-            "background_unavailable",
-            "foreground_unavailable",
-        ):
-            raise DriverError(code)
-        raise DriverError("driver_rejected")
+    if (
+        result.get("isError")
+        or data.get("refusal")
+        or data.get("error")
+        or data.get("effect") == "refused"
+        or data.get("status") in ("refused", "failed")
+        or data.get("execution_state") == "unknown"
+    ):
+        raise _refusal(data)
     if not content and not data:
         raise DriverError("driver_protocol")
     image = mime_type = None
@@ -149,7 +187,9 @@ class CuaTransport:
             raise DriverError("driver_scope")
         self.pid = pid
         self.window_id = window_id
-        self._tools = frozenset(actions) | {_OBSERVE}
+        # The PID-only doctor can list its own tools but call() forbids all
+        # actions without a window. Normal sessions only see their approved set.
+        self._tools = _DRIVER_TOOLS if window_id is None else actions | {_OBSERVE}
         if before_activate is not None:
             self._tools |= {_ACTIVATE}
         self._before_activate = before_activate
@@ -206,7 +246,7 @@ class CuaTransport:
             encoding="utf-8",
         )
         self._process = OwnedWindowsProcess(
-            [str(self._executable), "mcp", "--no-overlay", "--legacy-mcp"],
+            [str(self._executable), "mcp", "--direct", "--no-overlay", "--legacy-mcp"],
             cwd=str(root),
             env=env,
         )
@@ -360,5 +400,5 @@ def check_driver(executable: Path) -> None:
         if not isinstance(tools, list):
             raise DriverError("driver_incompatible")
         names = {t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
-        if not (_INPUTS | {_OBSERVE, _ACTIVATE}) <= names:
+        if not _DRIVER_TOOLS.issubset(names):
             raise DriverError("driver_incompatible")

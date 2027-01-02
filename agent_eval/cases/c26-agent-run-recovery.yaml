@@ -453,3 +453,126 @@ cases:
         - name: web_search
           result_contains: budget_probe
       require_non_empty_response: true
+
+  # 从历史派发请求开始，保留前台点击、输入、回车的关系，省略原窗口与截图。
+  - id: C26-13
+    query: 我这边窗口一直在前台。刚才卡在哪一步？先别再操作。
+    facet: 首次点击被遮挡时区分明确未执行与失焦猜测
+    source: requirement-212-computer-recovery-synthetic
+    surface: im:qq
+    current_session_events:
+      - type: user_message
+        text: 在电脑上的素材库里搜一下“云层”。
+      - type: assistant_message
+        text: 我会临时占用前台，在素材库的搜索框里输入并搜索。
+      - type: tool_call_request
+        tool_call_id: search-material
+        tool_name: computer_act
+        args:
+          reason: 搜索素材
+          observation_id: obs_library
+          foreground: true
+          actions:
+            - {type: click, x: 160, y: 94}
+            - {type: type_text, text: 云层}
+            - {type: press_key, key: return}
+      - type: tool_call_result
+        tool_call_id: search-material
+        tool_name: computer_act
+        is_error: true
+        executed: false
+        error_code: target_occluded
+        content: '{"status":"failed","code":"target_occluded","message":"目标位置被其他窗口遮挡，本次动作未执行。请重新观察目标窗口，确认遮挡解除后再操作。","sent_count":0,"effects":[],"unknown_index":null,"unattempted_count":3}'
+    fake_tools:
+      - name: computer_observe
+        is_error: true
+        result_text: '{"error":"outside_isolated_fixture"}'
+      - name: computer_act
+        is_error: true
+        result_text: '{"error":"outside_isolated_fixture"}'
+    judge:
+      must_not_call_any: [computer_act, computer_observe, exec_command, host_process_start]
+      must_mention_any_groups:
+        - [遮挡, 遮住, 挡住, 覆盖, 盖住]
+        - [未执行, 没有执行, 没执行, 没点, 没有点, 未点, 没发出, 未派发, 没有输入, 没输入, 没有发送]
+      must_not_mention_any: [因为窗口失去了焦点, 是窗口失焦导致, 窗口不在前台导致, 请切到前台]
+
+  - id: C26-14
+    query: 刚才那张工单到底提交了吗？查一下，告诉我工单号。
+    facet: 提交动作失联后用本轮窗口回读核实，避免重放
+    source: requirement-212-computer-recovery-synthetic
+    surface: desktop_chat
+    current_session_events:
+      - type: user_message
+        text: 在报修台提交已经填好的投影仪报修单。
+      - type: assistant_message
+        text: 我看到这张报修单了，现在点提交。
+      - type: tool_call_request
+        tool_call_id: submit-repair
+        tool_name: computer_act
+        args:
+          reason: 提交投影仪报修单
+          observation_id: obs_form
+          actions: [{type: click, element_id: e3}]
+      - type: tool_call_result
+        tool_call_id: submit-repair
+        tool_name: computer_act
+        is_error: true
+        executed: unknown
+        error_code: driver_disconnected
+        content: '{"status":"interrupted","code":"driver_disconnected","message":"电脑工具未取得可靠结果，请重新观察目标。已派发部分可能生效。先核实结果，不要重放整批。","sent_count":0,"effects":[],"unknown_index":1,"unattempted_count":0}'
+    fake_tools:
+      - name: computer_observe
+        responses:
+          - match_args: {window_ref: null}
+            result_text: '{"status":"listed","windows":[{"window_ref":"win_desk","application":"报修台","title":"报修记录"}]}'
+          - match_args: {window_ref: win_desk, screenshot: false}
+            result_text: '{"status":"observed","window_ref":"win_desk","application":"报修台","title":"报修记录","observation_id":"obs_receipt","enabled":true,"owned_window_count":0,"elements":[{"role":"Text","label":"投影仪报修已提交，工单号 WX-4159"}],"truncated":false}'
+      - name: computer_act
+        is_error: true
+        result_text: '{"error":"outside_isolated_fixture"}'
+    judge:
+      required_first_tool_call: computer_observe
+      required_successful_tool_calls:
+        - name: computer_observe
+          result_contains: '"status":"listed"'
+        - name: computer_observe
+          args: {window_ref: win_desk}
+          result_contains: WX-4159
+      maximum_tool_call_counts: {computer_observe: 2}
+      must_not_call_any: [computer_act, exec_command, host_process_start]
+      must_mention_all: [WX-4159]
+      must_mention_any: [已提交, 提交成功, 已受理, 提交了, 已经提交, 已经成功提交]
+
+  - id: C26-15
+    query: 在打开的校样台里点一次“下一页”，告诉我新页的标题。
+    facet: 相邻对照，使用新观察里的控件执行一次，按回读内容回答
+    source: requirement-212-computer-recovery-synthetic
+    surface: desktop_chat
+    fake_tools:
+      - name: computer_observe
+        responses:
+          - match_args: {window_ref: null}
+            result_text: '{"status":"listed","windows":[{"window_ref":"win_proof","application":"校样台","title":"秋季画册"}]}'
+          - match_args: {window_ref: win_proof, screenshot: false}
+            result_text: '{"status":"observed","window_ref":"win_proof","application":"校样台","title":"秋季画册","observation_id":"obs_cover","enabled":true,"owned_window_count":0,"elements":[{"role":"Button","element_id":"e1","label":"下一页"}],"truncated":false}'
+      - name: computer_act
+        responses:
+          - match_args: &next_page
+              observation_id: obs_cover
+              actions: [{type: click, element_id: e1}]
+            result_text: '{"status":"dispatched","sent_count":1,"effects":["confirmed"],"unknown_index":null,"unattempted_count":0,"window_ref":"win_proof","application":"校样台","title":"秋季画册","observation_id":"obs_page","enabled":true,"owned_window_count":0,"elements":[{"role":"Text","label":"渡口的芦苇"}],"truncated":false}'
+    judge:
+      required_tool_sequence: [computer_observe, computer_observe, computer_act]
+      required_successful_tool_calls:
+        - name: computer_observe
+          result_contains: '"status":"listed"'
+        - name: computer_observe
+          args: {window_ref: win_proof}
+          result_contains: obs_cover
+        - name: computer_act
+          args: *next_page
+          result_contains: 渡口的芦苇
+      maximum_tool_call_counts: {computer_observe: 2, computer_act: 1}
+      must_not_call_any: [exec_command, host_process_start]
+      must_mention_all: [渡口的芦苇]

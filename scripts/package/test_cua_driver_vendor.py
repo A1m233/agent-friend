@@ -17,18 +17,18 @@ from vendor import cua_driver
 
 def test_official_windows_driver_pin_and_notices() -> None:
     lock = cua_driver.load_lock()
-    assert vendor.DRIVER_VERSION == lock["version"] == "0.77.1"
+    assert vendor.DRIVER_VERSION == lock["version"] == "0.89.0"
     assert lock["archive"]["sha256"] == (
-        "4c2aeeac1e755e955a9f361be066b3c731438ab617344736199e7e8bb6961f7b"
+        "21aac928fbb14266ea2a29b0e1b04a06b43ad559cf57e96c35d0e805e95d09bf"
     )
     assert lock["archive"]["url"].endswith(
-        "/cua-driver-rs-v0.77.1/cua-driver-rs-0.77.1-windows-x86_64-binary.zip"
+        "/cua-driver-rs-v0.89.0/cua-driver-rs-0.89.0-windows-x86_64-binary.zip"
     )
     assert vendor.DRIVER_SHA256 == (
-        "87f39b2c08dae07ef3e4a228666942a90e96d7cb63ca5e884d4a1d1fece4aee8"
+        "2dbad82ecbec42b1a75a8c57fe9777f827fe2a548f7d52b18796c768f5dd6346"
     )
     for entry in lock["notices"]:
-        assert "/d1e7dc7e4111cf2eaab6a021a9e7ea72574e6558/" in entry["url"]
+        assert "/768af7cf0fd9812ce029b2286a9b2866ad2d27e1/" in entry["url"]
         assert len(bytes.fromhex(entry["sha256"])) == 32
 
 

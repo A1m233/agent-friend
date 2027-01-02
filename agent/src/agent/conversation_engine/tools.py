@@ -304,7 +304,6 @@ class ToolBatch:
             if tc.get("execution_disposition") == "rejected_before_execution":
                 result = self.calls.rejected_tool_result(tc)
                 duration = 0.0
-                executed_call = False
             elif item is None:
                 result = ToolResult(
                     text="本轮工具调用预算已经用尽，这个调用没有执行。",
@@ -316,11 +315,9 @@ class ToolBatch:
                     },
                 )
                 duration = 0.0
-                executed_call = False
             else:
                 result = item.result
                 duration = item.duration_seconds
-                executed_call = True
             if result.meta.get("error_kind") == "timeout":
                 runtime.timeout_count += 1
             if result.meta.get("error_kind") == "blocked":
@@ -387,6 +384,9 @@ class ToolBatch:
                 error_kind=result.meta.get("error_kind"),
             )
             self.run.check_cancel(cancel_check)
+            # Keep the live event consistent with the durable receipt. In
+            # particular, bool("unknown") would turn a lost reply into success.
+            execution = result_event.payload["executed"]
             yield ToolCallResult(
                 assistant_segment_id=result_event.meta.get("assistant_segment_id"),
                 reply_to_user_message_id=result_event.meta.get("reply_to_user_message_id"),
@@ -395,7 +395,7 @@ class ToolBatch:
                 tool_name=tc["name"],
                 text=result.text,
                 is_error=result.is_error,
-                executed=bool(result.meta.get("executed", executed_call)),
+                executed="unknown" if execution == "unknown" else bool(execution),
                 authorization_requested=result.meta.get("authorization_requested") is True,
                 error_code=str(result.meta.get("error_kind") or ""),
                 duration_seconds=duration,
