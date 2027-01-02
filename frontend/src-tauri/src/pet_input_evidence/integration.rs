@@ -31,7 +31,7 @@ pub(crate) struct DprSnapshot {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, PartialOrd)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DprVersion {
-    page_started_at: f64,
+    pub(crate) page_started_at: f64,
     sequence: u64,
 }
 

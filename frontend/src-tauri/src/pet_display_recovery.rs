@@ -192,6 +192,8 @@ pub struct PetDisplayRecoveryState {
     safety_suppressed: Option<RecoveryCause>,
     shown_generation: Option<u64>,
     render: PetRenderState,
+    // Acknowledgement is observational. A page can never grant itself permission.
+    render_ack: Option<(f64, u64)>,
 }
 
 impl Default for PetDisplayRecoveryState {
@@ -208,6 +210,7 @@ impl Default for PetDisplayRecoveryState {
             safety_suppressed: None,
             shown_generation: None,
             render: PetRenderState::default(),
+            render_ack: None,
         }
     }
 }
@@ -217,6 +220,32 @@ impl PetDisplayRecoveryState {
         self.render
     }
 
+    // Revision zero is private to setup. Even an initially hidden window gets
+    // an explicit decision once the initial visibility and lock checks finish.
+    fn published_render_state(&self) -> Option<PetRenderState> {
+        (self.render.revision != 0).then_some(self.render)
+    }
+
+    fn acknowledge_render(&mut self, page: f64, applied: Option<u64>) -> bool {
+        if !page.is_finite() || page <= 0.0 || self.render.revision == 0 {
+            return false;
+        }
+        let (last_page, last_revision) = self.render_ack.unwrap_or_default();
+        if page < last_page {
+            return false;
+        }
+        if page > last_page {
+            self.render_ack = Some((page, 0));
+        }
+        if applied != Some(self.render.revision)
+            || (page == last_page && last_revision == self.render.revision)
+        {
+            return false;
+        }
+        self.render_ack = Some((page, self.render.revision));
+        true
+    }
+
     // A powered-off session may leave the HWND visible. Conversely, a user
     // can want a visible pet while recovery deliberately keeps it hidden.
     // Only an acknowledged show in this generation may drive the probe.
@@ -224,6 +253,11 @@ impl PetDisplayRecoveryState {
         if let Some(visible) = visible {
             self.shown_generation = visible.then_some(self.next_generation);
         }
+        self.published_render_state()?;
+        self.commit_render_state()
+    }
+
+    fn commit_render_state(&mut self) -> Option<PetRenderState> {
         let drawable = self.shown_generation == Some(self.next_generation)
             && self.desired_visible
             && !self.session_locked
@@ -233,7 +267,7 @@ impl PetDisplayRecoveryState {
             && !self
                 .active_recovery
                 .is_some_and(|active| active.cause == RecoveryCause::WebView2GpuProcessExit);
-        if self.render.drawable == drawable {
+        if self.render.revision != 0 && self.render.drawable == drawable {
             return None;
         }
         self.render.drawable = drawable;
@@ -475,15 +509,59 @@ fn should_present(app: &tauri::AppHandle, generation: u64) -> bool {
 }
 
 #[tauri::command]
-pub(crate) fn get_pet_render_state(app: tauri::AppHandle) -> Result<PetRenderState, String> {
-    app.state::<crate::PetOverlayState>()
-        .inner
-        .lock()
-        .map(|inner| inner.display_recovery.render_state())
-        .map_err(|error| error.to_string())
+pub(crate) async fn get_pet_render_state(
+    app: tauri::AppHandle,
+) -> Result<Option<PetRenderState>, String> {
+    // Queue behind setup and the WebView listener installation. Never wait on
+    // the window thread itself, or hold the overlay lock across the dispatch.
+    let handle = app.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let state = handle
+            .state::<crate::PetOverlayState>()
+            .inner
+            .lock()
+            .map(|inner| inner.display_recovery.published_render_state())
+            .map_err(|error| error.to_string());
+        let _ = sender.send(state);
+    })
+    .map_err(|error| error.to_string())?;
+    receiver.await.map_err(|error| error.to_string())?
+}
+
+pub(crate) fn sync_render_state(
+    app: &tauri::AppHandle,
+    page: f64,
+    applied: Option<u64>,
+) -> Option<PetRenderState> {
+    let overlay = app.try_state::<crate::PetOverlayState>()?;
+    let (snapshot, acknowledged) = {
+        let mut inner = overlay.inner.lock().ok()?;
+        let state = &mut inner.display_recovery;
+        let snapshot = state.published_render_state()?;
+        (snapshot, state.acknowledge_render(page, applied))
+    };
+    if acknowledged {
+        log::info!(
+            "pet render state acknowledged: revision={}",
+            snapshot.revision
+        );
+    }
+    Some(snapshot)
+}
+
+pub(crate) fn finish_render_startup(app: &tauri::AppHandle) {
+    publish_render_change(app, PetDisplayRecoveryState::commit_render_state);
 }
 
 pub(crate) fn refresh_render_state(app: &tauri::AppHandle, visible: Option<bool>) {
+    publish_render_change(app, |state| state.refresh_render_state(visible));
+}
+
+fn publish_render_change(
+    app: &tauri::AppHandle,
+    update: impl FnOnce(&mut PetDisplayRecoveryState) -> Option<PetRenderState>,
+) {
     let Some(overlay) = app.try_state::<crate::PetOverlayState>() else {
         return;
     };
@@ -491,8 +569,13 @@ pub(crate) fn refresh_render_state(app: &tauri::AppHandle, visible: Option<bool>
         .inner
         .lock()
         .ok()
-        .and_then(|mut inner| inner.display_recovery.refresh_render_state(visible));
+        .and_then(|mut inner| update(&mut inner.display_recovery));
     if let Some(snapshot) = changed {
+        log::info!(
+            "pet render state published: revision={} drawable={}",
+            snapshot.revision,
+            snapshot.drawable
+        );
         if snapshot.drawable {
             overlay.cursor_wake.notify_one();
         }
@@ -1464,7 +1547,10 @@ mod tests {
         let mut state = PetDisplayRecoveryState::default();
         assert_eq!(state.refresh_render_state(None), None);
         assert_eq!(state.refresh_render_state(Some(false)), None);
-        let visible = state.refresh_render_state(Some(true)).unwrap();
+        assert_eq!(state.refresh_render_state(Some(true)), None);
+        assert_eq!(state.published_render_state(), None);
+        let visible = state.commit_render_state().unwrap();
+        assert_eq!(state.published_render_state(), Some(visible));
         assert_eq!(
             serde_json::to_value(visible).unwrap(),
             json!({"revision":1, "drawable":true})
@@ -1482,11 +1568,110 @@ mod tests {
     }
 
     #[test]
+    fn setup_waits_for_lock_display_and_update_intent_even_after_window_show() {
+        for paused_by in ["lock", "display", "hidden", "show-failed", "macos", "gpu"] {
+            let mut state = PetDisplayRecoveryState::default();
+            state.refresh_render_state(Some(paused_by != "show-failed"));
+            match paused_by {
+                "lock" => {
+                    state.observe_session_locked(true);
+                }
+                "display" => {
+                    state.observe_display_state(SessionDisplayState::Off);
+                }
+                "hidden" => {
+                    state.set_desired_visible(false);
+                }
+                "macos" => state.panel_paused = true,
+                "gpu" => {
+                    state.begin_gpu_process_recovery();
+                }
+                _ => {}
+            }
+            assert_eq!(state.refresh_render_state(None), None);
+            assert_eq!(state.published_render_state(), None);
+            assert!(!state.render_state().drawable);
+            let first = state.commit_render_state().unwrap();
+            assert_eq!(first.revision, 1);
+            assert!(!first.drawable, "{paused_by}");
+            assert_eq!(state.commit_render_state(), None);
+            assert_eq!(state.published_render_state(), Some(first));
+        }
+    }
+
+    #[test]
+    fn only_current_page_can_confirm_current_revision_without_changing_permission() {
+        let mut state = PetDisplayRecoveryState::default();
+        assert!(!state.acknowledge_render(1.0, Some(0)));
+        state.refresh_render_state(Some(true));
+        let first = state.commit_render_state().unwrap();
+        assert!(!state.acknowledge_render(1.0, None));
+        assert!(!state.acknowledge_render(f64::NAN, Some(first.revision)));
+        assert!(state.acknowledge_render(1.0, Some(first.revision)));
+        for _ in 0..10_000 {
+            assert!(!state.acknowledge_render(1.0, Some(first.revision)));
+            assert_eq!(state.published_render_state(), Some(first));
+        }
+        state.set_desired_visible(false);
+        let hidden = state.refresh_render_state(Some(false)).unwrap();
+        assert!(!state.acknowledge_render(1.0, Some(first.revision)));
+        assert!(!state.acknowledge_render(2.0, None));
+        assert!(!state.acknowledge_render(1.0, Some(hidden.revision)));
+        assert!(!state.acknowledge_render(2.0, Some(hidden.revision + 1)));
+        assert!(state.acknowledge_render(2.0, Some(hidden.revision)));
+        assert_eq!(state.published_render_state(), Some(hidden));
+        assert!(!state.render_state().drawable);
+    }
+
+    #[test]
+    fn repeated_lock_power_sequences_require_fresh_show_and_preserve_hidden_intent() {
+        for protection in [true, false] {
+            let mut state = PetDisplayRecoveryState::default();
+            if !protection {
+                state.disable_protection();
+            }
+            state.refresh_render_state(Some(true));
+            state.commit_render_state();
+            for i in 0..100 {
+                state.observe_session_locked(true);
+                let paused = state.refresh_render_state(Some(false)).unwrap();
+                assert!(!paused.drawable);
+                state.observe_display_state(SessionDisplayState::Off);
+                let resume = if i % 2 == 0 {
+                    state.observe_session_locked(false);
+                    state.observe_display_state(SessionDisplayState::On)
+                } else {
+                    state.observe_display_state(SessionDisplayState::On);
+                    state.observe_session_locked(false)
+                };
+                let generation = match resume {
+                    DisplayObservation::BeginRecovery { generation } if protection => generation,
+                    DisplayObservation::BeginRefresh { generation } if !protection => generation,
+                    _ => panic!("unexpected recovery {resume:?}"),
+                };
+                assert_eq!(state.refresh_render_state(None), None);
+                if i % 3 == 0 {
+                    state.set_desired_visible(false);
+                    assert_eq!(state.complete(generation), None);
+                    assert_eq!(state.refresh_render_state(Some(true)), None);
+                    state.set_desired_visible(true);
+                } else {
+                    assert_eq!(state.complete(generation), Some(VisibilityCommand::Show));
+                }
+                let visible = state.refresh_render_state(Some(true)).unwrap();
+                assert_eq!(visible.revision, paused.revision + 1);
+                assert!(visible.drawable);
+            }
+        }
+    }
+
+    #[test]
     fn panel_lock_hint_only_pauses_drawing_and_respects_hidden_intent() {
         let mut state = PetDisplayRecoveryState::default();
         state.panel_paused = true;
         assert_eq!(state.set_desired_visible(true), VisibilityCommand::Show);
         assert_eq!(state.refresh_render_state(Some(true)), None);
+        assert!(!state.commit_render_state().unwrap().drawable);
         assert!(!state.pending_display_resume);
         state.last_display_state = Some(SessionDisplayState::Off);
         state.panel_paused = false;
@@ -1505,6 +1690,7 @@ mod tests {
     fn resume_waits_for_probe_show_and_does_not_wake_after_user_hide() {
         let mut state = PetDisplayRecoveryState::default();
         state.refresh_render_state(Some(true));
+        state.commit_render_state();
         state.observe_display_state(SessionDisplayState::Off);
         assert!(!state.refresh_render_state(None).unwrap().drawable);
         let DisplayObservation::BeginRecovery { generation } =
@@ -1531,6 +1717,7 @@ mod tests {
     fn lock_pause_and_failed_probe_cannot_be_overridden_by_a_late_show() {
         let mut state = PetDisplayRecoveryState::default();
         state.refresh_render_state(Some(true));
+        state.commit_render_state();
         state.observe_session_locked(true);
         assert!(!state.refresh_render_state(Some(true)).unwrap().drawable);
         state.observe_display_state(SessionDisplayState::Off);
@@ -1553,6 +1740,12 @@ mod tests {
     #[test]
     fn cursor_uses_current_render_revision_and_can_stop_while_hidden() {
         let overlay = crate::PetOverlayState::default();
+        overlay
+            .inner
+            .lock()
+            .unwrap()
+            .display_recovery
+            .commit_render_state();
         let set_visible = |visible| {
             let mut state = overlay.inner.lock().unwrap();
             state.display_recovery.refresh_render_state(Some(visible));

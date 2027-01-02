@@ -530,7 +530,8 @@ export function Spine38AvatarSurface({
       const surface = new SpineCanvas(app);
       const { ticker, view } = app;
       surfaceRef.current = surface;
-      stopEvidence = observePetRenderer(app.renderer, app.ticker, app.view, "pixi7");
+      const evidence = observePetRenderer(app.renderer, app.ticker, app.view, "pixi7");
+      stopEvidence = evidence.dispose;
       stage.appendChild(app.view);
 
       const slot = new PIXI7.Container();
@@ -671,6 +672,7 @@ export function Spine38AvatarSurface({
       playMappedAction("idle");
       syncBounds();
       setReady(true);
+      evidence.modelReady();
 
       // The stable layout may take many cycles to settle for variable-width
       // animations. It never gates the independently measured drawing bounds.

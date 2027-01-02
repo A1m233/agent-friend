@@ -46,13 +46,17 @@ async function mountAvatar() {
     live2d: { motionGroups: {}, motionNo: {}, spriteWidth: 200 },
   } as unknown as Live2DAvatarModelEntry;
   const invalidate = vi.fn();
+  const releaseModel = vi.fn();
+  const modelReady = vi.fn(() => releaseModel);
   function Avatar() {
-    usePetLive2D(slot, app, model, invalidate);
+    usePetLive2D(slot, app, model, invalidate, modelReady);
     return null;
   }
   await act(async () => { root.render(createElement(Avatar)); });
   return {
     invalidate,
+    modelReady,
+    releaseModel,
     show(value: boolean) {
       visibility.mockReturnValue(value ? "visible" : "hidden");
       document.dispatchEvent(new Event("visibilitychange"));
@@ -67,7 +71,9 @@ it("keeps hidden startup dormant and rebases the model at ready and after sleep"
   avatar.show(true);
   expect(runtime.prime).toHaveBeenCalledTimes(1);
   runtime.onReady();
+  expect(avatar.modelReady).not.toHaveBeenCalled();
   await act(async () => runtime.resolve());
+  expect(avatar.modelReady).toHaveBeenCalledTimes(1);
   expect(runtime.size).toHaveBeenCalledWith({ width: 200, height: 340 });
   expect(runtime.prime).toHaveBeenCalledTimes(2);
   avatar.show(false);
@@ -76,6 +82,7 @@ it("keeps hidden startup dormant and rebases the model at ready and after sleep"
   avatar.show(true);
   expect(runtime.prime).toHaveBeenCalledTimes(3);
   avatar.unmount();
+  expect(avatar.releaseModel).toHaveBeenCalledTimes(1);
   avatar.show(false);
   avatar.show(true);
   expect(runtime.prime).toHaveBeenCalledTimes(3);
@@ -90,6 +97,7 @@ it("a late ready event after a model switch never updates or disposes the sprite
   expect(runtime.destroy).toHaveBeenCalledTimes(1);
   expect(runtime.prime).not.toHaveBeenCalled();
   expect(avatar.invalidate).not.toHaveBeenCalled();
+  expect(avatar.modelReady).not.toHaveBeenCalled();
 });
 
 it("clock adapter failure leaves native rendering and subsequent visibility events usable", async () => {

@@ -1,4 +1,4 @@
-import { observePetRenderer } from "@/pet/renderEvidence/observe";
+import { observePetRenderer, type PetRendererObserver } from "@/pet/renderEvidence/observe";
 import { drivePetTicker, notifyPetDrag, subscribePetDrawable } from "@/pet/renderClock";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import * as PIXI from "pixi.js";
@@ -40,6 +40,7 @@ export interface UsePixiAvatarSlotHandles {
    * 触发 React render，下游 useEffect 永远错过 ready 窗口。
    */
   app: PIXI.Application | null;
+  modelReady?: PetRendererObserver["modelReady"];
   /**
    * 让下游 hook（如 `usePetLive2D` 在 Live2DSprite ready 后）触发重新 alpha-scan 锁定 visible bounds。
    *
@@ -80,7 +81,11 @@ export function usePixiAvatarSlot(
   options: UsePixiAvatarSlotOptions = {},
 ): UsePixiAvatarSlotHandles {
   const slotRef = useRef<PIXI.Container | null>(null);
-  const [app, setApp] = useState<PIXI.Application | null>(null);
+  const [surface, setSurface] = useState<{
+    app: PIXI.Application;
+    modelReady: PetRendererObserver["modelReady"];
+  } | null>(null);
+  const app = surface?.app ?? null;
   // ref 而非 useEffect 局部变量：让 invalidateAnchor 能从 hook 顶部清掉
   const cachedOffsetRef = useRef<
     {
@@ -156,7 +161,8 @@ export function usePixiAvatarSlot(
       if (PIXI.EventsTicker.domElement === pixi.canvas) {
         PIXI.EventsTicker.removeTickerListener();
       }
-      stopEvidence = observePetRenderer(pixi.renderer, pixi.ticker, pixi.canvas, "pixi8");
+      const evidence = observePetRenderer(pixi.renderer, pixi.ticker, pixi.canvas, "pixi8");
+      stopEvidence = evidence.dispose;
       stage.appendChild(pixi.canvas);
 
       // —— avatar slot Container：启动阶段不绘制可见占位，避免真模型 ready 前闪一下 ——
@@ -175,7 +181,7 @@ export function usePixiAvatarSlot(
       pixi.stage.addChild(slot);
       slotRef.current = slot;
       // PIXI app + slot 都已就绪 → 触发 React render，让 usePetLive2D 收到 app 非 null 信号
-      setApp(pixi);
+      setSurface({ app: pixi, modelReady: evidence.modelReady });
 
       // —— sprite world position 上报 ——
       //
@@ -574,7 +580,7 @@ export function usePixiAvatarSlot(
       }
       slotRef.current = null;
       resetScanRef.current = null;
-      setApp(null);
+      setSurface(null);
       // cleanup 时清空 React state（避免残留旧 sprite 位置驱动 ActionBar）
       setSpriteScreen(null);
       setIsDragging(false);
@@ -591,5 +597,5 @@ export function usePixiAvatarSlot(
     resetScanRef.current?.();
   }, [app, displayContextDpr]);
 
-  return { slotRef, app, invalidateAnchor, alphaScanGivenUpRef };
+  return { slotRef, app, modelReady: surface?.modelReady, invalidateAnchor, alphaScanGivenUpRef };
 }
