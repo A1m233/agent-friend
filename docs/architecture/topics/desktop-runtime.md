@@ -113,7 +113,9 @@ Windows 的桌宠透明窗覆盖虚拟桌面。[退出时撤窗][withdraw]在主
 
 - **启动时**，在放行服务和普通写入前，核对上次已备好的包、供电、更新偏好和安装身份。刚恢复过数据、已接收用户操作或正在核实上次更新时，继续正常启动。
 - **运行中**，只有包已就绪且 Windows 会话明确锁屏，才安排[安装条件复核][update-install]。连续锁屏满 5 分钟后，检查外接电源、最近 10 分钟的桌面和本人 QQ 交互、未来 10 分钟的任务和提醒。忙碌时每分钟重试。解锁或休眠使原等待失效。
-- **手动更新**，只授权请求中的目标版本，免去锁屏、外接电源和近期交互限制。对话发起的请求还要等发起轮完成，核对实际送达情况。受阻后由用户重新发起。
+- **手动更新**，只授权请求中的目标安装包，免去锁屏、外接电源和近期交互限制。对话发起时先等发起轮完成，核对相应回复送达。等待期间可查询和取消。手动请求存在时，自动调度不能代替它重启。
+
+一次[手动请求][manual-update]由桌面壳保管。查询、继续和重试均不延长原许可。临时读取冲突、服务短暂不可用或消息仍在处理时，释放预留后在期限内复查。草稿、通话、未完成的用户工作或新的未决意图需要本人处理，暂停后须明确继续。目标改变、授权过期或来源失效时，旧请求不再允许交接。明确取消在本次进程内还会阻止同版自动重启，保留长期偏好和可复用下载。
 
 运行期间，两种入口都先检查工作和维护状态。[窗口][update-windows]保留草稿并可在新输入到达时否决，[服务][update-guard]短暂预留空闲状态，期间仍可持久接收 QQ 消息。交接前再次核对预留、身份和安装条件。任何一方不确定就释放本次准备，保留现有工作。只有收到本次提交的[交接进程][handoff]可以等待原实例退出并运行安装器。重启恢复原窗口的显示意图，核对活动安装与预期服务后才能报告成功。
 
@@ -139,6 +141,7 @@ Windows 的桌宠透明窗覆盖虚拟桌面。[退出时撤窗][withdraw]在主
 [shell]: ../../../frontend/src-tauri/src/lib.rs
 [updates]: ../../../frontend/src-tauri/src/app_updates/mod.rs
 [update-install]: ../../../frontend/src-tauri/src/app_updates/install.rs
+[manual-update]: ../../../frontend/src-tauri/src/app_updates/manual.rs
 [update-windows]: ../../../frontend/src-tauri/src/app_updates/windows.rs
 [update-guard]: ../../../frontend/src-tauri/src/app_updates/services/guard.rs
 [handoff]: ../../../frontend/src-tauri/src/app_updates/handoff/worker.rs

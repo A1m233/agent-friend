@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { AppUpdateSnapshot } from "@/lib/settings/appUpdates";
+import type { AppUpdateSnapshot, ManualUpdateRequest } from "@/lib/settings/appUpdates";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(), listen: vi.fn(), unlisten: vi.fn(), openUrl: vi.fn(), desktop: vi.fn(),
@@ -20,7 +23,10 @@ const available: AppUpdateSnapshot = {
   phase: "available", size: 2 * 1024 * 1024, downloaded: 0, notes: "修复窗口偏移",
   url: "https://github.com/A1m233/agent-friend/releases/tag/v1.0.1",
   lastCheckedAt: "2026-12-01T01:00:00Z", autoUpdate: false, notify: true, reason: null,
-  manualPending: false, lastResult: null,
+  manualPending: false, manualRequest: null, lastResult: null,
+};
+const paused: ManualUpdateRequest = {
+  id: "a".repeat(32), version: "1.0.1", state: "paused", reason: "window_busy",
 };
 let container: HTMLDivElement;
 let root: Root;
@@ -145,6 +151,120 @@ it("rejects a stale transfer and never starts installation from a paused downloa
   await act(() => useAppUpdateStore.getState().request({ action: "install", version: "1.1.0" }));
   expect(mocks.invoke).toHaveBeenCalledTimes(1);
   expect(container.textContent).not.toContain("前往 GitHub 手动下载");
+});
+
+it("tracks manual delivery and temporary blockers without prompting the user or showing the automatic wait", async () => {
+  await render();
+  const waiting = { autoUpdate: true, manualPending: true, phase: "waiting", reason: "waiting_lock" } as const;
+  await push({ ...waiting, revision: 2, manualRequest: { ...paused, state: "awaiting_reply", reason: "delivery_pending" } });
+  expect(container.textContent).toContain("等待更新回复送达");
+  expect(button("取消本次更新").disabled).toBe(false);
+  expect(container.textContent).not.toMatch(/继续更新|立即更新并重启|等待电脑|请稍后重试/);
+  await push({ ...waiting, revision: 3, manualRequest: { ...paused, state: "waiting", reason: "im_busy" } });
+  expect(container.textContent).toContain("正在处理 QQ 消息");
+  expect(container.textContent).toContain("会自动重试");
+  expect(container.textContent).not.toMatch(/继续更新|等待电脑/);
+  await push({ ...waiting, revision: 4, manualRequest: { ...paused, state: "waiting", reason: "bridge_unavailable" } });
+  expect(container.textContent).toContain("会自动重试");
+  expect(container.textContent).not.toContain("请稍后重试");
+  expect(mocks.invoke.mock.calls).toEqual([["get_app_update_status"]]);
+});
+
+it("uses the same pending and cancelled snapshots as the native host and the Bridge", async () => {
+  const path = join(dirname(fileURLToPath(import.meta.url)), "../../../../../agent_bridge/tests/fixtures/manual_update.json");
+  const fixture = JSON.parse(readFileSync(path, "utf8"));
+  const { targetVersion, requestId, action } = fixture.cancel;
+  const view = { ...available, targetVersion, currentVersion: "0.4.7", autoUpdate: true, phase: "ready" };
+  mocks.invoke.mockResolvedValueOnce({ ...view, ...fixture.pending });
+  await render();
+  expect(container.textContent).toContain("等待更新回复送达");
+  mocks.invoke.mockResolvedValueOnce({ ...view, ...fixture.cancelled, revision: 2 });
+  await act(async () => button("取消本次更新").click());
+  expect(mocks.invoke).toHaveBeenLastCalledWith("app_update_action", { action, requestId, version: targetVersion });
+  expect(container.textContent).toContain(`最近一次请求 · ${targetVersion} · 已取消`);
+  expect(button("自动更新").getAttribute("aria-checked")).toBe("true");
+});
+
+it("resumes only a paused request, permits cancellation during preparation and stops offering actions at handoff", async () => {
+  await render();
+  const active = { manualPending: true, manualRequest: paused, phase: "ready" } as const;
+  await push({ ...active, revision: 2 });
+  expect(container.textContent).toContain("更新已暂停");
+  expect(container.textContent).toContain("有内容尚未保存或发送");
+  expect(container.textContent).not.toContain("立即更新并重启");
+  const preparing = { ...active, phase: "preparing", manualRequest: { ...paused, state: "preparing", reason: null } } as const;
+  mocks.invoke.mockResolvedValueOnce({ ...available, ...preparing, revision: 3 });
+  const resume = button("继续更新");
+  await act(async () => { resume.click(); resume.click(); });
+  expect(mocks.invoke.mock.calls.slice(1)).toEqual([
+    ["app_update_action", { action: "resume", version: paused.version, requestId: paused.id }],
+  ]);
+  expect(container.textContent).toContain("正在准备重启");
+  expect(container.textContent).not.toContain("继续更新");
+  const cancel = button("取消本次更新");
+  // A preparation veto can arrive between pointerdown and click.
+  await push({ ...active, revision: 4 });
+  expect(button("取消本次更新")).toBe(cancel);
+  await push({ ...preparing, revision: 5 });
+  mocks.invoke.mockResolvedValueOnce({ ...available, revision: 6, phase: "installing",
+    manualRequest: { ...paused, state: "installing", reason: null } });
+  await act(async () => cancel.click());
+  expect(mocks.invoke).toHaveBeenLastCalledWith("app_update_action", {
+    action: "cancel", version: paused.version, requestId: paused.id,
+  });
+  expect(container.textContent).toContain("正在安装更新");
+  expect(container.textContent).not.toMatch(/取消本次更新|已取消|继续更新/);
+});
+
+it("does not cancel or resume a replacement, even at the same version", async () => {
+  await render();
+  const active = { manualPending: true, manualRequest: paused, phase: "ready" } as const;
+  await push({ ...active, revision: 2 });
+  await push({ ...active, revision: 3, manualRequest: { ...paused, id: "b".repeat(32) } });
+  for (const action of ["resume", "cancel"] as const) {
+    await act(() => useAppUpdateStore.getState().request({ action, version: paused.version, requestId: paused.id }));
+  }
+  expect(mocks.invoke.mock.calls).toEqual([["get_app_update_status"]]);
+  expect(container.textContent).toContain("本次更新状态已变化");
+});
+
+it("keeps transfer and request controls separate, reconciling a lost cancellation receipt without replay", async () => {
+  await render();
+  const offline = { phase: "waiting", reason: "download_offline", downloaded: 1024, autoUpdate: true } as const;
+  await push({ ...offline, revision: 2, manualPending: true,
+    manualRequest: { ...paused, state: "downloading", reason: "download_offline" } });
+  expect(container.textContent).toContain("下载已暂停");
+  expect(button("重试下载").disabled).toBe(false);
+  expect(container.textContent).not.toContain("继续更新");
+  const cancelled = { ...paused, state: "cancelled", reason: "install_cancelled" } as const;
+  mocks.invoke.mockRejectedValueOnce(new Error("private path"));
+  mocks.invoke.mockResolvedValueOnce({ ...available, ...offline, revision: 3, manualRequest: cancelled });
+  await act(async () => button("取消本次更新").click());
+  expect(mocks.invoke.mock.calls.slice(1)).toEqual([
+    ["app_update_action", { action: "cancel", version: paused.version, requestId: paused.id }],
+    ["get_app_update_status"],
+  ]);
+  expect(container.textContent).toContain("最近一次请求 · 1.0.1 · 已取消");
+  expect(container.textContent).toContain("不会自动安装这个版本");
+  expect(container.textContent).not.toMatch(/取消本次更新|下载后仍按自动更新|操作结果未确认|private path/);
+  await push({ revision: 4, phase: "ready", reason: "install_confirmation_required", manualRequest: cancelled });
+  expect(button("立即更新并重启").disabled).toBe(false);
+  expect(container.textContent).not.toMatch(/请重新确认|确认安装并重启/);
+});
+
+it.each([
+  ["cancelled", "reply_timeout", "等待更新回复送达超时"],
+  ["cancelled", "source_invalid", "原请求已失效"],
+  ["expired", "install_expired", "已超过 30 分钟"],
+  ["failed", "update_invalid_signature", "无法确认更新来源"],
+  ["superseded", "invalid_candidate", "目标版本已变化"],
+] as const)("retains the %s result (%s) alongside automatic scheduling", async (state, reason, text) => {
+  await render();
+  await push({ revision: 2, phase: "waiting", autoUpdate: true, reason: "waiting_lock",
+    manualRequest: { ...paused, state, reason } });
+  expect(container.textContent).toContain(text);
+  expect(container.textContent).toContain("自动更新 · 等待电脑持续锁屏");
+  expect(container.textContent).not.toMatch(/取消本次更新|继续更新/);
 });
 
 it("keeps proxy errors private and offers the fixed release page when no candidate is known", async () => {

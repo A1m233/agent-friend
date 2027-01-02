@@ -4,6 +4,7 @@ mod connectivity;
 mod download;
 pub(crate) mod handoff;
 mod install;
+mod manual;
 mod network;
 mod platform;
 pub(crate) mod services;
@@ -18,9 +19,8 @@ use crate::{
     },
     settings,
 };
-use state::{
-    public_release, AppUpdateSnapshot, Record, State, Trigger, CHECK_INTERVAL, MANUAL_LIMIT,
-};
+use manual::Manual;
+use state::{public_release, AppUpdateSnapshot, Record, State, CHECK_INTERVAL};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -103,12 +103,13 @@ pub(crate) async fn app_update_action(
     action: String,
     enabled: Option<bool>,
     version: Option<String>,
+    request_id: Option<String>,
 ) -> Result<DesktopSnapshot, String> {
     if window.label() != "chat" {
         return Err("not_supported".into());
     }
     let app = window.app_handle();
-    self::action(app.clone(), action, enabled, version, None).await?;
+    self::action(app.clone(), action, enabled, version, request_id, None).await?;
     Ok(get_app_update_status(app.clone()))
 }
 
@@ -118,17 +119,29 @@ async fn action(
     enabled: Option<bool>,
     version: Option<String>,
     request_id: Option<String>,
+    source: Option<String>,
 ) -> Result<AppUpdateSnapshot, String> {
     let updates = app.state::<Updates>();
     if !updates.lock().view.supported {
         return Err("not_supported".into());
     }
-    match (action.as_str(), enabled, version) {
-        ("check", None, None) => {
+    match (action.as_str(), enabled, version, request_id) {
+        ("check", None, None, None) => {
             check(&app).await?;
         }
-        (operation @ ("install" | "retry"), None, Some(version)) => {
-            let request = match (operation, request_id) {
+        (operation @ ("cancel" | "resume"), None, Some(version), Some(id)) => {
+            updates.lock().control_request(
+                &version,
+                &id,
+                operation == "resume",
+                source,
+                Instant::now(),
+            )?;
+            publish(&app);
+            updates.wake.notify_one();
+        }
+        (operation @ ("install" | "retry"), None, Some(version), None) => {
+            let request = match (operation, source) {
                 ("retry", None) => UpdateRequest::Retry,
                 ("install", Some(id)) => UpdateRequest::Conversation(id),
                 ("install", None) => UpdateRequest::Settings(Instant::now()),
@@ -141,6 +154,9 @@ async fn action(
                     .as_ref()
                     .filter(|t| t.version == version)
                     .ok_or("invalid_candidate")?;
+                if operation == "install" && s.manual.is_some() && !s.stopped {
+                    return Ok(s.view.clone());
+                }
                 (target.clone(), s.ready)
             };
             let network = connectivity::subscribe();
@@ -156,7 +172,7 @@ async fn action(
             publish(&app);
             updates.wake.notify_one();
         }
-        (operation @ ("set_auto_update" | "set_notify"), Some(value), None) => {
+        (operation @ ("set_auto_update" | "set_notify"), Some(value), None, None) => {
             let _order = updates.preferences.lock().await;
             let automatic = operation == "set_auto_update";
             // Stop a pending automatic handoff before attempting the settings
@@ -227,7 +243,10 @@ impl State {
             return Err("invalid_candidate".into());
         }
         let retry = matches!(request, UpdateRequest::Retry);
-        if self.stopped || self.preparing || self.checking || (!retry && self.manual.is_some()) {
+        if !retry && self.manual.is_some() && !self.stopped {
+            return Ok(());
+        }
+        if self.stopped || self.preparing || self.checking {
             return Err("update_busy".into());
         }
         if retry && !self.can_retry_download() {
@@ -242,16 +261,13 @@ impl State {
             self.suppress_download = false;
             self.phase("downloading", None);
         }
-        match request {
-            UpdateRequest::Settings(clicked) => {
-                self.manual_deadline = Some(clicked + MANUAL_LIMIT);
-                self.manual = Some(Trigger::Manual(None));
-            }
-            UpdateRequest::Conversation(handle) => {
-                self.manual_deadline = None;
-                self.manual = Some(Trigger::Manual(Some(handle)));
-            }
-            UpdateRequest::Retry => {}
+        if !retry {
+            let (source, now) = match request {
+                UpdateRequest::Settings(clicked) => (None, clicked),
+                UpdateRequest::Conversation(handle) => (Some(handle), Instant::now()),
+                UpdateRequest::Retry => unreachable!(),
+            };
+            self.manual = Some(Manual::new(&target.version, source, now));
         }
         self.retry_at = None;
         self.view.reason = None;
@@ -558,3 +574,6 @@ async fn check(app: &AppHandle) -> Result<(), String> {
     updates.wake.notify_one();
     Ok(())
 }
+
+#[cfg(test)]
+mod contract_tests;

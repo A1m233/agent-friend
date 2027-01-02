@@ -28,9 +28,6 @@ struct Relay {
     installed_notes: Notify,
     claim: Notify,
     source_changed: Notify,
-    // A download can complete while its source round is being checked.
-    // Serialize individual status reads, never the entire wait or a download.
-    install_status: tokio::sync::Mutex<()>,
 }
 
 pub(super) fn start(app: &AppHandle) {
@@ -171,6 +168,7 @@ struct Command {
     action: String,
     enabled: Option<bool>,
     target_version: Option<String>,
+    request_id: Option<String>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -187,11 +185,17 @@ impl Command {
                 self.action.as_str(),
                 self.enabled,
                 self.target_version.as_deref(),
+                self.request_id.as_deref(),
             ) {
-                ("status" | "check", None, None) => true,
-                ("set_auto_update" | "set_notify", Some(_), None) => true,
-                ("install", None, Some(target)) => {
+                ("status" | "check", None, None, None) => true,
+                ("set_auto_update" | "set_notify", Some(_), None, None) => true,
+                ("install", None, Some(target), None) => {
                     crate::install_contract::version_history::stable_version(target).is_some()
+                }
+                ("resume" | "cancel", None, Some(target), Some(id)) => {
+                    valid_id(id)
+                        && crate::install_contract::version_history::stable_version(target)
+                            .is_some()
                 }
                 _ => false,
             }
@@ -231,7 +235,8 @@ async fn synchronize(
         let Some(command) = claim.request else {
             return Ok(());
         };
-        let install = (command.action == "install").then(|| install_handle(owner, &command.id));
+        let install = matches!(command.action.as_str(), "install" | "resume")
+            .then(|| install_handle(owner, &command.id));
         let result = if !command.valid() {
             Err("invalid_update_request".to_string())
         } else if command.action == "status" {
@@ -242,6 +247,7 @@ async fn synchronize(
                 command.action,
                 command.enabled,
                 command.target_version,
+                command.request_id,
                 install.clone(),
             )
             .await
@@ -264,16 +270,15 @@ async fn synchronize(
         {
             if let Err(e) = acknowledge(services, owner, COMPLETE, receipt).await {
                 if let Some(handle) = install.as_deref() {
-                    expire_source(app, handle);
+                    end_source(app, handle, "source_invalid");
                 }
                 return Err(e);
             }
         }
         if let Some(handle) = install.filter(|_| error.is_none()) {
-            // Observe completion of the requesting turn within its short
-            // deadline, even if downloading the package takes much longer.
-            // This read cannot trigger installation or bypass the final check.
-            if !app.state::<super::Updates>().lock().ready {
+            // One reply observer for both cached and downloading candidates.
+            // A duplicate install cannot replace the original source.
+            if app.state::<Updates>().lock().source_matches(&handle) {
                 let app = app.clone();
                 tauri::async_runtime::spawn(watch_source(app, handle));
             }
@@ -298,38 +303,45 @@ fn public_reason(error: &str) -> String {
 struct InstallStatus {
     status: String,
     remaining_ms: Option<u64>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Source {
+    Waiting,
+    CheckingInput(Instant),
+    Ready(Instant),
+    Paused(Instant),
 }
 
 impl InstallStatus {
-    fn deadline(self, sent: Instant, now: Instant) -> Result<Option<Instant>, String> {
-        // A duration avoids trusting a wall clock or sharing monotonic epochs.
-        // Charge the full round trip against it, never add it to the window.
+    fn deadline(self, sent: Instant, now: Instant) -> Result<Source, String> {
+        // Charge the full round trip, including on resume and final recheck.
         match (self.status.as_str(), self.remaining_ms) {
-            ("waiting", None) => Ok(None),
-            ("ready", Some(ms)) if Duration::from_millis(ms) <= MANUAL_LIMIT => {
+            ("waiting", None) => Ok(Source::Waiting),
+            ("ready" | "paused" | "waiting", Some(ms))
+                if Duration::from_millis(ms) <= MANUAL_LIMIT =>
+            {
                 let end = sent + Duration::from_millis(ms);
                 if now >= end {
-                    return Err("install_cancelled".into());
+                    return Err("install_expired".into());
                 }
-                Ok(Some(end))
+                match (self.status.as_str(), self.reason.as_deref()) {
+                    ("paused", Some("input_changed")) => Ok(Source::Paused(end)),
+                    ("waiting", Some("input_pending")) => Ok(Source::CheckingInput(end)),
+                    ("ready", None) => Ok(Source::Ready(end)),
+                    _ => Err("source_invalid".into()),
+                }
             }
-            _ => Err("install_cancelled".into()),
+            ("cancelled", None) => Err(match self.reason.as_deref() {
+                Some("reply_timeout") => "reply_timeout",
+                Some("install_expired") => "install_expired",
+                _ => "source_invalid",
+            }
+            .into()),
+            _ => Err("source_invalid".into()),
         }
     }
-}
-
-async fn install_ready(app: &AppHandle, handle: &str) -> Result<Option<Instant>, String> {
-    let relay = app.state::<Arc<Relay>>();
-    let _read = relay.install_status.lock().await;
-    let deadline = source_ready(&supervisor(app), handle).await?;
-    if let Some(end) = deadline {
-        let updates = app.state::<super::Updates>();
-        if !updates.lock().confirm_source(handle, end) {
-            return Err("install_cancelled".into());
-        }
-        updates.wake.notify_one();
-    }
-    Ok(deadline)
 }
 
 fn request_id<'a>(owner: &Owner, handle: &'a str) -> Option<&'a str> {
@@ -338,12 +350,9 @@ fn request_id<'a>(owner: &Owner, handle: &'a str) -> Option<&'a str> {
         .then_some(id)
 }
 
-pub(crate) async fn source_ready(
-    services: &Supervisor,
-    handle: &str,
-) -> Result<Option<Instant>, String> {
+async fn source_status(services: &Supervisor, handle: &str) -> Result<Source, String> {
     let owner = services.snapshot(Kind::Bridge).await;
-    let id = request_id(&owner, handle).ok_or("install_cancelled")?;
+    let id = request_id(&owner, handle).ok_or("source_invalid")?;
     let sent = Instant::now();
     let response: InstallStatus = services
         .update_post(
@@ -355,75 +364,115 @@ pub(crate) async fn source_ready(
     response.deadline(sent, Instant::now())
 }
 
-fn downloading_for(app: &AppHandle, handle: &str) -> bool {
-    let updates = app.state::<super::Updates>();
-    let state = updates.lock();
-    !state.stopped && !state.ready && state.source_matches(handle)
+#[cfg(test)]
+pub(crate) async fn source_ready(
+    services: &Supervisor,
+    handle: &str,
+) -> Result<Option<Instant>, String> {
+    match source_status(services, handle).await? {
+        Source::Ready(end) => Ok(Some(end)),
+        Source::Waiting | Source::CheckingInput(_) => Ok(None),
+        Source::Paused(_) => Err("input_changed".into()),
+    }
 }
 
-fn expire_source(app: &AppHandle, handle: &str) {
-    let updates = app.state::<super::Updates>();
-    if updates.lock().expire_source(handle) {
+fn end_source(app: &AppHandle, handle: &str, reason: &str) {
+    let updates = app.state::<Updates>();
+    let mut state = updates.lock();
+    if state.source_matches(handle) {
+        state.defer_manual(reason, Instant::now());
+        drop(state);
         super::publish(app);
         updates.wake.notify_one();
     }
 }
 
 async fn watch_source(app: AppHandle, handle: String) {
-    // The worker takes over as soon as the package is ready. While offline or
-    // resuming, do not poll the Bridge throughout the 30-minute window.
-    if let Ok(end) = wait_for_source(&app, &handle, true).await {
-        let relay = app.state::<Arc<Relay>>();
-        let mut bridge = supervisor(&app).subscribe(Kind::Bridge);
-        loop {
-            let changed = relay.source_changed.notified();
-            if !downloading_for(&app, &handle) {
+    let updates = app.state::<Updates>();
+    let services = supervisor(&app);
+    loop {
+        if !updates.lock().source_matches(&handle) {
+            return;
+        }
+        let status = source_status(&services, &handle).await;
+        match status {
+            Ok(Source::Waiting) => {}
+            Err(ref error)
+                if matches!(error.as_str(), "bridge_unavailable" | "service_unavailable") => {}
+            Err(reason) => {
+                end_source(&app, &handle, &reason);
                 return;
             }
-            if request_id(&bridge.borrow_and_update(), &handle).is_none() || Instant::now() >= end {
+            Ok(Source::Ready(end) | Source::Paused(end) | Source::CheckingInput(end)) => {
+                {
+                    let mut state = updates.lock();
+                    if !state.confirm_source(&handle, end) {
+                        return;
+                    }
+                    match status {
+                        Ok(Source::Paused(_)) => {
+                            state.defer_manual("input_changed", Instant::now())
+                        }
+                        Ok(Source::CheckingInput(_)) => {
+                            state.defer_manual("input_pending", Instant::now())
+                        }
+                        _ => {}
+                    }
+                }
+                super::publish(&app);
+                updates.wake.notify_one();
                 break;
             }
-            tokio::select! {
-                _ = changed => {}
-                result = bridge.changed() => if result.is_err() { break; },
-                _ = tokio::time::sleep_until(end.into()) => break,
-            }
         }
-    }
-    if downloading_for(&app, &handle) {
-        expire_source(&app, &handle);
-    }
-}
-
-async fn wait_for_source(
-    app: &AppHandle,
-    handle: &str,
-    downloading: bool,
-) -> Result<Instant, String> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if downloading && !downloading_for(app, handle) {
-            return Err("install_cancelled".into());
-        }
-        if let Some(end) = install_ready(app, handle).await? {
-            return Ok(end);
-        }
-        if Instant::now() >= deadline {
-            return Err("install_cancelled".into());
-        }
+        // The host owns the timeout, including while a download is waiting on
+        // the network. A status read never repeats a dispatched command.
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
-}
 
-pub(super) async fn wait_install(app: &AppHandle, handle: &str) -> Result<(), String> {
-    wait_for_source(app, handle, false).await.map(|_| ())
+    // No source polling through the 30 minute window. Keep the boot binding
+    // alive even when the user pauses the task and the transfer has finished.
+    let relay = app.state::<Arc<Relay>>();
+    let mut bridge = services.subscribe(Kind::Bridge);
+    loop {
+        let changed = relay.source_changed.notified();
+        let end = {
+            let state = updates.lock();
+            if !state.source_matches(&handle) {
+                return;
+            }
+            state.expires().unwrap()
+        };
+        if request_id(&bridge.borrow_and_update(), &handle).is_none() {
+            break;
+        }
+        tokio::select! {
+            _ = changed => {}
+            result = bridge.changed() => if result.is_err() { break; },
+            _ = tokio::time::sleep_until(end.into()) => {
+                end_source(&app, &handle, "install_expired");
+                return;
+            },
+        }
+    }
+    end_source(&app, &handle, "source_invalid");
 }
 
 pub(super) async fn recheck_install(app: &AppHandle, handle: &str) -> Result<(), String> {
-    if install_ready(app, handle).await?.is_some() {
-        Ok(())
-    } else {
-        Err("install_cancelled".into())
+    // Never wait with window/service reservations held. A temporary conflict
+    // releases the current attempt and only retries the safety checks.
+    let status = source_status(&supervisor(app), handle).await?;
+    match status {
+        Source::Waiting => Err("delivery_pending".into()),
+        Source::Paused(end) | Source::CheckingInput(end) | Source::Ready(end) => {
+            if !app.state::<Updates>().lock().confirm_source(handle, end) {
+                return Err("source_invalid".into());
+            }
+            match status {
+                Source::Paused(_) => Err("input_changed".into()),
+                Source::CheckingInput(_) => Err("input_pending".into()),
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -440,6 +489,17 @@ mod tests {
         assert!(!valid(&command));
         command["targetVersion"] = json!("0.4.8");
         assert!(valid(&command));
+        for action in ["cancel", "resume"] {
+            let mut control = command.clone();
+            control["action"] = json!(action);
+            assert!(!valid(&control));
+            control["requestId"] = json!("invalid");
+            assert!(!valid(&control));
+            control["requestId"] = json!("0123456789abcdef0123456789abcdef");
+            assert!(valid(&control));
+            control["action"] = json!("install");
+            assert!(!valid(&control));
+        }
         command["url"] = json!("file:///untrusted");
         assert!(!valid(&command));
         command.as_object_mut().unwrap().remove("url");
@@ -482,10 +542,28 @@ mod tests {
         let ready = json!({"status":"ready","remainingMs":500});
         assert_eq!(
             read(ready.clone(), 400),
-            Ok(Some(sent + Duration::from_millis(500)))
+            Ok(Source::Ready(sent + Duration::from_millis(500)))
         );
         assert!(read(ready, 500).is_err());
-        assert_eq!(read(json!({"status":"waiting"}), 0), Ok(None));
+        assert_eq!(read(json!({"status":"waiting"}), 0), Ok(Source::Waiting));
+        assert_eq!(
+            read(
+                json!({"status":"waiting","reason":"input_pending","remainingMs":500}),
+                0
+            ),
+            Ok(Source::CheckingInput(sent + Duration::from_millis(500)))
+        );
+        assert_eq!(
+            read(
+                json!({"status":"paused","reason":"input_changed","remainingMs":500}),
+                0
+            ),
+            Ok(Source::Paused(sent + Duration::from_millis(500)))
+        );
+        assert_eq!(
+            read(json!({"status":"cancelled","reason":"reply_timeout"}), 0),
+            Err("reply_timeout".into())
+        );
         for invalid in [
             json!({"status":"waiting","remainingMs":500}),
             json!({"status":"cancelled"}),

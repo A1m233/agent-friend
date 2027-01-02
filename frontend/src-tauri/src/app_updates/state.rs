@@ -1,6 +1,7 @@
 //! Authoritative state for one desktop instance. No window or model owns an
 //! installation request, and persisted input is never an installation grant.
 use super::download::Candidate;
+use super::manual::{Manual, ManualKey, ManualState, ManualView};
 use super::transfer::Transfer;
 use crate::install_contract::{version_history::stable_version, BuildIdentity};
 use serde::{Deserialize, Serialize};
@@ -246,6 +247,7 @@ pub(crate) struct AppUpdateSnapshot {
     pub auto_update: bool,
     pub notify: bool,
     pub manual_pending: bool,
+    pub manual_request: Option<ManualView>,
     pub last_result: Option<Event>,
     pub events: Vec<Event>,
 }
@@ -254,7 +256,7 @@ pub(crate) struct AppUpdateSnapshot {
 pub(super) enum Trigger {
     Startup,
     Locked(u64),
-    Manual(Option<String>),
+    Manual(ManualKey),
 }
 
 #[derive(Default, Debug)]
@@ -288,8 +290,8 @@ pub(super) struct State {
     pub ready: bool,
     pub session: Session,
     pub retry_at: Option<Instant>,
-    pub manual: Option<Trigger>,
-    pub manual_deadline: Option<Instant>,
+    pub manual: Option<Manual>,
+    pub cancelled_versions: std::collections::HashSet<String>,
     pub transfer: Transfer,
     pub downloading: bool,
     pub checking: bool,
@@ -315,7 +317,7 @@ impl Default for State {
             session: Session::default(),
             retry_at: None,
             manual: None,
-            manual_deadline: None,
+            cancelled_versions: Default::default(),
             transfer: Transfer::default(),
             downloading: false,
             checking: false,
@@ -383,48 +385,6 @@ impl State {
         Ok(changed)
     }
 
-    pub fn clear_manual(&mut self) {
-        self.manual = None;
-        self.manual_deadline = None;
-    }
-
-    pub(super) fn source_matches(&self, handle: &str) -> bool {
-        matches!(&self.manual, Some(Trigger::Manual(Some(id))) if id == handle)
-    }
-
-    pub fn confirm_source(&mut self, handle: &str, deadline: Instant) -> bool {
-        if !self.source_matches(handle) || self.stopped {
-            return false;
-        }
-        let deadline = self
-            .manual_deadline
-            .map_or(deadline, |prior| prior.min(deadline));
-        self.manual_deadline = Some(deadline);
-        deadline > Instant::now()
-    }
-
-    pub fn expire_source(&mut self, handle: &str) -> bool {
-        if !self.source_matches(handle) || self.stopped {
-            return false;
-        }
-        self.clear_manual();
-        if self.ready && !self.preparing {
-            self.phase("ready", Some("install_confirmation_required"));
-        }
-        true
-    }
-
-    pub fn expire_at(&mut self, now: Instant) -> bool {
-        if self.manual_deadline.is_some_and(|deadline| now >= deadline) {
-            self.clear_manual();
-            if self.ready && !self.preparing {
-                self.phase("ready", Some("install_confirmation_required"));
-            }
-            return true;
-        }
-        false
-    }
-
     pub fn current(&self) -> &str {
         self.view.current_version.as_deref().unwrap_or_default()
     }
@@ -440,7 +400,7 @@ impl State {
             self.view.downloaded = 0;
             self.ready = false;
             self.retry_at = None;
-            self.clear_manual();
+            self.finish_manual(ManualState::Superseded, Some("invalid_candidate"));
             self.transfer = Transfer::default();
             self.target = new;
         }
@@ -459,8 +419,10 @@ impl State {
             } else if self.ready {
                 self.phase(
                     "ready",
-                    (!self.view.auto_update && self.manual.is_none())
-                        .then_some("install_confirmation_required"),
+                    (!self.view.auto_update
+                        && self.manual.is_none()
+                        && self.view.manual_request.is_none())
+                    .then_some("install_confirmation_required"),
                 );
             } else {
                 self.phase("available", None);
@@ -470,6 +432,9 @@ impl State {
         }
     }
     pub fn publish(&mut self) -> AppUpdateSnapshot {
+        if let Some(request) = &self.manual {
+            self.view.manual_request = Some(request.view(self));
+        }
         let view = &mut self.view;
         view.revision += 1;
         view.target_version = self.target.as_ref().map(|t| t.version.clone());
@@ -523,6 +488,8 @@ impl State {
             || self.disabling
             || !self.view.auto_update
             || !self.ready
+            || self.manual.is_some()
+            || self.cancelled_versions.contains(&t.version)
             || self.record.blocks(&t.version)
         {
             return None;
@@ -544,12 +511,16 @@ impl State {
             return false;
         }
         match trigger {
-            Trigger::Manual(_) => {
-                self.manual.as_ref() == Some(trigger)
-                    && self.manual_deadline.is_some_and(|deadline| now < deadline)
-            }
+            Trigger::Manual(key) => self
+                .manual
+                .as_ref()
+                .is_some_and(|request| request.key == *key && request.can_prepare(now)),
             Trigger::Startup => {
-                !self.activated && self.view.auto_update && !self.record.blocks(&target.version)
+                !self.activated
+                    && self.view.auto_update
+                    && self.manual.is_none()
+                    && !self.cancelled_versions.contains(&target.version)
+                    && !self.record.blocks(&target.version)
             }
             Trigger::Locked(epoch) => {
                 self.manual.is_none()

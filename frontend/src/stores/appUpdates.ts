@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import {
-  canInstall, canRetryDownload, getAppUpdateStatus, listenAppUpdates, runAppUpdateAction, updateReason,
+  canControlRequest, canInstall, canRetryDownload, getAppUpdateStatus, listenAppUpdates, runAppUpdateAction, updateReason,
   type AppUpdateAction, type AppUpdateSnapshot,
 } from "@/lib/settings/appUpdates";
 
@@ -45,12 +45,24 @@ export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
       }
       if (request.action === "retry" ? !canRetryDownload(snapshot) : !canInstall(snapshot)) return;
     }
+    if (request.action === "cancel" || request.action === "resume") {
+      if (request.requestId !== snapshot.manualRequest?.id || request.version !== snapshot.targetVersion
+        || !canControlRequest(snapshot, request.action)) {
+        set({ error: "本次更新状态已变化，请查看最新进度。" });
+        return;
+      }
+    }
     set({ pending: request.action, error: null });
     try {
       accept(await runAppUpdateAction(request));
     } catch (error) {
       // A missing receipt must never trigger a second install or flip the switch again.
       await get().refresh();
+      if (request.action === "cancel" || request.action === "resume") {
+        const latest = get().snapshot;
+        if (latest && latest.revision > snapshot.revision
+          && (latest.manualRequest?.id !== request.requestId || !canControlRequest(latest, request.action))) return;
+      }
       set({ error: updateReason(error, "操作结果未确认，请核对当前状态。") });
     } finally {
       set({ pending: null });
