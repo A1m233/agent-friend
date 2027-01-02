@@ -26,7 +26,10 @@ def encode_envelope_sse(env: PushEnvelope) -> bytes:
     ``message`` 事件。``event: push`` 名让消费方区分不同事件类别（未来若
     新增 ``event: error`` 等可加分支）。
     """
-    payload = json.dumps(asdict(env), ensure_ascii=False, default=_json_default)
+    fields = asdict(env)
+    if env.watermark is None:
+        fields.pop("watermark")
+    payload = json.dumps(fields, ensure_ascii=False, default=_json_default)
     return f"event: push\ndata: {payload}\n\n".encode()
 
 

@@ -6,10 +6,11 @@ execution verifier or establishes trust in a checkpoint.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import BinaryIO
 
 from .. import edit_journal
 from ..cold_history import needs_row_digest
-from ..errors import SessionCorruptError
+from ..errors import SessionCorruptError, SessionPersistError
 from ..events import Event
 from ..query import CancelCheck, check_cancel
 from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersion, version_of
@@ -25,6 +26,8 @@ from . import admission
 from .execution import IDENTITY_ONLY
 from .index import BusinessIndex
 from .reads import read_database
+
+_SnapshotReader = Callable[[BinaryIO, int, CancelCheck], Iterator[bytes]]
 
 
 def _events(
@@ -34,7 +37,21 @@ def _events(
     version: SourceVersion,
     state: SessionReadState,
     cancel_check: CancelCheck,
+    read_snapshot: _SnapshotReader,
 ) -> Iterator[Event]:
+    def read_at(offset: int, length: int) -> bytes:
+        source.seek(offset)
+        try:
+            return source.read(length)
+        except PermissionError as exc:
+            if os.name != "nt" or exc.errno != errno.EACCES:
+                raise
+            # A receipt confirmation can briefly lock these bytes during fsync.
+            # Retry just this range on the pinned handle. Holding a shared lock
+            # for the entire projection would block unrelated foreground appends.
+            source.seek(offset)
+            return b"".join(read_snapshot(source, length, cancel_check))
+
     head = None
     end = 0
     records = db.execute("SELECT pos,size,uuid,kind FROM receipt_positions ORDER BY pos")
@@ -44,19 +61,17 @@ def _events(
             raise ValueError("incomplete receipt coverage")
         end += size
         state.record_offset, state.record_size, state.record_sha256 = offset, size, None
-        source.seek(offset)
         if head is not None and kind in IDENTITY_ONLY:
             # Check the physical identity before skipping a large model body.
             # Noncanonical historical encodings take the ordinary parser below.
             prefix = (
                 json.dumps({"type": kind, "uuid": uid}, ensure_ascii=False)[:-1] + ","
             ).encode()
-            if size > len(prefix) and source.read(len(prefix)) == prefix:
+            if size > len(prefix) and read_at(offset, len(prefix)) == prefix:
                 yield replace(head, type=kind, uuid=uid, payload={}, meta={})
                 state.event_count += 1
                 continue
-            source.seek(offset)
-        line = source.read(size)
+        line = read_at(offset, size)
         if len(line) != size or not line.endswith(b"\n") or b"\n" in line[:-1]:
             raise ValueError("invalid receipt boundary")
         event = Event.from_jsonl(line.decode("utf-8"))
@@ -82,6 +97,7 @@ def rebuild(
     path: Path,
     version: SourceVersion,
     cancel_check: CancelCheck,
+    read_snapshot: _SnapshotReader,
 ) -> bool:
     """Pin the receipt WAL snapshot while replacing it in a separate transaction."""
     if not index.path(session_id).is_file() or edit_journal.pending_path(path).exists():
@@ -115,11 +131,18 @@ def rebuild(
                 return index.rebuild_stream(
                     session_id,
                     version,
-                    _events(db, source, session_id, version, state, cancel_check),
+                    _events(db, source, session_id, version, state, cancel_check, read_snapshot),
                     state,
                     current,
                     cancel_check,
                 )
-    except (OSError, sqlite3.Error, SessionCorruptError, TypeError, ValueError):
+    except (
+        OSError,
+        sqlite3.Error,
+        SessionCorruptError,
+        SessionPersistError,
+        TypeError,
+        ValueError,
+    ):
         check_cancel(cancel_check)
         return False

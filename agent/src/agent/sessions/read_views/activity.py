@@ -19,6 +19,10 @@ _MESSAGES = {"user_message", "user_input_received", "assistant_message"}
 _STARTS = _record_starts(ALLOWED_EVENT_TYPES - _MESSAGES)
 
 
+def affects_activity(events: list[Event]) -> bool:
+    return any(event.type in _MESSAGES for event in events)
+
+
 class ActivityTimes:
     def __init__(self, root: Path) -> None:
         self.root = root / ".activity"
@@ -54,13 +58,22 @@ class ActivityTimes:
         write_cache(self.path(sid), record)
 
     def advance(
-        self, sid: str, before: SourceVersion, after: SourceVersion, events: list[Event]
+        self,
+        sid: str,
+        before: SourceVersion,
+        after: SourceVersion,
+        events: list[Event],
+        *,
+        previous_fingerprint: list[int] | None = None,
+        fingerprint: list[int] | None = None,
     ) -> None:
         stamp = next((event.ts for event in reversed(events) if event.type in _MESSAGES), None)
         if stamp is None:
-            stamp = self.read(sid, before)
+            if fingerprint is not None and previous_fingerprint is None:
+                return
+            stamp = self.read(sid, before, fingerprint=previous_fingerprint)
         if stamp is not None:
-            self.publish(sid, after, stamp)
+            self.publish(sid, after, stamp, fingerprint=fingerprint)
 
     def delete(self, sid: str) -> None:
         self.path(sid).unlink(missing_ok=True)

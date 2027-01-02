@@ -32,6 +32,7 @@ from .update_events import current_notices
 
 if TYPE_CHECKING:
     from agent.sessions.events import Event
+    from agent.sessions.store import SessionSummary
 
     from ..assembly import BridgeRuntime
     from ..presence import IMPresenceSnapshot
@@ -475,33 +476,76 @@ class SessionDeliveryService:
             else:
                 self._deliver_ready(row)
 
+    def _first_conversation(self) -> tuple[SessionSummary | None, bool]:
+        """Find one active target, or establish whether only archived targets exist."""
+        manager = self.runtime.persistent_session_manager
+        directory = manager.directory
+        if directory is not None:
+            directory.ensure_current()
+            for scope in ("active", "archived"):
+                page = directory.page(scope=scope, limit=1)
+                if not page.items:
+                    continue
+                candidate = page.items[0]
+                sid = candidate.session_id
+                try:
+                    if not manager.exists(sid):
+                        break
+                    identity = manager.reader.identity(sid)
+                    if (
+                        identity.created_at != candidate.created_at
+                        or identity.origin_kind in {"inner_world", "scheduled_task"}
+                        or manager.is_archived(sid) != (scope == "archived")
+                    ):
+                        break
+                except SessionNotFoundError:
+                    break
+                return (candidate, False) if scope == "active" else (None, True)
+        # A stale candidate or two empty pages cannot by themselves justify
+        # creating a greeting. Recheck authoritative sources under creation_lock.
+        active = manager.list(navigation=True)
+        if active:
+            return active[0], False
+        return None, bool(manager.list(archived=True, navigation=True))
+
     def _resolve_first_target(self, row: dict[str, Any]) -> bool:
         """Resolve at delivery time. A newly published conversation already contains its greeting."""
         manager = self.runtime.persistent_session_manager
         did = row["delivery_id"]
         request = row["request"]
         with manager.creation_lock:
-            active = manager.list(navigation=True)
             # A crash may have published the greeting before the outbox pinned its target.
             if manager.exists(did):
                 target = did
-            elif active:
-                target = active[0].session_id
-            elif manager.list(archived=True, navigation=True):
-                return False
+                expected_created_at = None
             else:
+                candidate, only_archived = self._first_conversation()
+                if only_archived:
+                    return False
+                target = candidate.session_id if candidate else None
+                expected_created_at = candidate.created_at if candidate else None
+            if target is None:
                 persona = self.runtime.catalog.find_by_name(self.runtime.default_persona)
                 events = delivered_message_events(
                     did, request["content"], request["source_session_id"], request["source_run_id"]
                 )
-                target = manager.create(
+                created = manager.create(
                     persona.name,
                     self.runtime.default_model,
                     persona_id=persona.id,
                     session_id=did,
                     initial_events=tuple(events),
-                ).session_id
-            target_created_at = manager.reader.identity(target).created_at
+                )
+                target = created.session_id
+                expected_created_at = created.created_at
+            current = manager.reader.identity(target)
+            if (
+                (expected_created_at is not None and current.created_at != expected_created_at)
+                or current.origin_kind in {"inner_world", "scheduled_task"}
+                or manager.is_archived(target)
+            ):
+                raise ConversationAccessError("target_missing", "目标会话已不可用。")
+            target_created_at = current.created_at
             selected = self._preferred_qq(target) if request["auto_qq"] else None
             self.store.bind_first_target(
                 did,
@@ -549,22 +593,22 @@ class SessionDeliveryService:
                     self._close_delivery(row, "update_event_unavailable", "cancelled")
                     return
         runtime = self.runtime
-        if request.get("first_contact") and not request["target_session_id"]:
-            if runtime.agent_runtime is None:
-                return
-            if repair:
-                if not runtime.persistent_session_manager.exists(did):
-                    self._close_delivery(row, "legacy_target_unresolved", "failed")
-                    return
-                self.store.bind_first_target(did, did, None)
-            elif not self._resolve_first_target(row):
-                self._close_delivery(row, "only_archived_conversations", "cancelled")
-                return
-            row = self.store.get(did, include_identity=True)
-            request = row["request"]
-        target = request["target_session_id"]
         try:
             manager = runtime.persistent_session_manager
+            if request.get("first_contact") and not request["target_session_id"]:
+                if runtime.agent_runtime is None:
+                    return
+                if repair:
+                    if not manager.exists(did):
+                        self._close_delivery(row, "legacy_target_unresolved", "failed")
+                        return
+                    self.store.bind_first_target(did, did, None)
+                elif not self._resolve_first_target(row):
+                    self._close_delivery(row, "only_archived_conversations", "cancelled")
+                    return
+                row = self.store.get(did, include_identity=True)
+                request = row["request"]
+            target = request["target_session_id"]
             if (
                 not manager.exists(target)
                 or manager.is_archived(target)

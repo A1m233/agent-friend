@@ -41,6 +41,7 @@ class _RequestBinding:
     override: SessionApprovalModeState | None
     surface: _SurfaceBinding | None
     run_ended: threading.Event
+    session_identity: str | None
 
     def matches(self, request: Any) -> bool:
         try:
@@ -55,6 +56,7 @@ class _TurnGrant:
     mode_source: str
     mode_version: int
     scope: TurnApprovalScope
+    session_identity: str | None
 
     @classmethod
     def for_request(cls, request: Any) -> _TurnGrant | None:
@@ -67,11 +69,19 @@ class _TurnGrant:
             or (request.risk_assessment is not None and request.risk_assessment.catastrophic)
         ):
             return None
-        return cls(request.kind, request.approval_mode_source, request.approval_mode_version, scope)
+        binding = getattr(request, "_approval", None)
+        return cls(
+            request.kind,
+            request.approval_mode_source,
+            request.approval_mode_version,
+            scope,
+            binding.session_identity if binding is not None else None,
+        )
 
     def covers(self, other: _TurnGrant) -> bool:
         return (
             self.kind == other.kind
+            and self.session_identity == other.session_identity
             and self.mode_source == other.mode_source
             and self.mode_version == other.mode_version
             and self.scope.covers(other.scope)
@@ -81,12 +91,15 @@ class _TurnGrant:
 class ApprovalModeStore(Protocol):
     def get(self, session_id: str) -> Any: ...
 
+    def approval_identity(self, session_id: str) -> str: ...
+
     def compare_and_set_approval_mode(
         self,
         session_id: str,
         *,
         expected_version: int,
         mode: SessionApprovalMode,
+        expected_identity: str | None = None,
     ) -> tuple[SessionApprovalModeState, bool]: ...
 
 
@@ -189,6 +202,10 @@ class ApprovalBroker:
     def mode_state(self, session_id: str, run_id: str | None = None) -> SessionApprovalModeState:
         return self._effective_policy(session_id, run_id)[0]
 
+    def _session_identity(self, session_id: str) -> str | None:
+        store = self._mode_store
+        return store.approval_identity(session_id) if store is not None else None
+
     def _effective_policy(
         self, session_id: str, run_id: str | None
     ) -> tuple[SessionApprovalModeState, str]:
@@ -253,6 +270,9 @@ class ApprovalBroker:
         return request.status == "pending" and _TurnGrant.for_request(request) is not None
 
     def policy_current(self, request: Any) -> bool:
+        binding = getattr(request, "_approval", None)
+        if not isinstance(binding, _RequestBinding):
+            return False
         current, source = self._effective_policy(request.session_id, request.run_id)
         mode = request.approval_mode
         if mode == "per_request" and request.review_fallback:
@@ -262,7 +282,8 @@ class ApprovalBroker:
             source == request.approval_mode_source
             and current.mode == mode
             and current.version == request.approval_mode_version
-            and (source != "request" or current is request._approval.override)
+            and (source != "request" or current is binding.override)
+            and binding.session_identity == self._session_identity(request.session_id)
         )
 
     def decision_current(self, request: Any) -> bool:
@@ -318,16 +339,19 @@ class ApprovalBroker:
         listeners: tuple[Callable[[dict[str, object]], None], ...] = ()
         with lock:
             self._require_session(session_id)
+            identity = self._session_identity(session_id)
             state, changed = self._set_mode_locked(
                 session_id,
                 mode=mode,
                 expected_version=expected_version,
+                expected_identity=identity,
             )
             if changed and state.mode == "session_auto":
                 with self._lock:
                     resolved = self._resolve_pending_for_session_auto_locked(
                         session_id,
                         state,
+                        session_identity=identity,
                     )
                     listeners = tuple(self._listeners)
         if changed:
@@ -367,6 +391,8 @@ class ApprovalBroker:
                 raise ApprovalRequestStaleError("approval request is no longer pending")
             if getattr(request, "_approval", None) is not None:
                 raise ValueError(f"duplicate approval request: {request.request_id}")
+            # An id and version zero can both be reused by a replacement journal.
+            identity = self._session_identity(request.session_id)
             mode_state, source = self._effective_policy(request.session_id, request.run_id)
             # Serialize registration with cancel_run. It may have drained the pending
             # set while this worker was assessing risk or resolving the current mode.
@@ -383,6 +409,7 @@ class ApprovalBroker:
                     mode_state if source == "request" else None,
                     binding,
                     self._live_runs.setdefault(key, threading.Event()),
+                    identity,
                 )
             request.risk_assessment = assessment
             automatic = (
@@ -558,35 +585,34 @@ class ApprovalBroker:
         with lock:
             if self._session_exists is not None and not self._session_exists(effective_session_id):
                 return False
-            current = self.mode_state(effective_session_id, run_id) if lifetime == "turn" else None
+            with self._lock:
+                proposal = self._pending.get(request_id)
+            if (
+                proposal is None
+                or (expected_version is not None and proposal.version != expected_version)
+                or not self._matches_pending(
+                    proposal,
+                    session_id=effective_session_id,
+                    run_id=run_id,
+                    expected_kind=expected_kind,
+                    lifetime="once",
+                )
+            ):
+                return False
+            # Keep the session lock while checking storage, never the global queue lock.
+            # A stale proposal can still be denied.
+            if decision.approved and (
+                not proposal._approval.matches(proposal) or not self.policy_current(proposal)
+            ):
+                return False
             with self._lock:
                 request = self._pending.get(request_id)
-                if (
-                    request is None
-                    or (expected_version is not None and request.version != expected_version)
-                    or (decision.approved and not request._approval.matches(request))
-                    or not self._matches_pending(
-                        request,
-                        session_id=session_id,
-                        run_id=run_id,
-                        expected_kind=expected_kind,
-                        lifetime="once",
-                    )
-                ):
+                if request is None or request is not proposal or request._event.is_set():
                     return False
-                if current is not None:
+                if lifetime == "turn":
                     key = (request.session_id, request.run_id)
                     grant = _TurnGrant.for_request(request)
-                    if (
-                        grant is None
-                        or current.mode != "per_request"
-                        or current.version != grant.mode_version
-                        or (key in self._run_modes) != (grant.mode_source == "request")
-                        or (
-                            grant.mode_source == "request"
-                            and current is not request._approval.override
-                        )
-                    ):
+                    if grant is None:
                         return False
                     self._turn_grants.setdefault(key, set()).add(grant)
                 request._decision = decision
@@ -632,6 +658,12 @@ class ApprovalBroker:
             assert request is not None
             if request.approval_mode_source != "session" or (session_id, run_id) in self._run_modes:
                 raise ApprovalRequestStaleError("本次请求使用独立权限配置，请选择仅本次允许。")
+            identity = request._approval.session_identity
+            if (
+                request.approval_mode_version != expected_mode_version
+                or identity != self._session_identity(session_id)
+            ):
+                raise ApprovalRequestStaleError("approval request is no longer current")
             pending_request = cast(Any, request)
             if precondition is not None:
                 precondition(pending_request)
@@ -639,7 +671,12 @@ class ApprovalBroker:
                 session_id,
                 mode="session_auto",
                 expected_version=expected_mode_version,
+                expected_identity=identity,
             )
+            # Only a successful transition can approve a pending manual card.
+            # A restored session can already have this mode at the same version.
+            if not changed:
+                raise ApprovalModeConflictError(state)
             with self._lock:
                 current = self._pending.get(request_id)
                 if (
@@ -658,14 +695,14 @@ class ApprovalBroker:
                 resolved = self._resolve_pending_for_session_auto_locked(
                     session_id,
                     state,
+                    session_identity=identity,
                     exclude_request_id=request_id,
                 )
                 listeners = tuple(self._listeners)
         self._notify(listeners, pending_request)
         for request in resolved:
             self._notify(listeners, request)
-        if changed:
-            self._notify_mode_changed(session_id, state)
+        self._notify_mode_changed(session_id, state)
         return state
 
     def cancel_run(self, session_id: str, run_id: str) -> None:
@@ -729,6 +766,7 @@ class ApprovalBroker:
         *,
         mode: SessionApprovalMode,
         expected_version: int,
+        expected_identity: str | None,
     ) -> tuple[SessionApprovalModeState, bool]:
         store = self._mode_store
         if store is None:
@@ -742,6 +780,7 @@ class ApprovalBroker:
             session_id,
             expected_version=expected_version,
             mode=mode,
+            expected_identity=expected_identity,
         )
         if not changed:
             if state.mode == mode and state.version == expected_version:
@@ -754,6 +793,7 @@ class ApprovalBroker:
         session_id: str,
         state: SessionApprovalModeState,
         *,
+        session_identity: str | None,
         exclude_request_id: str | None = None,
     ) -> tuple[Any, ...]:
         """Resolve pre-existing pending requests after an acknowledged auto-mode switch.
@@ -767,6 +807,8 @@ class ApprovalBroker:
             request
             for request in self._pending.values()
             if request.session_id == session_id
+            and request._approval.session_identity == session_identity
+            and request.approval_mode_version == state.version - 1
             and request.approval_mode_source == "session"
             and (session_id, request.run_id) not in self._run_modes
             and request.approval_mode == "per_request"

@@ -55,6 +55,7 @@ from .errors import (
     SessionIndexBusyError,
     SessionNotFoundError,
     SessionPersistError,
+    SessionPublicationBusyError,
     SessionWriterConflictError,
 )
 from .events import ROLLOUT_EVENT_TYPES, Event
@@ -95,10 +96,22 @@ from .session import Session
 from .store_types import SessionLoadDiagnostics, SessionReadState, version_of
 
 if TYPE_CHECKING:
+    from .navigation.service import SessionDirectory
     from .reading import SessionReader
 
 _LOCK_TIMEOUT_SECONDS = 10.0
 """Maximum wait for a session file lock; timeout alone does not identify its owner."""
+
+_RECEIPT_PUBLICATION_WAIT = 0.15
+
+
+@dataclass(frozen=True, slots=True)
+class _JournalAppend:
+    before: SourceVersion
+    after: SourceVersion
+    encoded: list[bytes]
+    clean_boundary: bool
+    can_project: bool
 
 
 @dataclass
@@ -385,6 +398,7 @@ class JsonlSessionStore:
         self._configuration = ConfigurationCache(self._base_dir)
         self._activity_times = ActivityTimes(self._base_dir)
         self._recovery_checks = RecoveryChecks(self._base_dir)
+        self.directory: SessionDirectory | None = None
         self._execution_cache = ExecutionSnapshotCache(self._base_dir, self._source_digests)
         self._checkpoints = CheckpointPositions(self._base_dir)
         from .business_index.receipt_execution import ReceiptExecution
@@ -422,28 +436,11 @@ class JsonlSessionStore:
     def _path(self, session_id: str) -> Path:
         return self._base_dir / f"{_session_filename_stem(session_id)}.jsonl"
 
-    def _legacy_raw_path(self, session_id: str) -> Path:
-        return self._base_dir / f"{session_id}.jsonl"
-
     def _writer_lease_path(self, session_id: str) -> Path:
         return self._base_dir / f".{_session_filename_stem(session_id)}.writer.lock"
 
     def _candidate_paths(self, session_id: str) -> list[Path]:
-        current = self._path(session_id)
-        # Only a single raw filename component can be a legacy candidate.
-        # Other opaque ids remain available through their portable encoding.
-        if (
-            not session_id
-            or session_id in {".", ".."}
-            or any(char in session_id for char in ("/", "\\", "\x00"))
-            or Path(session_id).is_absolute()
-            or (os.name == "nt" and not _is_portable_raw_filename_stem(session_id))
-        ):
-            return [current]
-        legacy = self._legacy_raw_path(session_id)
-        if legacy == current:
-            return [current]
-        return [current, legacy]
+        return _candidate_session_paths(self._base_dir, session_id)
 
     def _existing_path(self, session_id: str) -> Path | None:
         for path in self._candidate_paths(session_id):
@@ -489,6 +486,8 @@ class JsonlSessionStore:
             raise SessionPersistError(
                 "Session 必须以 session_meta 事件开头（请用 Session.new 构造）"
             )
+        if self.directory is not None:
+            self.directory.before_write(session.session_id)
         digest = sha256()
         try:
             with (
@@ -544,6 +543,8 @@ class JsonlSessionStore:
             self._source_digests.accept(session.session_id, created_version, digest)
         except Exception as exc:
             observe_query_maintenance_failure(session.session_id, exc)
+        if self.directory is not None:
+            self.directory.committed(session.session_id)
 
     def append_event(self, session_id: str, event: Event) -> None:
         self.append_events(session_id, [event])
@@ -687,6 +688,50 @@ class JsonlSessionStore:
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
+        directory = self.directory
+        update_list = directory is not None and directory.affects_activity(events)
+        if update_list and directory is not None:
+            directory.before_write(session_id)
+        with self._business_builds.publishing(session_id):
+            written = self._append_and_project(path, session_id, events, update_list)
+        # Wake receipt readers immediately after the business publication
+        # attempt. Neither recall nor cold-history maintenance owns that fact.
+        before, after = written.before, written.after
+        if written.clean_boundary and written.can_project:
+            try:
+                self._recall_index.advance(
+                    session_id,
+                    before,
+                    after,
+                    events,
+                    is_current=lambda: self._source_version(path) == after,
+                    last=written.encoded[-1],
+                )
+            except AlreadyLocked:
+                observe_query_maintenance_deferred(session_id, projection_kind="recall")
+            except Exception as exc:
+                # The old persisted version remains distinguishable from `after`.
+                observe_query_maintenance_failure(session_id, exc)
+        if self._append_projection is not None:
+            try:
+                self._append_projection.record(
+                    session_id,
+                    ColdHistory(path, after),
+                    before[2] + int(not written.clean_boundary),
+                    events,
+                    written.encoded,
+                )
+            except Exception as exc:
+                # A projection failure must never retry an already durable write.
+                observe_query_maintenance_failure(session_id, exc)
+        if update_list and directory is not None:
+            directory.committed(session_id)
+        return before, after
+
+    def _append_and_project(
+        self, path: Path, session_id: str, events: list[Event], update_list: bool
+    ) -> _JournalAppend:
+        directory = self.directory
         try:
             # Encode before the OS lock; preserve missing-session/error semantics.
             encoded = [(item.to_jsonl().encode("utf-8") + b"\n") for item in events]
@@ -708,6 +753,10 @@ class JsonlSessionStore:
                 binary = cast(BinaryIO, f)
                 with observation.phase("boundary"):
                     before = self._handle_version(binary, path)
+                    activity_token = None
+                    if directory is not None and not update_list:
+                        with suppress(OSError):
+                            activity_token = file_fingerprint(binary)
                     self._validate_writer_version(session_id, before)
                     known_clean = self._writer_versions.get(session_id) == (before, True)
                     recovery_check = self._recovery_checks.before_append(session_id, binary)
@@ -758,7 +807,16 @@ class JsonlSessionStore:
                     try:
                         self._configuration.advance(session_id, before, after, events)
                         if clean_boundary:
-                            self._activity_times.advance(session_id, before, after, events)
+                            self._activity_times.advance(
+                                session_id,
+                                before,
+                                after,
+                                events,
+                                previous_fingerprint=activity_token,
+                                fingerprint=file_fingerprint(binary)
+                                if directory is not None
+                                else None,
+                            )
                     except Exception as exc:
                         observe_query_maintenance_failure(session_id, exc)
                     if session_id in self._writer_versions:
@@ -837,33 +895,7 @@ class JsonlSessionStore:
                 observe_query_maintenance_deferred(session_id, projection_kind="business")
             except Exception as exc:
                 observe_query_maintenance_failure(session_id, exc)
-            try:
-                self._recall_index.advance(
-                    session_id,
-                    before,
-                    after,
-                    events,
-                    is_current=lambda: self._source_version(path) == after,
-                    last=encoded[-1],
-                )
-            except AlreadyLocked:
-                observe_query_maintenance_deferred(session_id, projection_kind="recall")
-            except Exception as exc:
-                # The old persisted version remains distinguishable from `after`.
-                observe_query_maintenance_failure(session_id, exc)
-        if self._append_projection is not None:
-            try:
-                self._append_projection.record(
-                    session_id,
-                    ColdHistory(path, after),
-                    before[2] + int(not clean_boundary),
-                    events,
-                    encoded,
-                )
-            except Exception as exc:
-                # A projection failure must never retry an already durable write.
-                observe_query_maintenance_failure(session_id, exc)
-        return before, after
+        return _JournalAppend(before, after, encoded, clean_boundary, can_project)
 
     def _advance_read_caches(
         self,
@@ -2179,6 +2211,7 @@ class JsonlSessionStore:
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
         version = self._source_version(path)
+        checked_prefix: SourceVersion | None = None
         try:
             if self._business_index.matches(
                 session_id, version, cancel_check, inputs_only=inputs_only
@@ -2186,8 +2219,10 @@ class JsonlSessionStore:
                 return version
             # A transiently busy writer may have left a *verified* prefix.
             # Complete that prefix before staging another initial scan.
-            if self._business_index.catch_up(session_id, version, path, cancel_check):
-                return version
+            if not inputs_only or self._business_builds.pending_publication(session_id) is None:
+                if self._business_index.catch_up(session_id, version, path, cancel_check):
+                    return version
+                checked_prefix = version
         except sqlite3.Error as exc:
             check_cancel(cancel_check)
             if not is_index_corrupt(exc):
@@ -2197,34 +2232,9 @@ class JsonlSessionStore:
         # Coalesce a same-process receipt lookup with its first validation, not
         # with an export. Other processes still have the bounded lock budget.
         if inputs_only:
-            with self._query_cache.building(session_id, cancel_check, inputs_only=True):
-                version = self._source_version(path)
-                if self._business_index.matches(
-                    session_id, version, cancel_check, inputs_only=True
-                ):
-                    return version
-                with self._business_index.building(session_id, cancel_check):
-                    version = self._source_version(path)
-                    if self._business_index.matches(
-                        session_id, version, cancel_check, upgrade=True, inputs_only=True
-                    ):
-                        return version
-                    state = SessionReadState()
-                    observation.action = "rebuilt"
-                    observation.cache_source = "journal"
-                    with self._business_builds.capture(session_id, receipt_version=version) as tail:
-                        observation.published = self._rebuild_receipts(
-                            session_id,
-                            path,
-                            version,
-                            state,
-                            tail,
-                            cancel_check,
-                        )
-                    if not observation.published:
-                        raise SessionHistoryChanged()
-                    assert state.source_version is not None
-                    return state.source_version
+            return self._receipt_version(
+                session_id, path, cancel_check, observation, checked_prefix
+            )
         # An ordinary point/page miss may bootstrap one session, but must not
         # allocate a full SessionQuerySnapshot or expand historical rollout.
         with self._business_index.building(session_id, cancel_check):
@@ -2235,7 +2245,12 @@ class JsonlSessionStore:
                 from .business_index import receipt_reuse
 
                 if receipt_reuse.rebuild(
-                    self._business_index, session_id, path, version, cancel_check
+                    self._business_index,
+                    session_id,
+                    path,
+                    version,
+                    cancel_check,
+                    self._read_snapshot_bytes,
                 ):
                     observation.action = "rebuilt"
                     observation.cache_source = "persistent"
@@ -2261,6 +2276,68 @@ class JsonlSessionStore:
                     raise SessionHistoryChanged()
             assert state.source_version is not None
             return state.source_version
+
+    def _receipt_version(
+        self,
+        session_id: str,
+        path: Path,
+        cancel_check: CancelCheck,
+        observation: SessionQueryObservation,
+        checked_prefix: SourceVersion | None,
+    ) -> SourceVersion:
+        deadline = None
+        while True:
+            with self._query_cache.building(session_id, cancel_check, inputs_only=True):
+                version = self._source_version(path)
+                if self._business_index.matches(
+                    session_id, version, cancel_check, inputs_only=True
+                ):
+                    return version
+                with self._business_index.building(session_id, cancel_check):
+                    version = self._source_version(path)
+                    # A local writer can already have flushed this version but
+                    # not yet advanced the index. Sample before the last probe
+                    # so an intervening publication cannot be missed.
+                    pending = self._business_builds.pending_publication(session_id)
+                    if self._business_index.matches(
+                        session_id, version, cancel_check, upgrade=True, inputs_only=True
+                    ):
+                        return version
+                    if pending is None:
+                        # Nonblocking publication may have skipped a busy index.
+                        # A verified prefix can still cover just the missing suffix.
+                        if checked_prefix != version and self._business_index.catch_up(
+                            session_id, version, path, cancel_check
+                        ):
+                            return version
+                        state = SessionReadState()
+                        observation.action = "rebuilt"
+                        observation.cache_source = "journal"
+                        with self._business_builds.capture(
+                            session_id, receipt_version=version
+                        ) as tail:
+                            observation.published = self._rebuild_receipts(
+                                session_id, path, version, state, tail, cancel_check
+                            )
+                        if not observation.published:
+                            raise SessionHistoryChanged()
+                        assert state.source_version is not None
+                        return state.source_version
+            if deadline is None:
+                deadline = monotonic() + _RECEIPT_PUBLICATION_WAIT
+            try:
+                self._business_builds.wait_for_publication(pending, deadline, cancel_check)
+            except SessionPublicationBusyError:
+                # The signal covers overlapping appends. A different writer
+                # may still be active after this version was already published.
+                check_cancel(cancel_check)
+                version = self._source_version(path)
+                if self._business_index.matches(
+                    session_id, version, cancel_check, inputs_only=True
+                ):
+                    return version
+                raise
+            checked_prefix = None
 
     def query_page(
         self,
@@ -2328,7 +2405,20 @@ class JsonlSessionStore:
         return self._list_summaries(navigation=True)
 
     def recovery_sources(self, cancel_check: CancelCheck) -> Iterator[RecoverySource]:
-        return self._recovery_checks.sources(self._existing_path, cancel_check)
+        if self.directory is not None and self.directory.started:
+            return self.directory.recovery_sources(cancel_check)
+        return self.discover_sources(cancel_check)
+
+    def discover_sources(
+        self,
+        cancel_check: CancelCheck,
+        observe: Callable[[Path, Session, list[int] | None, BinaryIO], None] | None = None,
+        *,
+        cold_inventory: bool = False,
+    ) -> Iterator[RecoverySource]:
+        return self._recovery_checks.sources(
+            self._existing_path, cancel_check, observe=observe, cold_inventory=cold_inventory
+        )
 
     def project_navigation(self, project: NavigationProjection) -> list[SessionSummary]:
         return self._list_summaries(navigation=True, project=project)
@@ -2367,6 +2457,8 @@ class JsonlSessionStore:
         path = self._existing_path(session_id)
         if path is None:
             raise SessionNotFoundError(f"会话不存在: {session_id}")
+        if self.directory is not None:
+            self.directory.before_write(session_id)
         try:
             path.unlink()
             self._query_cache.discard(session_id)
@@ -2378,6 +2470,8 @@ class JsonlSessionStore:
             raise SessionPersistError(f"删除会话文件失败: {path}: {e}") from e
         self._source_digests.discard(session_id)
         self._delete_projections(session_id, strict=False)
+        if self.directory is not None:
+            self.directory.committed(session_id)
 
     def retry_deleted_projections(self, session_id: str) -> None:
         with self.maintenance_guard(session_id):
@@ -2514,6 +2608,10 @@ class JsonlSessionStore:
             head = Event.from_jsonl(first_line)
         except SessionCorruptError:
             return None, None
+        return JsonlSessionStore.summary_from_head(head)
+
+    @staticmethod
+    def summary_from_head(head: Event) -> tuple[SessionSummary | None, str | None]:
         if head.type != "session_meta":
             return None, None
         payload = head.payload
@@ -2611,7 +2709,9 @@ class JsonlSessionStore:
         sid: str,
         fallback: datetime,
         cancel_check: CancelCheck = None,
-        navigation_source: TextIO | None = None,
+        navigation_source: TextIO | BinaryIO | None = None,
+        require_verified: bool = False,
+        cache_result: bool = True,
     ) -> datetime:
         """Return the newest raw user/assistant timestamp without loading the session.
 
@@ -2638,7 +2738,8 @@ class JsonlSessionStore:
                 else fallback
             )
             if (
-                current
+                cache_result
+                and current
                 and self._source_version(path) == version
                 and (navigation_source is None or file_fingerprint(navigation_source) == token)
             ):
@@ -2646,6 +2747,8 @@ class JsonlSessionStore:
                     self._activity_times.publish(sid, version, stamp, fingerprint=token)
             return stamp
         except OSError:
+            if require_verified:
+                raise
             return fallback
 
     @staticmethod
@@ -3054,6 +3157,23 @@ def delete_session_writer_lease(store: SessionStore, session_id: str) -> None:
     method = getattr(store, "delete_writer_lease", None)
     if callable(method):
         method(session_id)
+
+
+def _candidate_session_paths(base_dir: Path, session_id: str) -> list[Path]:
+    """Use the same journal locations for storage and approval ownership."""
+    current = base_dir / f"{_session_filename_stem(session_id)}.jsonl"
+    # Only a single raw filename component can be a legacy candidate.
+    # Other opaque ids remain available through their portable encoding.
+    if (
+        not session_id
+        or session_id in {".", ".."}
+        or any(char in session_id for char in ("/", "\\", "\x00"))
+        or Path(session_id).is_absolute()
+        or (os.name == "nt" and not _is_portable_raw_filename_stem(session_id))
+    ):
+        return [current]
+    legacy = base_dir / f"{session_id}.jsonl"
+    return [current] if legacy == current else [current, legacy]
 
 
 def _session_filename_stem(session_id: str) -> str:

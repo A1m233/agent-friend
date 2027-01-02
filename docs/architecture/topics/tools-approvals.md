@@ -31,7 +31,9 @@
 | 自动审查 `auto_review` | 基于[按实际采纳时点整理的记录][py:visible_review_transcript]审查具体动作。普通会话有人工入口且策略仍有效时，非最高风险的拒绝、审查失败或超时可以[转回同一请求][py:ApprovalBroker._manual_fallback]，保留审查原因。自主陪伴不转人工。 |
 | 自主陪伴完全访问 `full_access` | [自动决策][py:AutomaticApprovals.decide]仍核对策略版本并拦截灾难性风险。普通会话的模式设置接口不提供这一档。 |
 
-[桌面审批区][dock]按当前会话、活动运行和待决状态选卡片。`reviewing` 表示正在审查，人工操作针对 `pending`。桌面和 QQ 都按会话、运行、请求、类型及展示时的请求版本提交决定。[QQ 交互][py:IMApprovalService.handle]还核对原绑定并消费一次性操作。审查转人工时仍用原请求的去向，插话不会转移旧卡。两端操作[同一个待决请求][py:ApprovalBroker.decide]，先完成的一方生效。旧卡不能批准新版本。[同时批准并切换模式][py:ApprovalBroker.decide_and_enable_session_auto]另查会话模式版本。
+[桌面审批区][dock]按当前会话、活动运行和待决状态选卡片。`reviewing` 表示正在审查，人工操作针对 `pending`。桌面和 QQ 都按会话、运行、请求、类型及展示时的请求版本提交决定。[QQ 交互][py:IMApprovalService.handle]还核对原绑定并消费一次性操作。审查转人工时仍用原请求的去向，插话不会转移旧卡。两端操作[同一个待决请求][py:ApprovalBroker.decide]，先完成的一方生效。旧卡不能批准新版本。
+
+[同时批准并切换模式][py:ApprovalBroker.decide_and_enable_session_auto]还要核对发起审批时的会话创建身份与模式版本。[写入模式][py:SessionMetadataStore.compare_and_set_approval_mode]时再次校验，防止同 ID 重建后旧卡给新会话开通自动批准。已撤销的授权不能从旧展示快照、目录或管理库切换时保留的 `.v1.bak` 恢复。切换中断时可以补完撤销，不能自动激活尚未完成的授权。对照[跨实例撤销和旧数据迁移][approval-migration]、[旧卡与管理库损坏][approval-routes]。
 
 重连时从[运行快照][runs]核对当前实例的审批和进程。[停止执行][lifecycle]会分别取消待决审批、请求终止受管命令，已经产生的外部变化仍需逐项核实。对符合条件的自动审查结果，[重新审查授权][py:AutomaticApprovals.reauthorize]只允许同一动作再审一次，原操作不会随之执行。电脑操作的观察不能跨运行复用，新运行先观察再申请，不提供按旧动作重新审查的入口。
 
@@ -76,6 +78,9 @@
 [py:request_approval]: ../../../agent/src/agent/approvals/dispatch.py
 [py:ApprovalBroker.decision_current]: ../../../agent/src/agent/approvals/broker.py
 [approval-tests]: ../../../agent/tests/test_approval_contract.py
+[py:SessionMetadataStore.compare_and_set_approval_mode]: ../../../agent/src/agent/sessions/metadata.py
+[approval-migration]: ../../../agent/tests/test_219_approval_migration.py
+[approval-routes]: ../../../agent_bridge/tests/test_219_approval_routes.py
 [py:ApprovalBroker.mode_state]: ../../../agent/src/agent/approvals/broker.py
 [py:visible_review_transcript]: ../../../agent/src/agent/approvals/reviewer.py
 [py:ApprovalBroker._manual_fallback]: ../../../agent/src/agent/approvals/broker.py

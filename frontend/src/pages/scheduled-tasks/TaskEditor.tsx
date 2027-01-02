@@ -10,6 +10,9 @@ import { toast } from "sonner";
 import {
   Button,
   Input,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Textarea,
   Select,
   SelectTrigger,
@@ -26,6 +29,9 @@ import {
 import { ReasoningSelection } from "@/components/model-config/ReasoningSelection";
 import { useSetting } from "@/lib/settings";
 import { sessionsApi } from "@/services/api/sessions";
+import { useSessionLookup } from "@/stores/sessionDirectory";
+import { SessionChoices } from "@/components/session-directory/SessionChoices";
+import { useSessionChoices } from "@/components/session-directory/useSessionChoices";
 import { http, friendlyErrorMessage } from "@/services/http";
 import {
   uploadAttachment,
@@ -71,11 +77,65 @@ function Choice({
     </label>
   );
 }
+
+function TargetPicker({
+  active, title, target, onChange,
+}: {
+  active: boolean;
+  title: string;
+  target: string;
+  onChange: (session: SessionSummary | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const choices = useSessionChoices("active", active && open);
+  const choose = (session: SessionSummary | null) => {
+    onChange(session);
+    setOpen(false);
+  };
+  return (
+    <div className="flex min-w-0 flex-col gap-2 text-sm">
+      <span>目标会话</span>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <Button type="button" variant="outline" aria-label="目标会话" className="w-full justify-between font-normal">
+            <span className="truncate">{title}</span>
+            <ChevronDown className="size-4 text-muted" />
+          </Button>
+        </PopoverTrigger>
+        {open && (
+          <PopoverContent align="start" className="w-(--radix-popover-trigger-width) bg-bg p-2" aria-label="选择目标会话">
+            <Button
+              type="button" variant={target === "new" ? "secondary" : "ghost"}
+              className="mb-2 w-full justify-start" onClick={() => choose(null)}
+            >
+              新建一个会话
+            </Button>
+            <SessionChoices
+              choices={choices}
+              label="目标会话"
+              renderRow={(session) => (
+                <Button
+                  type="button" variant={session.session_id === target ? "secondary" : "ghost"}
+                  className="w-full justify-start" onClick={() => choose(session)}
+                >
+                  <span className="truncate">{session.title || "未命名会话"}</span>
+                </Button>
+              )}
+            />
+          </PopoverContent>
+        )}
+      </Popover>
+    </div>
+  );
+}
+
 export function TaskEditor({
+  active = true,
   task,
   onSaved,
   onCancel,
 }: {
+  active?: boolean;
   task?: ScheduledTask;
   onSaved: (task: ScheduledTask) => void;
   onCancel: () => void;
@@ -90,7 +150,8 @@ export function TaskEditor({
   const [defaultModel] = useSetting("chatModel");
   const [skillId, setSkillId] = useState(task?.skill_id ?? "none");
   const [skills, setSkills] = useState<{ id: string; name: string }[]>([]);
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [targetCreatedAt, setTargetCreatedAt] = useState<string>();
+  const selection = useSessionLookup(target === "new" ? [] : [target], { include_config: true, enabled: active });
   const [options, setOptions] = useState<RequestOptions>(
     task?.request_options ?? {
       attachments: [],
@@ -116,7 +177,23 @@ export function TaskEditor({
   const catalog = useModelCatalogStore((state) => state.catalog);
   const models =
     catalog?.providers.flatMap((provider) => provider.models) ?? [];
-  const targetSession = sessions.find((session) => session.session_id === target);
+  const targetSession = selection.items.find((session) => session.session_id === target
+    && (!targetCreatedAt || session.created_at === targetCreatedAt));
+  const refreshSelection = selection.refresh;
+  useEffect(() => {
+    if (!targetCreatedAt && targetSession?.created_at) setTargetCreatedAt(targetSession.created_at);
+  }, [targetCreatedAt, targetSession]);
+  useEffect(() => {
+    // Model-only changes need not advance the navigation watermark.
+    if (!active || target === "new") return;
+    const refresh = () => { void refreshSelection(); };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [active, target, refreshSelection]);
+  const targetTitle = target === "new" ? "新建一个会话"
+    : targetSession ? targetSession.title || "未命名会话"
+    : selection.error ? "暂时无法读取会话"
+    : !selection.loaded ? "正在加载会话…" : "会话已变更，请重新选择";
   const inheritedModel = target === "new" ? defaultModel.model : targetSession?.model;
   const inheritedReasoning = target === "new" ? defaultModel.reasoningPreset : targetSession?.reasoningPreset;
   const selectedModel = models.find((model) => model.id === (options.model?.model_id ?? inheritedModel));
@@ -126,15 +203,6 @@ export function TaskEditor({
   useEffect(() => {
     let active = true;
     mounted.current = true;
-    void sessionsApi
-      .list()
-      .then((rows) => {
-        if (active) setSessions(rows);
-      })
-      .catch((e) => {
-        if (active)
-          setError(e instanceof Error ? e.message : friendlyErrorMessage(e));
-      });
     void useModelCatalogStore.getState().load();
     void http
       .get<unknown, { skills: { id: string; name: string }[] }>("/v1/skills")
@@ -390,20 +458,26 @@ export function TaskEditor({
         预计下次执行：{preview || "计算中…"}{cadence !== "existing" && ` · ${timezone}`}
       </p>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Choice
-          label="目标会话"
-          value={target}
-          onChange={setTarget}
-          items={[
-            { value: "new", label: "新建一个会话" },
-            ...sessions.map((s) => ({ value: s.session_id, label: s.title || "未命名会话" })),
-          ]}
+        <TargetPicker
+          active={active}
+          title={targetTitle}
+          target={target}
+          onChange={(session) => {
+            setTarget(session?.session_id ?? "new");
+            setTargetCreatedAt(session?.created_at);
+            if (selection.error && session?.session_id === target) void selection.refresh();
+          }}
         />
         {target === "new" && <label className="flex flex-col gap-2 text-sm">
           新会话名称
           <Input value={newSessionName} onChange={(event) => setSessionName(event.target.value)} maxLength={200} placeholder="为新会话起个名字" />
         </label>}
       </div>
+      {selection.error && target !== "new" && (
+        <Button variant="outline" size="sm" onClick={() => void selection.refresh()}>
+          重新加载会话配置
+        </Button>
+      )}
       <p className="text-xs text-muted">每次执行都发送到这个会话，归档后暂停任务。</p>
       <div className="space-y-2">
         <div className="flex items-center gap-3">
@@ -494,7 +568,7 @@ export function TaskEditor({
         <Button variant="outline" onClick={onCancel} disabled={saving}>
           取消
         </Button>
-        <Button loading={saving} onClick={() => void save()} disabled={saving || uploading}>保存</Button>
+        <Button loading={saving} onClick={() => void save()} disabled={saving || uploading || (target !== "new" && !targetSession)}>保存</Button>
       </div>
     </div>
   );

@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from agent.sessions.management.validation import archived_for_transfer
 from pydantic import BaseModel, ConfigDict
 
 from agent import SessionNotFoundError
@@ -121,12 +122,9 @@ def _routes(
     return {sid: sorted(values) for sid, values in targets.items()}
 
 
-def _session(runtime: BridgeRuntime, sid: str) -> str | None:
+def _created(runtime: BridgeRuntime, sid: str) -> str | None:
     try:
-        manager = runtime.persistent_session_manager
-        if manager.is_archived(sid):
-            return None
-        return manager.reader.created_at(sid).isoformat()
+        return runtime.persistent_session_manager.reader.created_at(sid).isoformat()
     except SessionNotFoundError:
         return None
 
@@ -158,10 +156,12 @@ class LocalWork:
         prepared = datetime.now(UTC)
         planned = imported_routes(incoming, operation=self.operation, activated=prepared)
         files = ledgers.inventory(self.settings)
+        targets = ledgers.active_targets(self.settings, files)
+        archived = archived_for_transfer(self.settings.sessions_dir, targets)
         sessions = {
             target: created
-            for target in ledgers.active_targets(self.settings, files)
-            if (created := _session(self.runtime, target)) is not None
+            for target in targets
+            if target not in archived and (created := _created(self.runtime, target)) is not None
         }
         record = _Receipt(
             version=1,
@@ -237,10 +237,11 @@ class LocalWork:
         if record.phase not in ("applied", "retiring") or record.applied != _current(self.im):
             raise OperationConflict("replacement not confirmed")
         routes = _routes(self.runtime, self.im)
+        archived = archived_for_transfer(self.settings.sessions_dir, record.sessions)
         retained = {
             sid
             for sid, created in record.sessions.items()
-            if _session(self.runtime, sid) == created
+            if sid not in archived and _created(self.runtime, sid) == created
         }
 
         def valid(sid: str | None, uses_im: bool, reminder: bool) -> bool:

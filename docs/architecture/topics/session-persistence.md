@@ -76,9 +76,17 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 
 持有租约时按改写标记决定完成或撤销记忆来源变更，无法判断时继续保护来源。见[中断与冲突回归][edit-test]。
 
+## 管理数据迁移或目录更新中断后，哪些能重建
+
+[会话设置][py:SessionMetadataStore]保存展示标题、归档与审批模式及版本。[修订记录][py:SessionRevisionStore]保存每个会话的修订号和删除标记。两者分别按会话 ID 读写。旧的 `metadata.json`、`session-revisions.json` 由[管理库][py:ManagementDatabase]在互斥保护下各自迁入同名加 `.sqlite3` 的数据库。原路径改存与该库配套的标记。使用旧文件迁移时保留 `.v1.bak`，切换完成后不会自动用它覆盖新数据。切换期间应停止旧版本的写入进程。
+
+中断后只允许接续能核实来源的未完成发布。已发布的库与标记不符时停止使用，不能借旧副本恢复[自动审批][approval]。见[中断、并发和旧数据回归][management-tests]。跨设备导入另有[只读核对][migration]。
+
+用于[导航][directory]的 `.navigation` 可以从日志与管理数据重建。正文已提交而[目录更新][py:SessionDirectory.committed]失败时，补核对应会话，不重放收件、审批或执行。读取失败或校准中断不能当作删除凭据。见[断尾、外部改写与发布失败回归][directory-tests]。
+
 ## 永久删除中断后还要删什么
 
-[Bridge][deletion]用 `operation_id` 追踪原操作。[会话层][py:SessionDeletions.run]冻结目标，整批预留后复核创建身份、文件身份及归档筛选条件。忙碌或范围变化时不开始硬删。开始后可能部分成功，按原 ID 查询进度并续做，排除后来归档或同名重建的会话。旧客户端丢失全部响应且无操作 ID 时，可能无法唯一识别原批次。
+[Bridge][deletion]用 `operation_id` 追踪原操作。清空归档覆盖完整归档范围，与前端加载了几页无关。[会话层][py:SessionDeletions.run]冻结目标，整批预留后复核创建身份、文件身份及归档筛选条件。忙碌或范围变化时不开始硬删。开始后可能部分成功，按原 ID 查询进度并续做，排除后来归档或同名重建的会话。旧客户端丢失全部响应且无操作 ID 时，可能无法唯一识别原批次。
 
 [自动恢复][py:SessionDeletions.recover]核实正文是否已删，补做已删项的关联清理，未删项留待原请求重试。删除终止待处理的记忆来源，保留已形成的记忆。编辑对来源的撤回另有条件，见[记忆来源与撤回][memory-links]。语音挂断清理还须在删除保护内复核原会话确实为空，且不取消排队任务。见[部分删除后重试][py:TestDeleteSessionEndpoint.test_partly_deleted_batch_retries_exact_selection_after_second_unlink_fails]和[语音挂断回归][py:test_voice_hangup_checks_saved_dialog]。
 
@@ -115,6 +123,15 @@ Bridge 的 [SessionRequestService.receive_human][py:SessionRequestService.receiv
 [py:recover_if_needed]: ../../../agent/src/agent/sessions/edit_journal.py
 [edit-test]: ../../../agent/tests/test_session_edit_publication.py
 [deletion]: ../../../agent_bridge/src/agent_bridge/session_deletion.py
+[py:SessionMetadataStore]: ../../../agent/src/agent/sessions/metadata.py
+[py:SessionRevisionStore]: ../../../agent/src/agent/sessions/changes.py
+[py:ManagementDatabase]: ../../../agent/src/agent/sessions/management/database.py
+[py:SessionDirectory.committed]: ../../../agent/src/agent/sessions/navigation/service.py
+[directory]: history-access.md
+[directory-tests]: ../../../agent/tests/test_219_directory_recovery.py
+[approval]: tools-approvals.md
+[management-tests]: ../../../agent/tests/test_219_management.py
+[migration]: migration.md
 [py:SessionDeletions.run]: ../../../agent/src/agent/sessions/deletion.py
 [py:SessionDeletions.recover]: ../../../agent/src/agent/sessions/deletion.py
 [py:TestDeleteSessionEndpoint.test_partly_deleted_batch_retries_exact_selection_after_second_unlink_fails]: ../../../agent_bridge/tests/test_meta_channel_routes.py

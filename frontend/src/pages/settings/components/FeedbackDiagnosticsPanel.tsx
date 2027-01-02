@@ -2,7 +2,7 @@ import { DiagnosticExportCancelled, diagnosticJobActive, getDiagnosticLogEstimat
 import { startDiagnosticExportSync, useDiagnosticExportStore } from "@/stores/diagnosticExport";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { PetRenderEvidencePanel } from "./PetRenderEvidencePanel";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronRight,
@@ -17,7 +17,7 @@ import dayjs from "dayjs";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 
-import { Button, Checkbox, Input, ScrollArea, Textarea } from "@/components/ui";
+import { Button, Checkbox, Input, Textarea } from "@/components/ui";
 import {
   captureRenderEvidenceNow,
   clearRenderEvidence,
@@ -27,7 +27,9 @@ import {
   type GenerateDiagnosticBundleResult,
   type RenderEvidenceStatus,
 } from "@/services";
-import { useArchivedSessionsStore, useSessionsStore } from "@/stores";
+import { lookupSessions, useSessionLookup } from "@/stores/sessionDirectory";
+import { SessionChoices } from "@/components/session-directory/SessionChoices";
+import { useSessionChoices } from "@/components/session-directory/useSessionChoices";
 import type { SessionSummary } from "@/types/meta";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsPageLayout } from "./SettingsPageLayout";
@@ -50,18 +52,11 @@ export function FeedbackDiagnosticsPanel({
 }: {
   prefill: FeedbackDiagnosticsPrefill | null;
 }) {
-  const sessions = useSessionsStore((state) => state.list);
-  const sessionsLoading = useSessionsStore((state) => state.loading);
-  const sessionsLoaded = useSessionsStore((state) => state.loaded);
-  const refreshSessions = useSessionsStore((state) => state.refresh);
-  const archivedSessions = useArchivedSessionsStore((state) => state.list);
-  const archivedLoading = useArchivedSessionsStore((state) => state.loading);
-  const archivedLoaded = useArchivedSessionsStore((state) => state.loaded);
-  const refreshArchived = useArchivedSessionsStore((state) => state.refresh);
+  const choices = useSessionChoices("all");
   const [description, setDescription] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const descriptionRevision = useRef(0);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [selectedIds, setSelectedIds] = useState<Map<string, SessionSummary>>(() => new Map());
   const [submitting, setGenerating] = useState(false);
   const job = useDiagnosticExportStore((state) => state.job);
   const jobError = useDiagnosticExportStore((state) => state.error);
@@ -87,11 +82,11 @@ export function FeedbackDiagnosticsPanel({
   const [renderEvidenceUpdating, setRenderEvidenceUpdating] = useState(false);
   const [localResult, setResult] = useState<GenerateDiagnosticBundleResult | null>(null);
   const result = generating ? null : job?.result ?? localResult;
-  const appliedPrefillRequestId = useRef(0);
-
-  useEffect(() => {
-    void Promise.all([refreshSessions(), refreshArchived()]);
-  }, [refreshArchived, refreshSessions]);
+  const [appliedRequest, setAppliedRequest] = useState(0);
+  const pending = prefill && prefill.requestId > appliedRequest ? prefill : null;
+  const requested = useSessionLookup(pending?.sessionId ? [pending.sessionId] : [], {
+    scope: "all", include_config: false, enabled: Boolean(pending?.sessionId),
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -108,39 +103,21 @@ export function FeedbackDiagnosticsPanel({
     };
   }, []);
 
-  const combinedSessions = useMemo(() => {
-    const byId = new Map<string, SessionSummary>();
-    for (const session of [...sessions, ...archivedSessions]) {
-      byId.set(session.session_id, session);
-    }
-    return [...byId.values()].sort((a, b) =>
-      b.updated_at.localeCompare(a.updated_at),
-    );
-  }, [archivedSessions, sessions]);
-
-  // Focus refreshes the shared stores. Keep cached rows mounted so the
-  // content-sized list and the controls below it do not collapse while fetching.
-  const initialLoading = combinedSessions.length === 0 && (
-    (sessionsLoading && !sessionsLoaded) || (archivedLoading && !archivedLoaded)
-  );
-
   useEffect(() => {
-    if (!prefill || prefill.requestId <= appliedPrefillRequestId.current) return;
-    if (
-      prefill.sessionId &&
-      !combinedSessions.some((session) => session.session_id === prefill.sessionId)
-    ) {
-      return;
-    }
-    appliedPrefillRequestId.current = prefill.requestId;
-    setSelectedIds(prefill.sessionId ? new Set([prefill.sessionId]) : new Set());
-  }, [combinedSessions, prefill]);
+    if (!pending || (pending.sessionId && !requested.loaded)) return;
+    const item = requested.items.find((session) => session.session_id === pending.sessionId);
+    setAppliedRequest(pending.requestId);
+    setSelectedIds(item ? new Map([[item.session_id, item]]) : new Map());
+    if (pending.sessionId && !item) toast.warning("未找到预选会话，请重新选择。");
+  }, [pending, requested.items, requested.loaded]);
 
-  const toggleSession = (sessionId: string, checked: boolean) => {
+  const toggleSession = (session: SessionSummary, checked: boolean) => {
+    if (pending) setAppliedRequest(pending.requestId);
     setSelectedIds((current) => {
-      const next = new Set(current);
-      if (checked) next.add(sessionId);
-      else next.delete(sessionId);
+      // An explicit choice takes precedence over a late navigation prefill.
+      const next = pending ? new Map<string, SessionSummary>() : new Map(current);
+      if (checked) next.set(session.session_id, session);
+      else next.delete(session.session_id);
       return next;
     });
   };
@@ -161,9 +138,17 @@ export function FeedbackDiagnosticsPanel({
     setGenerating(true);
     setResult(null);
     try {
+      const sessionIds = [...selectedIds.keys()];
+      if (sessionIds.length) {
+        const current = await lookupSessions(sessionIds, { scope: "all", include_config: false });
+        const identities = new Map(current.map((item) => [item.session_id, item.created_at]));
+        if (sessionIds.some((id) => !identities.has(id) || identities.get(id) !== selectedIds.get(id)?.created_at)) {
+          throw new Error("所选会话已变更，请重新选择。");
+        }
+      }
       const next = await generateDiagnosticBundle({
         description: description.trim() || undefined,
-        sessionIds: [...selectedIds],
+        sessionIds,
         sessionTurnLimit: allTurns ? null : selectedIds.size === 0 ? 10 : Number(turnLimit),
         includeAttachmentOriginals,
         includeRenderEvidence,
@@ -262,57 +247,72 @@ export function FeedbackDiagnosticsPanel({
     (renderEvidenceStatus?.pending?.automaticIncident || includeRenderEvidence) && "渲染截图",
   ].filter(Boolean);
   const includesScreenshots = renderEvidenceStatus?.pending?.automaticIncident || includeRenderEvidence;
+  const onlySelection = selectedIds.size === 1 ? selectedIds.values().next().value : undefined;
+  const showOffPageSelection = onlySelection && !choices.directory.items.some((session) =>
+    session.session_id === onlySelection.session_id && session.created_at === onlySelection.created_at);
+
+  const renderSession = (session: SessionSummary) => {
+    const chosen = selectedIds.get(session.session_id);
+    return (
+      <label className="flex cursor-pointer select-none items-start gap-3 rounded-md p-3 hover:bg-surface-hover">
+        <Checkbox
+          className="mt-0.5"
+          checked={Boolean(chosen && chosen.created_at === session.created_at)}
+          disabled={generating}
+          onCheckedChange={(checked) => toggleSession(session, checked === true)}
+          aria-label={`选择会话 ${session.title || "未命名对话"}`}
+        />
+        <span className="min-w-0 flex-1">
+          <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
+            <span className="min-w-0 flex-1 truncate">
+              {session.title || "未命名对话"}
+            </span>
+            {session.archived_at && (
+              <span className="shrink-0 rounded-full bg-surface px-2 py-0.5 text-xs text-muted">
+                已归档
+              </span>
+            )}
+          </span>
+          <span className="mt-1 block text-xs text-muted">
+            最近活跃 {dayjs(session.updated_at).format("YYYY-MM-DD HH:mm")}
+          </span>
+        </span>
+      </label>
+    );
+  };
 
   return (
     <SettingsPageLayout updateBlocked={description !== "" || submitting || renderEvidenceUpdating} title="帮助与反馈">
       <SettingsGroup title="选择相关会话" description="可多选；不选会话也能导出基础诊断信息。">
-        <ScrollArea className="rounded-md border border-border" viewportClassName="max-h-60">
-          <div className="flex flex-col p-2">
-            {initialLoading ? (
-              <p className="p-3 text-sm text-muted">正在加载会话…</p>
-            ) : combinedSessions.length === 0 ? (
-              <p className="p-3 text-sm text-muted">暂无可导出的已持久化会话</p>
-            ) : (
-              combinedSessions.map((session) => {
-                const archived = Boolean(session.archived_at);
-                return (
-                  <label
-                    key={session.session_id}
-                    className="flex cursor-pointer select-none items-start gap-3 rounded-md p-3 hover:bg-surface-hover"
-                  >
-                    <Checkbox
-                      className="mt-0.5"
-                      checked={selectedIds.has(session.session_id)}
-                      disabled={generating}
-                      onCheckedChange={(checked) =>
-                        toggleSession(session.session_id, checked === true)
-                      }
-                      aria-label={`选择会话 ${session.title || "未命名对话"}`}
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
-                        <span className="min-w-0 flex-1 truncate">
-                          {session.title || "未命名对话"}
-                        </span>
-                        {archived ? (
-                          <span className="shrink-0 rounded-full bg-surface px-2 py-0.5 text-xs text-muted">
-                            已归档
-                          </span>
-                        ) : null}
-                      </span>
-                      <span className="mt-1 block text-xs text-muted">
-                        最近活跃 {dayjs(session.updated_at).format("YYYY-MM-DD HH:mm")}
-                      </span>
-                    </span>
-                  </label>
-                );
-              })
-            )}
+        <SessionChoices
+          choices={choices}
+          label="相关会话"
+          empty="暂无可导出的已持久化会话"
+          className="h-60 rounded-md border border-border"
+          estimateSize={66}
+          renderRow={renderSession}
+        />
+        {pending && (
+          <div className="flex items-center gap-2 text-xs text-muted">
+            {requested.error ? (
+              <Button size="sm" variant="outline" onClick={() => void requested.refresh()}>
+                无法加载预选会话，点击重试
+              </Button>
+            ) : "正在加载预选会话…"}
+            <Button size="sm" variant="ghost" onClick={() => {
+              setAppliedRequest(pending.requestId);
+              setSelectedIds(new Map());
+            }}>取消预选</Button>
           </div>
-        </ScrollArea>
+        )}
         {selectedIds.size > 0 ? (
           <div className="flex flex-col gap-3">
-            <p className="text-xs text-muted">已选择 {selectedIds.size} 个会话</p>
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-muted">已选择 {selectedIds.size} 个会话</p>
+              <Button size="sm" variant="ghost" disabled={generating || !!pending}
+                onClick={() => setSelectedIds(new Map())}>清空选择</Button>
+            </div>
+            {showOffPageSelection && renderSession(onlySelection)}
             <label className="flex flex-wrap items-center gap-3">
               <span className="text-sm font-medium text-fg">每个会话最近</span>
               <Input
@@ -374,7 +374,7 @@ export function FeedbackDiagnosticsPanel({
           </div>
           <Button
             loading={generating}
-            disabled={selectedIds.size > 0 && !allTurns && !validTurnLimit}
+            disabled={!!pending || (selectedIds.size > 0 && !allTurns && !validTurnLimit)}
             onClick={() => void generate()}
           >
             生成诊断包

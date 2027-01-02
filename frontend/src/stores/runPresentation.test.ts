@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RunSnapshot } from "@/types/run";
 import {
+  activeRunsBySession,
   activeRunActivityMessageId,
   sessionActiveRun,
   sessionRunPresentation,
@@ -43,6 +44,24 @@ function source(
 }
 
 describe("session run presentation", () => {
+  it("indexes indicators once with the same precedence as a single lookup", () => {
+    const time = "2026-08-28T00:00:00Z";
+    const runs = source([
+      run("queued", "queued", time), run("running", "running", time),
+      { ...run("b", "queued", time), session_id: "other" },
+      { ...run("a", "queued", time), session_id: "other" },
+      { ...run("done", "terminal", time), session_id: "ended" },
+    ]);
+    const indexed = activeRunsBySession(runs.runSnapshots);
+    for (const id of ["session-a", "other", "ended", "absent"]) {
+      expect(indexed.get(id) ?? null).toBe(sessionActiveRun(runs, id));
+    }
+    expect(indexed.size).toBe(2);
+    expect(activeRunsBySession(runs.runSnapshots)).toBe(indexed);
+    expect(activeRunsBySession({ ...runs.runSnapshots, running: run("running", "terminal", time) })
+      .get("session-a")?.run_id).toBe("queued");
+  });
+
   it("prefers the running run over queued work and ignores terminal history", () => {
     const queued = run("queued", "queued", "2026-08-28T00:00:00Z");
     const running = run("running", "running", "2026-08-28T00:00:01Z");

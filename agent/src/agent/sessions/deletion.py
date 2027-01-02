@@ -119,7 +119,7 @@ class SessionDeletions:
                         for target in sorted(original, key=lambda item: item.session_id)
                     }
                     if original:
-                        metadata = self.manager.reserve_delete_selection(operation_id)
+                        metadata = self.manager.reserve_delete_selection(operation_id, original)
                         for target in original:
                             self._validate(operation, target, metadata)
                     for target in original:

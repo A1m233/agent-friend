@@ -6,12 +6,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
-from threading import RLock
+from threading import Event as Signal
+from threading import Lock, RLock
+from time import monotonic
 
 from ..cold_history import needs_row_digest
-from ..errors import SessionHistoryChanged
+from ..errors import SessionHistoryChanged, SessionPublicationBusyError
 from ..events import ROLLOUT_EVENT_TYPES, Event
-from ..query import SessionQuerySnapshot
+from ..query import CancelCheck, SessionQuerySnapshot, check_cancel
 from ..store_types import SessionReadState, SourceVersion
 from .execution import business_event
 
@@ -32,10 +34,55 @@ class BuildTail:
     receipt_version: SourceVersion | None = None
 
 
+@dataclass(slots=True)
+class _Publication:
+    writers: int = 0
+    ready: Signal | None = None
+
+
 class BusinessBuilds:
     def __init__(self) -> None:
         self.lock = RLock()
         self._active: dict[str, BuildTail] = {}
+        self._publication_lock = Lock()
+        self._publishing: dict[str, _Publication] = {}
+
+    @contextmanager
+    def publishing(self, session_id: str) -> Iterator[None]:
+        """Track the flush-to-index gap without serializing overlapping appends."""
+        with self._publication_lock:
+            state = self._publishing.setdefault(session_id, _Publication())
+            state.writers += 1
+        try:
+            yield
+        finally:
+            with self._publication_lock:
+                state.writers -= 1
+                if not state.writers:
+                    del self._publishing[session_id]
+                    if state.ready is not None:
+                        state.ready.set()
+
+    def pending_publication(self, session_id: str) -> Signal | None:
+        with self._publication_lock:
+            state = self._publishing.get(session_id)
+            if state is None:
+                return None
+            if state.ready is None:
+                state.ready = Signal()
+            return state.ready
+
+    @staticmethod
+    def wait_for_publication(ready: Signal, deadline: float, cancel_check: CancelCheck) -> None:
+        """Wait outside the file, database and builder locks. Always recheck the source."""
+        while True:
+            check_cancel(cancel_check)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise SessionPublicationBusyError("会话索引正在更新，请重试")
+            if ready.wait(min(0.01, remaining)):
+                check_cancel(cancel_check)
+                return
 
     def receipt_chunks(self, tail: BuildTail, state: SessionReadState) -> Iterator[bytes]:
         """Pass one bounded, contiguous suffix through the original journal parser."""

@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from time import sleep
+from typing import Literal
 
 from ..errors import SessionIndexBusyError
 from ..query import CancelCheck, check_cancel
@@ -38,6 +39,30 @@ def retry_index_read[T](read: Callable[[], T], cancel: CancelCheck) -> T:
             delay = next(delays, None)
             if delay is None:
                 raise SessionIndexBusyError("会话索引暂时繁忙，请重试") from exc
+            sleep(delay)
+
+
+def opening_pragma(
+    db: sqlite3.Connection,
+    statement: Literal["PRAGMA user_version", "PRAGMA journal_mode=WAL"],
+    cancel: CancelCheck,
+) -> sqlite3.Cursor:
+    """The first statement may race another connection opening the WAL."""
+    delays = iter((0.002, 0.005, 0.01))
+    while True:
+        check_cancel(cancel)
+        try:
+            return db.execute(statement)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) not in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_BUSY_RECOVERY,
+            ):
+                raise
+            check_cancel(cancel)
+            delay = next(delays, None)
+            if delay is None:
+                raise
             sleep(delay)
 
 

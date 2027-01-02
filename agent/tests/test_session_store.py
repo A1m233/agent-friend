@@ -101,16 +101,11 @@ def test_exists_roundtrips_encoded_opaque_ids(tmp_path: Path, session_id: str) -
     "session_id",
     ["../outside", "..\\outside", "/outside", "C:\\outside", "", ".", "..", "bad\x00id"],
 )
-def test_exists_never_checks_an_unsafe_raw_legacy_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str
-) -> None:
+def test_exists_never_checks_an_unsafe_raw_legacy_path(tmp_path: Path, session_id: str) -> None:
     store = JsonlSessionStore(tmp_path / "sessions")
     (tmp_path / "outside.jsonl").write_bytes(b"private")
 
-    def unexpected(_session_id: str) -> Path:
-        raise AssertionError("unsafe id must use portable encoding only")
-
-    monkeypatch.setattr(store, "_legacy_raw_path", unexpected)
+    assert store._candidate_paths(session_id) == [store._path(session_id)]
     assert store.exists(session_id) is False
 
 

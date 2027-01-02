@@ -11,16 +11,21 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, BinaryIO, cast
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 from agent.runtime import RunOutcome
 from agent.runtime.steering import InputNotConfirmed, RunInputBuffer
 from agent.session_requests.errors import InputTargetChanged
 from agent.session_requests.user_input import InputReceipt, UserInput
+from agent.sessions.errors import (
+    SessionIndexBusyError,
+    SessionPersistError,
+    SessionPublicationBusyError,
+)
 from agent.sessions.events import Event
 from agent.sessions.query import CancelCheck
-from agent.sessions.steering import restore_user_input
+from agent.sessions.steering import received_input_event, restore_user_input
 from agent.steering.conversation import ConversationInputs
 from agent.system_prompt.surfaces import IM_QQ_SURFACE
 from agent_bridge.session_bridge import PersistentBootstrap
@@ -45,6 +50,52 @@ def receive(service: SessionRequestService, created: datetime) -> InputReceipt:
         surface=IM_QQ_SURFACE,
         expected_session_created_at=created,
     )
+
+
+def test_only_platform_lookup_retries_a_local_publication_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = RecordingModel()
+    runtime, manager, _ = make_runtime(tmp_path, lambda _: cast(LanguageModel, model))
+    store = cast(JsonlSessionStore, runtime.persistent_store)
+    service = SessionRequestService(runtime)
+    try:
+        manager.create("default", runtime.default_model, session_id="room")
+        event = received_input_event(
+            "input", "origin", {"content": "hello"}, request_fingerprint="test", source=SOURCE
+        )
+        store.append_event("room", event)
+        busy = SessionPublicationBusyError("publishing")
+        read = Mock(wraps=store._history_version, side_effect=[busy, DEFAULT])
+        monkeypatch.setattr(store, "_history_version", read)
+        receipt = service.lookup_human_source("room", "photo")
+        assert receipt is not None and receipt.run_id == "origin"
+        assert read.call_count == 2
+
+        read.reset_mock()
+        read.side_effect = busy
+        with pytest.raises(InputNotConfirmed):
+            service.lookup_human_source("room", "caption")
+        assert read.call_count == 2
+        read.reset_mock()
+        with pytest.raises(InputNotConfirmed):
+            service.lookup_human_input("room", "input")
+        assert read.call_count == 1
+        read.reset_mock()
+        read.side_effect = SessionIndexBusyError("external lock")
+        with pytest.raises(InputNotConfirmed):
+            service.lookup_human_source("room", "photo")
+        assert read.call_count == 1
+
+        read.side_effect = None
+        sync = Mock(side_effect=SessionPersistError("uncertain fsync"))
+        monkeypatch.setattr(store, "confirm_journal_version", sync)
+        with pytest.raises(InputNotConfirmed):
+            service.lookup_human_source("room", "photo")
+        assert sync.call_count == 1
+        assert not model.calls
+    finally:
+        manager.close()
 
 
 def test_bound_source_receipt_confirms_after_lost_ack_and_rejects_recreation(

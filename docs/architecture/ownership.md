@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 当前窗口里编辑的文字 | [草稿状态][drafts]和[启动输入][startup]按工作区、发送身份维护 | [聊天窗口][frontend]要区分尚未提交和已提交未确认。重启后不能靠本地预览恢复收件 |
 | 会话创建身份与提交记录 | [SessionManager][py:SessionManager]协调变更，[JsonlSessionStore][py:JsonlSessionStore]保存会话日志 | [收件服务][py:SessionRequestService]查原请求，编辑和删除复核原目标。临时会话不具备同等的持久化保证，见[写入与恢复][persistence] |
-| 会话列表、归档与变化提示 | [SessionMetadataStore][py:SessionMetadataStore]维护旁侧元数据，[目录][py:SessionCatalog]汇合历史和元数据，[修订号][py:SessionRevisionStore]提示变化 | 列表与详情各取所需。标题和排序不能证明两条记录属于同一原会话，见[历史与搜索][history] |
+| 会话列表、归档与变化提示 | [SessionMetadataStore][py:SessionMetadataStore]保存展示标题、归档和会话审批设置。[SessionDirectory][py:SessionDirectory]从日志与管理数据生成可重建的导航目录，[SessionCatalog][py:SessionCatalog]解析标题候选 | 目录进度与[详情修订号][py:SessionRevisionStore]独立。标题和排序不能证明原会话身份，也不能据此授权，见[历史与搜索][history] |
 | 活动历史、可编辑原话、采纳与回复 | 日志记录输入和后续事件。[SessionRead][py:SessionRead]在同一版本解释活动范围，[执行输入查询][py:turn_inputs]根据执行关系组装任务 | 编辑、提醒、回复引用、通知分别选用[自己的查询][semantics]。索引可重建，不能独立改写历史 |
 | 按执行提交的请求与启动创建记录 | [请求账本][py:SessionRequestStore]保存请求和创建占用等信息，位于 `session-requests` | 请求提交、定时派发和启动新建需要核实。查到请求登记仍要查日志里这条消息的收件，见[协议入口][bridge] |
 | 正在进行的执行与增量 | 调度器持有进程内句柄，[运行监听器][py:ListenerRegistry]保存有限的事件窗口，已发布的业务事实另存会话 | 桌面、网页和订阅者按实例校准。实例更换后从持久历史重建可证明部分，见[执行生命周期][execution] |
@@ -56,6 +56,7 @@
 [py:SessionRequestService]: ../../agent_bridge/src/agent_bridge/session_requests/service.py
 [persistence]: topics/session-persistence.md
 [py:SessionMetadataStore]: ../../agent/src/agent/sessions/metadata.py
+[py:SessionDirectory]: ../../agent/src/agent/sessions/navigation/service.py
 [py:SessionCatalog]: ../../agent/src/agent/sessions/catalog.py
 [py:SessionRevisionStore]: ../../agent/src/agent/sessions/changes.py
 [history]: topics/history-access.md

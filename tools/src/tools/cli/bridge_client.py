@@ -112,11 +112,44 @@ class BridgeClient:
 
     # ---------- meta REST ----------
 
-    def list_sessions(self) -> list[BridgeSessionSummary]:
-        """``GET /v1/sessions``。"""
+    def _legacy_sessions(self) -> list[BridgeSessionSummary]:
         resp = self._client.get("/v1/sessions")
         resp.raise_for_status()
         return [_summary_from_dict(item) for item in resp.json()]
+
+    def iter_sessions(
+        self, *, include_config: bool = False, page_size: int = 100
+    ) -> Iterator[BridgeSessionSummary]:
+        """A prefix match must never silently span two different directory views."""
+        query: dict[str, Any] = {
+            "scope": "active",
+            "limit": page_size,
+            "include_config": include_config,
+        }
+        watermark: str | None = None
+        while True:
+            resp = self._client.post("/v1/session-directory/page", json=query)
+            if watermark is None and resp.status_code in {404, 405}:
+                yield from self._legacy_sessions()
+                return
+            resp.raise_for_status()
+            page = resp.json()
+            if watermark is not None and page["watermark"] != watermark:
+                raise httpx.ProtocolError("会话目录发生变化，请重新查询。")
+            watermark = page["watermark"]
+            for item in page["items"]:
+                yield _summary_from_dict(item)
+            if not page["next_cursor"]:
+                return
+            query["cursor"] = page["next_cursor"]
+
+    def list_sessions(self) -> list[BridgeSessionSummary]:
+        """Explicit /sessions prints every row, including its model."""
+        return list(self.iter_sessions(include_config=True))
+
+    def latest_session(self, *, include_config: bool = True) -> BridgeSessionSummary | None:
+        """Probe the active directory without materializing the entire history."""
+        return next(self.iter_sessions(include_config=include_config, page_size=1), None)
 
     def get_session_events(self, session_id: str) -> dict[str, Any]:
         """``GET /v1/sessions/{id}``，返回原始 dict（含 ``events`` 列表）。

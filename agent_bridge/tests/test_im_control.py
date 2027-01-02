@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
+from agent.sessions.navigation.index import NavigationIndex
 from agent_bridge.model_connections.catalog import connection_model_catalog
 from agent_bridge.model_connections.runtime import ConnectionRuntime
 from agent_bridge.protocols.im.adapters.qq import QQAdapter
@@ -31,7 +32,7 @@ from llm_providers.connections import (
     model_reference,
 )
 
-from agent import SessionManager
+from agent import SessionManager, SessionSummary
 from llm_providers import (
     ModelRuntimeConfig,
     default_model_runtime_config,
@@ -63,12 +64,18 @@ class FakeProvider:
 
 
 class FakeSessions:
+    directory = None
+
+    def is_archived(self, session_id: str) -> bool:
+        return False
+
     def __init__(self) -> None:
         self.reader = self
         now = datetime.now(UTC)
         self.sessions = {
             "SESSION-A": SimpleNamespace(
                 session_id="SESSION-A",
+                origin_kind=None,
                 created_at=now,
                 initial_title="Alpha",
                 current_model="deepseek/deepseek-flash",
@@ -80,6 +87,7 @@ class FakeSessions:
             ),
             "SESSION-B": SimpleNamespace(
                 session_id="SESSION-B",
+                origin_kind=None,
                 created_at=now,
                 initial_title="Beta",
                 current_model="kimi/kimi-k2.6",
@@ -527,6 +535,52 @@ async def test_session_pagination_keeps_ids_unique_for_same_prefixes(tmp_path: P
     ids = [action.id for row in third_page.controls.rows for action in row]
     assert len(ids) == len(set(ids))
     assert all(":" not in action_id for action_id in ids)
+
+
+@pytest.mark.asyncio
+async def test_indexed_menu_pages_use_short_lived_cursors_and_recheck_switch_permissions(
+    tmp_path: Path,
+) -> None:
+    service, provider, state, _coordinator, _models = make_service(tmp_path)
+    sessions = cast(Any, service._sessions)
+    sessions.list = MagicMock(side_effect=AssertionError("must not load every session"))
+    index = NavigationIndex(tmp_path)
+    now = sessions.sessions["SESSION-B"].created_at
+    for i in range(10):
+        sid = "SESSION-B" if i == 0 else f"session-{i}"
+        row = SessionSummary(
+            sid, "Beta" if i == 0 else sid, now, now - timedelta(seconds=i), "default", "test"
+        )
+        index.upsert(row, tmp_path / f"{sid}.jsonl", None)
+    page = MagicMock(wraps=index.page)
+    sessions.directory = SimpleNamespace(ensure_current=MagicMock(), page=page)
+
+    async def click(payload: str) -> OutboundContent:
+        await service.handle(cast(IMProvider, provider), interaction(payload))
+        return provider.sent[-1]
+
+    menu = await click(MENU_PAYLOAD)
+    first = await click(button(menu, "切换会话"))
+    first_next = button(first, "下一页")
+    second = await click(first_next)
+    assert second.text == "选择会话（第 2/3 页）"
+    assert button(second, "session-4")
+    previous = await click(button(second, "上一页"))
+    assert previous.text == "选择会话（第 1/3 页）"
+    assert button(previous, "Beta")
+    assert page.call_count == 3
+    assert all(call.kwargs["limit"] == 4 for call in page.call_args_list)
+    assert all(call.kwargs["cursor"] for call in page.call_args_list[1:])
+
+    index.remove("session-9")
+    changed = await click(first_next)
+    assert changed.text == "选择会话（第 1/3 页）"
+    assert button(changed, "Beta")
+    sessions.is_archived = lambda sid: sid == "SESSION-B"
+    rejected = await click(button(changed, "Beta"))
+    assert "目标会话已经不存在" in rejected.text
+    binding = state.get_binding(IMBindingKey("qq", "OPENID-USER", "c2c", "OPENID-USER"))
+    assert binding and binding.session_id == "SESSION-A"
 
 
 @pytest.mark.asyncio

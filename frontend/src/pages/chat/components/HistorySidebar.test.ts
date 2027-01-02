@@ -3,12 +3,14 @@ import {
   isNewConversationNavigationActive,
   isSessionNavigationActive,
   resolveOpenSessionActionMenu,
-  sessionRunIndicator,
-  shouldClearSessionActionFocusOnOpen,
   shouldRequestSessionOpen,
   shouldResetMissingCurrentSession,
-  shouldShowSessionAge,
 } from "./HistorySidebar";
+import {
+  sessionRunIndicator,
+  shouldClearSessionActionFocusOnOpen,
+  shouldShowSessionAge,
+} from "./HistorySessionRow";
 
 describe("HistorySidebar workspace selection", () => {
   it("selects exactly the chat destination represented by the current session", () => {

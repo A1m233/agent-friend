@@ -8,11 +8,13 @@
 
 | 要找什么 | 入口和范围 |
 | --- | --- |
-| 侧栏或归档列表 | [SessionManager.list][py:SessionManager.list] 将会话摘要和[管理元数据][py:SessionMetadataStore]合并，按最近活跃时间倒序。默认只列未归档会话，`archived=true` 只列归档会话，`q` 匹配展示标题。导航响应省略模型配置。 |
-| 全局搜索和 Agent 可列出的会话 | [SessionCatalog.list_all][py:SessionCatalog.list_all] 同时包含普通与归档会话。它和默认侧栏都排除来源为 `scheduled_task`、`inner_world` 的会话。普通会话收到一条定时输入仍保留原会话身份。 |
+| 侧栏或归档列表 | [会话目录][py:SessionDirectory.page]按普通或归档范围分页，`q` 匹配展示标题。按最近对话时间倒序，同一时刻按会话 ID 升序。没有对话时用创建时间。[旧列表][py:SessionManager.list]仍供兼容读取。 |
+| 全局搜索和 Agent 可列出的会话 | [可见会话][py:SessionCatalog]可包含普通与归档会话。它和侧栏都排除来源为 `scheduled_task`、`inner_world` 的会话。普通会话收到一条定时输入仍保留原会话身份。 |
 | 已知标题指的是哪个会话 | [SessionCatalog.resolve][py:SessionCatalog.resolve] 依次按规范化的完整标题、括号前别名、前缀、子串匹配。首个有结果的层级如果有多个候选，就返回歧义，不能按最近活跃时间代选。 |
 
-改名只覆盖展示标题，详情里的初始标题可以不同。归档保留历史。[管理路由][routes]在改变归档状态前预留会话，归档时暂停指向它的定时任务。[收件目标校验][py:SessionRequestService.validate_target]拒绝向已归档会话提交新请求。取消归档后任务仍需单独恢复。核对[覆盖标题、歧义和残留元数据][catalog-tests]、[归档后恢复][py:test_target_lifecycle_stops_tasks_without_resuming_on_unarchive]及[永久删除][persistence]。
+[导航投影][py:DirectoryProjection]从会话日志和[管理元数据][py:SessionMetadataStore]生成列表。[最近对话时间][activity]取最后一条用户收件、用户消息或助手消息。改名只覆盖展示标题，详情里的初始标题可以不同。工具事件和管理操作不会把会话推到最前。导航可先显示上次核实的结果，读正文或选定投递目标时仍要核实原会话。见[可见性、标题和同名替换回归][directory-consumers]。
+
+归档保留历史。[管理路由][routes]在改变归档状态前预留会话，归档时暂停指向它的定时任务。[收件目标校验][py:SessionRequestService.validate_target]拒绝向已归档会话提交新请求。取消归档后任务仍需单独恢复。核对[覆盖标题、歧义和残留元数据][catalog-tests]、[归档后恢复][py:test_target_lifecycle_stops_tasks_without_resuming_on_unarchive]及[永久删除][persistence]。
 
 ## 为什么搜索有结果，点开却没定位到原话？
 
@@ -51,8 +53,12 @@
 [py:SessionManager.create]: ../../../agent/src/agent/sessions/manager.py
 [bridge]: bridge.md
 [py:SessionManager.list]: ../../../agent/src/agent/sessions/manager.py
+[py:SessionDirectory.page]: ../../../agent/src/agent/sessions/navigation/service.py
+[py:DirectoryProjection]: ../../../agent/src/agent/sessions/navigation/projection.py
+[activity]: ../../../agent/src/agent/sessions/read_views/activity.py
+[directory-consumers]: ../../../agent/tests/test_session_directory_consumers.py
 [py:SessionMetadataStore]: ../../../agent/src/agent/sessions/metadata.py
-[py:SessionCatalog.list_all]: ../../../agent/src/agent/sessions/catalog.py
+[py:SessionCatalog]: ../../../agent/src/agent/sessions/catalog.py
 [py:SessionCatalog.resolve]: ../../../agent/src/agent/sessions/catalog.py
 [py:SessionRequestService.validate_target]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
 [catalog-tests]: ../../../agent/tests/test_session_catalog.py

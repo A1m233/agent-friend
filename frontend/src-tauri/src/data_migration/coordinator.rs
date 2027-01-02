@@ -2,7 +2,7 @@ use super::{
     archive::{self, ArchivePayload, ArchiveSource},
     asset_swap, backup, crypto, disk, inventory, journal,
     model::{AssetGroup, Manifest},
-    recovery,
+    recovery, session_assets,
     transaction::Host,
 };
 use crate::{
@@ -206,7 +206,7 @@ async fn export_owned(
                 ".{file_name}.{:016x}.candidate",
                 rand::random::<u64>()
             ));
-            let mut sources = inventory::collect_file_assets()?;
+            let mut sources = inventory::collect_backup_assets()?;
             sources.push(json_source(
                 "state/settings.json",
                 AssetGroup::Settings,
@@ -344,6 +344,7 @@ async fn preflight(
         let imported_im = take_secret_json(&mut extracted.secrets, "secrets/im.json")?;
         let manifest = extracted.manifest;
         validate_manifest_semantics(&manifest)?;
+        session_assets::check_pairs(&root.join("staging/assets/sessions"))?;
         let digest =
             asset_swap::digest(&root.join("staging"))?.ok_or("migration_staging_missing")?;
         let bridge_inventory = read_bridge_inventory(&app, &supervisor).await?;
@@ -925,7 +926,10 @@ pub(super) fn validate_manifest_semantics(manifest: &Manifest) -> Result<(), Str
     }
     for entry in &manifest.entries {
         let valid = match entry.group {
-            AssetGroup::Sessions => entry.path.starts_with("assets/sessions/"),
+            AssetGroup::Sessions => entry
+                .path
+                .strip_prefix("assets/sessions/")
+                .is_some_and(|name| session_assets::transferable(Path::new(name))),
             AssetGroup::Attachments => {
                 entry.path.starts_with("assets/attachments/blobs/")
                     || entry.path.starts_with("assets/attachments/metadata/")

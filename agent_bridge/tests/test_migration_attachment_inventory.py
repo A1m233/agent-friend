@@ -26,7 +26,7 @@ def _inventory(settings: BridgeSettings, *, maintenance: bool) -> dict[str, obje
         BridgeRuntime,
         SimpleNamespace(
             settings=settings,
-            persistent_session_manager=SimpleNamespace(list=lambda **_kwargs: []),
+            persistent_session_manager=SimpleNamespace(directory=None, list=lambda **_kwargs: []),
             im_runtime=None,
             memory=None,
             persona_store=None,

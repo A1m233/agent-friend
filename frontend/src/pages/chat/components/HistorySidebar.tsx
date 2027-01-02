@@ -1,73 +1,54 @@
 import { InnerActivityIcon } from "@/components/app/InnerActivityIcon";
 import { openInnerActivity } from "@/lib/open-inner-activity";
-import { ListTodo } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Brain,
-  Circle,
-  CircleAlert,
   Clock3,
-  MoreVertical,
+  ListTodo,
   Plug,
   Search,
   Settings,
-  ShieldAlert,
   SquarePen,
 } from "lucide-react";
 import { useKBar } from "kbar";
 import {
-  Badge,
   ConfirmDialog,
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuTrigger,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
   Input,
   Sidebar,
   SidebarContent,
   SidebarGroup,
-  ScrollArea,
   SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
-  SidebarMenuAction,
   SidebarMenuButton,
   SidebarMenuItem,
-  Spinner,
-  TextEllipsis,
 } from "@/components/ui";
-import { sessionsApi, type IMType } from "@/services";
+import { sessionsApi } from "@/services";
 import {
   useConnectionStore,
   useConversationStore,
-  useDraftStore,
-  useFilesystemApprovalsStore,
-  useCommandRuntimeStore,
   useSessionsStore,
 } from "@/stores";
-import { isSessionBusy, sessionActiveRun } from "@/stores/runPresentation";
-import type { RunSnapshot } from "@/types/run";
+import { activeRunsBySession } from "@/stores/runPresentation";
+import { activeDirectory, useDirectoryWindow } from "@/stores/sessionDirectory";
+import { SessionWindow } from "@/components/session-directory/SessionWindow";
 import { isTauri } from "@/utils/tauri";
 import {
   useWorkspaceNavigationStore,
   type WorkspaceTarget,
 } from "@/lib/workspace/navigation";
 import {
-  createSessionMenuActions,
-  SessionContextMenuItems,
-  SessionDropdownMenuItems,
-} from "./SessionActionMenuItems";
+  HistorySessionRow,
+  type OpenSessionActionMenu,
+  type SessionActionMenuSurface,
+} from "./HistorySessionRow";
 import { HistorySidebarStatus } from "./HistorySidebarStatus";
 import { useStartupChatTargetStore } from "@/stores/startupChatTarget";
 import { refreshVisibleSessions } from "@/stores/sessions";
 
 const WINDOW_SHOWN_EVENT = "window://shown";
 const MINUTE_MS = 60 * 1000;
-const HOUR_MS = 60 * MINUTE_MS;
-const DAY_MS = 24 * HOUR_MS;
 const NAVIGATION_BUTTON_CLASS =
   "px-2 text-sm font-normal data-[active=true]:bg-bg data-[active=true]:font-medium transition-none";
 
@@ -81,15 +62,6 @@ interface MissingCurrentSessionResetInput {
   detachedSessionId: string | null;
 }
 
-export type SessionRunIndicator = "queued" | "running" | "completed" | "failed" | null;
-
-type SessionActionMenuSurface = "context" | "dropdown";
-
-export interface OpenSessionActionMenu {
-  sessionId: string;
-  surface: SessionActionMenuSurface;
-}
-
 export function resolveOpenSessionActionMenu(
   current: OpenSessionActionMenu | null,
   sessionId: string,
@@ -98,22 +70,6 @@ export function resolveOpenSessionActionMenu(
 ): OpenSessionActionMenu | null {
   if (open) return { sessionId, surface };
   return current?.sessionId === sessionId && current.surface === surface ? null : current;
-}
-
-export function sessionRunIndicator(
-  activeRun: RunSnapshot | undefined,
-  unreadOutcome: "completed" | "failed" | undefined,
-): SessionRunIndicator {
-  if (activeRun?.status === "queued") return activeRun.origin === "human_input" ? "running" : "queued";
-  if (activeRun?.status === "running") return "running";
-  return unreadOutcome ?? null;
-}
-
-export function shouldShowSessionAge(
-  actionVisible: boolean,
-  runIndicator: SessionRunIndicator,
-): boolean {
-  return !actionVisible && runIndicator !== "running";
 }
 
 export function shouldRequestSessionOpen({
@@ -126,10 +82,6 @@ export function shouldRequestSessionOpen({
   currentSessionReady: boolean;
 }): boolean {
   return currentSessionId !== targetSessionId || !currentSessionReady;
-}
-
-export function shouldClearSessionActionFocusOnOpen(clickDetail: number): boolean {
-  return clickDetail > 0;
 }
 
 export function shouldResetMissingCurrentSession({
@@ -163,22 +115,6 @@ export function isSessionNavigationActive(
   return target === "chat" && currentSessionId === sessionId;
 }
 
-function formatSessionAge(input: string, now = Date.now()): string {
-  const timestamp = new Date(input).getTime();
-  if (!Number.isFinite(timestamp)) return "";
-
-  const diff = Math.max(0, now - timestamp);
-  if (diff < MINUTE_MS) return "刚刚";
-  if (diff < HOUR_MS) return `${Math.floor(diff / MINUTE_MS)} 分钟`;
-  if (diff < DAY_MS) return `${Math.floor(diff / HOUR_MS)} 小时`;
-  if (diff < 30 * DAY_MS) return `${Math.floor(diff / DAY_MS)} 天`;
-
-  return new Intl.DateTimeFormat("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-  }).format(timestamp);
-}
-
 /**
  * 历史会话侧栏：列表展示 + 切换（R-M3.4）。bridge 为真相源，列表来自 sessions store。
  * 用 shadcn Sidebar（collapsible="none" 固定面板）；会话项 = SidebarMenuButton（isActive 高亮）。
@@ -196,7 +132,7 @@ export function HistorySidebar({
   onNewConversation: () => void;
 }) {
   const list = useSessionsStore((s) => s.list);
-  const imTypesBySession = useSessionsStore((s) => s.imTypesBySession);
+  const directory = useDirectoryWindow(activeDirectory);
   const refresh = useSessionsStore((s) => s.refresh);
   const renameSession = useSessionsStore((s) => s.rename);
   const archiveSession = useSessionsStore((s) => s.archive);
@@ -206,7 +142,9 @@ export function HistorySidebar({
   const status = useConnectionStore((s) => s.status);
   const currentSessionId = useConversationStore((s) => s.currentSessionId);
   const viewingInner = useConversationStore((s) => Boolean(s.currentSessionId && s.readOnlySessionIds?.[s.currentSessionId]));
-  const streaming = useConversationStore((s) => isSessionBusy(s, s.currentSessionId));
+  const streaming = useConversationStore((s) =>
+    s.runCalibrationPhase !== "ready" || Boolean(s.currentSessionId && activeRunsBySession(s.runSnapshots).has(s.currentSessionId)),
+  );
   const historyLoading = useConversationStore((s) => s.historyLoading);
   const messageCount = useConversationStore((s) => s.messages.length);
   const currentSessionViewAvailable = useConversationStore((s) =>
@@ -215,11 +153,7 @@ export function HistorySidebar({
   const detachedSessionId = useConversationStore((s) => s.detachedSessionId);
   const openSession = useConversationStore((s) => s.openSession);
   const newSession = useConversationStore((s) => s.newSession);
-  const runSnapshots = useConversationStore((s) => s.runSnapshots);
-  const unreadRunOutcomeBySession = useConversationStore((s) => s.unreadRunOutcomeBySession);
-  const filesystemApprovalEntries = useFilesystemApprovalsStore((s) => s.entries);
-  const commandApprovals = useCommandRuntimeStore((s) => s.approvals);
-  const draftWorkspaces = useDraftStore((s) => s.workspaces);
+  const windowIds = useMemo(() => list.map((row) => row.session_id), [list]);
   const [renamingSession, setRenamingSession] = useState<{
     sessionId: string;
     title: string;
@@ -231,15 +165,7 @@ export function HistorySidebar({
     title: string;
   } | null>(null);
   const [archivePending, setArchivePending] = useState(false);
-  const [hoveredActionSessionId, setHoveredActionSessionId] = useState<string | null>(
-    null,
-  );
-  const [focusedActionSessionId, setFocusedActionSessionId] = useState<string | null>(
-    null,
-  );
   const [openActionMenu, setOpenActionMenu] = useState<OpenSessionActionMenu | null>(null);
-  const suppressNextActionFocusRef = useRef(false);
-  const pointerContextMenuSessionRef = useRef<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const restoringId = useStartupChatTargetStore((state) => state.restoringSessionId);
   const { query: searchPalette } = useKBar();
@@ -309,13 +235,13 @@ export function HistorySidebar({
     void archiveSession(target.sessionId).then((ok) => {
       setArchivePending(false);
       if (ok) {
-        if (target.sessionId === currentSessionId) {
+        if (target.sessionId === useConversationStore.getState().currentSessionId) {
           newSession();
         }
         setArchivingSession(null);
       }
     });
-  }, [archiveSession, archivingSession, currentSessionId, newSession]);
+  }, [archiveSession, archivingSession, newSession]);
 
   useEffect(() => {
     if (status === "online") {
@@ -327,7 +253,8 @@ export function HistorySidebar({
     if (status !== "online") return;
 
     const refreshList = () => {
-      setNow(Date.now());
+      const time = Date.now();
+      setNow((previous) => Math.floor(previous / MINUTE_MS) === Math.floor(time / MINUTE_MS) ? previous : time);
       void refreshVisibleSessions();
     };
     const refreshListWhenVisible = () => {
@@ -345,18 +272,14 @@ export function HistorySidebar({
     };
   }, [status]);
 
+  const shouldReset = useMemo(() => shouldResetMissingCurrentSession({
+    sessionsLoaded, currentSessionId, sessionIds: windowIds, streaming,
+    historyLoading, messageCount, detachedSessionId,
+  }), [sessionsLoaded, currentSessionId, windowIds, streaming, historyLoading, messageCount, detachedSessionId]);
   useEffect(() => {
-    const shouldReset = shouldResetMissingCurrentSession({
-      sessionsLoaded,
-      currentSessionId,
-      sessionIds: list.map((s) => s.session_id),
-      streaming,
-      historyLoading,
-      messageCount,
-      detachedSessionId,
-    });
     if (!shouldReset || !currentSessionId || restoringId === currentSessionId) return;
-    // A sidebar refresh may predate a newly selected or created session.
+    // Leaving the page window is not evidence of deletion. Confirm with the
+    // target itself, once per membership change rather than on every page.
     const controller = new AbortController();
     const reset = () => {
       if (!controller.signal.aborted && useConversationStore.getState().currentSessionId === currentSessionId
@@ -368,17 +291,7 @@ export function HistorySidebar({
       if (error?.status === 404) reset();
     });
     return () => controller.abort();
-  }, [
-    restoringId,
-    currentSessionId,
-    detachedSessionId,
-    historyLoading,
-    list,
-    messageCount,
-    newSession,
-    sessionsLoaded,
-    streaming,
-  ]);
+  }, [shouldReset, restoringId, currentSessionId, newSession]);
 
   useEffect(() => {
     if (list.length === 0) return;
@@ -396,8 +309,6 @@ export function HistorySidebar({
       if (interval !== undefined) window.clearInterval(interval);
     };
   }, [list.length]);
-
-  const openActionSessionId = openActionMenu?.sessionId ?? null;
 
   return (
     <Sidebar collapsible="none" className="border-r border-border gap-1">
@@ -489,8 +400,14 @@ export function HistorySidebar({
       <SidebarContent className="overflow-hidden">
         <SidebarGroup className="min-h-0 flex-1">
           <SidebarGroupLabel className="text-sm font-normal">对话</SidebarGroupLabel>
-          <ScrollArea className="-mr-2 min-h-0 flex-1" viewportClassName="vertical-page-viewport" aria-label="对话历史" role="region">
-            {list.length === 0 ? (
+          <SessionWindow
+            className="-mr-2 min-h-0 flex-1"
+            aria-label="对话历史"
+            items={list}
+            directory={directory}
+            estimateSize={36}
+            sidebar
+            empty={(
               <HistorySidebarStatus
                 loaded={sessionsLoaded}
                 loading={sessionsLoading}
@@ -498,233 +415,20 @@ export function HistorySidebar({
                 status={status}
                 onRetry={() => void refresh()}
               />
-            ) : (
-              <SidebarMenu className="gap-1 pr-2.5">
-                {list.map((s) => {
-                  const ageText = formatSessionAge(s.updated_at || s.created_at, now);
-                  const title = s.title || "新对话";
-                  const boundIMTypes = imTypesBySession[s.session_id] ?? [];
-                  const activeRun = sessionActiveRun({ runSnapshots }, s.session_id) ?? undefined;
-                  const unreadOutcome = unreadRunOutcomeBySession[s.session_id];
-                  const runIndicator = sessionRunIndicator(activeRun, unreadOutcome);
-                  const awaitingFilesystemApproval = Boolean(activeRun && (
-                    Object.values(filesystemApprovalEntries).some((entry) => (
-                      entry.request.run_id === activeRun.run_id
-                      && (entry.status === "pending" || entry.status === "submitting")
-                    ))
-                    || Object.values(commandApprovals).some((request) => (
-                      request.run_id === activeRun.run_id && request.status === "pending"
-                    ))
-                  ));
-                  const draft = draftWorkspaces[s.session_id];
-                  const hasDraft = Boolean(
-                    draft?.text || draft?.attachments.length || draft?.references.length,
-                  );
-                  const sessionActionContext = {
-                    sessionId: s.session_id,
-                    title,
-                    hasActiveRun: Boolean(activeRun),
-                    hasDraft,
-                  };
-                  const sessionActions = createSessionMenuActions(sessionActionContext, {
-                    rename: ({ sessionId, title: sessionTitle }) =>
-                      handleOpenRename(sessionId, sessionTitle),
-                    archive: ({ sessionId, title: sessionTitle }) =>
-                      setArchivingSession({ sessionId, title: sessionTitle }),
-                  });
-                  const actionVisible =
-                    openActionSessionId === s.session_id ||
-                    (!openActionSessionId &&
-                      (hoveredActionSessionId === s.session_id ||
-                        focusedActionSessionId === s.session_id));
-                  return (
-                    <SidebarMenuItem
-                      key={s.session_id}
-                      onPointerEnter={() => setHoveredActionSessionId(s.session_id)}
-                      onPointerLeave={() =>
-                        setHoveredActionSessionId((current) =>
-                          current === s.session_id ? null : current,
-                        )
-                      }
-                      onFocus={() => setFocusedActionSessionId(s.session_id)}
-                      onBlur={(event) => {
-                        const nextTarget = event.relatedTarget;
-                        if (
-                          nextTarget instanceof Node &&
-                          event.currentTarget.contains(nextTarget)
-                        ) {
-                          return;
-                        }
-                        setFocusedActionSessionId((current) =>
-                          current === s.session_id ? null : current,
-                        );
-                      }}
-                    >
-                      <ContextMenu
-                        open={
-                          openActionMenu?.sessionId === s.session_id &&
-                          openActionMenu.surface === "context"
-                        }
-                        onOpenChange={(open) =>
-                          handleSessionActionMenuOpenChange(s.session_id, "context", open)
-                        }
-                      >
-                        <ContextMenuTrigger asChild>
-                          <SidebarMenuButton
-                            isActive={isSessionNavigationActive(
-                              workspaceTarget,
-                              currentSessionId,
-                              s.session_id,
-                            )}
-                            className="px-2 text-sm font-normal focus-visible:ring-inset data-[active=true]:bg-accent/10 data-[active=true]:font-medium transition-none"
-                            onContextMenu={(event) => {
-                              pointerContextMenuSessionRef.current =
-                                event.button === 2 ? s.session_id : null;
-                            }}
-                            onClick={(event) => {
-                              if (shouldClearSessionActionFocusOnOpen(event.detail)) {
-                                setFocusedActionSessionId((current) =>
-                                  current === s.session_id ? null : current,
-                                );
-                              }
-                              handleOpenSession(s.session_id);
-                            }}
-                          >
-                            <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
-                              <span className="flex min-w-0 flex-1 items-center gap-2">
-                                <TextEllipsis
-                                  className="min-w-0 flex-1"
-                                  tooltipContentClassName="translate-x-2"
-                                  tooltipDelayMs={500}
-                                  tooltipSide="right"
-                                >
-                                  {title}
-                                </TextEllipsis>
-                                {boundIMTypes.map((imType) => (
-                                  <Badge
-                                    key={imType}
-                                    variant="secondary"
-                                    className="px-1.5 py-0 font-normal text-muted"
-                                  >
-                                    IM · {labelOfIMType(imType)}
-                                  </Badge>
-                                ))}
-                              </span>
-                              {!actionVisible && awaitingFilesystemApproval ? (
-                                <span
-                                  className="flex shrink-0 items-center gap-1 text-xs text-warning"
-                                  title="等待文件授权"
-                                >
-                                  <ShieldAlert className="size-3" aria-hidden="true" />
-                                  等待授权
-                                </span>
-                              ) : null}
-                              {!actionVisible && !awaitingFilesystemApproval && runIndicator === "running" ? (
-                                <span title="正在处理" aria-label="正在处理">
-                                  <Spinner className="size-3 text-accent" />
-                                </span>
-                              ) : null}
-                              {!actionVisible && !awaitingFilesystemApproval && runIndicator === "queued" ? (
-                                <Clock3
-                                  className="size-3 shrink-0 text-muted"
-                                  aria-label="等待处理"
-                                />
-                              ) : null}
-                              {!actionVisible && !awaitingFilesystemApproval && runIndicator === "failed" ? (
-                                <CircleAlert
-                                  className="size-3 shrink-0 text-danger"
-                                  aria-label="处理失败"
-                                />
-                              ) : null}
-                              {!actionVisible && !awaitingFilesystemApproval && runIndicator === "completed" ? (
-                                <Circle
-                                  className="size-2 shrink-0 fill-accent text-accent"
-                                  aria-label="有新回复"
-                                />
-                              ) : null}
-                              {shouldShowSessionAge(actionVisible, runIndicator) && ageText ? (
-                                <span
-                                  className="shrink-0 tabular-nums text-xs text-muted"
-                                  title={ageText}
-                                >
-                                  {ageText}
-                                </span>
-                              ) : null}
-                            </div>
-                          </SidebarMenuButton>
-                        </ContextMenuTrigger>
-                        <ContextMenuContent
-                          onCloseAutoFocus={(event) => {
-                            if (pointerContextMenuSessionRef.current !== s.session_id) return;
-                            pointerContextMenuSessionRef.current = null;
-                            event.preventDefault();
-                            setFocusedActionSessionId((current) =>
-                              current === s.session_id ? null : current,
-                            );
-                          }}
-                          onClick={(event) => event.stopPropagation()}
-                        >
-                          <SessionContextMenuItems actions={sessionActions} />
-                        </ContextMenuContent>
-                      </ContextMenu>
-                      {actionVisible ? (
-                        <DropdownMenu
-                          open={
-                            openActionMenu?.sessionId === s.session_id &&
-                            openActionMenu.surface === "dropdown"
-                          }
-                          onOpenChange={(open) => {
-                            handleSessionActionMenuOpenChange(
-                              s.session_id,
-                              "dropdown",
-                              open,
-                            );
-                            if (!open) {
-                              setFocusedActionSessionId((current) =>
-                                current === s.session_id ? null : current,
-                              );
-                            }
-                          }}
-                        >
-                          <DropdownMenuTrigger asChild>
-                            <SidebarMenuAction
-                              aria-label={`打开 ${title} 的更多操作`}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                              }}
-                            >
-                              <MoreVertical />
-                            </SidebarMenuAction>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent
-                            side="right"
-                            align="start"
-                            onCloseAutoFocus={(event) => {
-                              if (!suppressNextActionFocusRef.current) return;
-                              suppressNextActionFocusRef.current = false;
-                              event.preventDefault();
-                            }}
-                            onInteractOutside={() => {
-                              suppressNextActionFocusRef.current = true;
-                              setHoveredActionSessionId((current) =>
-                                current === s.session_id ? null : current,
-                              );
-                              setFocusedActionSessionId((current) =>
-                                current === s.session_id ? null : current,
-                              );
-                            }}
-                            onClick={(event) => event.stopPropagation()}
-                          >
-                            <SessionDropdownMenuItems actions={sessionActions} />
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      ) : null}
-                    </SidebarMenuItem>
-                  );
-                })}
-              </SidebarMenu>
             )}
-          </ScrollArea>
+            renderRow={(session) => (
+              <HistorySessionRow
+                session={session}
+                now={now}
+                active={isSessionNavigationActive(workspaceTarget, currentSessionId, session.session_id)}
+                openMenu={openActionMenu}
+                onMenuChange={handleSessionActionMenuOpenChange}
+                onOpen={handleOpenSession}
+                onRename={handleOpenRename}
+                onArchive={setArchivingSession}
+              />
+            )}
+          />
         </SidebarGroup>
       </SidebarContent>
       <ConfirmDialog
@@ -771,8 +475,4 @@ export function HistorySidebar({
       />
     </Sidebar>
   );
-}
-
-function labelOfIMType(imType: IMType): string {
-  return { qq: "QQ Bot" }[imType] ?? imType;
 }

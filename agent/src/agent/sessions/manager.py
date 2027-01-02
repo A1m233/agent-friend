@@ -58,6 +58,7 @@ from .metadata import SessionMetadata, SessionMetadataStore
 from .model_context import SessionModelContext
 from .model_history import SessionModelHistory
 from .mutations import ExecutionWriter, serialized_binding, serialized_mutation, serialized_session
+from .navigation.service import SessionDirectory
 from .preparation import ExecutionPreparation
 from .query import (
     CancelCheck,
@@ -75,6 +76,8 @@ from .residency import retained_bytes
 from .rollout import SessionRolloutRecorder, finish_rollout_restore, restore_rollout
 from .session import Session
 from .store import (
+    JsonlSessionStore,
+    NotifyingSessionStore,
     SessionStore,
     SessionSummary,
     SessionWriterLease,
@@ -267,6 +270,11 @@ class SessionManager:
         self._memory_sources = memory if memory is not None else source_operations
         self._metadata_store = metadata_store
         self._session_change_broker = session_change_broker
+        self.directory: SessionDirectory | None = None
+        source = store.inner if isinstance(store, NotifyingSessionStore) else store
+        if isinstance(source, JsonlSessionStore):
+            self.directory = SessionDirectory(source, metadata_store)
+            source.directory = self.directory
         self._message_renderer = message_renderer
         self._message_budget_renderer = message_budget_renderer
         self._message_projector = message_projector
@@ -362,6 +370,8 @@ class SessionManager:
         """Release resident transports and writer leases during a clean Bridge shutdown."""
 
         self._preparation.close()
+        if self.directory is not None:
+            self.directory.close()
         cancel_read = getattr(self._store, "cancel_receipt_execution", None)
         if callable(cancel_read):
             cancel_read()
@@ -1240,6 +1250,8 @@ class SessionManager:
         check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
             self._metadata_store.set_display_title(session_id, normalized, check=check)
+            if self.directory is not None:
+                self.directory.committed(session_id)
         if self._session_change_broker is not None:
             self._session_change_broker.record_change(
                 session_id, change_kind="metadata", origin="session_management"
@@ -1258,6 +1270,8 @@ class SessionManager:
         check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
             self._metadata_store.set_archived_at(session_id, datetime.now(UTC), check=check)
+            if self.directory is not None:
+                self.directory.committed(session_id)
         self._preparation.cancel(session_id)
         state = self._runtime_states.get(session_id)
         if state is not None:
@@ -1274,6 +1288,8 @@ class SessionManager:
         check = self._metadata_change_check(session_id)
         if self._metadata_store is not None:
             self._metadata_store.set_archived_at(session_id, None, check=check)
+            if self.directory is not None:
+                self.directory.committed(session_id)
         state = self._runtime_states.get(session_id)
         if state is not None:
             state.retire_on_idle = False
@@ -1285,6 +1301,8 @@ class SessionManager:
 
     def _metadata_change_check(self, session_id: str) -> Callable[[], None]:
         original = self.reader.identity(session_id)
+        if self.directory is not None:
+            self.directory.before_write(session_id)
 
         def check() -> None:
             if self.deletions.journal.blocks_creation(session_id):
@@ -1298,11 +1316,15 @@ class SessionManager:
 
         return check
 
-    def reserve_delete_selection(self, operation_id: str) -> dict[str, SessionMetadata]:
+    def reserve_delete_selection(
+        self,
+        operation_id: str,
+        targets: builtins.list[DeleteTarget],
+    ) -> dict[str, SessionMetadata]:
         metadata = self._metadata_store
         with metadata.mutation_lock() if metadata else nullcontext():
             self.deletions.journal.reserve_selection(operation_id)
-            return metadata.load_all() if metadata else {}
+            return metadata.get_many(t.session_id for t in targets) if metadata else {}
 
     @property
     def deletions(self) -> SessionDeletions:
@@ -1474,6 +1496,11 @@ class SessionManager:
             CLI 的 ``--resume`` 默认值用，流式验证历史并恢复当前模型状态。
             列表展示场景请用 :meth:`list`（O(1) per 文件）。
         """
+        if self.directory is not None:
+            sid = self.directory.latest_non_scheduled_id()
+            if sid is not None and self.reader.identity(sid).origin_kind != "scheduled_task":
+                return self.open_for_execution(sid)
+            return None
         for summary in self._store.list():
             if summary.origin_kind != "scheduled_task":
                 return self.open_for_execution(summary.session_id)

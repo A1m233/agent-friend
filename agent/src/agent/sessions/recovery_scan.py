@@ -7,9 +7,12 @@ import logging
 import os
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
+from itertools import batched
 from pathlib import Path
 from threading import Lock
 from typing import BinaryIO
@@ -281,30 +284,56 @@ class RecoveryChecks:
             logger.debug("could not advance startup recovery evidence", exc_info=True)
 
     def sources(
-        self, resolve: Callable[[str], Path | None], cancel_check: CancelCheck
+        self,
+        resolve: Callable[[str], Path | None],
+        cancel_check: CancelCheck,
+        *,
+        observe: Callable[[Path, Session, list[int] | None, BinaryIO], None] | None = None,
+        cold_inventory: bool = False,
     ) -> Iterator[RecoverySource]:
-        with os.scandir(self.root) as entries:
-            for entry in entries:
-                check_cancel(cancel_check)
-                path = Path(entry.path)
-                if os.path.normcase(path.suffix) != ".jsonl":
-                    continue
+        def inspect(entry: os.DirEntry[str]) -> RecoverySource | None:
+            check_cancel(cancel_check)
+            path = Path(entry.path)
+            with ExitStack() as stack:
                 try:
                     if not entry.is_file():
-                        continue
-                    with path.open("rb") as handle:
-                        token = _fingerprint(handle)
-                        head = _identity(handle, cancel_check)
-                        if not isinstance(head.session_id, str) or not head.session_id:
-                            raise SessionCorruptError("会话首行缺有效标识")
-                        if token is not None and token != _fingerprint(handle):
-                            token = None
+                        return None
+                    handle = stack.enter_context(path.open("rb"))
+                    token = _fingerprint(handle)
+                    head = _identity(handle, cancel_check)
+                    if not isinstance(head.session_id, str) or not head.session_id:
+                        raise SessionCorruptError("会话首行缺有效标识")
+                    if token is not None and token != _fingerprint(handle):
+                        token = None
                 except FileNotFoundError:
-                    continue
+                    return None
                 except (OSError, ValueError, TypeError, RecursionError, SessionCorruptError):
                     logger.warning("cannot read session identity for recovery: %s", path)
-                    continue
-                if resolve(head.session_id) == path:
-                    yield RecoverySource(
-                        head.session_id, head.created_at, path, self.path(head.session_id), token
-                    )
+                    return None
+                # A legacy filename can be visible even when not writable.
+                if observe is not None:
+                    observe(path, head, token, handle)
+            if resolve(head.session_id) != path:
+                return None
+            return RecoverySource(
+                head.session_id, head.created_at, path, self.path(head.session_id), token
+            )
+
+        def journals() -> Iterator[os.DirEntry[str]]:
+            with os.scandir(self.root) as entries:
+                for entry in entries:
+                    check_cancel(cancel_check)
+                    if os.path.normcase(Path(entry.name).suffix) == ".jsonl":
+                        yield entry
+
+        # Only first opens on Windows showed substantial blocking. Keep
+        # ordinary recovery streaming and limit cold work to eight requests
+        # in flight. Workers own their handles and never publish to SQLite.
+        if os.name != "nt" or not cold_inventory:
+            yield from filter(None, map(inspect, journals()))
+            return
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="directory-read") as pool:
+            for group in batched(journals(), 8):
+                check_cancel(cancel_check)
+                results = pool.map(inspect, group) if len(group) == 8 else map(inspect, group)
+                yield from filter(None, results)

@@ -33,10 +33,23 @@
 - **持续占用。** [命令进程][command]的终态与工作区资源释放分别记录。不能只看主进程退出就清理目录。桌面[电源策略][desktop]、[桌宠渲染][pet]与[语音采集][voice]也有各自的启停条件。
 - **跨端与外部成本。** 一次[外部查询][external]、一条 [QQ 回复][im]、一次[评测][evaluation]可能派生多次请求。固定一条待处理消息并增加已结算记录，分别验证入站、普通回复和定时通知的待处理查询成本。比较时区分本机处理、网络重试、实际模型调用和渠道发送次数。开发构建的磁盘开销与产品运行不同，见[构建存储][dev]。
 
-## 引入新读取时怎么验证
+## 如何验证一次操作的完整成本
 
-以“显示最近一次执行”为例。保持目标执行和返回字段不变，分别增加更早的完整执行、同一轮的无关工具输出，再让目标不存在。查服务端实际扫描、解析和文件读取，也观察客户端是否重复复制全部历史。最后让会话在两次读取间发生变化，确认缓存不会返回旧身份。若必须读取更多数据，说明业务需要的范围与触发条件，并保留正常路径的对照。
+按[编码设计规则][coding]识别增长维度，按[交付规则][delivery]选择回归和记录证据。以“在一个会话中追加一条消息”为例。
 
+1. **分开改变规模。** 固定消息、当前页、显示行数及窗口数量，先增加其他会话，再单独增加同一会话早已结束的任务。另做一组确实改变更多会话的批量操作，检验成本能否用实际变化量解释。对照每组的身份、顺序和副作用次数。
+2. **沿写入追到展示。** [单次追加回归][py:test_one_append_is_bounded_as_valid_and_unrelated_history_grow_independently]核对编码、复制、写入量和重开结果。继续检查版本记录改了多少行、是否整表重写、目录枚举及文件打开次数。跟踪[推送][bridge]到[各窗口][frontend]，统计派生请求、传输字节、复制、排序和渲染的行数。只画一屏仍可能先处理整个列表。
+3. **验证例外能结束。** 用未命中、空页和失效游标检验提前退出，见[历史页工作量对照][py:test_older_page_cost_skips_unrelated_tail_and_validates_missing_cursor]。让写入与读取重叠，再中断并恢复。确认既不漏更新也不重复投递，单列首次建库和损坏修复的成本，随后再次运行正常操作，确认没有持续重建。
+4. **测累计开销。** 固定时间分别观察空闲、连续活动和停止后收尾。合计各消费者的唤醒、读写、CPU 时间及峰值和稳定期内存。重复打开、关闭后核对订阅、定时器和文件句柄是否释放。用户等待时间和后台完成时间分别记录。
+
+**反例。** [195 的导航测量][navigation-baseline]中，1,000 个会话只有 1 个可见。首行读取量降至 0 字节，仍打开了 1,000 个文件。仅限制解码次数会放过这种退化。对预期为零的额外工作直接断言次数，对允许增长的部分用相同条件下的多档规模对照，并结合实际查询与循环范围判断原因。
+
+[coding]: ../../.cursor/rules/coding-design.mdc
+[delivery]: ../../.cursor/rules/dev-workflow.mdc
+[bridge]: topics/bridge.md
+[navigation-baseline]: ../requirements/195-data-access-and-runtime-performance/progress.md
+[py:test_one_append_is_bounded_as_valid_and_unrelated_history_grow_independently]: ../../agent/tests/test_rollout_write_growth.py
+[py:test_older_page_cost_skips_unrelated_tail_and_validates_missing_cursor]: ../../agent/tests/test_session_page_costs.py
 [desktop]: topics/desktop-runtime.md
 [access]: topics/data-access-performance.md
 [execution]: topics/execution-lifecycle.md

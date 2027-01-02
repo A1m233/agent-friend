@@ -36,7 +36,7 @@ pub fn create_latest(
 
     let result = (|| {
         let code = crypto::generate_transfer_code()?;
-        let mut sources = inventory::collect_file_assets()?;
+        let mut sources = inventory::collect_backup_assets()?;
         sources.push(json_source(
             "state/settings.json",
             AssetGroup::Settings,

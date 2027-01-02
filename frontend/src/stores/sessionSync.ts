@@ -8,16 +8,15 @@ import { isSessionBusy } from "./runPresentation";
 import { useConnectionStore } from "./connection";
 import { useCommandRuntimeStore } from "./commandRuntime";
 import { useFilesystemApprovalsStore } from "./filesystemApprovals";
-import { useArchivedSessionsStore, useSessionsStore } from "./sessions";
+import { hasLegacyReaders } from "./sessionDirectory";
+import { cancelDirectoryRefresh, retireSessionDirectoryReads, scheduleDirectoryRefresh } from "./sessions";
 
-const LIST_DEBOUNCE_MS = 120;
 const DETAIL_DEBOUNCE_MS = 80;
 
 let generation = 0;
 const highestRevision = new Map<string, number>();
 const highestApprovalModeRevision = new Map<string, number>();
 const pendingDetail = new Map<string, number>();
-let listTimer: ReturnType<typeof setTimeout> | null = null;
 let detailTimer: ReturnType<typeof setTimeout> | null = null;
 interface RuntimeReattachState {
   owner: string | null;
@@ -37,9 +36,8 @@ function resetRuntimeReads(owner?: string) {
   highestRevision.clear();
   highestApprovalModeRevision.clear();
   pendingDetail.clear();
-  if (listTimer !== null) clearTimeout(listTimer);
+  cancelDirectoryRefresh();
   if (detailTimer !== null) clearTimeout(detailTimer);
-  listTimer = null;
   detailTimer = null;
 }
 
@@ -189,18 +187,18 @@ async function reattach(sessionId: string, activeGeneration: number, state: Runt
   }
 }
 
-function scheduleListRefresh(activeGeneration: number): void {
-  if (listTimer !== null) clearTimeout(listTimer);
-  listTimer = setTimeout(() => {
-    listTimer = null;
-    if (activeGeneration !== generation) return;
-    const tasks: Promise<void>[] = [];
-    if (useSessionsStore.getState().loaded) tasks.push(useSessionsStore.getState().refresh());
-    if (useArchivedSessionsStore.getState().loaded) {
-      tasks.push(useArchivedSessionsStore.getState().refresh());
-    }
-    void Promise.all(tasks);
-  }, LIST_DEBOUNCE_MS);
+interface DirectoryChanged {
+  watermark: string;
+  runtime_instance_id: string;
+}
+
+export function handleDirectoryChangedForSync(env: DirectoryChanged, activeGeneration = generation): void {
+  if (activeGeneration !== generation || typeof env?.watermark !== "string" || !env.watermark
+    || typeof env.runtime_instance_id !== "string" || !env.runtime_instance_id
+    || !currentBridgeOwner(env.runtime_instance_id)) return;
+  const owner = useConversationStore.getState().runtimeInstanceId;
+  if (owner && env.runtime_instance_id !== owner) return;
+  scheduleDirectoryRefresh(env.watermark);
 }
 
 function scheduleDetailRefresh(
@@ -268,7 +266,7 @@ export function handleSessionChangedForSync(env: PushEnvelope, activeGeneration 
       runPhase: useConversationStore.getState().runCalibrationPhase,
     });
   }
-  scheduleListRefresh(activeGeneration);
+  if (hasLegacyReaders()) scheduleDirectoryRefresh();
   if (activeReceipt) {
     // This independently received row is absent from the active run's text stream.
     // The recovery read retains unsealed segments and reuses the durable message ID.
@@ -333,7 +331,7 @@ function calibrate(activeGeneration: number, reattachSelected: boolean, attempt 
 
 export function handlePushReconnectedForSync(activeGeneration = generation): void {
   if (activeGeneration !== generation) return;
-  scheduleListRefresh(activeGeneration);
+  scheduleDirectoryRefresh(undefined, true);
   const chat = useConversationStore.getState();
   if (chat.currentSessionId) void chat.refreshApprovalMode(chat.currentSessionId, { invalidate: true });
   calibrate(activeGeneration, true);
@@ -357,6 +355,7 @@ export function startSessionSyncSubscriber(): () => void {
       clearTimeout(retryTimer);
       chat.invalidateBackgroundRefreshes();
       resetRuntimeReads();
+      if (!boot) retireSessionDirectoryReads();
       useConversationStore.setState({ runCalibrationPhase: "calibrating" });
     }
     if (boot && chat.runtimeInstanceId !== boot) chat.observeRuntimeIdentity(boot);
@@ -365,6 +364,12 @@ export function startSessionSyncSubscriber(): () => void {
     }
   });
   if (isTauri()) {
+    void listen<DirectoryChanged>("session://directory-changed", (event) => {
+      if (!stopped) handleDirectoryChangedForSync(event.payload, activeGeneration);
+    }).then((unlisten) => {
+      if (stopped) unlisten();
+      else unlisteners.push(unlisten);
+    });
     void listen<PushEnvelope>("session://changed", (event) => {
       if (!stopped) handleSessionChangedForSync(event.payload, activeGeneration);
     }).then((unlisten) => {
@@ -394,6 +399,8 @@ export function startSessionSyncSubscriber(): () => void {
   const unsubscribeConversation = useConversationStore.subscribe((state, previous) => {
     if (previous.runtimeInstanceId && state.runtimeInstanceId !== previous.runtimeInstanceId) {
       resetRuntimeReads(state.runtimeInstanceId ?? undefined);
+      retireSessionDirectoryReads();
+      if (state.runtimeInstanceId) scheduleDirectoryRefresh(undefined, true);
       useCommandRuntimeStore.getState().markDisconnected();
       useFilesystemApprovalsStore.getState().markDisconnected();
     }

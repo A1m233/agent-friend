@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -40,8 +41,13 @@ def test_notifying_store_revisions_cover_create_append_delete(tmp_path: Path) ->
     assert [change.change_kind for change in changes] == ["created", "content", "deleted"]
     assert changes[0].origin == "openai"
     assert changes[0].channel == "voice"
-    payload = json.loads((tmp_path / "revisions.json").read_text(encoding="utf-8"))
-    assert payload["sessions"]["s1"] == {"deleted": True, "revision": 3}
+    revisions = SessionRevisionStore(tmp_path / "revisions.json")
+    with closing(sqlite3.connect(revisions.database_path)) as db:
+        assert db.execute("SELECT revision,deleted FROM revisions WHERE sid='s1'").fetchone() == (
+            3,
+            1,
+        )
+    assert revisions.next_revision("s1") == 4
 
 
 def test_failed_business_write_does_not_advance_revision(tmp_path: Path) -> None:

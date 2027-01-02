@@ -11,6 +11,14 @@ vi.mock("../http", () => ({
 import { http } from "../http";
 import { sessionsApi } from "./sessions";
 
+it("passes opaque directory cursors in the page body and escapes change watermarks", () => {
+  const params = { scope: "archived", q: "读", limit: 50, cursor: "a+/=" } as const;
+  sessionsApi.directory(params);
+  sessionsApi.directoryChanges("generation:2+/=");
+  expect(http.post).toHaveBeenCalledWith("/v1/session-directory/page", params);
+  expect(http.get).toHaveBeenCalledWith("/v1/session-directory/changes?after=generation%3A2%2B%2F%3D");
+});
+
 it("binds deletes to an optional operation ID and queries original receipts using GET", () => {
   sessionsApi.delete("im:g/a");
   sessionsApi.delete("im:g/a", "op");

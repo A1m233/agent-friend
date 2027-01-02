@@ -33,7 +33,7 @@ from ..store_types import SessionLoadDiagnostics, SessionReadState, SourceVersio
 from . import admission, build, chat_tail, execution, message_visibility, run_records, text_views
 from .cancellation import sticky_cancellation
 from .pages import page, recovery_body
-from .reads import is_index_busy, is_index_corrupt, read_database, retry_index_read
+from .reads import is_index_busy, is_index_corrupt, opening_pragma, read_database, retry_index_read
 from .recovery import PAGE_INDEXES, RecoveryCache
 
 
@@ -267,7 +267,8 @@ class BusinessIndex:
             if source_path is None:
                 return None
         with read_database(path, cancel_check) as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] not in _READABLE_SCHEMAS:
+            schema = opening_pragma(db, "PRAGMA user_version", cancel_check).fetchone()[0]
+            if schema not in _READABLE_SCHEMAS:
                 return None
             return execution.read(db, session_id, version, source_path, cancel_check)
 
@@ -404,7 +405,7 @@ class BusinessIndex:
                 with closing(sqlite3.connect(path, timeout=0)) as db:
                     db.row_factory = sqlite3.Row
                     db.set_progress_handler(progress, 1000)
-                    db.execute("PRAGMA journal_mode=WAL")
+                    opening_pragma(db, "PRAGMA journal_mode=WAL", cancel_check)
                     db.execute("BEGIN")
                     with db:
                         version = db.execute("PRAGMA user_version").fetchone()[0]

@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Literal
 from weakref import ReferenceType, ref
 
+from agent.sessions.navigation.index import DirectoryCursorError, DirectoryPage
 from agent.sessions.reading import SessionState
 from llm_providers.model_identity import is_custom_model_reference
 
@@ -53,6 +54,8 @@ class _ControlAction:
     key: IMBindingKey
     target: str = ""
     page: int = 0
+    cursor: str | None = None
+    watermark: str | None = None
     binding: IMSessionBinding | None = None
     provider: ReferenceType[IMProvider] | None = None
     target_created_at: datetime | None = None
@@ -212,7 +215,7 @@ class IMControlService:
             if action.kind == "menu":
                 await self._send_main_menu(provider, current)
             elif action.kind == "session_page":
-                await self._send_session_page(provider, current, action.page)
+                await self._send_session_page(provider, current, action)
             elif action.kind == "model_page":
                 await self._send_model_page(provider, current, action.page)
             elif action.kind == "reasoning_page":
@@ -266,19 +269,39 @@ class IMControlService:
         )
         await self._send(provider, key, text, controls)
 
+    def _session_page(self, action: _ControlAction) -> tuple[int, DirectoryPage]:
+        directory = self._sessions.directory
+        if directory is not None:
+            directory.ensure_current()
+            if action.cursor:
+                try:
+                    page = directory.page(scope="active", limit=_PAGE_SIZE, cursor=action.cursor)
+                    if page.watermark == action.watermark:
+                        return action.page, page
+                except DirectoryCursorError:
+                    pass
+            # A menu can outlive the directory generation or a reorder. Do not
+            # show page numbers from the old view alongside a new selection.
+            return 0, directory.page(scope="active", limit=_PAGE_SIZE)
+        sessions = self._sessions.list(archived=False)
+        number = min(max(action.page, 0), max(0, (len(sessions) - 1) // _PAGE_SIZE))
+        start = number * _PAGE_SIZE
+        return number, DirectoryPage(
+            sessions[start : start + _PAGE_SIZE], None, None, "", len(sessions)
+        )
+
     async def _send_session_page(
         self,
         provider: IMProvider,
         current: IMSessionBinding,
-        page: int,
+        action: _ControlAction,
     ) -> None:
         key = current.key
-        sessions = self._sessions.list(archived=False)
-        total_pages = max(1, (len(sessions) + _PAGE_SIZE - 1) // _PAGE_SIZE)
-        page = min(max(page, 0), total_pages - 1)
-        start = page * _PAGE_SIZE
+        page, sessions = await asyncio.to_thread(self._session_page, action)
+        assert sessions.total is not None
+        total_pages = max(1, (sessions.total + _PAGE_SIZE - 1) // _PAGE_SIZE)
         rows: list[tuple[OutboundAction, ...]] = []
-        for summary in sessions[start : start + _PAGE_SIZE]:
+        for summary in sessions.items:
             prefix = "当前 · " if current.session_id == summary.session_id else ""
             rows.append(
                 (
@@ -297,11 +320,27 @@ class IMControlService:
         nav: list[OutboundAction] = []
         if page > 0:
             nav.append(
-                self._token_button("session-prev", "上一页", key, "session_page", page=page - 1)
+                self._token_button(
+                    "session-prev",
+                    "上一页",
+                    key,
+                    "session_page",
+                    page=page - 1,
+                    cursor=sessions.prev_cursor,
+                    watermark=sessions.watermark,
+                )
             )
         if page + 1 < total_pages:
             nav.append(
-                self._token_button("session-next", "下一页", key, "session_page", page=page + 1)
+                self._token_button(
+                    "session-next",
+                    "下一页",
+                    key,
+                    "session_page",
+                    page=page + 1,
+                    cursor=sessions.next_cursor,
+                    watermark=sessions.watermark,
+                )
             )
         nav.append(self._token_button("session-back", "返回", key, "menu"))
         rows.append(tuple(nav))
@@ -455,7 +494,11 @@ class IMControlService:
         try:
             async with self._coordinator.try_mutation(key):
                 session = self._sessions.reader.state(session_id)
-                if session.created_at != action.target_created_at:
+                if (
+                    session.created_at != action.target_created_at
+                    or session.origin_kind in {"inner_world", "scheduled_task"}
+                    or self._sessions.is_archived(session_id)
+                ):
                     raise SessionNotFoundError(session_id)
                 with self._state.binding_guard(binding) as matches:
                     if not matches or not dispatch_allowed():
@@ -562,6 +605,8 @@ class IMControlService:
         *,
         target: str = "",
         page: int = 0,
+        cursor: str | None = None,
+        watermark: str | None = None,
         binding: IMSessionBinding | None = None,
         provider: IMProvider | None = None,
         target_created_at: datetime | None = None,
@@ -573,6 +618,8 @@ class IMControlService:
                 key=key,
                 target=target,
                 page=page,
+                cursor=cursor,
+                watermark=watermark,
                 binding=binding,
                 provider=ref(provider) if provider is not None else None,
                 target_created_at=target_created_at,

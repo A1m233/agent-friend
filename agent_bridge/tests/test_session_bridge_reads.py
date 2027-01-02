@@ -1,11 +1,14 @@
 """Lightweight IM polling and outbound reads never restore full session history."""
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from agent.errors import AgentError
+from agent.sessions.mutations import serialized_session
 from agent.sessions.reading.snapshot import SessionRead
 from agent_bridge.attachment_reconciliation import reconcile_attachments
 from agent_bridge.session_bridge import SessionBridge
@@ -64,6 +67,55 @@ def test_outbound_point_read_preserves_errors_and_bounds_retries(
     with pytest.raises(ValueError, match=message):
         SessionBridge(MagicMock()).persistent_event("session", "answer")
     assert reader.event.call_count == attempts
+
+
+def test_only_last_outbound_probe_excludes_a_competing_local_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = JsonlSessionStore(tmp_path)
+    session = Session.new("probe", "default", "test/model")
+    store.create(session)
+    sid = session.session_id
+    answer = Event("assistant_message", "answer", session.created_at, {"content": "on QQ"})
+    store.append_event(sid, answer)
+    bridge = SessionBridge(MagicMock(persistent_store=store))
+    guarded = False
+    probes: list[bool] = []
+    original = SessionRead.event
+
+    @contextmanager
+    def observed_guard(target: str) -> Iterator[None]:
+        nonlocal guarded
+        assert target == sid
+        with serialized_session(target):
+            guarded = True
+            try:
+                yield
+            finally:
+                guarded = False
+
+    def concurrent_read(read: SessionRead, event_id: str, *, active: bool = True) -> Event | None:
+        item = original(read, event_id, active=active)
+        probes.append(guarded)
+        if not guarded:
+            # Advance each unprotected snapshot before it returns, as a
+            # desktop continuation does during delivery of a QQ segment.
+            store.append_event(
+                sid,
+                Event(
+                    "assistant_message",
+                    f"desktop-{len(probes)}",
+                    session.created_at,
+                    {"content": "on desktop"},
+                ),
+            )
+        return item
+
+    monkeypatch.setattr("agent_bridge.session_bridge.serialized_session", observed_guard)
+    monkeypatch.setattr(SessionRead, "event", concurrent_read)
+    assert bridge.persistent_event(sid, "answer") == answer
+    assert probes == [False, False, True]
+    assert not guarded
 
 
 def test_polling_and_outbound_reads_use_presence_and_active_projection(

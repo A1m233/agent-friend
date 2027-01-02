@@ -5,10 +5,10 @@ vi.mock("@/utils/tauri", () => ({ isTauri: () => true }));
 import { subscribePushInvalidation } from "./pushInvalidation";
 
 it("refreshes on a push and releases listeners that finish registering after disposal", async () => {
-  let handler: () => void = () => {};
+  let handler: (message: { payload: unknown }) => void = () => {};
   let registered: (value: () => void) => void = () => {};
   const unlisten = vi.fn();
-  mocks.listen.mockImplementation((_event: string, callback: () => void) => {
+  mocks.listen.mockImplementation((_event: string, callback: typeof handler) => {
     handler = callback;
     return new Promise<() => void>((resolve) => {
       registered = resolve;
@@ -19,12 +19,13 @@ it("refreshes on a push and releases listeners that finish registering after dis
     ["scheduled-tasks://changed"],
     refresh,
   );
-  handler();
-  expect(refresh).toHaveBeenCalledTimes(1);
+  const message = { payload: { session_id: "target" } };
+  handler(message);
+  expect(refresh).toHaveBeenCalledExactlyOnceWith("scheduled-tasks://changed", message.payload);
   dispose();
   registered(unlisten);
   await Promise.resolve();
-  handler();
+  handler(message);
   expect(refresh).toHaveBeenCalledTimes(1);
   expect(unlisten).toHaveBeenCalledTimes(1);
 });

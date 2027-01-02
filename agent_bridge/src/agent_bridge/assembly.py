@@ -920,6 +920,11 @@ def _assemble_runtime(
         include_legacy_sources=False,
     )
     persistent_session_manager.approval_mode_provider = approval_broker.mode_state
+    session_catalog.directory = persistent_session_manager.directory
+    if persistent_session_manager.directory is not None:
+        persistent_session_manager.directory.set_publisher(
+            agent_runtime.listeners.publish_session_directory_changed
+        )
     agent_runtime.add_cancel_observer(approval_broker.cancel_run)
     agent_runtime.add_cancel_observer(command_runtime.terminate_run)
 

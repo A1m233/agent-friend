@@ -1,6 +1,7 @@
 use super::{
     archive::{ArchivePayload, ArchiveSource},
     model::AssetGroup,
+    session_assets,
 };
 use crate::paths;
 use std::{fs, path::Path};
@@ -10,14 +11,27 @@ pub fn collect_file_assets() -> Result<Vec<ArchiveSource>, String> {
     collect_file_assets_from(&root)
 }
 
+pub(super) fn collect_backup_assets() -> Result<Vec<ArchiveSource>, String> {
+    let root = paths::user_data_dir();
+    let sources = collect_file_assets_from(&root)?;
+    session_assets::check_pairs(&root.join("sessions"))?;
+    Ok(sources)
+}
+
 fn collect_file_assets_from(root: &Path) -> Result<Vec<ArchiveSource>, String> {
     let mut sources = Vec::new();
+    let sessions = root.join("sessions");
     collect_tree(
-        &root.join("sessions"),
+        &sessions,
         "assets/sessions",
         AssetGroup::Sessions,
         &mut sources,
-        &|path| is_temporary(path),
+        &|path| {
+            is_temporary(path)
+                || !path
+                    .strip_prefix(&sessions)
+                    .is_ok_and(session_assets::transferable)
+        },
     )?;
     for name in ["blobs", "metadata"] {
         collect_tree(
@@ -171,6 +185,46 @@ mod tests {
         assert!(is_temporary(Path::new("metadata.json.lock")));
         assert!(is_temporary(Path::new("write.tmp")));
         assert!(!is_temporary(Path::new("session.jsonl")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn transfer_round_trip_keeps_both_authorities_without_old_grants_or_navigation() {
+        use super::super::archive::{create_archive, extract_migration_archive};
+        let root = std::env::temp_dir().join(format!("af-session-{}", rand::random::<u64>()));
+        let sessions = root.join("sessions");
+        fs::create_dir_all(sessions.join(".navigation")).unwrap();
+        let owners = ["metadata.json", "session-revisions.json"];
+        for owner in owners {
+            fs::write(sessions.join(owner), br#"{"version":2,"sessions":null}"#).unwrap();
+            fs::write(sessions.join(format!("{owner}.sqlite3")), owner).unwrap();
+            fs::write(sessions.join(format!("{owner}.v1.bak")), b"old").unwrap();
+        }
+        for excluded in [
+            ".navigation/index.sqlite3",
+            "metadata.json.lock",
+            "example.tmp",
+            "example.tmp-journal",
+        ] {
+            fs::write(sessions.join(excluded), b"local").unwrap();
+        }
+        let assets = collect_file_assets_from(&root).unwrap();
+        assert_eq!(assets.len(), 4);
+        let mut bytes = Vec::new();
+        create_archive(&mut bytes, &assets).unwrap();
+        let staging = root.join("staging");
+        extract_migration_archive(bytes.as_slice(), &staging).unwrap();
+        let target = staging.join("assets/sessions");
+        session_assets::check_pairs(&target).unwrap();
+        for owner in owners {
+            assert_eq!(
+                fs::read_to_string(target.join(format!("{owner}.sqlite3"))).unwrap(),
+                owner
+            );
+            assert!(!target.join(format!("{owner}.v1.bak")).exists());
+        }
+        assert!(!target.join(".navigation").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -10,6 +10,8 @@ import asyncio
 from dataclasses import asdict
 from typing import Any, Literal
 
+from agent.sessions.errors import SessionPersistError
+from agent.sessions.management.validation import validate_session_management
 from fastapi import APIRouter, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -69,9 +71,18 @@ def register_migration_routes(
         x_agent_friend_lifecycle_token: str | None = Header(default=None),
     ) -> dict[str, object]:
         authorize(x_agent_friend_lifecycle_token)
-        sessions = len(runtime.persistent_session_manager.list(navigation=True)) + len(
-            runtime.persistent_session_manager.list(archived=True, navigation=True)
-        )
+        manager = runtime.persistent_session_manager
+        directory = None if lifecycle.migration_only else manager.directory
+        sessions = None
+        if directory is not None:
+            directory.ensure_current()
+            sessions = directory.page(scope="all", limit=1).total
+        if not sessions:
+            # A replace operation must not infer an empty installation from a
+            # missing index. The frozen migration process also reads raw sources.
+            sessions = len(manager.list(navigation=True)) + len(
+                manager.list(archived=True, navigation=True)
+            )
         semantic_memories = 0
         episodic_memories = 0
         if runtime.memory is not None:
@@ -118,6 +129,15 @@ def register_migration_routes(
         lifecycle.require_exclusive_maintenance()
         return LocalWork(runtime, require_im_runtime(), operation.operation_id)
 
+    async def check_transfer_sources() -> None:
+        try:
+            await asyncio.to_thread(validate_session_management, runtime.settings.sessions_dir)
+        except SessionPersistError as exc:
+            raise HTTPException(
+                status_code=409, detail="migration_session_management_invalid"
+            ) from exc
+        lifecycle.require_exclusive_maintenance()
+
     @router.post("/prepare-local-work")
     async def prepare_local_work(
         payload: PrepareLocalWork,
@@ -126,7 +146,9 @@ def register_migration_routes(
         authorize(x_agent_friend_lifecycle_token)
         async with changes:
             try:
-                planned = local_work(payload).prepare(payload.state)
+                work = local_work(payload)
+                await check_transfer_sources()
+                planned = work.prepare(payload.state)
             except OperationConflict as exc:
                 raise HTTPException(status_code=409, detail="migration_identity_conflict") from exc
         return {"status": "ok", "state": planned}
@@ -140,7 +162,12 @@ def register_migration_routes(
         credentials = [ImCredential(**item.model_dump()) for item in payload.credentials]
         async with changes:
             try:
-                result = await local_work(payload).replace(payload.mode, credentials, payload.state)
+                work = local_work(payload)
+                # A failed import still has the incoming tree mounted while
+                # restoring old credentials. Never gate rollback on that tree.
+                if payload.mode == "import":
+                    await check_transfer_sources()
+                result = await work.replace(payload.mode, credentials, payload.state)
             except OperationConflict as exc:
                 raise HTTPException(status_code=409, detail="migration_identity_conflict") from exc
         return {"status": "ok", "count": len(credentials), "state": result}

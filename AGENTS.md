@@ -18,7 +18,7 @@
 | `agent-failure-attribution.mdc` | agent-friend 的 Agent 用户可见异常、真实 bad case、评测失败与运行时问题的根因归因门禁：区分模型、上下文、记忆、工具、编排、provider、环境、投影和评测侧故障 |
 | `agent-prompt-composition.mdc` | agent-friend 提示词变更须用实际入口渲染、与用户逐版对齐并核验实施结果；模型调用入口沿用公共契约 |
 | `agent-tool-contract-design.mdc` | agent-friend 面向 LLM/Agent 公开工具的设计与变更规则：约束工具边界、description、JSON Schema、标识符、错误恢复、权限和验证 |
-| `coding-design.mdc` | agent-friend 项目编码设计原则：边界、可扩展性与不过度设计 |
+| `coding-design.mdc` | agent-friend 项目编码设计原则：职责边界、性能与可扩展性 |
 | `cross-platform-dev.mdc` | agent-friend 项目跨平台开发支持与 scripts/ 规范 |
 | `desktop-startup-default.mdc` | agent-friend 项目桌面开发运行态规范：coding agent 启动前端或项目时默认使用 Tauri 桌面端，并确认运行实例身份、源码新鲜度和任务结束后的生命周期；除非用户或当前… |
 | `dev-workflow.mdc` | agent-friend 项目需求与修复交付流程：需求走 feature 分支，修复按影响范围选择 main 或 fix 分支 |
@@ -32,7 +32,7 @@
 
 <!-- codex-rule-loading:start -->
 <!-- codex-adapter-format: 2 -->
-<!-- codex-adapter-source-sha256: 08857e633e18bbf57e161d6ffcdcc75f389751f9b4109367597cdd09c00d7da1 -->
+<!-- codex-adapter-source-sha256: f4c101e4459e17bd0532f5a1f71be4e38eaa0a75cb2952ee9195ef13878d9d1c -->
 ## Codex Rule Loading
 
 This section is generated from Cursor rule frontmatter. Cursor loads some rules automatically; Codex only sees AGENTS.md, so the adapter maps Cursor rule semantics into explicit Codex instructions.
@@ -89,7 +89,7 @@ The following `<codex-rule>` blocks are active instructions, not reference mater
 <codex-rule source=".cursor/rules/coding-design.mdc" load="inline">
 # 编码设计原则
 
-本规则约束编码前和编码中的设计判断。目标不是追求复杂架构，而是在保持当前实现简单清晰的同时，为已经能合理预见的需求变化留下空间。
+本规则约束需求、修复和重构中的设计判断。保持实现简单清晰，为可以预见的需求变化留下空间。
 
 ## 设计前先确认边界
 
@@ -98,6 +98,12 @@ The following `<codex-rule>` blocks are active instructions, not reference mater
 - 先识别本次改动属于哪个模块、能力或数据流，优先沿用现有模块边界、命名和抽象风格。
 - 如果改动会跨越多个职责域，先说明调用关系和数据所有权，再决定代码放在哪里。
 - 不因为小改动顺手重排无关模块；确实需要调整边界时，应说明原因和影响范围。
+
+## 按有效工作量设计
+
+- 分析需求或改动时，识别会持续增长的数据、高频动作和常驻任务。先说明一次操作实际改变了什么、需要返回什么，再区分必要的关联数据和无关规模 N。
+- 对这些路径说明时间和空间复杂度、读写量、传输量及触发频率。日常单项操作不得随无关的 N 线性或更快增长。优先按键定位、按变化和输出量处理。必须全量处理时，说明业务原因、触发条件、范围、频率及何时恢复增量处理。
+- 实现时沿一次动作追到所有受影响的消费者，包括订阅、缓存失效、跨窗口同步、渲染和后台收尾。核对空闲时仍在做的工作、资源上限与释放时机。缓存、分页、防抖和异步都要检查实际省去了哪些工作。
 
 ## 为未来需求留扩展点
 
@@ -322,6 +328,12 @@ worktree、branch 和端口匹配只证明运行实例的归属，不能证明�
 - 路径计划是最低检查范围，不能替代语义判断。即使只改前端文件，若改变请求字段、事件协议、持久化数据或原生命令契约，也必须补受影响层的检查；用 `--stage <阶段>` 执行并说明扩大原因。全局依赖、环境或平台行为改变时同理。
 - 普通入口默认执行受影响阶段；Codex 选中多个阶段时分别运行 `--stage backend|frontend|rust` 中计划要求的项。`--stage all` 保留为显式全量入口；Codex 单命令串联多阶段仍需 `--allow-long-running`。缺少可信基线时可显式跑全量，不得把无法生成计划当作没有改动。
 - 纯文档/指引可能没有产品检查阶段，但仍执行适用的文档、Skill validator、adapter sync/doctor 等专项。已通过且输入、环境和配置未变的检查可以复用；commit、push 或内容等价的 merge 本身不要求重跑。主干前进或解决冲突后重新计算影响，复验受影响部分。
+
+### 按性能风险验证
+
+需求、修复和重构涉及 `coding-design.mdc` 中的增长数据、高频动作或常驻任务时，按 `docs/architecture/performance.md` 固定结果并增加无关数据，验证整条调用链的实际工作量。高频和常驻路径另测单位时间累计成本、空闲及释放。纯样式、文案和无增长风险的固定小集合无需独立性能报告。
+
+把可断言的成本边界纳入受影响阶段的自动化回归。跨层变更至少覆盖一个能暴露下游额外工作的场景。交付记录写明对照规模、实际工作量、必要例外及未测范围。单次耗时、请求次数或某一层命中缓存都不足以证明复杂度。
 
 ## 打包验证时机（需求与修复）
 
