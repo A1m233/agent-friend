@@ -27,9 +27,11 @@
 | 会话视图 | [会话 store][conversation]维护当前消息、按会话缓存的视图、按执行保存的快照。切换时保存原视图，优先保留当前、有待确认输入、活动执行或普通草稿的视图，按访问时间淘汰多余空闲视图。 | 重载后从 Bridge 重读。运行与消息的临时状态不能充当持久历史。 |
 | 页面局部状态 | [待办][todos]在活动时分开轮询列表和详情。[定时任务][tasks]结合变更信号与轮询重读。[IM 接入][im]维护扫码进度和待绑定目标。 | 各页按自己的接口重新取数。[记忆检查器][inspector]用本地存储保留所选人格 ID，记忆内容另由服务提供。 |
 
-[启动恢复][restore]先读本地选择。用户已经切换目标，或在目标未明时写了首页草稿，迟到的旧选择不能把草稿移到别处。只有 ID 时等待在线核实。已有创建时间时仍需核对原身份。服务缺少导航标记时用导航列表补查。原会话消失、变为只读、不可见或创建身份不符时，有草稿或待处理启动文字就保留并提示重新选择，空闲无内容时可回到新对话。对可恢复的读取错误只做有限次重试。见[恢复与同名重建回归][restore-test]。
+[启动恢复][restore]先读本地选择。用户已经切换目标，或在目标未明时写了首页草稿，迟到的旧选择不能把草稿移到别处。只有 ID 时等待在线核实。已有创建时间时仍需核对原身份。服务缺少导航标记时按 ID 补查目录。原会话消失、变为只读、不可见或创建身份不符时，有草稿或待处理启动文字就保留并提示重新选择，空闲无内容时可回到新对话。对可恢复的读取错误只做有限次重试。见[恢复与同名重建回归][restore-test]。
 
-[侧栏][sidebar]通过[列表 store][sessions]分开读取导航列表与归档列表。首次成功返回空数组才表示列表为空。后台刷新失败保留旧行，IM 标记单独加载。列表已加载却缺少当前会话时，正在恢复、加载历史、处理任务、有消息或独立打开的归档视图都保留。若当前视图空闲且没有内容，再补查 `composer`，确认不可见或返回 404 才自动重置。归档删除和工作区清理分别核对回执，见[删除恢复][persistence]。
+[侧栏][sidebar]与归档列表各自保留[有限页窗口][directory-window]。[滚动视口][virtual-list]双向补页，只挂载附近的行。深页刷新时尽量沿用未移动的可见行及其像素偏移。列表页被淘汰不清除当前选择、草稿或待审批项。后台刷新失败保留旧行。当前会话在页外时，正在恢复、加载历史、处理任务、有消息或独立打开的归档视图都保留。若当前视图空闲且没有内容，再补查 `composer`，确认不可见或返回 404 才自动重置。归档删除和工作区清理分别核对回执，见[删除恢复][persistence]。
+
+定时任务、IM 绑定与诊断导出使用[各自的候选页和按目标查询][directory-readers]。已选会话可能不在候选页。任务列表只取相关会话标题，编辑器选定后再读模型配置。IM 绑定和诊断导出在提交前核对目标身份。见[翻页与过期响应回归][directory-window-tests]和[滚动锚点回归][virtual-tests]。
 
 ## 气泡出现后，怎样知道收件和停止是否生效？
 
@@ -54,7 +56,8 @@
 | 入口 | 处理方式 |
 | --- | --- |
 | [原生订阅][push]从 [Bridge][bridge] 读取 `/push/subscribe` | 按类型分发到对应窗口。连接断开后退避重连，成功后分别通知主窗口与气泡窗补查。 |
-| [会话同步][sync]接收 `session://changed` | 按会话修订号合并刷新，已加载的列表重读，当前详情通常等空闲再刷。审批模式单独比较修订号。运行中收到当前视图尚未覆盖的 `prepared_message` 内容变更会立即补查，保留尚未闭合的回复段。 |
+| [会话同步][sync]接收 `session://directory-changed` | 校验实例后合并提示，按各视图已应用的目录进度补读。翻页期间收到新提示仍须追平。跨页移动或进度失效时围绕锚点重取，连续变化不能无限推迟补读。 |
+| `session://changed` | 按会话修订号合并刷新，当前详情通常等空闲再刷。只有旧列表兼容路径据此重取列表。审批模式单独比较修订号。运行中收到当前视图尚未覆盖的 `prepared_message` 内容变更会立即补查，保留尚未闭合的回复段。 |
 | `session://run-event` 与 `session://run-changed` | 对话增量只给当前或已有缓存的视图。[增量队列][queue]按实例、会话、运行去重，批次成功写入视图才推进补读位置。终态先核对实例、归属和版本，过期终态不能清掉后继的审批。已知终态不能被迟到的运行中快照覆盖。 |
 | [活动提示][activity]与审批 | [命令运行][commands]与[文件审批][filesystem]各自同步，离线标记断连，重连重新查询。按当前会话和活动运行匹配审批。[社交授权][auth]按消息引用的请求 ID 刷新。[展示顺序][primary]优先考虑待审批操作，历史卡片不能证明操作仍可审批。 |
 
@@ -78,7 +81,7 @@
 
 选中会话、重连和浏览不持续占用执行资源。用户[实际编辑草稿][draft-activity]时，窗口用[独立的 SSE 连接][usage]申请短期驻留，并可申请预热。持续输入时两次续期至少相隔 30 秒。静默 60 秒、失焦、隐藏、切换目标或离线时，只释放本窗口的凭据。语音沿用通话期间的使用凭据。
 
-注意区分 `sessions://changed` 和 `session://changed`。前者是客户端在改名、归档、绑定变更或通话结束等操作后发出的列表刷新提示，同来源事件会被忽略。后者来自 Bridge，携带会话修订信息。两者都不能将一个窗口的草稿、滚动位置或待确认请求同步到另一个窗口。
+[客户端提示][sessions] `sessions://changed` 来自改名、归档、绑定变更或通话结束等操作，同来源事件会被忽略。IM 标记另行加载，普通内容变化无需重查全部绑定。这个提示和 Bridge 发来的[目录与详情事件][directory-sync-tests]都不传递窗口内的草稿、滚动位置或待确认请求。
 
 ## 从哪些回归核对？
 
@@ -114,6 +117,12 @@
 [restore-test]: ../../../frontend/src/pages/chat/useStartupChatRestore.test.ts
 [sidebar]: ../../../frontend/src/pages/chat/components/HistorySidebar.tsx
 [sessions]: ../../../frontend/src/stores/sessions.ts
+[directory-window]: ../../../frontend/src/stores/sessionDirectory/window.ts
+[directory-readers]: ../../../frontend/src/stores/sessionDirectory/index.ts
+[directory-window-tests]: ../../../frontend/src/stores/sessionDirectory/window.test.ts
+[directory-sync-tests]: ../../../frontend/src/stores/sessionDirectorySync.test.ts
+[virtual-list]: ../../../frontend/src/components/session-directory/SessionWindow.tsx
+[virtual-tests]: ../../../frontend/src/components/session-directory/SessionWindow.test.ts
 [persistence]: session-persistence.md
 [surface]: ../../../frontend/src/pages/chat/components/ChatContentSurface.tsx
 [composer-session]: ../../../frontend/src/stores/composerSession.ts

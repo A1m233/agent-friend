@@ -26,6 +26,23 @@ function compareActiveRuns(left: RunSnapshot, right: RunSnapshot): number {
   return created !== 0 ? created : left.run_id.localeCompare(right.run_id);
 }
 
+// The conversation store replaces runSnapshots on every revision. Cache by
+// immutable record identity so all row subscriptions share a single pass.
+const activeIndexes = new WeakMap<Record<string, RunSnapshot>, ReadonlyMap<string, RunSnapshot>>();
+
+export function activeRunsBySession(snapshots: Record<string, RunSnapshot>): ReadonlyMap<string, RunSnapshot> {
+  const cached = activeIndexes.get(snapshots);
+  if (cached) return cached;
+  const result = new Map<string, RunSnapshot>();
+  for (const run of Object.values(snapshots)) {
+    if (run.status === "terminal") continue;
+    const active = result.get(run.session_id);
+    if (!active || compareActiveRuns(run, active) < 0) result.set(run.session_id, run);
+  }
+  activeIndexes.set(snapshots, result);
+  return result;
+}
+
 export function sessionActiveRun(
   source: Pick<RunPresentationSource, "runSnapshots">,
   sessionId: string | null | undefined,

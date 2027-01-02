@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent.approvals import SessionApprovalMode
+from agent.sessions.mutations import serialized_session
 from agent.sessions.reading import session_reader
 
 from agent import Conversation, Event, Message, Session, SessionNotFoundError
@@ -163,7 +164,12 @@ class SessionBridge:
         # another surface. Retry the read, never the delivery, on that conflict.
         for attempt in range(3):
             try:
-                return session_reader(self._runtime.persistent_store).event(session_id, event_uuid)
+                # On repeated conflicts, guard only this final point read
+                # against local appends. The sender never runs under the guard.
+                with serialized_session(session_id) if attempt == 2 else nullcontext():
+                    return session_reader(self._runtime.persistent_store).event(
+                        session_id, event_uuid
+                    )
             except SessionNotFoundError:
                 return None
             except ValueError as error:

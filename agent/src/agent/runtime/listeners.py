@@ -35,6 +35,7 @@ EnvelopeKind = Literal[
     "agent_turn",
     "run_event",
     "session_changed",
+    "session_directory_changed",
     "run_changed",
     "notification_changed",
     "scheduled_tasks_changed",
@@ -84,6 +85,8 @@ class PushEnvelope:
     notification: dict[str, Any] | None = None
     # Transient live-arrival signal; never reconstructed from a snapshot.
     notification_sound: bool = False
+    # Opaque directory progress, independent of per-session revisions and SSE seq.
+    watermark: str | None = None
 
 
 @dataclass(frozen=True)
@@ -554,6 +557,10 @@ class ListenerRegistry:
                     ),
                 )
 
+    def publish_session_directory_changed(self, watermark: str) -> None:
+        """Wake directory readers after publication without forwarding any session data."""
+        self._publish_hint("session_directory_changed", watermark=watermark)
+
     def publish_scheduled_tasks_change(self) -> None:
         """Invalidate task views after a committed management operation."""
         self._publish_hint("scheduled_tasks_changed")
@@ -562,7 +569,7 @@ class ListenerRegistry:
         """Wake the native host. Authorized commands are only returned by claim."""
         self._publish_hint("app_update_requested")
 
-    def _publish_hint(self, kind: EnvelopeKind) -> None:
+    def _publish_hint(self, kind: EnvelopeKind, *, watermark: str | None = None) -> None:
         with self._lock:
             for sub in list(self._subs.values()):
                 if kind not in sub.accept_kinds:
@@ -577,6 +584,7 @@ class ListenerRegistry:
                         source_kind=None,
                         events=[],
                         runtime_instance_id=self._runtime_instance_id,
+                        watermark=watermark,
                     ),
                 )
 

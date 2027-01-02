@@ -60,7 +60,7 @@ import { createWebRunObserver } from "./chatInputTransport";
 import { createChatInputDelivery, inputConflict, type PendingInput } from "./chatInputDelivery";
 import { applyAguiEvent } from "./conversationReducer";
 import { continuationRecoveryMode } from "./taskRecovery";
-import { useSessionsStore } from "./sessions";
+import { refreshSessionDirectories } from "./sessions";
 import {
   draftKey,
   editDraftKey,
@@ -2237,7 +2237,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             // 保留乐观态 + 错误占位，避免二次失败把用户带回空白。
           }
         }
-        if (editEpoch === runtimeGeneration) void useSessionsStore.getState().refresh();
+        if (editEpoch === runtimeGeneration) void refreshSessionDirectories();
       }
     }
     return editEpoch === runtimeGeneration ? outcome : "interrupted";
@@ -2359,7 +2359,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         }
         // Admission failures produce no durable assistant entry.
         if (continuationEpoch === runtimeGeneration) await get().refreshCurrentSession(sessionId);
-        if (continuationEpoch === runtimeGeneration) void useSessionsStore.getState().refresh();
+        if (continuationEpoch === runtimeGeneration) void refreshSessionDirectories();
       }
     }
   },

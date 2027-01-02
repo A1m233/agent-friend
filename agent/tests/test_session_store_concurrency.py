@@ -5,8 +5,10 @@ from __future__ import annotations
 import errno
 import io
 import os
+import sqlite3
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier, current_thread
@@ -14,7 +16,9 @@ from threading import Event as ThreadEvent
 from typing import BinaryIO, cast
 
 import pytest
+from agent.sessions.business_index import receipt_reuse
 from agent.sessions.query import CancelCheck
+from agent.sessions.store_types import SessionReadState
 
 from agent import Event, JsonlSessionStore, Session
 
@@ -62,6 +66,56 @@ def _event(event_id: str, text: str) -> Event:
         ts=datetime.now(UTC),
         payload={"content": text},
     )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range lock enforcement")
+def test_receipt_reuse_retries_only_the_locked_journal_ranges() -> None:
+    session = Session.new("synthetic", "default", "test/model")
+    message = _event("msg", "hello")
+    model = Event("model_transcript_item", "item", message.ts, {"body": "x" * 8192})
+    events = [session.events[0], message, model]
+    rows = [(e.to_jsonl() + "\n").encode() for e in events]
+    offsets = [0, len(rows[0]), len(rows[0]) + len(rows[1])]
+    calls: list[tuple[int, int]] = []
+    locked = set(offsets[1:])
+
+    class Journal(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            assert size is not None and size > 0
+            calls.append((self.tell(), size))
+            if self.tell() in locked:
+                locked.remove(self.tell())
+                super().read(1)
+                raise PermissionError(errno.EACCES, "concurrent receipt confirmation")
+            return super().read(size)
+
+    data = b"".join(rows)
+    with closing(sqlite3.connect(":memory:")) as db, Journal(data) as journal:
+        db.execute("CREATE TABLE receipt_positions(pos, size, uuid, kind)")
+        db.executemany(
+            "INSERT INTO receipt_positions VALUES (?,?,?,?)",
+            [
+                (pos, len(row), e.uuid, e.type)
+                for pos, row, e in zip(offsets, rows, events, strict=True)
+            ],
+        )
+        recovered = list(
+            receipt_reuse._events(
+                db,
+                cast(BinaryIO, journal),
+                session.session_id,
+                (1, 1, len(data), 0, 0),
+                SessionReadState(),
+                None,
+                JsonlSessionStore._read_snapshot_bytes,
+            )
+        )
+    assert recovered[:2] == events[:2]
+    assert recovered[2].uuid == model.uuid and not recovered[2].payload
+    assert len(calls) == 5 and calls[0] == (0, len(rows[0]))
+    assert calls[1] == calls[2] == (offsets[1], len(rows[1]))
+    assert calls[3] == calls[4]
+    assert calls[-1][0] == offsets[2] and calls[-1][1] < len(rows[2])
 
 
 def test_writer_commits_before_snapshot_bytes_are_read(

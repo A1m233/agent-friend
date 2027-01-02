@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArchiveRestore, Search, Trash2 } from "lucide-react";
+import { PageHeader } from "@/components/app/PageHeader";
+import { SessionWindow } from "@/components/session-directory/SessionWindow";
 import {
   Button,
   ConfirmDialog,
@@ -8,10 +10,10 @@ import {
   TextEllipsis,
 } from "@/components/ui";
 import { useArchivedSessionsStore } from "@/stores";
+import { archivedDirectory, useDirectoryWindow } from "@/stores/sessionDirectory";
 import { openSettings } from "@/lib/settings/navigation";
 import type { SessionSummary } from "@/types/meta";
 import { cn } from "@/utils/cn";
-import { SettingsPageLayout } from "./SettingsPageLayout";
 
 const QUERY_DEBOUNCE_MS = 250;
 
@@ -31,10 +33,10 @@ function formatArchivedAt(session: SessionSummary): string {
 }
 
 export function ArchivedSessionsPanel() {
+  const directory = useDirectoryWindow(archivedDirectory);
   const list = useArchivedSessionsStore((s) => s.list);
   const query = useArchivedSessionsStore((s) => s.query);
   const loading = useArchivedSessionsStore((s) => s.loading);
-  const loaded = useArchivedSessionsStore((s) => s.loaded);
   const pendingIds = useArchivedSessionsStore((s) => s.pendingIds);
   const deletingAll = useArchivedSessionsStore((s) => s.deletingAll);
   const setQuery = useArchivedSessionsStore((s) => s.setQuery);
@@ -42,7 +44,8 @@ export function ArchivedSessionsPanel() {
   const unarchive = useArchivedSessionsStore((s) => s.unarchive);
   const remove = useArchivedSessionsStore((s) => s.remove);
   const removeAll = useArchivedSessionsStore((s) => s.removeAll);
-  const cleanupCount = useArchivedSessionsStore((s) => Object.keys(s.pendingCleanups).length);
+  const cleanups = useArchivedSessionsStore((s) => s.pendingCleanups);
+  const cleanupCount = useMemo(() => Object.keys(cleanups).length, [cleanups]);
   const refreshCleanups = useArchivedSessionsStore((s) => s.refreshCleanups);
   const deletionUnconfirmed = useArchivedSessionsStore((s) => s.deletionUnconfirmed);
   const [checkingCleanup, setCheckingCleanup] = useState(false);
@@ -63,24 +66,26 @@ export function ArchivedSessionsPanel() {
   }, [query, refresh]);
 
   const pendingSet = useMemo(() => new Set(pendingIds), [pendingIds]);
-  const canDeleteAll = list.length > 0 || query.trim().length > 0;
+  const querying = directory.query !== query || (!directory.loaded && !directory.error);
+  const canDeleteAll = !querying && !directory.error && (list.length > 0 || query.trim().length > 0);
 
   return (
-    <SettingsPageLayout
-      title="已归档对话"
-      actions={
-        <Button
-          variant="destructive"
-          size="sm"
-          loading={deletingAll}
-          disabled={!canDeleteAll || loading || pendingIds.length > 0}
-          onClick={() => setDeleteAllOpen(true)}
-        >
-          <Trash2 />
-          全部删除
-        </Button>
-      }
-    >
+    <div className="mx-auto flex h-screen min-h-0 w-full max-w-2xl flex-col gap-4 p-4">
+      <PageHeader
+        title="已归档对话"
+        actions={
+          <Button
+            variant="destructive"
+            size="sm"
+            loading={deletingAll}
+            disabled={!canDeleteAll || loading || pendingIds.length > 0}
+            onClick={() => setDeleteAllOpen(true)}
+          >
+            <Trash2 />
+            全部删除
+          </Button>
+        }
+      />
       {(cleanupCount > 0 || deletionUnconfirmed) && <div className="space-y-2 rounded-lg border border-border p-4 text-sm">
         {deletionUnconfirmed && <p role="alert">删除结果尚未核实。请先查看最新列表和工作区记录，避免重复删除。</p>}
         {cleanupCount > 0 && <p role="status">对话已删除，仍有 {cleanupCount} 个工作区的清理结果待核对。</p>}
@@ -92,7 +97,7 @@ export function ArchivedSessionsPanel() {
           }}>核对清理结果</Button>}
         </div>
       </div>}
-      <div className="rounded-lg border border-border bg-surface/50">
+      <div className="flex min-h-0 flex-col rounded-lg border border-border bg-surface/50">
         <div className="border-b border-border p-4">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted" />
@@ -106,17 +111,28 @@ export function ArchivedSessionsPanel() {
           </div>
         </div>
 
-        {loading && !loaded ? (
+        {querying ? (
           <div className="flex h-32 items-center justify-center text-muted">
             <Spinner />
+          </div>
+        ) : directory.error && (!directory.loaded || !list.length) ? (
+          <div className="flex h-32 items-center justify-center gap-2 text-sm text-muted" role="alert">
+            已归档对话加载失败
+            <Button variant="outline" size="sm" onClick={() => void refresh()}>重试</Button>
           </div>
         ) : list.length === 0 ? (
           <div className="flex h-32 items-center justify-center text-sm text-muted">
             {query.trim() ? "没有匹配的已归档对话" : "还没有已归档对话"}
           </div>
         ) : (
-          <div className={cn("divide-y divide-border", loading && "opacity-70")}>
-            {list.map((session) => {
+          <SessionWindow
+            className="min-h-0"
+            aria-label="已归档聊天"
+            rowClassName="border-b border-border"
+            items={list}
+            directory={directory}
+            estimateSize={68}
+            renderRow={(session) => {
               const title = session.title || "新对话";
               const pending = pendingSet.has(session.session_id);
               const actionsVisible =
@@ -126,7 +142,6 @@ export function ArchivedSessionsPanel() {
                 focusedActionSessionId === session.session_id;
               return (
                 <div
-                  key={session.session_id}
                   className="flex min-h-16 items-center gap-3 px-4 py-3 transition-colors hover:bg-surface-hover/60"
                   onPointerEnter={() => setHoveredActionSessionId(session.session_id)}
                   onPointerLeave={() =>
@@ -183,8 +198,8 @@ export function ArchivedSessionsPanel() {
                   </div>
                 </div>
               );
-            })}
-          </div>
+            }}
+          />
         )}
       </div>
 
@@ -216,6 +231,6 @@ export function ArchivedSessionsPanel() {
           void removeAll().then(() => setDeleteAllOpen(false));
         }}
       />
-    </SettingsPageLayout>
+    </div>
   );
 }

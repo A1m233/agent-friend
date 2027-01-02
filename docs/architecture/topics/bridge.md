@@ -107,13 +107,16 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 
 | 想确认的事实 | 读取入口及边界 |
 | --- | --- |
-| 导航和输入条件 | `/v1/sessions?navigation=true` 省略执行配置。`/composer` 读取创建时间、模型、审批模式、导航可见性与只读标记。内部会话可供查看，拒绝普通执行预热。 |
+| 浏览和定位会话 | [目录路由][py:register_session_directory_routes]的 `POST /v1/session-directory/page` 支持普通、归档和全部可见会话。可按游标翻页、围绕 `around_id` 定位或按 `ids` 批量查找。只有显式请求 `include_config` 才核对当前身份并补模型配置。目录不返回审批模式。 |
+| 当前输入条件 | `/composer` 读取创建时间、模型、审批模式、导航可见性与只读标记。内部会话可供查看，拒绝普通执行预热。 |
 | 对话内容 | `/history` 返回活动历史窗口、修订号、历史游标与世代。[向前翻页][history]时带回 `before` 和 `history_epoch`。命中[历史已变化][py:read_session]的 409 时重开窗口。详情的 `view=active` 也支持分页，默认 `full` 同时返回历史事件和活动事件。 |
 | 哪些内容能显示 | [聊天展示投影][py:display_event]把收件转换为用户消息，去除上下文计量信息。即使读取完整详情，[供应商推理续接数据][py:public_reasoning_payload]也只保留允许公开的元信息与计数。诊断导出另走 `/diagnostics` 或有界的 [NDJSON 流][py:stream_session_records]。 |
 | 预热和驻留 | `/prepare` 用可选的 `owner_id` 区分各窗口的申请和撤销。查询准备状态不续期。`/usage` 的 SSE 连接各持一个使用凭据，断开只释放本连接的凭据。`draft=true` 表示草稿活动，单次最多保护 90 秒，心跳不续期。 |
 | 仍在执行或等审批吗 | [运行路由][runs]的 `/v1/runs` 即使列表为空也返回当前实例。`/runtime-snapshot` 汇集当前实例、会话驻留状态、执行、待审批与命令进程，正文另查历史。`/requests` 查请求账本，普通输入的逐条收件查上面的消息接口。审批、通知各有[审批查询][approvals]和[通知快照][notifications]。 |
 
-编辑重发与显式继续由会话路由校验原目标，随后返回 AG-UI 流。改名、归档、删除和配置变更各自交给会话管理器等对应服务，变更通过[会话修订通知][py:SessionChangeBroker.record_change]使[已有视图][frontend]失效。修订分配或发布失败会记录日志，漏收通知时仍须核对持久记录。
+目录页同时返回本次读取的 `watermark`。用 `GET /v1/session-directory/changes?after=…` 补读普通和归档范围内的变化，按会话 ID 合并 `items` 和 `removed`。进度断档、代次更换或变化过多时 `reset=true`，重新取当前窗口。翻页遇到代次或目标变化返回 409。目录暂不可用时返回 503，不能按空列表处理。旧服务缺少分页能力时可走 `/v1/sessions?navigation=true`。见[分页、配置与补读回归][directory-tests]。
+
+编辑重发与显式继续由会话路由校验原目标，随后返回 AG-UI 流。改名、归档、删除和配置变更各自交给会话管理器等对应服务，变更通过[会话修订通知][py:SessionChangeBroker.record_change]使[已有视图][frontend]失效。只有导航可见字段或成员变化才推进目录进度。修订分配或发布失败会记录日志，漏收通知时仍须核对持久记录。
 
 ## 推送经过哪些窗口？断线后能补到哪里？
 
@@ -121,7 +124,7 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 
 [订阅端点][push]按 `kinds` 注册独立订阅者。默认只收 `agent_turn,user_turn`。连接建立和空闲时发送心跳。[事件分发][py:ListenerRegistry.fan_out_event]先把带执行 ID 的事件记入进程内的运行事件日志（run journal），再按订阅类别分发。用户执行和以 `conversation` 呈现的系统执行可逐条推送 `run_event`。整轮事件按订阅者、会话和执行累积，在[执行结束][py:ListenerRegistry.finish_run]时发送。中途加入的订阅者只能积累加入后的事件。正式装配下 `ambient` 展示交给通知服务，避免同一内容再次按整轮弹出。
 
-- [Tauri 订阅者][native]只连接主管确认就绪的 Bridge，先核对响应头 `X-Bridge-Instance-Id`。分发前排除来自旧实例的事件与运行快照，缺少实例标记的事件沿用已核实的连接身份。聊天窗口接收 `run_event`、`run_changed`、`session_changed`、审批、进程和定时任务等事件。通知变更交给原生提示音处理和气泡窗口，整轮 `agent_turn` 送到气泡与桌宠窗口。心跳留在原生层。慢订阅者超出队列、待投递回调或整轮缓存上限会被断开。连接失败时退避重连，实例撤换时放弃旧订阅。连接成功后通知聊天和气泡窗口校准。
+- [Tauri 订阅者][native]只连接主管确认就绪的 Bridge，先核对响应头 `X-Bridge-Instance-Id`。分发前排除来自旧实例的事件与运行快照，缺少实例标记的事件沿用已核实的连接身份。聊天窗口接收 `run_event`、`run_changed`、`session_changed`、审批、进程和定时任务等事件。`session_directory_changed` 只向聊天工作区转发实例和目录进度提示。通知变更交给原生提示音处理和气泡窗口，整轮 `agent_turn` 送到气泡与桌宠窗口。心跳留在原生层。慢订阅者超出队列、待投递回调或整轮缓存上限会被断开。连接失败时退避重连，实例撤换时放弃旧订阅。连接成功后通知聊天和气泡窗口校准。
 - [Web 普通聊天][transport]收到收件凭据后按所属执行轮询，先取快照再取事件，处理最后一批事件后再应用终态。观察只在原会话和原实例有效，失去确认时见[窗口校准][frontend]。[编辑与继续][conversation]在 Web 直接应用响应流，在 Tauri 读取响应状态并以原生推送更新正文，避免重复追加。
 
 | 序号 | 有效范围与用法 |
@@ -129,7 +132,8 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 | `seq` | 单次订阅内各类推送共用，重连后重新计数。一个窗口只收到其中一部分，跳号不足以证明该执行丢了文本。 |
 | `run_event_seq` | 同实例、同会话、同执行内的事件顺序。对应[运行日志][py:ListenerRegistry.run_event_journal]记录的 `event_seq`。 |
 | `version` | 单次执行快照的版本，防止过期状态覆盖新状态。 |
-| `revision` | 会话的持久修订号，提示列表或详情重读。历史分页另用 `history_epoch`，执行补读另用 `afterSeq`。 |
+| `revision` | 单个会话的持久修订号，提示详情重读。历史分页另用 `history_epoch`，执行补读另用 `afterSeq`。 |
+| `watermark` | 整个导航目录的代次和变化位置。收到推送后从本地已应用的位置补读，不能直接跳到推送提示的位置。翻页使用独立的 `prev_cursor` 和 `next_cursor`。 |
 
 例如第 12 条运行事件已写入视图，第 13 条仍在批次里等待应用，此时连接中断。[桌面同步][sync]暂存补读期间的运行推送，查询会话运行快照并核对 Bridge 实例。若补读时仍只应用了前 12 条，就对同实例的活动执行请求 `GET /v1/runs/{runId}/events?afterSeq=12`。[增量队列][queue]用已入队位置去重、用已应用位置续读。第 13 条即使同时来自原批次和补读响应，也只展示一次。
 
@@ -210,6 +214,8 @@ OpenAI 解码保留用户和助手消息，要求最后一条保留消息是非�
 [runs]: ../../../agent_bridge/src/agent_bridge/routes/runs.py
 [persona]: ../../../agent_bridge/src/agent_bridge/routes/persona.py
 [meta]: ../../../agent_bridge/src/agent_bridge/routes/meta.py
+[py:register_session_directory_routes]: ../../../agent_bridge/src/agent_bridge/routes/session_directory.py
+[directory-tests]: ../../../agent_bridge/tests/test_219_session_directory.py
 [py:read_session]: ../../../agent_bridge/src/agent_bridge/routes/session_reads.py
 [py:display_event]: ../../../agent/src/agent/sessions/read_views/display.py
 [py:public_reasoning_payload]: ../../../agent/src/agent/sessions/read_views/display.py

@@ -13,7 +13,9 @@ from typing import Any, cast
 
 from ...message_exposure import content_version
 from ..catalog import SessionCatalog
+from ..errors import SessionNotFoundError
 from ..message_access import MessagePage, message_payload
+from ..navigation.index import DirectoryCursorError
 from ..query import CancelCheck, check_cancel
 from ..reading import session_reader
 from ..store import SessionStore, navigation_summaries
@@ -44,6 +46,19 @@ class ConversationAccessService:
         self._read_lock = RLock()
 
     def existing_inner_id(self) -> str | None:
+        directory = self.catalog.directory
+        if directory is not None:
+            sid = directory.oldest_inner_id()
+            if sid is None:
+                return None
+            reader = session_reader(self.store)
+            try:
+                if reader.exists(sid) and reader.identity(sid).origin_kind == "inner_world":
+                    return sid
+            except SessionNotFoundError:
+                pass
+            # The indexed id was removed or repurposed. Never read a normal
+            # conversation through the private activity interface.
         summaries = (
             item for item in navigation_summaries(self.store) if item.origin_kind == "inner_world"
         )
@@ -89,28 +104,66 @@ class ConversationAccessService:
                 "history_changed", "历史或读取范围已变化，请重新读取最新消息，不要复用旧游标。"
             ) from exc
 
-    def list_conversations(
+    def _directory_entries(
         self,
-        *,
-        scope: str = "all",
-        cursor: str | None = None,
-        limit: int = 20,
-        current_session_id: str = "",
-        cancel_check: CancelCheck = None,
-    ) -> dict[str, Any]:
-        descriptors = self.catalog.list_all()
-        if scope == "changed_since_wake":
-            snapshot = self.wake_snapshot(current_session_id)
-            if snapshot is None:
-                raise ConversationAccessError(
-                    "wake_context_unavailable", "当前不是带有变化快照的唤醒。请用 all 列出会话。"
+        scope: str,
+        cursor: str | None,
+        limit: int,
+        snapshot: dict[str, Any] | None,
+        cancel_check: CancelCheck,
+    ) -> tuple[list[dict[str, Any]], int, str | None]:
+        data = self.decode_cursor(cursor, kind="directory") if cursor else None
+        changed = ConversationAccessError(
+            "directory_changed", "会话目录发生变化，请不带游标重新列出。"
+        )
+        if data and data["scope"] != scope:
+            raise changed
+        entries: list[dict[str, Any]] = []
+        directory = self.catalog.directory
+        if snapshot is None and directory is not None:
+            directory.ensure_current()
+            try:
+                page = directory.page(
+                    scope="all", limit=limit, cursor=data.get("cursor") if data else None
                 )
-            available = {d.session_id for d in descriptors}
-            entries = [dict(e) for e in snapshot["entries"] if e["session_id"] in available]
+            except DirectoryCursorError as exc:
+                raise changed from exc
+            if data and data["snapshot"] != page.watermark:
+                raise changed
+            assert page.total is not None
+            for row in page.items:
+                check_cancel(cancel_check)
+                if not self.catalog.contains(row.session_id, created_at=row.created_at):
+                    raise changed
+                entries.append(
+                    {
+                        "session_id": row.session_id,
+                        "title": row.title,
+                        "archived": row.archived_at is not None,
+                        "updated_at": row.updated_at.isoformat(),
+                    }
+                )
+            token = None
+            if page.next_cursor is not None:
+                token = self.encode_cursor(
+                    {
+                        "kind": "directory",
+                        "scope": scope,
+                        "snapshot": page.watermark,
+                        "cursor": page.next_cursor,
+                    }
+                )
+            return entries, page.total, token
+
+        if snapshot is not None:
+            for entry in snapshot["entries"]:
+                check_cancel(cancel_check)
+                if self.catalog.contains(entry["session_id"]):
+                    entries.append(dict(entry))
             identity = str(snapshot["wake_id"])
         else:
-            entries = []
-            for descriptor in descriptors:
+            # Compatibility stores without a directory retain their original snapshot.
+            for descriptor in self.catalog.list_all():
                 check_cancel(cancel_check)
                 entries.append(
                     {
@@ -121,17 +174,43 @@ class ConversationAccessService:
                     }
                 )
             identity = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
-        offset = 0
-        if cursor:
-            data = self.decode_cursor(cursor, kind="directory")
-            if data["scope"] != scope or data["snapshot"] != identity:
-                raise ConversationAccessError(
-                    "directory_changed", "会话目录发生变化，请不带游标重新列出。"
-                )
-            offset = int(data["offset"])
-        bindings = self.destinations()
+        if data and data["snapshot"] != identity:
+            raise changed
+        offset = int(data["offset"]) if data else 0
         selected = entries[offset : offset + limit]
+        next_offset = offset + len(selected)
+        token = None
+        if next_offset < len(entries):
+            token = self.encode_cursor(
+                {"kind": "directory", "scope": scope, "snapshot": identity, "offset": next_offset}
+            )
+        return selected, len(entries), token
+
+    def list_conversations(
+        self,
+        *,
+        scope: str = "all",
+        cursor: str | None = None,
+        limit: int = 20,
+        current_session_id: str = "",
+        cancel_check: CancelCheck = None,
+    ) -> dict[str, Any]:
+        check_cancel(cancel_check)
+        snapshot = None
+        if scope == "changed_since_wake":
+            snapshot = self.wake_snapshot(current_session_id)
+            if snapshot is None:
+                raise ConversationAccessError(
+                    "wake_context_unavailable", "当前不是带有变化快照的唤醒。请用 all 列出会话。"
+                )
+        selected, total, next_cursor = self._directory_entries(
+            scope, cursor, limit, snapshot, cancel_check
+        )
+        bindings: dict[str, list[dict[str, Any]]] = {}
+        for binding in self.destinations():
+            bindings.setdefault(binding["session_id"], []).append(binding)
         for entry in selected:
+            check_cancel(cancel_check)
             sid = entry["session_id"]
             entry["is_busy"] = self.is_busy(sid)
             try:
@@ -161,19 +240,12 @@ class ConversationAccessService:
             except ConversationAccessError:
                 entry["preview"] = ""
                 entry["history_changed"] = True
-            entry["im_destinations"] = [
-                b for b in bindings if b["session_id"] == entry["session_id"]
-            ]
-        next_offset = offset + len(selected)
+            entry["im_destinations"] = bindings.get(sid, [])
         return {
             "source_type": "conversation_directory",
-            "total": len(entries),
+            "total": total,
             "conversations": selected,
-            "next_cursor": self.encode_cursor(
-                {"kind": "directory", "scope": scope, "snapshot": identity, "offset": next_offset}
-            )
-            if next_offset < len(entries)
-            else None,
+            "next_cursor": next_cursor,
         }
 
     def read_conversation(

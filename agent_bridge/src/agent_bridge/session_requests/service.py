@@ -132,12 +132,16 @@ class SessionRequestService:
     def add_terminal_listener(self, callback: TerminalListener) -> None:
         self.human_events.terminals.append(callback)
 
-    def _read[T](self, sid: str, lookup: Callable[[], T]) -> T | None:
+    def _read[T](
+        self, sid: str, lookup: Callable[[], T], *, retry_publication: bool = False
+    ) -> T | None:
         def wait_for_stop() -> bool:
             engine = self.runtime.agent_runtime
             return engine is not None and engine.wait_for_stopping_owner(sid, timeout=0.25)
 
-        return read_input_fact(lookup, wait_for_stop, session_id=sid)
+        return read_input_fact(
+            lookup, wait_for_stop, session_id=sid, retry_publication=retry_publication
+        )
 
     def _input_event(
         self,
@@ -171,7 +175,7 @@ class SessionRequestService:
                     raise InputTargetChanged() from None
                 return None
 
-        return self._read(session_id, check)
+        return self._read(session_id, check, retry_publication=source_key is not None)
 
     def lookup_human_input(self, session_id: str, message_id: str) -> InputReceipt | None:
         self.input_admission.wait_for_write(session_id, message_id)

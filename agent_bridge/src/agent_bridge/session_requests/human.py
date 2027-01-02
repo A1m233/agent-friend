@@ -18,6 +18,7 @@ from agent.runtime.steering import InputNotConfirmed, InputTicket
 from agent.session_requests.errors import InputTargetChanged
 from agent.session_requests.user_input import InputReceipt, UserInput
 from agent.sessions import SessionCorruptError, SessionNotFoundError, SessionPersistError
+from agent.sessions.errors import SessionPublicationBusyError
 from agent.sessions.events import Event
 from agent.sessions.mutations import serialized_session
 
@@ -154,6 +155,7 @@ def read_input_fact[T](
     wait_for_stop: Callable[[], bool],
     *,
     session_id: str | None = None,
+    retry_publication: bool = False,
 ) -> T | None:
     """Retry short, version-checked reads when a live writer advances the index."""
     for attempt in range(3):
@@ -181,6 +183,12 @@ def read_input_fact[T](
                 raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error
             if attempt == 0:
                 wait_for_stop()
+        except SessionPublicationBusyError as error:
+            # IM deduplication can land just behind a local run-start append.
+            # Grant a single new snapshot, without escalating to the mutation
+            # guard when that same writer remains blocked.
+            if not retry_publication or attempt != 0:
+                raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error
         except (SessionPersistError, SessionCorruptError, OSError) as error:
             # The index owner already bounded its busy retry; a failed fsync is uncertain.
             raise InputNotConfirmed("input_receipt_temporarily_unavailable") from error

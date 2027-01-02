@@ -52,6 +52,7 @@ import {
   collectBoundIMTypesBySession,
   emitSessionsChanged,
   refreshVisibleSessions,
+  resetSessionDirectoryReads,
   startSessionsChangedSubscriber,
   useArchivedSessionsStore,
   useSessionsStore,
@@ -86,6 +87,7 @@ function deferred<T>() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetSessionDirectoryReads();
   mockListProviders.mockResolvedValue([]);
   vi.mocked(sessionsApi.pendingDeletions).mockResolvedValue({ operations: [] });
   useSessionsStore.setState({
@@ -300,15 +302,10 @@ describe("sessions store", () => {
   });
 
   it("refreshes loaded session caches when another window emits sessions changed", async () => {
-    useSessionsStore.setState({ list: [summary("sid-old")], loading: false, loaded: true });
-    useArchivedSessionsStore.setState({
-      list: [summary("sid-archived-old")],
-      query: "codex",
-      loading: false,
-      loaded: true,
-      pendingIds: [],
-      deletingAll: false,
-    });
+    useArchivedSessionsStore.getState().setQuery("codex");
+    mockList.mockResolvedValue([summary("sid-old")]);
+    await Promise.all([useSessionsStore.getState().refresh(), useArchivedSessionsStore.getState().refresh()]);
+    mockList.mockClear();
     mockList.mockImplementation(async (options?: { archived?: boolean }) =>
       options?.archived ? [summary("sid-archived-new")] : [summary("sid-new")],
     );
@@ -330,8 +327,9 @@ describe("sessions store", () => {
   });
 
   it("does not refresh again for sessions changed events emitted by the same window", async () => {
-    useSessionsStore.setState({ list: [summary("sid-old")], loading: false, loaded: true });
-    mockList.mockResolvedValue([summary("sid-new")]);
+    mockList.mockResolvedValueOnce([summary("sid-old")]).mockResolvedValue([summary("sid-new")]);
+    await useSessionsStore.getState().refresh();
+    mockList.mockClear();
     startSessionsChangedSubscriber();
 
     await emitSessionsChanged({ action: "archive", sessionId: "sid-1" });
@@ -358,6 +356,8 @@ describe("archived sessions store", () => {
   it("unarchives then refreshes archived and normal lists", async () => {
     mockUnarchive.mockResolvedValue(summary("sid-1"));
     mockList.mockResolvedValue([]);
+    await Promise.all([useSessionsStore.getState().refresh(), useArchivedSessionsStore.getState().refresh()]);
+    mockList.mockClear();
 
     const ok = await useArchivedSessionsStore.getState().unarchive("sid-1");
 
@@ -371,6 +371,8 @@ describe("archived sessions store", () => {
   it("deletes one archived session then refreshes lists", async () => {
     mockDelete.mockResolvedValue({ session_id: "sid-1", deleted: true });
     mockList.mockResolvedValue([]);
+    await Promise.all([useSessionsStore.getState().refresh(), useArchivedSessionsStore.getState().refresh()]);
+    mockList.mockClear();
 
     const ok = await useArchivedSessionsStore.getState().remove("sid-1");
 

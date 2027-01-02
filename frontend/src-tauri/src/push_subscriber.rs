@@ -39,6 +39,8 @@ pub struct PushEnvelope {
     pub reason_code: String,
     #[serde(default)]
     pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<String>,
     #[serde(default)]
     pub change_kind: Option<String>,
     #[serde(default)]
@@ -142,6 +144,14 @@ fn for_instance(mut env: PushEnvelope, expected: &str) -> Option<PushEnvelope> {
     Some(env)
 }
 
+fn directory_hint(env: &PushEnvelope) -> Option<serde_json::Value> {
+    let watermark = env.watermark.as_deref().filter(|value| !value.is_empty())?;
+    Some(serde_json::json!({
+        "runtime_instance_id": env.runtime_instance_id.as_deref()?,
+        "watermark": watermark,
+    }))
+}
+
 type ServiceUpdates = watch::Receiver<RuntimeServiceSnapshot>;
 
 async fn until_replaced(mut updates: ServiceUpdates, owner: &str) {
@@ -161,7 +171,7 @@ pub fn spawn_push_subscriber(app: &AppHandle, bridge_base_url: String, updates: 
 
 async fn run_reconnecting(app: AppHandle, base_url: String, mut updates: ServiceUpdates) {
     let url = format!(
-        "{}/push/subscribe?kinds=agent_turn,run_event,session_changed,run_changed,filesystem_approval_changed,approval_changed,command_process_changed,sandbox_capability_changed,notification_changed,scheduled_tasks_changed,app_update_requested",
+        "{}/push/subscribe?kinds=agent_turn,run_event,session_changed,session_directory_changed,run_changed,filesystem_approval_changed,approval_changed,command_process_changed,sandbox_capability_changed,notification_changed,scheduled_tasks_changed,app_update_requested",
         base_url.trim_end_matches('/')
     );
     let client = reqwest::Client::new();
@@ -259,6 +269,14 @@ async fn run_connection(
                 Some(env) if env.kind == "scheduled_tasks_changed" => {
                     if let Err(error) = app.emit_to("chat", "scheduled-tasks://changed", env) {
                         log::warn!("emit_to(chat, scheduled tasks changed) failed: {error}");
+                    }
+                }
+                Some(env) if env.kind == "session_directory_changed" => {
+                    // The chat workspace hosts all directory consumers, including settings.
+                    if let Some(hint) = directory_hint(&env) {
+                        if let Err(e) = app.emit_to("chat", "session://directory-changed", hint) {
+                            log::warn!("emit_to(chat, session directory changed) failed: {e}");
+                        }
                     }
                 }
                 Some(env) if env.kind == "session_changed" => {
@@ -494,6 +512,7 @@ data: {"kind":"heartbeat","session_id":"","seq":0,"source_kind":null,"events":[]
             outcome: Some("completed".into()),
             reason_code: String::new(),
             revision: None,
+            watermark: None,
             change_kind: None,
             origin: None,
             channel: None,
@@ -541,6 +560,25 @@ data: {"kind":"heartbeat","session_id":"","seq":0,"source_kind":null,"events":[]
         assert_eq!(env.revision, Some(9));
         assert_eq!(env.origin.as_deref(), Some("openai"));
         assert_eq!(env.channel.as_deref(), Some("voice"));
+        assert!(directory_hint(&env).is_none());
+        assert!(serde_json::to_value(env)
+            .unwrap()
+            .get("watermark")
+            .is_none());
+    }
+
+    #[test]
+    fn directory_hint_is_bound_to_instance_and_contains_only_progress() {
+        let frame = br#"data: {"kind":"session_directory_changed","session_id":"","seq":5,"events":[],"runtime_instance_id":"one","watermark":"epoch:97"}"#;
+        let env = parse_envelope_frame(frame).unwrap();
+        assert!(for_instance(env.clone(), "two").is_none());
+        let mut checked = for_instance(env, "one").unwrap();
+        assert_eq!(
+            directory_hint(&checked).unwrap(),
+            serde_json::json!({"runtime_instance_id":"one","watermark":"epoch:97"})
+        );
+        checked.watermark = Some(String::new());
+        assert!(directory_hint(&checked).is_none());
     }
 
     #[test]

@@ -9,6 +9,16 @@ import type { SessionSummary } from "@/types/meta";
 import type { WorkspaceCleanupReceipt } from "@/services/api/workspaceRecovery";
 import type { DeleteArchivedResult, DeleteSessionResult, PendingDeletion } from "@/services/api/sessions";
 import { isTauri } from "@/utils/tauri";
+import {
+  activeDirectory,
+  archivedDirectory,
+  catchUpDirectories,
+  hasDirectoryReaders,
+  lookupSessions,
+  onDirectoryChanges,
+  resetDirectories,
+  retireDirectoryReads,
+} from "./sessionDirectory";
 
 const SESSIONS_CHANGED_EVENT = "sessions://changed";
 const sessionsEventOrigin = `sessions-${Math.random().toString(36).slice(2)}`;
@@ -16,6 +26,7 @@ const sessionsEventOrigin = `sessions-${Math.random().toString(36).slice(2)}`;
 interface SessionsChangedPayload {
   action?: string;
   sessionId?: string;
+  created?: boolean;
   originId?: string;
   [key: string]: unknown;
 }
@@ -28,19 +39,59 @@ interface SessionsState {
   loaded: boolean;
   /** 最近一次列表请求失败；重试开始时清除，不影响已加载的缓存。 */
   error: boolean;
-  /** 从 bridge 重新拉取会话列表（新建/切换后调用刷新）。 */
+  /** 首次读取或用户明确重试。列表更新走增量同步。 */
   refresh: () => Promise<void>;
   rename: (sessionId: string, title: string) => Promise<boolean>;
   archive: (sessionId: string) => Promise<boolean>;
 }
 
-let refreshSeq = 0;
 let navigationRefresh: Promise<void> | null = null;
+const DIRECTORY_BATCH_MS = 40;
+let notification: {
+  timer: ReturnType<typeof setTimeout>;
+  hint?: string;
+  reconnect: boolean;
+} | undefined;
+
+export function cancelDirectoryRefresh(): void {
+  if (notification) clearTimeout(notification.timer);
+  notification = undefined;
+}
+
+// A continuous stream must not defer the first read. Watermarks are opaque:
+// with different hints in one batch, start from each view's confirmed cursor.
+export function scheduleDirectoryRefresh(hint?: string, reconnect = false): void {
+  if (!hasDirectoryReaders()) return;
+  if (notification) {
+    if (notification.hint !== hint) notification.hint = undefined;
+    notification.reconnect ||= reconnect;
+    return;
+  }
+  notification = {
+    hint, reconnect,
+    timer: setTimeout(() => void refreshSessionDirectories(notification?.hint), DIRECTORY_BATCH_MS),
+  };
+}
+
+/** A focus event or a command receipt also covers older queued notifications.
+ * A notification arriving during this read creates a new batch. */
+export function refreshSessionDirectories(hint?: string, visible = false): Promise<void> {
+  const reconnect = notification?.reconnect;
+  cancelDirectoryRefresh();
+  if (reconnect) recheckLoadedBindings();
+  if (visible || reconnect) void checkUnconfirmedDeletions();
+  return catchUpDirectories(hint);
+}
 
 /** Reconnect, focus and window-shown events can request the same active list. */
 export function refreshVisibleSessions(): Promise<void> {
   if (navigationRefresh) return navigationRefresh;
-  const read = useSessionsStore.getState().refresh().finally(() => {
+  const { loaded, loading, error } = activeDirectory.getVisibleSnapshot();
+  const tasks = [refreshSessionDirectories(undefined, true)];
+  // The active sidebar can be mounting while another view is already loaded.
+  if (!loaded && !loading && !error) tasks.push(useSessionsStore.getState().refresh());
+  else if (bindingRetry) void refreshIMProviders().catch(() => {});
+  const read = Promise.all(tasks).then(() => {}).finally(() => {
     if (navigationRefresh === read) navigationRefresh = null;
   });
   navigationRefresh = read;
@@ -54,6 +105,7 @@ interface ArchivedSessionsState {
   query: string;
   loading: boolean;
   loaded: boolean;
+  error: boolean;
   pendingIds: string[];
   deletingAll: boolean;
   pendingCleanups: Record<string, WorkspaceCleanupReceipt>;
@@ -67,7 +119,6 @@ interface ArchivedSessionsState {
   removeAll: () => Promise<boolean>;
 }
 
-let archivedRefreshSeq = 0;
 let sessionsChangedSubscriberStarted = false;
 
 function pendingCleanup(receipt?: WorkspaceCleanupReceipt) {
@@ -75,39 +126,21 @@ function pendingCleanup(receipt?: WorkspaceCleanupReceipt) {
     || !["complete", "absent", "not_managed", "retained"].includes(receipt.status);
 }
 
-export const useSessionsStore = create<SessionsState>((set) => ({
+export const useSessionsStore = create<SessionsState>(() => ({
   list: [],
   imTypesBySession: {},
   loading: false,
   loaded: false,
   error: false,
-  async refresh() {
-    const seq = refreshSeq + 1;
-    refreshSeq = seq;
-    set({ loading: true, error: false });
-    try {
-      const labels = imApi.listProviders().catch(() => null);
-      const list = await sessionsApi.list({ navigation: true });
-      if (seq === refreshSeq) {
-        set({ list, loading: false, loaded: true, error: false });
-        void labels.then((providers) => {
-          if (providers !== null && seq === refreshSeq) {
-            set({ imTypesBySession: collectBoundIMTypesBySession(providers) });
-          }
-        });
-      }
-    } catch {
-      // 保留旧列表，首次加载失败由列表视图提供重试入口。
-      if (seq === refreshSeq) {
-        set({ loading: false, error: true });
-      }
-    }
+  refresh() {
+    if (bindingRetry || !useSessionsStore.getState().loaded) void refreshIMProviders().catch(() => {});
+    return activeDirectory.refresh();
   },
   async rename(sessionId, title) {
     try {
       await sessionsApi.rename(sessionId, title);
       await emitSessionsChanged({ sessionId, action: "rename" });
-      await useSessionsStore.getState().refresh();
+      await refreshSessionDirectories();
       return true;
     } catch {
       return false;
@@ -117,7 +150,7 @@ export const useSessionsStore = create<SessionsState>((set) => ({
     try {
       await sessionsApi.archive(sessionId);
       await emitSessionsChanged({ sessionId, action: "archive" });
-      await useSessionsStore.getState().refresh();
+      await refreshSessionDirectories();
       return true;
     } catch {
       return false;
@@ -143,19 +176,23 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
   query: "",
   loading: false,
   loaded: false,
+  error: false,
   pendingIds: [],
   deletingAll: false,
   pendingCleanups: {},
   deletionUnconfirmed: false,
   unconfirmedDeletions: {},
   async refreshCleanups() {
+    const generation = directoryGeneration;
     for (const { operationId, sessionId } of Object.values(get().unconfirmedDeletions)) {
       try {
         const result = await sessionsApi.deletionResult(operationId);
+        if (generation !== directoryGeneration) return;
         if ("status" in result || get().unconfirmedDeletions[deletionKey(sessionId)]?.operationId !== operationId) continue;
         acceptDeletionReceipt(sessionId, operationId, result);
         forgetDeletion(sessionId, operationId);
       } catch (error) {
+        if (generation !== directoryGeneration) return;
         if (deletionRejected(error)) forgetDeletion(sessionId, operationId);
         // A missing operation can also mean its original request is still in transit.
       }
@@ -163,6 +200,7 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
     for (const [sessionId, previous] of Object.entries(get().pendingCleanups)) {
       try {
         const result = await sessionsApi.workspaceCleanup(sessionId);
+        if (generation !== directoryGeneration) return;
         if (result.session_id !== sessionId || get().pendingCleanups[sessionId] !== previous) continue;
         recordCleanups([sessionId], { [sessionId]: result.workspace_cleanup });
       } catch {
@@ -174,33 +212,17 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
     set({ query });
   },
   async refresh() {
-    const seq = archivedRefreshSeq + 1;
-    archivedRefreshSeq = seq;
     const query = get().query;
-    set({ loading: true });
-    try {
-      const list = await sessionsApi.list({ archived: true, q: query, navigation: true });
-      if (seq === archivedRefreshSeq) {
-        set({ list, loading: false, loaded: true });
-        if (get().deletionUnconfirmed && !get().deletingAll && get().pendingIds.length === 0) {
-          await get().refreshCleanups();
-        }
-      }
-    } catch {
-      if (seq === archivedRefreshSeq) {
-        set({ loading: false });
-      }
-    }
+    await archivedDirectory.refresh(query);
+    const state = get();
+    if (state.query === query && !state.loading && !state.error) await checkUnconfirmedDeletions();
   },
   async unarchive(sessionId) {
     setPending(sessionId, true);
     try {
       await sessionsApi.unarchive(sessionId);
       await emitSessionsChanged({ sessionId, action: "unarchive" });
-      await Promise.all([
-        useArchivedSessionsStore.getState().refresh(),
-        useSessionsStore.getState().refresh(),
-      ]);
+      await refreshSessionDirectories();
       return true;
     } catch {
       return false;
@@ -228,15 +250,35 @@ export const useArchivedSessionsStore = create<ArchivedSessionsState>((set, get)
   },
 }));
 
+// List progress cannot prove that a lost deletion reply completed. Reconcile
+// only the existing operation IDs, never issue a second deletion during sync.
+let cleanupRead: Promise<void> | undefined;
+function checkUnconfirmedDeletions() {
+  const state = useArchivedSessionsStore.getState();
+  if (!state.deletionUnconfirmed || state.deletingAll || state.pendingIds.length) return;
+  if (cleanupRead) return cleanupRead;
+  const read = state.refreshCleanups().finally(() => {
+    if (read === cleanupRead) cleanupRead = undefined;
+  });
+  cleanupRead = read;
+  return read;
+}
+
 async function submitDeletion(sessionId?: string, confirmed?: ArchivedIdentity): Promise<boolean> {
   let operationId: string | undefined;
+  const generation = directoryGeneration;
   try {
     operationId = await deletionOperation(sessionId);
     if (confirmed) {
-      const current = useArchivedSessionsStore.getState().list.find((session) => session.session_id === sessionId);
-      if (!current || current.created_at !== confirmed.created_at
+      // The confirmation dialog can outlive its page. Recheck the selected
+      // identity, including archived_at, without expanding the deletion scope.
+      const current = sessionId && typeof sessionsApi.directory === "function"
+        ? (await lookupSessions([sessionId], { scope: "archived", include_config: false }).catch(() => []))[0]
+        : useArchivedSessionsStore.getState().list.find((session) => session.session_id === sessionId);
+      if (!current || current.session_id !== sessionId || current.created_at !== confirmed.created_at
         || current.archived_at !== confirmed.archived_at) return false;
     }
+    if (generation !== directoryGeneration) return false;
     const result = sessionId === undefined
       ? await sessionsApi.deleteArchived({ operationId })
       : await sessionsApi.delete(sessionId, operationId);
@@ -244,18 +286,14 @@ async function submitDeletion(sessionId?: string, confirmed?: ArchivedIdentity):
   } catch (error) {
     if (operationId && deletionRejected(error)) forgetDeletion(sessionId, operationId);
     else rememberUnconfirmed(sessionId, operationId);
-    await refreshSessionLists();
+    await refreshSessionDirectories();
     return false;
   }
   forgetDeletion(sessionId, operationId);
   await emitSessionsChanged(sessionId === undefined
     ? { action: "delete-archived" } : { sessionId, action: "delete" });
-  await refreshSessionLists();
+  await refreshSessionDirectories();
   return true;
-}
-
-function refreshSessionLists() {
-  return Promise.all([useArchivedSessionsStore.getState().refresh(), useSessionsStore.getState().refresh()]);
 }
 
 function deletionKey(sessionId?: string) {
@@ -340,20 +378,122 @@ function setPending(sessionId: string, pending: boolean): void {
   });
 }
 
-function invalidateLoadedSessionStores(): void {
-  const tasks: Array<Promise<void>> = [];
-  if (useSessionsStore.getState().loaded) {
-    tasks.push(useSessionsStore.getState().refresh());
+// Controller snapshots contain only the retained page window. Keep the previous
+// confirmed rows through a temporary disconnect or a failed first read after reset.
+activeDirectory.subscribe(() => {
+  const { loaded, items, loading, error } = activeDirectory.getVisibleSnapshot();
+  useSessionsStore.setState({ loading, error, ...(loaded && { list: items, loaded }) });
+});
+
+archivedDirectory.subscribe(() => {
+  const { loaded, items, loading, error, query } = archivedDirectory.getVisibleSnapshot();
+  // A new search can be waiting for its debounce timer while the old request settles.
+  if (query !== useArchivedSessionsStore.getState().query) return;
+  useArchivedSessionsStore.setState({ loading, error, ...(loaded && { list: items, loaded }) });
+});
+
+let directoryGeneration = 0;
+let bindingFlight: Promise<ProviderInfo[]> | undefined;
+let bindingRetry = false;
+// Only IM targets survive page eviction. Null means their identity has not
+// appeared in a navigation page yet, or a removal has been confirmed.
+let bindingTargets = new Map<string, string | null>();
+
+/** One read for the IM panel and the sidebar. An explicit change invalidates a
+ * pending older response; a temporary error never implies that a badge is gone. */
+export async function refreshIMProviders(changed = false): Promise<ProviderInfo[]> {
+  if (!changed && bindingFlight) return bindingFlight;
+  const flight: Promise<ProviderInfo[]> = imApi.listProviders().then((providers) => {
+    if (bindingFlight !== flight) throw new DOMException("Superseded IM read", "AbortError");
+    const targets = new Map<string, string | null>();
+    for (const provider of providers) {
+      if (provider.session_id && provider.binding_status !== "unbound") {
+        targets.set(provider.session_id, bindingTargets.get(provider.session_id) ?? null);
+      }
+    }
+    bindingTargets = targets;
+    const imTypesBySession = collectBoundIMTypesBySession(providers);
+    const previous = useSessionsStore.getState().imTypesBySession;
+    let dirty = Object.keys(previous).length !== Object.keys(imTypesBySession).length;
+    for (const [id, types] of Object.entries(imTypesBySession)) {
+      const old = previous[id];
+      if (old?.length === types.length && old.every((type, i) => type === types[i])) imTypesBySession[id] = old;
+      else dirty = true;
+    }
+    if (dirty) useSessionsStore.setState({ imTypesBySession });
+    return providers;
+  });
+  bindingFlight = flight;
+  try {
+    const providers = await flight;
+    if (bindingFlight === flight) bindingRetry = false;
+    return providers;
+  } catch (error) {
+    if (bindingFlight === flight) bindingRetry = true;
+    throw error;
+  } finally {
+    if (bindingFlight === flight) bindingFlight = undefined;
   }
-  if (useArchivedSessionsStore.getState().loaded) {
-    tasks.push(useArchivedSessionsStore.getState().refresh());
+}
+
+onDirectoryChanges(({ removed, items, reset }) => {
+  if (!bindingTargets.size) return;
+  const { imTypesBySession, list } = useSessionsStore.getState();
+  let check = reset;
+  for (const id of removed) {
+    if (!bindingTargets.has(id)) continue;
+    bindingTargets.set(id, null);
+    if (imTypesBySession[id]) check = true;
   }
-  void Promise.all(tasks);
+  let identities: Map<string, string> | undefined;
+  for (const item of items) {
+    const id = item.session_id;
+    if (!bindingTargets.has(id)) continue;
+    let previous = bindingTargets.get(id);
+    if (!previous) {
+      identities ??= new Map(list.map(row => [row.session_id, row.created_at]));
+      previous = identities.get(id);
+    }
+    if (previous ? previous !== item.created_at : !imTypesBySession[id]) check = true;
+    bindingTargets.set(id, item.created_at);
+  }
+  if (check) void refreshIMProviders(true).catch(() => {});
+});
+
+export function resetSessionDirectoryReads(): void {
+  cancelDirectoryRefresh();
+  directoryGeneration++;
+  bindingFlight = undefined;
+  cleanupRead = undefined;
+  navigationRefresh = null;
+  bindingTargets.clear();
+  bindingRetry = false;
+  resetDirectories();
+}
+
+export function retireSessionDirectoryReads(): void {
+  directoryGeneration++;
+  bindingFlight = undefined;
+  cleanupRead = undefined;
+  navigationRefresh = null;
+  retireDirectoryReads();
+}
+
+function bindingChanged(payload: SessionsChangedPayload | null | undefined): boolean {
+  return payload?.action === "im-bind" || payload?.action === "im-unbind";
+}
+
+function recheckLoadedBindings(changed = false): void {
+  const { loaded, loading } = useSessionsStore.getState();
+  if (loaded || loading) void refreshIMProviders(changed).catch(() => {});
 }
 
 function handleSessionsChanged(payload: SessionsChangedPayload | null | undefined): void {
   if (payload?.originId === sessionsEventOrigin) return;
-  invalidateLoadedSessionStores();
+  if (bindingChanged(payload)) recheckLoadedBindings(true);
+  if (payload?.action !== "im-unbind" && (payload?.action !== "im-bind" || payload.created !== false)) {
+    void refreshSessionDirectories();
+  }
 }
 
 export function startSessionsChangedSubscriber(): void {
@@ -375,12 +515,16 @@ export function startSessionsChangedSubscriber(): void {
 
 export async function emitSessionsChanged(
   payload: Omit<SessionsChangedPayload, "originId">,
-): Promise<void> {
+): Promise<ProviderInfo[] | undefined> {
   const eventPayload = { ...payload, originId: sessionsEventOrigin };
+  const providers = bindingChanged(eventPayload) ? refreshIMProviders(true).catch(() => undefined) : undefined;
+  // The binding wizard can create a new target in this same window.
+  if (payload.action === "im-bind" && payload.created !== false) void refreshSessionDirectories();
   if (isTauri()) {
     await emit(SESSIONS_CHANGED_EVENT, eventPayload).catch(() => {});
   }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(SESSIONS_CHANGED_EVENT, { detail: eventPayload }));
   }
+  return providers;
 }

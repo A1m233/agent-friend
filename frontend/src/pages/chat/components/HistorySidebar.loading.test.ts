@@ -6,8 +6,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SidebarProvider } from "@/components/ui";
 import { imApi, sessionsApi, type ProviderInfo } from "@/services";
-import { useConnectionStore, useSessionsStore } from "@/stores";
+import {
+  useConnectionStore, useConversationStore, useDraftStore, useFilesystemApprovalsStore, useSessionsStore,
+} from "@/stores";
+import { resetSessionDirectoryReads } from "@/stores/sessions";
+import type { SessionDirectoryChanges } from "@/services/api/sessions";
 import type { SessionSummary } from "@/types/meta";
+import type { RunSnapshot } from "@/types/run";
 import { HistorySidebar } from "./HistorySidebar";
 import { HistorySidebarStatus } from "./HistorySidebarStatus";
 
@@ -47,22 +52,40 @@ function session(): SessionSummary {
   };
 }
 
+function running(id: string): RunSnapshot {
+  return {
+    run_id: id, session_id: id, status: "running", channel: "text", origin: "ag_ui",
+    outcome: null, reason_code: "", control_scope: "desktop_text", version: 1,
+    created_at: session().created_at, started_at: session().created_at, finished_at: null,
+  };
+}
+
 describe("HistorySidebar session loading", () => {
   let container: HTMLDivElement;
   let root: Root;
   let initialSessions: ReturnType<typeof useSessionsStore.getState>;
   let initialConnection: ReturnType<typeof useConnectionStore.getState>;
+  let initialConversation: ReturnType<typeof useConversationStore.getState>;
+  let initialDraft: ReturnType<typeof useDraftStore.getState>;
+  let initialApproval: ReturnType<typeof useFilesystemApprovalsStore.getState>;
   let listRequest: ReturnType<typeof deferred<SessionSummary[]>>;
 
   beforeEach(() => {
     initialSessions = useSessionsStore.getState();
     initialConnection = useConnectionStore.getState();
+    initialConversation = useConversationStore.getState();
+    initialDraft = useDraftStore.getState();
+    initialApproval = useFilesystemApprovalsStore.getState();
+    resetSessionDirectoryReads();
     useSessionsStore.setState({
       list: [], imTypesBySession: {}, loaded: false, loading: false, error: false,
     });
     useConnectionStore.setState({ status: "unknown" });
     listRequest = deferred<SessionSummary[]>();
-    vi.spyOn(sessionsApi, "list").mockReturnValue(listRequest.promise);
+    vi.spyOn(sessionsApi, "directory").mockImplementation(async () => ({
+      items: await listRequest.promise, watermark: "progress-1", prev_cursor: null, next_cursor: null,
+    }));
+    vi.spyOn(sessionsApi, "list").mockResolvedValue([]);
     vi.spyOn(imApi, "listProviders").mockResolvedValue([]);
     // jsdom supplies no media queries or layout observers; the sidebar,
     // store refresh, status component and user controls all remain real.
@@ -85,8 +108,12 @@ describe("HistorySidebar session loading", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    resetSessionDirectoryReads();
     useSessionsStore.setState(initialSessions, true);
     useConnectionStore.setState(initialConnection, true);
+    useConversationStore.setState(initialConversation, true);
+    useDraftStore.setState(initialDraft, true);
+    useFilesystemApprovalsStore.setState(initialApproval, true);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -119,11 +146,12 @@ describe("HistorySidebar session loading", () => {
     await mount();
 
     expectLoading();
-    expect(sessionsApi.list).not.toHaveBeenCalled();
+    expect(sessionsApi.directory).not.toHaveBeenCalled();
 
     await act(async () => useConnectionStore.setState({ status: "online" }));
 
-    expect(sessionsApi.list).toHaveBeenCalledOnce();
+    expect(sessionsApi.directory).toHaveBeenCalledOnce();
+    expect(sessionsApi.list).not.toHaveBeenCalled();
     expectLoading();
 
     await act(async () => listRequest.resolve([session()]));
@@ -172,15 +200,14 @@ describe("HistorySidebar session loading", () => {
     const retry = alert?.querySelector<HTMLButtonElement>("button");
     expect(retry?.textContent).toBe("重试");
 
-    const nextRequest = deferred<SessionSummary[]>();
-    vi.mocked(sessionsApi.list).mockReturnValue(nextRequest.promise);
+    listRequest = deferred<SessionSummary[]>();
     await act(async () => retry!.click());
 
-    expect(sessionsApi.list).toHaveBeenCalledTimes(2);
+    expect(sessionsApi.directory).toHaveBeenCalledTimes(2);
     expectLoading();
     expect(container.querySelector('[role="alert"]')).toBeNull();
 
-    await act(async () => nextRequest.resolve([session()]));
+    await act(async () => listRequest.resolve([session()]));
 
     expect(container.textContent).toContain("之前保存的对话");
     expect(skeletons()).toHaveLength(0);
@@ -192,12 +219,13 @@ describe("HistorySidebar session loading", () => {
     await mount();
     await act(async () => listRequest.resolve([session()]));
 
-    const backgroundRequest = deferred<SessionSummary[]>();
-    vi.mocked(sessionsApi.list).mockReturnValue(backgroundRequest.promise);
+    const backgroundRequest = deferred<SessionDirectoryChanges>();
+    vi.spyOn(sessionsApi, "directoryChanges").mockReturnValue(backgroundRequest.promise);
     await act(async () => { window.dispatchEvent(new Event("focus")); });
 
-    expect(sessionsApi.list).toHaveBeenCalledTimes(2);
-    expect(useSessionsStore.getState().loading).toBe(true);
+    expect(sessionsApi.directoryChanges).toHaveBeenCalledWith("progress-1");
+    expect(sessionsApi.directory).toHaveBeenCalledOnce();
+    expect(useSessionsStore.getState().loading).toBe(false);
     expect(container.textContent).toContain("之前保存的对话");
     expect(skeletons()).toHaveLength(0);
     expect(container.textContent).not.toContain("正在加载会话");
@@ -222,12 +250,32 @@ describe("HistorySidebar session loading", () => {
     expect(container.querySelector('[role="status"]')?.textContent).toBe("连接恢复后将加载会话");
     expect(skeletons()).toHaveLength(0);
     expect(container.textContent).not.toContain("还没有历史会话");
-    expect(sessionsApi.list).not.toHaveBeenCalled();
+    expect(sessionsApi.directory).not.toHaveBeenCalled();
 
     await act(async () => useConnectionStore.setState({ status: "online" }));
     expectLoading();
     await act(async () => listRequest.resolve([session()]));
     expect(container.textContent).toContain("之前保存的对话");
+  });
+
+  it("keeps an off-page current session without looking it up again for unrelated rows", async () => {
+    const newSession = vi.fn();
+    useConversationStore.setState({
+      currentSessionId: "off-page", messages: [], runCalibrationPhase: "ready", newSession,
+    });
+    vi.spyOn(sessionsApi, "composer").mockResolvedValue({
+      session_id: "off-page", approval_mode: "per_request", approval_mode_version: 1,
+      model: "test", reasoningPreset: "", read_only: false, navigation_visible: true,
+    });
+    useConnectionStore.setState({ status: "online" });
+    await mount();
+    await act(async () => listRequest.resolve([session()]));
+    expect(sessionsApi.composer).toHaveBeenCalledWith("off-page", expect.any(AbortSignal));
+    await act(async () => useSessionsStore.setState({ list: [{ ...session(), title: "新的标题" }] }));
+    expect(sessionsApi.composer).toHaveBeenCalledOnce();
+    expect(newSession).not.toHaveBeenCalled();
+    expect(useConversationStore.getState().currentSessionId).toBe("off-page");
+    expect(container.textContent).toContain("新的标题");
   });
 
   it("opens the session list while its IM labels are still loading", async () => {
@@ -245,5 +293,49 @@ describe("HistorySidebar session loading", () => {
     expect(container.textContent).toContain("之前保存的对话");
     expect(skeletons()).toHaveLength(0);
     expect(container.textContent).not.toContain("正在加载会话");
+  });
+
+  it("does not rerender unrelated rows for hidden runs, drafts, approval or unread state", async () => {
+    const stable = { ...session(), session_id: "unrelated" };
+    const title = vi.spyOn(Object.defineProperty(stable, "title", { get: () => "另一条会话" }), "title", "get");
+    const target = session();
+    const id = target.session_id;
+    useConnectionStore.setState({ status: "online" });
+    await mount();
+    await act(async () => listRequest.resolve([target, stable]));
+    expect(title).toHaveBeenCalled();
+    title.mockClear();
+
+    await act(async () => useConversationStore.setState({ runSnapshots: { hidden: running("hidden") } }));
+    await act(async () => {
+      useDraftStore.getState().setText(id, "未发出的草稿");
+      useConversationStore.setState({
+        runSnapshots: { [id]: running(id) }, unreadRunOutcomeBySession: { [id]: "completed" },
+      });
+      useFilesystemApprovalsStore.getState().merge({
+        request_id: "pending", session_id: id, run_id: id, tool_call_id: "call",
+        reason: "test", items: [], actions: [], version: 1, status: "pending",
+      });
+    });
+    expect(container.textContent).toContain("等待授权");
+    expect(title).not.toHaveBeenCalled();
+
+    await act(async () => useSessionsStore.setState({ list: [stable] }));
+    expect(container.textContent).not.toContain("等待授权");
+    await act(async () => useSessionsStore.setState({ list: [target, stable] }));
+    expect(container.textContent).toContain("等待授权");
+    await act(async () => useConversationStore.setState({ runSnapshots: {} }));
+    expect(container.querySelector('[aria-label="有新回复"]')).not.toBeNull();
+    expect(useDraftStore.getState().workspaces[id].text).toBe("未发出的草稿");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-session-id="saved-session"] button')!.focus());
+    const menu = container.querySelector<HTMLButtonElement>('[aria-label="打开 之前保存的对话 的更多操作"]')!;
+    await act(async () => {
+      menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("有未发送草稿，暂不能归档");
+    await act(async () => useSessionsStore.setState({ list: [stable] }));
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-session-id="unrelated"] button')!.focus());
+    expect(container.querySelector('[aria-label="打开 另一条会话 的更多操作"]')).not.toBeNull();
   });
 });

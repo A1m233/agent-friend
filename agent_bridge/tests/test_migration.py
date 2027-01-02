@@ -32,6 +32,7 @@ OPERATION = {"operationId": "1797520000000-1122334455667788"}
 
 class FakeSessionManager:
     reader = Mock()
+    directory = None
 
     def list(self, *, archived: bool = False, navigation: bool = False) -> list[object]:
         assert navigation
@@ -260,6 +261,50 @@ def test_inventory_uses_domain_records_instead_of_default_files(tmp_path: Path) 
         "episodicMemories": 0,
         "personaModified": True,
         "imCredentials": 1,
+    }
+
+
+def test_indexed_inventory_consults_sources_before_assuming_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = Mock()
+    directory.page.return_value.total = 100
+    monkeypatch.setattr(FakeSessionManager, "directory", directory)
+    client, _ = migration_client(tmp_path)
+    url = "/internal/migration/inventory"
+    headers = {"X-Agent-Friend-Lifecycle-Token": "owner-token"}
+    assert client.get(url, headers=headers).json()["sessions"] == 100
+    directory.ensure_current.assert_called_once_with()
+    directory.page.assert_called_once_with(scope="all", limit=1)
+    directory.page.return_value.total = 0
+    assert client.get(url, headers=headers).json()["sessions"] == 3
+
+
+def test_bad_incoming_owner_rejects_import_without_blocking_rollback(tmp_path: Path) -> None:
+    client, store = migration_client(tmp_path, exclusive=True)
+    headers = {"X-Agent-Friend-Lifecycle-Token": "owner-token"}
+    snapshot = "/internal/migration/im-credentials"
+    prepare = "/internal/migration/prepare-local-work"
+    original = client.get(snapshot, headers=headers).json()
+    incoming = {**OPERATION, "state": original["state"]}
+    assert client.post(prepare, json=incoming, headers=headers).status_code == 200
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(exist_ok=True)
+    (sessions / "session-revisions.json.sqlite3").write_bytes(b"corrupt")
+    payload = {**incoming, "mode": "import", "credentials": [as_payload(credential())]}
+    result = client.post(f"{snapshot}/replace", json=payload, headers=headers)
+    assert result.status_code == 409
+    assert result.json()["detail"] == "migration_session_management_invalid"
+    assert not store.list_all()
+    # Recovery first restores credentials, then returns the original session
+    # tree. Neither snapshot nor rollback can assume the mounted tree is good.
+    assert client.get(snapshot, headers=headers).json() == original
+    rollback = {**OPERATION, **original, "mode": "rollback"}
+    assert client.post(f"{snapshot}/replace", json=rollback, headers=headers).status_code == 200
+    assert client.get(snapshot, headers=headers).json() == original
+    # The same damage must also stop a new operation before rotating local backups.
+    assert client.post(prepare, json=incoming, headers=headers).json() == {
+        "detail": "migration_session_management_invalid"
     }
 
 

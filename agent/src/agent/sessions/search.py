@@ -102,15 +102,14 @@ class _MessageBuilder:
 
 @dataclass(frozen=True)
 class _CachedSearchDocument:
-    revision: int
-    updated_at: datetime
     messages: tuple[_SearchMessage, ...]
+    created_at: datetime | None = None
     source_version: SourceVersion | None = None
     estimated_bytes: int = 0
 
 
 class SessionSearchService:
-    """Build and reuse a revision-aware, process-local session search index."""
+    """Build and reuse a source-version-aware, process-local session search index."""
 
     def __init__(
         self,
@@ -122,7 +121,8 @@ class SessionSearchService:
     ) -> None:
         self._store = store
         self._catalog = catalog
-        self._revisions = revisions
+        # Keep the constructor compatible. Only the actual source version can
+        # validate a projection, including after an external journal rewrite.
         self._cache: dict[str, _CachedSearchDocument] = {}
         self._lock = RLock()
         self._max_cache_bytes = max_cache_bytes
@@ -191,21 +191,14 @@ class SessionSearchService:
     def _refresh_documents(
         self,
     ) -> Iterator[tuple[SessionDescriptor, _CachedSearchDocument]]:
+        # Cross-conversation full-text search needs a single stable directory
+        # snapshot. Release the directory transaction before opening any journal.
         descriptors = self._catalog.list_all()
-        session_ids = tuple(item.session_id for item in descriptors)
-        revisions = (
-            self._revisions.current_revisions(session_ids)
-            if self._revisions is not None
-            else {session_id: 0 for session_id in session_ids}
-        )
-        live_ids = set(session_ids)
         with self._lock:
-            for cached_id in tuple(self._cache):
-                if cached_id not in live_ids:
-                    self._cache.pop(cached_id, None)
+            stale = set(self._cache)
 
         for descriptor in descriptors:
-            revision = revisions.get(descriptor.session_id, 0)
+            stale.discard(descriptor.session_id)
             with self._lock:
                 cached = self._cache.get(descriptor.session_id)
             previous_cached = cached
@@ -213,9 +206,22 @@ class SessionSearchService:
                 version = session_reader(self._store).version(descriptor.session_id)
             except SessionNotFoundError:
                 continue
-            if cached is None or cached.source_version != version:
+            if (
+                cached is None
+                or cached.source_version != version
+                or cached.created_at != descriptor.created_at
+            ):
+                if descriptor.created_at is not None and not self._catalog.contains(
+                    descriptor.session_id, created_at=descriptor.created_at
+                ):
+                    self.discard(descriptor.session_id)
+                    continue
                 try:
                     with session_reader(self._store).snapshot(descriptor.session_id) as read:
+                        if descriptor.created_at is not None and version != read.source_version:
+                            # The source changed between the identity check and
+                            # opening the snapshot. Do not attribute it to the old row.
+                            continue
                         messages = _project_search_messages(read.search_events())
                         version = read.source_version
                 except SessionNotFoundError:
@@ -223,9 +229,8 @@ class SessionSearchService:
                         self._cache.pop(descriptor.session_id, None)
                     continue
                 cached = _CachedSearchDocument(
-                    revision=revision,
-                    updated_at=descriptor.updated_at,
                     messages=messages,
+                    created_at=descriptor.created_at,
                     source_version=version,
                     estimated_bytes=retained_bytes(messages) + 512,
                 )
@@ -236,6 +241,9 @@ class SessionSearchService:
                     # remains the sole owner of source freshness and file reads.
                     self.trim(self._max_cache_bytes)
             yield descriptor, cached
+        with self._lock:
+            for cached_id in stale:
+                self._cache.pop(cached_id, None)
 
     def discard(self, session_id: str) -> None:
         with self._lock:

@@ -38,7 +38,7 @@
 
 [`scripts/cli`][cli]进入 [tools.cli][py:main]。CLI 启动时加载 `.env`，桌面开发默认使用桌面配置，比较模型行为前需核对两边实际选择的配置。默认进程内模式自行装配会话管理、工具、审批和记忆。没有显式恢复时，首条消息才绑定新会话，随后直接消费对话事件流。记忆初始化失败时会提示并继续无记忆对话。
 
-显式指定 `--bridge` 或通过 `AGENT_BRIDGE_URL` 提供地址时，CLI 先向 Bridge 查询会话列表。会话状态由服务维护，CLI 保留线程 ID 和本地命令历史。[流式客户端][py:BridgeClient.run]向 `/ag-ui/run` 发消息并解码 SSE。该路径可以观察流式回复，无法覆盖桌面启动时指定目标的提交与收件回查。这些行为由[收件路由][input]和[目标校验测试][input-tests]单独覆盖。
+显式指定 `--bridge` 或通过 `AGENT_BRIDGE_URL` 提供地址时，CLI 探活和恢复最近会话只请求[普通目录的首条记录][py:BridgeClient.latest_session]。按 ID 前缀恢复需要[逐页核对歧义][py:BridgeClient.iter_sessions]，旧服务缺少分页接口时才读取旧列表。会话状态由服务维护，CLI 保留线程 ID 和本地命令历史。[流式客户端][py:BridgeClient.run]向 `/ag-ui/run` 发消息并解码 SSE。该路径可以观察流式回复，无法覆盖桌面启动时指定目标的提交与收件回查。这些行为由[收件路由][input]和[目标校验测试][input-tests]单独覆盖。
 
 [工作区][workspace]包含 `tools` 开发包。仓库操作入口集中在 [scripts][scripts]，实验性工具及 `experiments` 下的独立原型不承担产品服务启动职责。`client` 当前只有[占位说明][client]。
 
@@ -86,6 +86,8 @@
 [cli]: ../../../scripts/cli/run.sh
 [py:main]: ../../../tools/src/tools/cli/__main__.py
 [py:BridgeClient.run]: ../../../tools/src/tools/cli/bridge_client.py
+[py:BridgeClient.latest_session]: ../../../tools/src/tools/cli/bridge_client.py
+[py:BridgeClient.iter_sessions]: ../../../tools/src/tools/cli/bridge_client.py
 [input]: ../../../agent_bridge/src/agent_bridge/protocols/ag_ui/routes.py
 [input-tests]: ../../../agent_bridge/tests/test_startup_input_target.py
 [workspace]: ../../../pyproject.toml

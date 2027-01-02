@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import logging
+import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
-
-import portalocker
-from portalocker.exceptions import LockException
+from typing import Literal
 
 from .errors import SessionPersistError
+from .management.database import ManagementDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -68,75 +66,70 @@ def session_mutation_context(
 
 
 class SessionRevisionStore:
-    """Small locked sidecar that owns per-session monotonic revisions."""
+    """Monotonic per-session revisions including the final deleted generation."""
 
     def __init__(self, path: Path | str) -> None:
-        self._path = Path(path)
-        self._lock_path = self._path.with_suffix(self._path.suffix + ".lock")
+        self._db = ManagementDatabase(Path(path), "revision", self._initialize)
 
     @property
     def path(self) -> Path:
-        return self._path
+        return self._db.path
+
+    @property
+    def database_path(self) -> Path:
+        return self._db.database_path
+
+    @staticmethod
+    def _initialize(db: sqlite3.Connection, old: dict[str, object]) -> None:
+        db.execute(
+            "CREATE TABLE revisions (sid TEXT PRIMARY KEY NOT NULL, "
+            "revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0), "
+            "deleted INTEGER NOT NULL CHECK(deleted IN (0,1))) WITHOUT ROWID"
+        )
+        for sid, value in old.items():
+            if not sid or not isinstance(value, dict):
+                raise SessionPersistError("会话 revision 旧记录无效")
+            revision, deleted = value.get("revision"), value.get("deleted", False)
+            if type(revision) is not int or revision < 0 or type(deleted) is not bool:
+                raise SessionPersistError("会话 revision 旧记录无效")
+            db.execute("INSERT INTO revisions VALUES(?,?,?)", (sid, revision, int(deleted)))
+        if db.execute("SELECT COUNT(*) FROM revisions").fetchone() != (len(old),):
+            raise SessionPersistError("迁移会话修订记录数量不符")
 
     def next_revision(self, session_id: str, *, deleted: bool = False) -> int:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with portalocker.Lock(self._lock_path, "a", encoding="utf-8", timeout=10.0):
-                payload = self._read_unlocked()
-                sessions = payload.setdefault("sessions", {})
-                current = sessions.get(session_id, {})
-                revision = int(current.get("revision", 0)) + 1
-                sessions[session_id] = {"revision": revision, "deleted": deleted}
-                self._write_unlocked(payload)
-                return revision
-        except LockException as exc:
-            raise SessionPersistError(
-                f"获取 session revision 文件锁超时: {self._path}: {exc}"
-            ) from exc
-        except (OSError, ValueError, TypeError) as exc:
-            raise SessionPersistError(f"更新 session revision 失败: {self._path}: {exc}") from exc
+        with self._db.write() as db:
+            # BEGIN IMMEDIATE serializes writers. Validate the old value before
+            # arithmetic so SQLite cannot coerce a damaged row back to zero.
+            revision = self._current(db, session_id) + 1
+            db.execute(
+                "INSERT OR REPLACE INTO revisions VALUES(?,?,?)",
+                (session_id, revision, int(deleted)),
+            )
+            return revision
+
+    @staticmethod
+    def _current(db: sqlite3.Connection, sid: str) -> int:
+        row = db.execute("SELECT revision,deleted FROM revisions WHERE sid=?", (sid,)).fetchone()
+        if row is None:
+            return 0
+        revision, deleted = row
+        if type(revision) is not int or revision < 0 or deleted not in (0, 1):
+            raise SessionPersistError("会话修订记录无效")
+        return revision
 
     def current_revision(self, session_id: str) -> int:
-        """Read the durable per-session revision without mutating it."""
-        return self.current_revisions((session_id,)).get(session_id, 0)
+        with self._db.read() as db:
+            return self._current(db, session_id) if db is not None else 0
 
     def current_revisions(self, session_ids: Iterable[str]) -> dict[str, int]:
-        """Read multiple durable revisions under one sidecar lock."""
+        """Read exactly the requested keys under one database snapshot."""
         requested = tuple(dict.fromkeys(session_ids))
         if not requested:
             return {}
-        if not self._path.exists():
-            return {session_id: 0 for session_id in requested}
-        try:
-            with portalocker.Lock(self._lock_path, "a", encoding="utf-8", timeout=10.0):
-                payload = self._read_unlocked()
-                sessions = payload.get("sessions", {})
-                return {
-                    session_id: int(sessions.get(session_id, {}).get("revision", 0))
-                    for session_id in requested
-                }
-        except LockException as exc:
-            raise SessionPersistError(
-                f"获取 session revision 文件锁超时: {self._path}: {exc}"
-            ) from exc
-        except (OSError, ValueError, TypeError) as exc:
-            raise SessionPersistError(f"读取 session revision 失败: {self._path}: {exc}") from exc
-
-    def _read_unlocked(self) -> dict[str, Any]:
-        if not self._path.exists():
-            return {"version": 1, "sessions": {}}
-        raw = json.loads(self._path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("sessions", {}), dict):
-            raise ValueError("session revision 文件结构无效")
-        return raw
-
-    def _write_unlocked(self, payload: dict[str, Any]) -> None:
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        tmp.replace(self._path)
+        with self._db.read() as db:
+            if db is None:
+                return dict.fromkeys(requested, 0)
+            return {sid: self._current(db, sid) for sid in requested}
 
 
 class SessionChangeBroker:

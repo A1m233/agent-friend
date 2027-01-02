@@ -4,14 +4,14 @@ import { isTauri } from "@/utils/tauri";
 /** Subscribe to snapshot invalidations; callers keep their reconnect/poll fallback. */
 export function subscribePushInvalidation(
   events: readonly string[],
-  refresh: () => void,
+  refresh: (event: string, payload: unknown) => void,
 ): () => void {
   let disposed = false;
   const subscriptions: UnlistenFn[] = [];
   if (isTauri()) {
     for (const event of events) {
-      void listen(event, () => {
-        if (!disposed) refresh();
+      void listen(event, (message) => {
+        if (!disposed) refresh(event, message.payload);
       })
         .then((unlisten) => {
           if (disposed) unlisten();

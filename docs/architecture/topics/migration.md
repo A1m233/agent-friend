@@ -11,6 +11,7 @@
 | 资产 | 采集、替换和例外 |
 | --- | --- |
 | 会话、记忆、人格、附件 | [文件清单][inventory]收集会话目录、记忆目录、人格及内部状态。迁移包和回滚备份只采集附件的 `blobs` 和 `metadata`。轮换前[核对并保留目标设备仍有引用的原件及有效草稿][retention]，详见[附件交接][attachments]。记忆向量索引文件跳过，恢复后由 Bridge 重建。 |
+| 会话管理数据 | [会话文件检查][session-assets]允许旧格式，已迁入数据库的管理数据需同时带上对应标记。排除派生目录 `.navigation` 和管理库迁移留下的 `.v1.bak`。配套文件不完整或残留未结事务文件时拒绝采集。格式与接续条件见[会话写入与恢复][session-storage]。 |
 | 桌宠、提示音和命令行历史 | 收集用户模型、通知提示音和 `.cli_history`。目录遍历排除 `.lock`、`.tmp` 和 `.part` 临时项。[文件替换][swap]保留目的设备的 `avatar-models/builtin`，逐项轮换其余模型内容。文件已迁入还需通过[桌宠的模型扫描与验证][pet]才可选用。 |
 | 持久设置和最近会话 | [桌面设置][settings]取当前结构化快照。[界面延续信息][ui]只取最近会话 ID 与可选创建时间。恢复时找不到同 ID 的 JSONL 文件就清空两项。这一步只检查文件名，后续使用仍须核实原会话身份。窗口位置和桌宠朝向不随这份快照迁移。 |
 | 系统凭据 | [运行凭据快照][secrets]逐项读取固定登记表中的正式 keyring 条目，导入时清除校验绑定并替换整组，包中缺失的登记项会从目的设备正式条目中删除。环境变量、旧文件和仅存在于兼容位置的值不在快照内。[自定义连接][connections]的地址、目录和凭据版本随设置迁移，动态命名的密钥在登记表以外，换机后须单独核对可用性。 |
@@ -19,6 +20,8 @@
 [用户数据根][py:user_data_dir]下的待办、定时任务、通知、会话请求与投递、IM 入站和回复数据库，以及用户技能、命令工作区等独立目录不参与[清单采集][inventory]或[目录轮换][swap]。替换前，[本机记录核对][py:LocalWork.prepare]保存原会话创建时间、路由、账本文件身份和已知执行结果。提交时[逐库处理旧工作][py:retire]，不根据导入的历史重跑或补发。未来的[定时计划与提醒][scheduling]另行判断。核对凭据来源和设置生效范围见[配置专题][configuration]。
 
 面板里的会话文件数和记忆文件数来自清单。[Bridge 盘点][py:register_migration_routes]另查正常及归档会话、人格改动和 IM 绑定。语义记忆与情节记忆各最多读取一条，用于判断有无内容，不能作为完整条数对账。
+
+导出时的文件配套检查不验证库内全部记录。实际导入时，Bridge 在准备本机回退资料及启用传入凭据前，分别[只读核对当前和传入的管理数据][py:validate_session_management]。旧格式只在内存中试迁移，避免改变待核对的文件摘要。传入库损坏不能阻止回滚原凭据。见[旧格式、撤销保留与损坏回归][session-transfer]。
 
 ## 迁移包生成和导入预检各证明了什么？
 
@@ -78,6 +81,10 @@ flowchart TD
 [coordinator]: ../../../frontend/src-tauri/src/data_migration/coordinator.rs
 [packaging]: packaging.md
 [inventory]: ../../../frontend/src-tauri/src/data_migration/inventory.rs
+[session-assets]: ../../../frontend/src-tauri/src/data_migration/session_assets.rs
+[session-storage]: session-persistence.md
+[py:validate_session_management]: ../../../agent/src/agent/sessions/management/validation.py
+[session-transfer]: ../../../agent/tests/test_session_management_transfer.py
 [swap]: ../../../frontend/src-tauri/src/data_migration/asset_swap.rs
 [retention]: ../../../frontend/src-tauri/src/data_migration/attachment_retention.rs
 [attachments]: attachments.md

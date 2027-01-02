@@ -6,6 +6,7 @@ import { friendlyErrorMessage, type FriendlyError } from "@/services/http";
 import { canRetryComposerRead, COMPOSER_RETRY_DELAYS_MS, showStartupRestoreError } from "@/stores/composerSession";
 import type { ConnectionStatus } from "@/stores/connection";
 import { useConversationStore } from "@/stores/conversation";
+import { lookupSessions } from "@/stores/sessionDirectory";
 import { HOME_DRAFT_KEY, useDraftStore } from "@/stores/drafts";
 import { selectStartupChatTarget, useStartupChatTargetStore, type StartupChatTarget } from "@/stores/startupChatTarget";
 import { useStartupTextStore } from "@/stores/startupText";
@@ -50,10 +51,10 @@ export async function restoreSelectedChat(
   let visible = config.navigation_visible;
   let createdAt = config.created_at;
   if (visible === undefined && !config.read_only) {
-    // Older services only expose navigation eligibility and creation time through their list.
-    const summary = (await sessionsApi.list({ navigation: true })).find((item) => item.session_id === id);
+    // Older composer responses need a separate navigation identity check.
+    const [summary] = await lookupSessions([id], { include_config: false });
     if (!live()) return;
-    visible = Boolean(summary);
+    visible = summary?.session_id === id;
     createdAt = summary?.created_at;
   }
   if (config.session_id !== id || config.read_only || visible !== true

@@ -16,7 +16,7 @@ vi.mock("@/lib/persistence/chatUi", () => ({ getChatUiPersistence: vi.fn(), setL
 vi.mock("@/lib/startup-evidence", () => ({ recordStartupMilestone: vi.fn() }));
 vi.mock("@/services/api/sessions", async (load) => ({
   ...await load<typeof import("@/services/api/sessions")>(),
-  sessionsApi: { composer: vi.fn(), list: vi.fn() },
+  sessionsApi: { composer: vi.fn(), list: vi.fn(), directory: vi.fn() },
 }));
 
 const original = "2026-12-12T08:17:12.861729+00:00";
@@ -70,6 +70,7 @@ describe("restoring the first chat destination", () => {
     expect(sessionsApi.composer).not.toHaveBeenCalled();
     await restoreSelectedChat("old", target(), signal());
     expect(sessionsApi.composer).toHaveBeenCalledTimes(1);
+    expect(sessionsApi.directory).not.toHaveBeenCalled();
     expect(sessionsApi.list).not.toHaveBeenCalled();
     expect(open).toHaveBeenCalledWith("old", expect.objectContaining({ verifiedComposer: config }));
   });
@@ -86,6 +87,7 @@ describe("restoring the first chat destination", () => {
   it("checks an old service's navigation and exact identity before restoring", async () => {
     const legacy = { ...config, navigation_visible: undefined, created_at: undefined, supports_input_target: undefined };
     vi.mocked(sessionsApi.composer).mockResolvedValue(legacy);
+    vi.mocked(sessionsApi.directory).mockRejectedValue({ status: 404 });
     const summary: SessionSummary = { session_id: "old", title: "old", model: "test", persona: "default",
       updated_at: original, created_at: original };
     vi.mocked(sessionsApi.list).mockResolvedValueOnce([{ ...summary, created_at: "another" }])
@@ -96,6 +98,24 @@ describe("restoring the first chat destination", () => {
     await restoreSelectedChat("old", target(), signal());
     expect(open).toHaveBeenCalledWith("old", expect.objectContaining({ verifiedComposer: legacy }));
     expect(sessionsApi.list).toHaveBeenCalledWith({ navigation: true });
+  });
+
+  it("verifies a missing composer navigation field by id and never enumerates on a read failure", async () => {
+    const legacy = { ...config, navigation_visible: undefined, created_at: undefined };
+    vi.mocked(sessionsApi.composer).mockResolvedValue(legacy);
+    vi.mocked(sessionsApi.directory).mockRejectedValueOnce({ status: 503 }).mockResolvedValueOnce({
+      items: [{ session_id: "old", title: "old", persona: "default", updated_at: original, created_at: original }],
+      prev_cursor: null, next_cursor: null, watermark: "1",
+    });
+    await readStartupChatSelection(signal());
+    await expect(restoreSelectedChat("old", target(), signal())).rejects.toMatchObject({ status: 503 });
+    expect(open).not.toHaveBeenCalled();
+    await restoreSelectedChat("old", target(), signal());
+    expect(sessionsApi.directory).toHaveBeenCalledWith(expect.objectContaining({
+      ids: ["old"], scope: "active", include_config: false,
+    }));
+    expect(sessionsApi.list).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledOnce();
   });
 
   it.each([

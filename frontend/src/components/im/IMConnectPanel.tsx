@@ -6,7 +6,7 @@
  */
 
 import { PageHeader } from "@/components/app/PageHeader";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, MessageSquarePlus, Plug, RefreshCcw, Trash2 } from "lucide-react";
 import QRCode from "qrcode";
 
@@ -28,8 +28,11 @@ import {
   type ProviderInfo,
 } from "@/services";
 import type { SessionSummary } from "@/types/meta";
+import { lookupSessions, useSessionLookup } from "@/stores/sessionDirectory";
+import { SessionChoices } from "@/components/session-directory/SessionChoices";
+import { useSessionChoices } from "@/components/session-directory/useSessionChoices";
 import { subscribeActiveChatSession } from "@/lib/active-chat-session";
-import { emitSessionsChanged } from "@/stores/sessions";
+import { emitSessionsChanged, refreshIMProviders } from "@/stores/sessions";
 import { openSettings } from "@/lib/settings/navigation";
 import { cn } from "@/utils/cn";
 
@@ -49,13 +52,15 @@ export function IMConnectPanel({ active = true }: Props) {
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(null);
-  const [recentSessions, setRecentSessions] = useState<SessionSummary[]>([]);
+  const bound = useSessionLookup(
+    providers.flatMap((p) => p.binding_status === "bound" && p.session_id ? [p.session_id] : []),
+    { enabled: active, include_config: false },
+  );
+  const boundSessions = useMemo(() => new Map(bound.items.map((item) => [item.session_id, item])), [bound.items]);
   const [bindingTarget, setBindingTarget] = useState<{
     imType: IMType;
     bindId: string;
   } | null>(null);
-  const [bindingMode, setBindingMode] = useState<"new" | "recent">("recent");
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [bindingSession, setBindingSession] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const onboardProgressRef = useRef<HTMLDivElement | null>(null);
@@ -82,9 +87,10 @@ export function IMConnectPanel({ active = true }: Props) {
     if (!active) return;
     setLoadingProviders(true);
     try {
-      const list = await imApi.listProviders();
+      const list = await refreshIMProviders();
       setProviders(list);
-    } catch {
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
       setErrorMsg("拉取已绑定列表失败，稍后重试。");
     } finally {
       setLoadingProviders(false);
@@ -102,35 +108,6 @@ export function IMConnectPanel({ active = true }: Props) {
   }, [active, clearPollTimer, refreshProviders, resetTransientState]);
 
   useEffect(() => subscribeActiveChatSession(setActiveChatSessionId), []);
-
-  useEffect(() => {
-    const hasSessionBinding = providers.some((provider) => Boolean(provider.session_id));
-    if (!active || (!bindingTarget && !hasSessionBinding)) return;
-    let cancelled = false;
-    void sessionsApi
-      .list()
-      .then((sessions) => {
-        if (cancelled) return;
-        setRecentSessions(sessions);
-        if (!bindingTarget) return;
-        setSelectedSessionId((current) => {
-          if (current && sessions.some((session) => session.session_id === current)) {
-            return current;
-          }
-          if (
-            activeChatSessionId &&
-            sessions.some((session) => session.session_id === activeChatSessionId)
-          ) {
-            return activeChatSessionId;
-          }
-          return sessions[0]?.session_id ?? null;
-        });
-      })
-      .catch(() => setErrorMsg("拉取最近会话失败，稍后重试。"));
-    return () => {
-      cancelled = true;
-    };
-  }, [active, activeChatSessionId, bindingTarget, providers]);
 
   useEffect(() => {
     if (onboardTask?.qr_url) {
@@ -175,9 +152,6 @@ export function IMConnectPanel({ active = true }: Props) {
       if (onboardTask.status === "success") {
         void refreshProviders();
         if (onboardTask.bind_id) {
-          setBindingMode("recent");
-          setSelectedSessionId(null);
-          setRecentSessions([]);
           setBindingTarget({
             imType: onboardTask.im_type,
             bindId: onboardTask.bind_id,
@@ -232,43 +206,46 @@ export function IMConnectPanel({ active = true }: Props) {
       setUnbindingKey(key);
       try {
         await imApi.unbindProvider(imType, bindId);
-        await emitSessionsChanged({ action: "im-unbind" });
-        await refreshProviders();
+        setBindingTarget((current) =>
+          current?.imType === imType && current.bindId === bindId ? null : current,
+        );
+        const updated = await emitSessionsChanged({ action: "im-unbind" });
+        if (updated) setProviders(updated);
+        else setErrorMsg("已解绑，刷新列表失败，请稍后重试。");
       } catch {
         setErrorMsg("解绑失败，稍后重试。");
       } finally {
         setUnbindingKey(null);
       }
     },
-    [active, refreshProviders, unbindingKey],
+    [active, unbindingKey],
   );
 
-  const confirmBinding = useCallback(async () => {
-    if (!bindingTarget || bindingSession) return;
+  const confirmBinding = useCallback(async (session: SessionSummary | null) => {
+    if (!bindingTarget || bindingSession || !active) return;
     setBindingSession(true);
     setErrorMsg(null);
     try {
-      const sessionId =
-        bindingMode === "new"
-          ? (await sessionsApi.create()).session_id
-          : selectedSessionId;
-      if (!sessionId) {
-        setErrorMsg("还没有可选择的最近会话，请新建一个独立会话。 ");
-        return;
+      if (session) {
+        const [current] = await lookupSessions([session.session_id], { include_config: false });
+        if (!current || current.created_at !== session.created_at) {
+          setErrorMsg("所选会话已变更，请重新选择。");
+          return;
+        }
       }
+      const sessionId = session ? session.session_id : (await sessionsApi.create()).session_id;
       await imApi.bindSession(bindingTarget.imType, bindingTarget.bindId, sessionId);
-      await emitSessionsChanged({ action: "im-bind", sessionId });
+      const updated = await emitSessionsChanged({ action: "im-bind", sessionId, created: !session });
       setBindingTarget(null);
       setOnboardTask(null);
-      setRecentSessions([]);
-      setSelectedSessionId(null);
-      await refreshProviders();
+      if (updated) setProviders(updated);
+      else setErrorMsg("已绑定，刷新列表失败，请稍后重试。");
     } catch {
       setErrorMsg("会话绑定失败，稍后重试。 ");
     } finally {
       setBindingSession(false);
     }
-  }, [bindingMode, bindingSession, bindingTarget, refreshProviders, selectedSessionId]);
+  }, [active, bindingSession, bindingTarget]);
 
   return (
     <div className="flex h-full flex-col bg-bg text-fg">
@@ -288,7 +265,10 @@ export function IMConnectPanel({ active = true }: Props) {
             <Button
               variant="ghost"
               size="icon-sm"
-              onClick={() => void refreshProviders()}
+              onClick={() => {
+                void refreshProviders();
+                if (bound.error) void bound.refresh();
+              }}
               loading={loadingProviders}
               disabled={loadingProviders}
               aria-label="刷新"
@@ -324,7 +304,7 @@ export function IMConnectPanel({ active = true }: Props) {
                         </span>
                       </div>
                       <TextEllipsis className="mt-0.5 text-xs text-fg/60">
-                        {`会话：${bindingLabel(p, recentSessions)}`}
+                        {`会话：${bindingLabel(p, boundSessions)}`}
                       </TextEllipsis>
                       {p.controls_capability === "unsupported" && (
                         <p className="mt-1 text-xs text-warning">
@@ -343,9 +323,6 @@ export function IMConnectPanel({ active = true }: Props) {
                             setBindingTarget(null);
                             return;
                           }
-                          setBindingMode("recent");
-                          setSelectedSessionId(p.session_id ?? null);
-                          setRecentSessions([]);
                           setBindingTarget({
                             imType: p.im_type,
                             bindId: p.bind_id,
@@ -375,14 +352,12 @@ export function IMConnectPanel({ active = true }: Props) {
                   </div>
                   {isBindingTarget(bindingTarget, p) && (
                     <SessionBindingStep
+                      active={active}
                       imLabel={labelOfIMType(p.im_type)}
-                      mode={bindingMode}
-                      onModeChange={setBindingMode}
-                      sessions={recentSessions}
+                      boundSession={p.session_id ? boundSessions.get(p.session_id) : undefined}
+                      waitingForBinding={p.binding_status === "bound" && !bound.loaded}
                       activeChatSessionId={activeChatSessionId}
-                      selectedSessionId={selectedSessionId}
-                      onSelectSession={setSelectedSessionId}
-                      onConfirm={() => void confirmBinding()}
+                      onConfirm={confirmBinding}
                       onCancel={() => setBindingTarget(null)}
                       loading={bindingSession}
                     />
@@ -436,51 +411,47 @@ export function IMConnectPanel({ active = true }: Props) {
 }
 
 function SessionBindingStep({
+  active,
   imLabel,
-  mode,
-  onModeChange,
-  sessions,
+  boundSession,
+  waitingForBinding,
   activeChatSessionId,
-  selectedSessionId,
-  onSelectSession,
   onConfirm,
   onCancel,
   loading,
 }: {
+  active: boolean;
   imLabel: string;
-  mode: "new" | "recent";
-  onModeChange: (mode: "new" | "recent") => void;
-  sessions: SessionSummary[];
+  boundSession?: SessionSummary;
+  waitingForBinding: boolean;
   activeChatSessionId: string | null;
-  selectedSessionId: string | null;
-  onSelectSession: (sessionId: string) => void;
-  onConfirm: () => void;
+  onConfirm: (session: SessionSummary | null) => void;
   onCancel: () => void;
   loading: boolean;
 }) {
-  const sessionListRef = useRef<HTMLDivElement | null>(null);
-
-  useLayoutEffect(() => {
-    if (mode !== "recent" || !selectedSessionId) return;
-    const container = sessionListRef.current;
-    const selected = container?.querySelector<HTMLElement>("[data-selected='true']");
-    if (!container || !selected) return;
-
-    const containerRect = container.getBoundingClientRect();
-    const selectedRect = selected.getBoundingClientRect();
-    if (selectedRect.top < containerRect.top) {
-      container.scrollTop += selectedRect.top - containerRect.top;
-    } else if (selectedRect.bottom > containerRect.bottom) {
-      container.scrollTop += selectedRect.bottom - containerRect.bottom;
+  const [mode, setMode] = useState("recent");
+  const [selection, setSelection] = useState<SessionSummary>();
+  const choices = useSessionChoices("active", active && mode === "recent");
+  const lastActive = useSessionLookup(activeChatSessionId ? [activeChatSessionId] : [], {
+    include_config: false,
+    enabled: active && !waitingForBinding && !boundSession && !selection && mode === "recent",
+  });
+  useEffect(() => {
+    if (!active || selection || mode !== "recent" || waitingForBinding) return;
+    const preferred = boundSession ?? lastActive.items[0];
+    if (preferred) setSelection(preferred);
+    else if ((!activeChatSessionId || lastActive.loaded) && !choices.filter && choices.directory.items[0]) {
+      setSelection(choices.directory.items[0]);
     }
-  }, [mode, selectedSessionId, sessions]);
+  }, [active, activeChatSessionId, boundSession, choices.directory.items, choices.filter, lastActive.items,
+    lastActive.loaded, mode, selection, waitingForBinding]);
 
   return (
     <div className="border-t border-border bg-bg p-3">
       <h2 className="text-sm font-medium text-fg">选择 {imLabel} 要使用的会话</h2>
       <Tabs
         value={mode}
-        onValueChange={(value) => onModeChange(value as "new" | "recent")}
+        onValueChange={setMode}
         className="mt-3 gap-0 overflow-hidden rounded-lg border border-border bg-bg"
       >
         <TabsList className="grid h-auto w-full grid-cols-2 rounded-none border-b border-border bg-surface p-1">
@@ -488,37 +459,35 @@ function SessionBindingStep({
           <TabsTrigger value="new">新建独立会话</TabsTrigger>
         </TabsList>
         <TabsContent value="recent" className="m-0 p-2">
-          {sessions.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-sm text-fg/60">
-              暂无最近会话
+          {selection && (
+            <p className="mb-2 truncate text-xs text-muted">
+              已选择：{selection.title || "未命名会话"}
             </p>
-          ) : (
-            <div
-              ref={sessionListRef}
-              className="flex max-h-56 flex-col gap-1 overflow-y-auto"
-            >
-              {sessions.map((session) => {
-                const selected = session.session_id === selectedSessionId;
-                const current = session.session_id === activeChatSessionId;
-                return (
-                  <Button
-                    key={session.session_id}
-                    type="button"
-                    variant={selected ? "secondary" : "ghost"}
-                    data-selected={selected || undefined}
-                    className="h-auto w-full justify-start px-3 py-2 text-left"
-                    onClick={() => onSelectSession(session.session_id)}
-                  >
-                    <span className="flex min-w-0 flex-1 items-center gap-2">
-                      <span className="min-w-0 flex-1 truncate">{session.title || "未命名会话"}</span>
-                      {current && <Badge variant="secondary">上次活跃会话</Badge>}
-                      {selected && <Check className="size-4 shrink-0 text-accent" />}
-                    </span>
-                  </Button>
-                );
-              })}
-            </div>
           )}
+          <SessionChoices
+            choices={choices}
+            label="最近会话"
+            renderRow={(session) => {
+              const selected = session.session_id === selection?.session_id && session.created_at === selection.created_at;
+              const current = session.session_id === activeChatSessionId;
+              return (
+                <Button
+                  type="button"
+                  variant={selected ? "secondary" : "ghost"}
+                  data-selected={selected || undefined}
+                  className="h-auto w-full justify-start px-3 py-2 text-left"
+                  aria-pressed={selected}
+                  onClick={() => setSelection(session)}
+                >
+                  <span className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate">{session.title || "未命名会话"}</span>
+                    {current && <Badge variant="secondary">上次活跃会话</Badge>}
+                    {selected && <Check className="size-4 shrink-0 text-accent" />}
+                  </span>
+                </Button>
+              );
+            }}
+          />
         </TabsContent>
         <TabsContent value="new" className="m-0 p-2">
           <div className="rounded-md bg-surface px-3 py-3">
@@ -538,9 +507,12 @@ function SessionBindingStep({
         </Button>
         <Button
           size="sm"
-          onClick={onConfirm}
+          onClick={() => {
+            if (mode === "new") onConfirm(null);
+            else if (selection) onConfirm(selection);
+          }}
           loading={loading}
-          disabled={mode === "recent" && !selectedSessionId}
+          disabled={mode === "recent" && !selection}
         >
           {mode === "new" ? "新建并绑定" : "绑定此会话"}
         </Button>
@@ -630,11 +602,11 @@ function labelOfStatus(s: ProviderInfo["status"]): string {
   )[s];
 }
 
-function bindingLabel(provider: ProviderInfo, sessions: SessionSummary[]): string {
+function bindingLabel(provider: ProviderInfo, sessions: Map<string, SessionSummary>): string {
   if (provider.binding_status === "unbound") return "尚未选择会话";
   if (provider.binding_status === "invalid") return "原会话已不存在，请重新选择";
   return (
-    sessions.find((session) => session.session_id === provider.session_id)?.title ??
+    (provider.session_id ? sessions.get(provider.session_id)?.title : null) ??
     "已选择会话"
   );
 }

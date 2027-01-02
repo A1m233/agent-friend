@@ -188,6 +188,46 @@ def test_push_subscribe_400_when_kinds_empty(runtime: BridgeRuntime) -> None:
 # ===== Encoder：encode_envelope_sse 输出格式正确 =====
 
 
+async def test_directory_progress_is_opt_in_and_separate_from_details(
+    runtime: BridgeRuntime,
+) -> None:
+    import json
+
+    from agent.runtime import Subscriber
+    from agent.sessions.changes import SessionChange
+    from agent_bridge.push.protocol import encode_envelope_sse
+
+    engine = runtime.agent_runtime
+    assert engine is not None
+    registry = engine.listeners
+    loop = asyncio.get_running_loop()
+    old = Subscriber(loop=loop, accept_kinds=frozenset({"session_changed"}))
+    modern = Subscriber(loop=loop, accept_kinds=old.accept_kinds | {"session_directory_changed"})
+    registry.register(old)
+    registry.register(modern)
+    try:
+        await asyncio.to_thread(registry.publish_session_directory_changed, "epoch:97")
+        registry.publish_session_change(SessionChange("target", 42, "content"))
+        hint = await asyncio.wait_for(modern.queue.get(), timeout=1)
+        sent = json.loads(encode_envelope_sse(hint).split(b"data: ", 1)[1])
+        assert sent["kind"] == "session_directory_changed"
+        assert sent["seq"] == 1
+        assert sent["runtime_instance_id"] == engine.runtime_identity.bridge_instance_id
+        assert sent["watermark"] == "epoch:97"
+        assert sent["session_id"] == "" and sent["events"] == []
+        assert sent["revision"] is None
+        for subscriber, seq in ((old, 1), (modern, 2)):
+            detail = await asyncio.wait_for(subscriber.queue.get(), timeout=1)
+            assert detail.kind == "session_changed"
+            assert detail.seq == seq
+            assert detail.session_id == "target" and detail.revision == 42
+            assert b'"watermark"' not in encode_envelope_sse(detail)
+            assert subscriber.queue.empty()
+    finally:
+        registry.unregister(old.id)
+        registry.unregister(modern.id)
+
+
 def test_encode_envelope_sse_format() -> None:
     """encode_envelope_sse 输出 ``event: push\\ndata: {json}\\n\\n`` 标准 SSE 形态。"""
     import json

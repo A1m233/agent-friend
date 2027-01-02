@@ -7,6 +7,9 @@ import type { SessionSummary } from "@/types/meta";
 const mocks = vi.hoisted(() => ({
   generate: vi.fn(),
   renderStatus: vi.fn(),
+  lookup: vi.fn(),
+  requested: vi.fn(),
+  extra: [] as SessionSummary[],
   sessions: { list: [] as SessionSummary[], loading: false, loaded: false, refresh: vi.fn().mockResolvedValue(undefined) },
   archived: { list: [] as SessionSummary[], loading: false, loaded: false, refresh: vi.fn().mockResolvedValue(undefined) },
 }));
@@ -14,9 +17,15 @@ vi.mock("@/stores/diagnosticExport", () => ({
   useDiagnosticExportStore: (select: (state: unknown) => unknown) => select({ job: null, error: null, cancel: vi.fn() }),
   startDiagnosticExportSync: () => () => {},
 }));
-vi.mock("@/stores", () => ({
-  useSessionsStore: (select: (state: typeof mocks.sessions) => unknown) => select(mocks.sessions),
-  useArchivedSessionsStore: (select: (state: typeof mocks.archived) => unknown) => select(mocks.archived),
+vi.mock("@/stores/sessionDirectory", () => ({
+  useSessionDirectory: () => ({
+    items: [...mocks.sessions.list, ...mocks.archived.list],
+    loading: mocks.sessions.loading || mocks.archived.loading,
+    loaded: mocks.sessions.loaded || mocks.archived.loaded,
+    hasNext: false, hasPrev: false, setAnchor: vi.fn(),
+  }),
+  useSessionLookup: mocks.requested,
+  lookupSessions: mocks.lookup,
 }));
 vi.mock("@/services", () => ({
   generateDiagnosticBundle: mocks.generate,
@@ -43,6 +52,11 @@ beforeEach(() => {
   mocks.archived.list = [];
   mocks.archived.loading = false;
   mocks.archived.loaded = false;
+  mocks.extra = [];
+  const find = (ids: string[]) => [...mocks.sessions.list, ...mocks.archived.list, ...mocks.extra]
+    .filter((item) => ids.includes(item.session_id));
+  mocks.requested.mockReset().mockImplementation((ids: string[]) => ({ items: find(ids), loaded: true }));
+  mocks.lookup.mockReset().mockImplementation(async (ids: string[]) => find(ids));
   mocks.renderStatus.mockResolvedValue({ supported: false });
   mocks.generate.mockReset().mockResolvedValue({
     path: "diagnostics.zip", outcome: "complete", failures: [], includedSessionIds: [],
@@ -82,6 +96,56 @@ function addSession() {
   } as SessionSummary];
   mocks.sessions.loaded = true;
 }
+
+it("retains an off-page archive prefill and subsequent selections as pages are evicted", async () => {
+  addSession();
+  const first = mocks.sessions.list[0];
+  const archive = {
+    ...first, session_id: "archived", title: "旧会话", archived_at: "2026-11-29", created_at: "2026-11-01",
+  };
+  mocks.extra = [archive];
+  const prefill = { requestId: 1, sessionId: "archived" };
+  await act(async () => root.render(createElement(FeedbackDiagnosticsPanel, { prefill })));
+  expect(mocks.requested).toHaveBeenCalledWith(["archived"], expect.objectContaining({ scope: "all", include_config: false }));
+  expect(container.querySelector('[aria-label="选择会话 旧会话"]')?.getAttribute("aria-checked")).toBe("true");
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="选择会话 待排查会话"]')!.click());
+  mocks.sessions.list = [];
+  mocks.archived.list = [archive];
+  mocks.extra = [first];
+  await act(async () => root.render(createElement(FeedbackDiagnosticsPanel, { prefill })));
+  expect(container.textContent).toContain("已选择 2 个会话");
+  await generate();
+  expect(mocks.lookup).toHaveBeenCalledExactlyOnceWith(["archived", "session-1"], { scope: "all", include_config: false });
+  expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ sessionIds: ["archived", "session-1"] }));
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="选择会话 旧会话"]')!.click());
+  await generate();
+  expect(mocks.generate).toHaveBeenLastCalledWith(expect.objectContaining({ sessionIds: ["session-1"] }));
+});
+
+it("does not replace a manual selection with a late navigation prefill", async () => {
+  addSession();
+  const prefill = { requestId: 1, sessionId: "offpage" };
+  mocks.requested.mockReturnValue({ loaded: false, items: [] });
+  await act(async () => root.render(createElement(FeedbackDiagnosticsPanel, { prefill })));
+  await generate();
+  expect(mocks.generate).not.toHaveBeenCalled();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="选择会话 待排查会话"]')!.click());
+  mocks.requested.mockReturnValue({ loaded: true, items: [{ session_id: "offpage" }] });
+  await act(async () => root.render(createElement(FeedbackDiagnosticsPanel, { prefill })));
+  await generate();
+  expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ sessionIds: ["session-1"] }));
+});
+
+it.each(["deleted", "replaced"])("refuses an export after the chosen session is %s", async (change) => {
+  addSession();
+  const prefill = { requestId: 1, sessionId: "session-1" };
+  await act(async () => root.render(createElement(FeedbackDiagnosticsPanel, { prefill })));
+  mocks.sessions.list = change === "deleted" ? [] : [{ ...mocks.sessions.list[0], created_at: "2026-12-31" }];
+  await act(async () => root.render(createElement(FeedbackDiagnosticsPanel, { prefill })));
+  await generate();
+  expect(mocks.generate).not.toHaveBeenCalled();
+  expect(toast.error).toHaveBeenCalledWith("无法生成诊断包", { description: "所选会话已变更，请重新选择。" });
+});
 
 it.each(["sessions", "archived"] as const)("keeps cached %s rows mounted and selected during background refresh", async (source) => {
   const store = mocks[source];

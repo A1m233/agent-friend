@@ -3,7 +3,7 @@
 use super::{
     asset_swap, backup,
     coordinator::{take_secret_json, MigrationCoordinator, StagedImport},
-    journal,
+    journal, session_assets,
 };
 use crate::{paths, runtime_config, settings, ui_state};
 use serde::Serialize;
@@ -130,6 +130,7 @@ impl Selection {
         let staging = area.join("staging");
         fs::create_dir(&staging).map_err(|e| format!("migration_recovery_prepare_failed: {e}"))?;
         let mut source = backup::extract_latest(&staging)?;
+        session_assets::check_pairs(&staging.join("assets/sessions"))?;
         Ok((
             review,
             StagedImport {

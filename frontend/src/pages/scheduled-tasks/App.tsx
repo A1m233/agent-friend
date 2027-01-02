@@ -1,6 +1,6 @@
 import { describeSchedule } from "./schedule";
-import { sessionsApi } from "@/services/api/sessions";
-import { useEffect, useRef, useState } from "react";
+import { useSessionLookup } from "@/stores/sessionDirectory";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { MessageSquare, Pause, Pencil, Play, Square, Trash2 } from "lucide-react";
 import { useModelCatalogStore } from "@/lib/model-config";
 import { loadVisiblePages } from "./paging";
@@ -60,20 +60,40 @@ const reasonNames: Record<string, string> = {
   end_turn: "执行完成",
 };
 const date = formatTimestamp;
+
+function affectsTaskView(event: string, payload: unknown, targets?: Set<string>) {
+  if (event === "scheduled-tasks://changed" || event === "session://push-reconnected") return true;
+  // A legacy notification without a session identity still invalidates the view.
+  if (!payload || typeof payload !== "object") return true;
+  if (event === "session://changed" && "change_kind" in payload
+    && (payload.change_kind === "content" || payload.change_kind === "metadata")) return false;
+  return !targets || !("session_id" in payload) || typeof payload.session_id !== "string"
+    || !payload.session_id || targets.has(payload.session_id);
+}
+
 export function ScheduledTasksApp({ active }: { active: boolean }) {
   const id = useScheduledNavigation((state) => state.taskId);
   return <ScheduledTasksView key={id ?? "list"} id={id} active={active} />;
 }
 
 function ScheduledTasksView({ id, active }: { id: string | null; active: boolean }) {
-  const [sessionTitles, setSessionTitles] = useState<Record<string, string>>(
-    {},
-  );
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [task, setTask] = useState<ScheduledTask | null>(null);
   const [runs, setRuns] = useState<TaskRun[]>([]);
   const { stopping, request: requestStop } = useScheduledRunStop(runs);
   const [editing, setEditing] = useState<string | null | false>(false);
+  const targetIds = useMemo(() => {
+    if (id) return task?.target_session_id ? [task.target_session_id] : [];
+    return [...new Set(tasks.flatMap((item) => item.target_session_id ? [item.target_session_id] : []))];
+  }, [id, task, tasks]);
+  const targets = useSessionLookup(targetIds, { include_config: false, enabled: active && editing === false });
+  const sessionTitles = useMemo(() => new Map(targets.items.map((s) => [
+    s.session_id, s.title || "未命名会话",
+  ])), [targets.items]);
+  function targetTitle(sessionId: string) {
+    return sessionTitles.get(sessionId) ?? (targets.error ? "暂时无法读取会话"
+      : !targets.loaded ? "正在加载会话…" : "会话已归档或不可用");
+  }
   const [editingTask, setEditingTask] = useState<ScheduledTask>();
   const [removeOpen, setRemoveOpen] = useState(false);
   const [error, setError] = useState("");
@@ -99,19 +119,17 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
     if (!active) return;
     let cancelled = false;
     let fetching = false;
+    let pending = false;
+    let watched: Set<string> | undefined;
     const load = async (showLoading = false) => {
-      if (fetching) return;
+      if (fetching) {
+        pending = true;
+        return;
+      }
       fetching = true;
       loadGate.current = true;
       if (showLoading) setLoading(true);
       try {
-        const sessions = await sessionsApi.list();
-        if (!cancelled)
-          setSessionTitles(
-            Object.fromEntries(
-              sessions.map((s) => [s.session_id, s.title || "未命名会话"]),
-            ),
-          );
         if (id) {
           const [detail, history] = await Promise.all([
             scheduledTasksApi.get(id),
@@ -122,6 +140,11 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
             ),
           ]);
           if (!cancelled) {
+            // Re-targeting does not move a previously submitted occurrence.
+            watched = new Set(detail.target_session_id ? [detail.target_session_id] : []);
+            for (const run of history.rows) {
+              if (run.session_id && run.state !== "terminal") watched.add(run.session_id);
+            }
             setTask(detail);
             setRuns(history.rows);
             setHasMore(history.hasMore);
@@ -134,6 +157,7 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
             20,
           );
           if (!cancelled) {
+            watched = new Set(result.rows.flatMap((item) => item.target_session_id ? [item.target_session_id] : []));
             setTasks(result.rows);
             setHasMore(result.hasMore);
             setTask(null);
@@ -148,6 +172,10 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
         if (!cancelled) {
           loadGate.current = false;
           setLoading(false);
+          if (pending) {
+            pending = false;
+            void load();
+          }
         }
       }
     };
@@ -161,7 +189,9 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
         "session://command-runtime",
         "session://push-reconnected",
       ],
-      () => void load(),
+      (event, payload) => {
+        if (affectsTaskView(event, payload, watched)) void load();
+      },
     );
     const timer = window.setInterval(() => void load(), 30_000);
     return () => {
@@ -208,6 +238,7 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
       <ScrollArea data-update-blocked="true" className="h-full" viewportClassName="vertical-page-viewport">
         <TaskEditor
           key={id ?? "new"}
+          active={active}
           task={id ? editingTask : undefined}
           onCancel={() => setEditing(false)}
           onSaved={(saved) => {
@@ -247,6 +278,11 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
       {error && (
         <Alert variant="destructive" className="mb-4"><AlertDescription>{error}</AlertDescription></Alert>
       )}
+      {targets.error && (
+        <Button variant="outline" size="sm" className="mb-4" onClick={() => void targets.refresh()}>
+          重新加载目标会话
+        </Button>
+      )}
       {!id && (
         <div className="flex flex-col gap-3">
           {!tasks.length && !loading && !error && (
@@ -268,8 +304,7 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
                 <span className="truncate text-xs text-muted">
                   目标会话：
                   {item.target_session_id
-                    ? (sessionTitles[item.target_session_id] ??
-                      "会话已归档或不可用")
+                    ? targetTitle(item.target_session_id)
                     : "待选择"}
                 </span>
                 <span className="text-xs text-muted">
@@ -355,8 +390,7 @@ function ScheduledTasksView({ id, active }: { id: string | null; active: boolean
             <dt>目标会话</dt>
             <dd>
               {current.target_session_id
-                ? (sessionTitles[current.target_session_id] ??
-                  "会话已归档或不可用")
+                ? targetTitle(current.target_session_id)
                 : "待选择"}
             </dd>
             <dt>时间安排</dt>

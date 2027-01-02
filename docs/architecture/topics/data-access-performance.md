@@ -22,6 +22,8 @@
 
 [后台工具事务恢复][py:ToolTransactionReconciler.reconcile_known_sessions]按[绑定状态][py:SessionManager.startup_recovery_status]让出只读工作，先查其他会话。只有同一恢复器、同一创建身份的驻留执行者才可接管。未成功绑定仍需补查，进入写入阶段后前台到来不能中断修复。
 
+Bridge 启动时，[会话目录和工具事务核查][py:SessionDirectory.recovery_sources]可共用一次来源发现。已有可用目录时，导航先返回已有页，后台核对来源。目录读取失败时，工具事务仍可独立发现并核查，不能从目录里的一条摘要判断工具是否已执行。
+
 核对[视图切换与回执乱序][startup-tests]、[前台抢占、绑定失败与退出][contention]。Windows 安装态分段测量见[脚本索引][scripts]的 `startup-profile first-chat` 和 [195 实测边界][measurements]。本机模型替身的请求到达时间不含真实推理耗时。首次缺索引与保留索引重开要分组。
 
 ## 要读哪一部分会话？
@@ -29,6 +31,7 @@
 | 业务任务 | 入口与成本边界 |
 | --- | --- |
 | 查身份、配置或指定消息 | 从 [session_reader][py:session_reader] 选用 `identity`、`state` 或 `events_by_id`。能力缺失时明确失败，不能回退到整份会话。 |
+| 浏览或更新[会话目录][directory] | 无筛选时从[时间与 ID 的排序位置][py:read_page]双向取页，深页不跳读前面所有行。已知目标按 ID 查。单个会话变化只核对相关来源，按[目录进度][py:NavigationIndex.changes]补读受影响的行。固定页大小和变化量，增加无关会话，检查[文件打开、枚举及数据库工作量][directory-cost]。 |
 | 核对收件或运行是否已存在 | [收件快照][py:SessionReader.input_snapshot]可以只建立位置索引并核实来源，避免先生成完整展示数据。保留[失活记录、并发追加和来源替换的验证][input-tests]。 |
 | 合并多项业务判断 | 在[同一版本快照][py:SessionReader.snapshot]内按[业务目的][meaning]选查询。版本变化时旧结论失效。短锁只允许有界重试纯读取，不能连带重放调用方的写入。 |
 | 打开聊天历史 | [按轮分页][py:SessionManager.query_page]。在[历史路由][history-route]中仅指定 `view=active` 仍会读全部有效历史，还需要 `turn_limit`。见[分页与游标失效回归][pages]。 |
@@ -75,6 +78,7 @@
 [recall-tests]: ../../../agent/tests/test_execution_recall_projection.py
 
 - 首次建索引、来源变动无法证明前缀连续、损坏核验或执行恢复可能需要扫描日志。把这些成本与健康定点查询分开，取消或失败不能发布不完整结果。
+- 初次迁移、启动校准、[外部监听][py:DirectoryWatcher]重建或管理变更记录断档可核对全部来源。普通外部写入按路径或会话 ID 核对，监听正常且空闲时无需轮询全部日志。规范化的完整标题可直接定位。别名、任意子串匹配及显式全量列举可能遍历目录。见[监听恢复和同大小替换回归][watch-tests]。
 - 模型提交写入后丢失回执，且写入方能确认文件同步成功时，才用 `rollout_write_confirmation` 回读日志，核对本次完整追加、提交链与文件版本。同步结果仍未知时暂停，不能借重试再次追加。见[丢失回执回归][py:test_lost_write_reply_only_publishes_a_confirmed_identical_commit]。
 - 完整导出、旧版未分页历史和[全文召回][py:SessionReader.recall_text]按各自契约覆盖所需范围。全文排名需要相关文本，内部模型记录无需随之装载。
 - [维护读取][maintenance]声明具体用途。例如[附件回收][py:reconcile_attachments]要核对多处持有者，包含已失活记录。证明不足时重查，核对失败则放弃清理。完整范围见[原件回收条件][attachments]和[附件转交与回收回归][attachment-tests]。
@@ -92,6 +96,13 @@
 [py:SessionManager.foreground_execution]: ../../../agent/src/agent/sessions/manager.py
 [requests]: ../../../agent_bridge/src/agent_bridge/session_requests/service.py
 [py:ToolTransactionReconciler.reconcile_known_sessions]: ../../../agent/src/agent/sessions/recovery.py
+[py:SessionDirectory.recovery_sources]: ../../../agent/src/agent/sessions/navigation/service.py
+[directory]: history-access.md
+[py:read_page]: ../../../agent/src/agent/sessions/navigation/paging.py
+[py:NavigationIndex.changes]: ../../../agent/src/agent/sessions/navigation/index.py
+[py:DirectoryWatcher]: ../../../agent/src/agent/sessions/navigation/watcher.py
+[directory-cost]: ../../../agent/tests/test_219_scale.py
+[watch-tests]: ../../../agent/tests/test_219_watcher.py
 [py:SessionManager.startup_recovery_status]: ../../../agent/src/agent/sessions/manager.py
 [startup-tests]: ../../../frontend/src/stores/startupText.test.ts
 [contention]: ../../../agent_bridge/tests/test_startup_input_contention.py

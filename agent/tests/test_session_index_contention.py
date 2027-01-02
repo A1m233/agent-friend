@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event as Signal
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from agent.sessions import query
+from agent.sessions import store as store_module
 from agent.sessions.business_index import reads
-from agent.sessions.errors import SessionIndexBusyError
+from agent.sessions.errors import SessionIndexBusyError, SessionPersistError
+from agent.sessions.query import CancelCheck
 
 from agent import Event, JsonlSessionStore, Session
 
@@ -26,6 +32,144 @@ def indexed(root: Path) -> JsonlSessionStore:
 
 def unexpected_scan(*args: object, **kwargs: object) -> None:
     pytest.fail("a healthy index must survive temporary contention")
+
+
+@pytest.mark.parametrize("skip_publication", [False, True])
+def test_receipt_waits_for_local_publication_without_holding_build_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_publication: bool
+) -> None:
+    store = indexed(tmp_path)
+    index, builds = store._business_index, store._business_builds
+    publish, wait = index.advance, builds.wait_for_publication
+    writing, waiting, release = Signal(), Signal(), Signal()
+    recall_started, finish_recall = Signal(), Signal()
+    row = Event("run_started", "start", datetime.now(UTC), {"run_id": "next"})
+
+    def pause_publication(*args: Any, **kwargs: Any) -> None:
+        if not writing.is_set():
+            writing.set()
+            assert release.wait(5)
+            if skip_publication:
+                return
+        publish(*args, **kwargs)
+
+    def wait_for_write(ready: Signal, deadline: float, check: CancelCheck) -> None:
+        waiting.set()
+        wait(ready, deadline, check)
+
+    def slow_recall(*args: Any, **kwargs: Any) -> None:
+        recall_started.set()
+        assert finish_recall.wait(5)
+
+    def receipt() -> str | None:
+        with store.reader.input_snapshot("one") as read:
+            return read.last_journal_id()
+
+    monkeypatch.setattr(store_module, "_RECEIPT_PUBLICATION_WAIT", 5)
+    monkeypatch.setattr(query, "_RECEIPT_BUILD_WAIT", 0)
+    monkeypatch.setattr(index, "advance", pause_publication)
+    monkeypatch.setattr(store._recall_index, "advance", slow_recall)
+    monkeypatch.setattr(builds, "wait_for_publication", wait_for_write)
+    monkeypatch.setattr(index, "rebuild_receipts", unexpected_scan)
+    with ThreadPoolExecutor(2) as pool:
+        writer = pool.submit(store.append_event, "one", row)
+        try:
+            assert writing.wait(5)
+            lookup = pool.submit(receipt)
+            assert waiting.wait(5)
+            with (
+                store._query_cache.building("one", None, inputs_only=True),
+                index.building("one", timeout=0),
+            ):
+                assert not lookup.done()
+            release.set()
+            assert recall_started.wait(5)
+            assert lookup.result(3) == row.uuid
+            assert builds.pending_publication("one") is None
+            assert not writer.done()
+        finally:
+            release.set()
+            finish_recall.set()
+        writer.result(5)
+        assert lookup.result(5) == row.uuid
+    assert builds.pending_publication("one") is None
+
+
+def test_receipt_checks_latest_version_even_when_an_overlapping_append_is_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed(tmp_path)
+    builds = store._business_builds
+    wait = builds.wait_for_publication
+    published: list[str] = []
+
+    def advance_before_timeout(ready: Signal, deadline: float, check: CancelCheck) -> None:
+        store.append_event("one", Event("user_message", "u3", datetime.now(UTC), {}))
+        assert store._business_index.catch_up(
+            "one", store.reader.version("one"), store._path("one")
+        )
+        assert not ready.is_set()
+        published.append("u3")
+        wait(ready, deadline, check)
+
+    monkeypatch.setattr(store_module, "_RECEIPT_PUBLICATION_WAIT", 0)
+    monkeypatch.setattr(builds, "wait_for_publication", advance_before_timeout)
+    monkeypatch.setattr(store._business_index, "rebuild_receipts", unexpected_scan)
+    with builds.publishing("one"):
+        with monkeypatch.context() as miss:
+            miss.setattr(store._business_index, "advance", Mock())
+            store.append_event("one", Event("user_message", "u2", datetime.now(UTC), {}))
+        with store.reader.input_snapshot("one") as read:
+            assert read.last_journal_id() == "u3"
+    assert published == ["u3"]
+
+
+def test_publication_never_blocks_a_hit_another_session_or_a_second_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed(tmp_path)
+    store.create(Session.new("Other", "default", "test/model", session_id="other"))
+    store.discard_business_index("other")
+    builds = store._business_builds
+    monkeypatch.setattr(builds, "wait_for_publication", unexpected_scan)
+    with ThreadPoolExecutor(1) as pool, builds.publishing("one"):
+        pending = builds.pending_publication("one")
+        assert pending is not None
+        with store.reader.input_snapshot("one") as hit:
+            assert hit.last_journal_id() == "u"
+        with store.reader.input_snapshot("other") as cold:
+            assert cold.last_journal_id() == "other"
+        event = Event("user_message", "u2", datetime.now(UTC), {"content": "two"})
+        pool.submit(store.append_event, "one", event).result(5)
+        assert not pending.is_set()
+    assert pending.is_set() and builds.pending_publication("one") is None
+
+
+def test_publication_timeout_cancellation_and_failed_append_leave_no_stale_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed(tmp_path)
+    store.discard_business_index("one")
+    builds = store._business_builds
+    with builds.publishing("one"), monkeypatch.context() as busy:
+        busy.setattr(store_module, "_RECEIPT_PUBLICATION_WAIT", 0)
+        busy.setattr(store._business_index, "rebuild_receipts", unexpected_scan)
+        with pytest.raises(SessionIndexBusyError), store.reader.input_snapshot("one"):
+            pytest.fail("an unconfirmed write was exposed")
+
+        def cancel() -> None:
+            raise RuntimeError("cancel")
+
+        pending = builds.pending_publication("one")
+        assert pending is not None
+        with pytest.raises(RuntimeError, match="cancel"):
+            builds.wait_for_publication(pending, 0, cancel)
+    invalid = Event("turn_rewrite", "bad", datetime.now(UTC), {"replacement_user_uuid": "missing"})
+    with pytest.raises(SessionPersistError):
+        store.append_event("one", invalid)
+    assert builds.pending_publication("one") is None
+    with store.reader.input_snapshot("one") as fresh:
+        assert fresh.last_journal_id() == "u"
 
 
 def test_receipt_builder_timeout_does_not_cancel_the_validator(
@@ -100,6 +244,64 @@ def test_reader_keeps_healthy_index_during_sqlite_contention(
             assert operations[stage]() is not None
 
 
+@pytest.mark.parametrize("stage", ["read_execution", "database"])
+def test_busy_first_pragma_retries_before_consuming_any_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    store = indexed(tmp_path)
+    index = store._business_index
+    version = store.reader.version("one")
+    attempts: list[float] = []
+    with closing(sqlite3.connect(index.path("one"), timeout=0)) as blocker:
+        assert blocker.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        blocker.execute("BEGIN EXCLUSIVE")
+
+        def release(seconds: float) -> None:
+            attempts.append(seconds)
+            blocker.rollback()
+
+        monkeypatch.setattr(reads, "sleep", release)
+        if stage == "read_execution":
+            restored = index.read_execution("one", version)
+            assert restored is not None and restored.events[-1].uuid == "u"
+        else:
+            with index.database("one") as db:
+                assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_wal_recovery_wait_respects_cancellation_and_bounds(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    busy = sqlite3.OperationalError("WAL recovery")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+    db = Mock(spec=sqlite3.Connection)
+    db.execute.side_effect = busy
+    waits: list[float] = []
+    monkeypatch.setattr(reads, "sleep", waits.append)
+
+    def check() -> None:
+        if cancel and waits:
+            raise RuntimeError("cancel")
+
+    with pytest.raises(RuntimeError if cancel else sqlite3.OperationalError):
+        reads.opening_pragma(db, "PRAGMA user_version", check)
+    assert 0 < sum(waits) < 0.1
+    if cancel:
+        assert db.execute.call_count == 1
+
+
+def test_opening_pragma_does_not_retry_snapshot_conflicts() -> None:
+    error = sqlite3.OperationalError("snapshot conflict")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY_SNAPSHOT
+    db = Mock(spec=sqlite3.Connection)
+    db.execute.side_effect = error
+    with pytest.raises(sqlite3.OperationalError):
+        reads.opening_pragma(db, "PRAGMA user_version", None)
+    assert db.execute.call_count == 1
+
+
 def test_snapshot_never_replays_a_caller_after_yield(tmp_path: Path) -> None:
     store = indexed(tmp_path)
     calls = 0
@@ -114,8 +316,6 @@ def test_snapshot_never_replays_a_caller_after_yield(tmp_path: Path) -> None:
 def test_stale_index_does_not_wait_for_an_unrelated_long_maintenance_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     store = indexed(tmp_path)
     index = store._business_index
     with closing(sqlite3.connect(index.path("one"))) as db, db:

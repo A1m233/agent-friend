@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from .errors import SessionNotFoundError
 from .metadata import SessionMetadataStore
 from .reading import session_reader
-from .store import SessionStore, navigation_summaries
+from .store import SessionStore, SessionSummary, navigation_summaries
+
+if TYPE_CHECKING:
+    from .navigation.service import SessionDirectory
 
 _LEADING_TITLE_RE = re.compile(r"^\s*(.+?)\s*[（(【\[]")
 
@@ -21,6 +26,13 @@ class SessionDescriptor:
     display_title: str
     archived: bool
     updated_at: datetime
+    created_at: datetime | None = None
+
+    @classmethod
+    def from_directory(cls, row: SessionSummary) -> SessionDescriptor:
+        return cls(
+            row.session_id, row.title, row.archived_at is not None, row.updated_at, row.created_at
+        )
 
     @property
     def aliases(self) -> tuple[str, ...]:
@@ -52,15 +64,28 @@ class SessionCatalog:
     ) -> None:
         self._store = store
         self._metadata_store = metadata_store
+        self.directory: SessionDirectory | None = None
 
-    def contains(self, session_id: str) -> bool:
+    def contains(self, session_id: str, *, created_at: datetime | None = None) -> bool:
         reader = session_reader(self._store)
-        return reader.exists(session_id) and reader.identity(session_id).origin_kind not in {
-            "scheduled_task",
-            "inner_world",
-        }
+        if not reader.exists(session_id):
+            return False
+        try:
+            identity = reader.identity(session_id)
+        except SessionNotFoundError:
+            return False
+        return identity.origin_kind not in {"scheduled_task", "inner_world"} and (
+            created_at is None or identity.created_at == created_at
+        )
 
     def list_all(self) -> tuple[SessionDescriptor, ...]:
+        return tuple(self._iter_visible())
+
+    def _iter_visible(self) -> Iterator[SessionDescriptor]:
+        if self.directory is not None:
+            for batch in self.directory.iter_visible():
+                yield from map(SessionDescriptor.from_directory, batch)
+            return
         metadata = self._metadata_store.load_all() if self._metadata_store is not None else {}
         descriptors: list[SessionDescriptor] = []
         for summary in navigation_summaries(self._store):
@@ -77,25 +102,53 @@ class SessionCatalog:
                 )
             )
         descriptors.sort(key=lambda item: (-item.updated_at.timestamp(), item.session_id))
-        return tuple(descriptors)
+        yield from descriptors
 
     def resolve(self, title_query: str) -> SessionResolution:
         needle = normalize_session_title(title_query)
         if not needle:
             return SessionResolution("not_found")
-        descriptors = self.list_all()
-        levels = (
+        if self.directory is not None:
+            exact = self.directory.exact_title(title_query)
+            if exact:
+                return self._resolution([SessionDescriptor.from_directory(row) for row in exact])
+        # Arbitrary substring and normalized alias lookup can require all titles.
+        # Keep only the first five results of the best matching level so far.
+        levels: tuple[Callable[[tuple[str, ...]], bool], ...] = (
             lambda aliases: aliases[0] == needle,
             lambda aliases: needle in aliases[1:],
             lambda aliases: any(alias.startswith(needle) for alias in aliases),
             lambda aliases: any(needle in alias for alias in aliases),
         )
-        for matches_level in levels:
-            matches = tuple(item for item in descriptors if matches_level(item.aliases))
-            if len(matches) == 1:
-                return SessionResolution("matched", matched=matches[0])
-            if len(matches) > 1:
-                return SessionResolution("ambiguous", candidates=matches[:5])
+        best = len(levels)
+        matches: list[SessionDescriptor] = []
+        for item in self._iter_visible():
+            aliases = item.aliases
+            for level, accepts in enumerate(levels):
+                if level > best:
+                    break
+                if not accepts(aliases):
+                    continue
+                if level < best:
+                    best = level
+                    matches.clear()
+                if len(matches) < 5:
+                    matches.append(item)
+                break
+            if best == 0 and len(matches) == 5:
+                break
+        return self._resolution(matches)
+
+    def _resolution(self, matches: list[SessionDescriptor]) -> SessionResolution:
+        if len(matches) == 1:
+            match = matches[0]
+            if match.created_at is not None and not self.contains(
+                match.session_id, created_at=match.created_at
+            ):
+                return SessionResolution("not_found")
+            return SessionResolution("matched", matched=match)
+        if matches:
+            return SessionResolution("ambiguous", candidates=tuple(matches))
         return SessionResolution("not_found")
 
 

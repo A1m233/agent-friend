@@ -42,8 +42,9 @@ import argparse
 import dataclasses
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -330,18 +331,48 @@ def _resolve_persona_input(raw: str, catalog: PersonaCatalog) -> PersonaInfo:
     return catalog.find_by_name(raw)
 
 
-def _match_session_prefix(mgr: SessionManager, prefix: str) -> SessionSummary | None:
-    """对 ``mgr.list()`` 做 session_id 前缀匹配。"""
-    candidates = [s for s in mgr.list() if s.session_id.startswith(prefix)]
-    if not candidates:
+def _active_sessions(mgr: SessionManager) -> Iterator[SessionSummary]:
+    if mgr.directory is None:
+        yield from mgr.list()
+        return
+    for batch in mgr.directory.iter_visible():
+        yield from (row for row in batch if row.archived_at is None)
+
+
+def _match_prefix[T: (SessionSummary, BridgeSessionSummary)](
+    sessions: Iterable[T], prefix: str
+) -> T | None:
+    """保留总数及最靠前的五个候选，不把同前缀的首条当成唯一结果。"""
+    candidates: list[T] = []
+    count = 0
+    for item in sessions:
+        if item.session_id.startswith(prefix):
+            count += 1
+            if len(candidates) < 5:
+                candidates.append(item)
+    if not count:
         stderr.print(f"[red]找不到匹配的会话: {prefix}[/red]")
         return None
-    if len(candidates) > 1:
-        stderr.print(f"[red]前缀 {prefix!r} 匹配到 {len(candidates)} 个会话，请用更长的 id：[/red]")
-        for s in candidates[:5]:
+    if count > 1:
+        stderr.print(f"[red]前缀 {prefix!r} 匹配到 {count} 个会话，请用更长的 id：[/red]")
+        for s in candidates:
             stderr.print(f"  [dim]{s.session_id[:12]} - {s.title}[/dim]")
         return None
     return candidates[0]
+
+
+def _match_session_prefix(mgr: SessionManager, prefix: str) -> SessionSummary | None:
+    match = _match_prefix(_active_sessions(mgr), prefix)
+    if match is not None and mgr.directory is not None:
+        current = mgr.reader.identity(match.session_id)
+        if (
+            current.created_at != match.created_at
+            or current.origin_kind in {"inner_world", "scheduled_task"}
+            or mgr.is_archived(match.session_id)
+        ):
+            stderr.print("[red]会话目录发生变化，请重新查询。[/red]")
+            return None
+    return match
 
 
 # ===== 显示 =====
@@ -593,7 +624,7 @@ def _make_memory_debug_callback() -> Callable[[ExtractionResult], None]:
 
 def _cmd_sessions(mgr: SessionManager) -> None:
     """``/sessions`` —— 列出所有会话。"""
-    summaries = mgr.list()
+    summaries = list(_active_sessions(mgr))
     if not summaries:
         stdout.print("[dim]（暂无会话）[/dim]")
         return
@@ -960,7 +991,19 @@ def _run(args: argparse.Namespace) -> int:
         memory=memory_obj,
         metadata_store=session_metadata_store,
     )
+    session_catalog.directory = mgr.directory
     mgr.approval_mode_provider = approval_broker.mode_state
+    try:
+        if mgr.directory is not None:
+            mgr.directory.start()
+        return _run_local_session(mgr, args, memory_debug)
+    finally:
+        mgr.close()
+        if memory_obj is not None:
+            memory_obj.close()
+
+
+def _run_local_session(mgr: SessionManager, args: argparse.Namespace, memory_debug: bool) -> int:
     catalog = PersonaCatalog()
 
     try:
@@ -1011,12 +1054,7 @@ def _run(args: argparse.Namespace) -> int:
     if ctx.is_bound():
         assert ctx.session is not None
         _replay_history(ctx.session)
-    try:
-        return _interactive_loop(ctx)
-    finally:
-        # 退出前 drain 抽取队列，把没抽完的记忆落库（design §5.1）
-        if memory_obj is not None:
-            memory_obj.close()
+    return _interactive_loop(ctx)
 
 
 # =====================================================================
@@ -1180,36 +1218,39 @@ def _bridge_replay_remote_events(events: list[dict[str, Any]]) -> None:
 
 
 def _bridge_match_session_prefix(client: BridgeClient, prefix: str) -> BridgeSessionSummary | None:
-    """bridge 模式下对 ``list_sessions()`` 做 session_id 前缀匹配。"""
-    sessions = client.list_sessions()
-    candidates = [s for s in sessions if s.session_id.startswith(prefix)]
-    if not candidates:
-        stderr.print(f"[red]找不到匹配的会话: {prefix}[/red]")
-        return None
-    if len(candidates) > 1:
-        stderr.print(f"[red]前缀 {prefix!r} 匹配到 {len(candidates)} 个会话，请用更长的 id：[/red]")
-        for s in candidates[:5]:
-            stderr.print(f"  [dim]{s.session_id[:12]} - {s.title}[/dim]")
-        return None
-    return candidates[0]
+    return _match_prefix(client.iter_sessions(), prefix)
 
 
-def _bridge_load_and_apply(ctx: _BridgeContext, session_id: str) -> None:
+def _bridge_load_and_apply(ctx: _BridgeContext, selected: BridgeSessionSummary) -> bool:
     """bridge 模式 ``/open`` / ``--resume`` 命中后的共通逻辑：
     更新 ctx + clear screen + banner + replay。"""
     try:
-        detail = ctx.client.get_session_events(session_id)
+        detail = ctx.client.get_session_events(selected.session_id)
     except httpx.HTTPError as e:
         stderr.print(rf"[red]\[bridge 拉历史失败] {e}[/red]")
-        return
-    ctx.thread_id = session_id
+        return False
+    events = detail.get("events") or []
+    head = events[0] if events else {}
+    try:
+        if (
+            detail.get("session_id") != selected.session_id
+            or detail.get("read_only")
+            or head.get("type") != "session_meta"
+            or head.get("payload", {}).get("origin_kind") in {"inner_world", "scheduled_task"}
+            or datetime.fromisoformat(head["ts"]) != datetime.fromisoformat(selected.created_at)
+        ):
+            raise ValueError("changed session")
+    except (KeyError, TypeError, ValueError):
+        stderr.print("[red]会话目录发生变化，请重新查询。[/red]")
+        return False
+    ctx.thread_id = selected.session_id
     ctx.known_in_bridge = True
     ctx.pending_persona_name = str(detail.get("persona", ctx.pending_persona_name))
     ctx.pending_model = str(detail.get("model", ctx.pending_model))
     _clear_screen()
     _bridge_print_banner(ctx)
-    events = detail.get("events") or []
     _bridge_replay_remote_events(events)
+    return True
 
 
 # ---------- bridge slash 命令 ----------
@@ -1249,7 +1290,7 @@ def _bridge_cmd_open(ctx: _BridgeContext, prefix: str) -> None:
     if matched.session_id == ctx.thread_id and ctx.known_in_bridge:
         stdout.print("[dim]当前已经在这个会话中。[/dim]")
         return
-    _bridge_load_and_apply(ctx, matched.session_id)
+    _bridge_load_and_apply(ctx, matched)
 
 
 def _bridge_cmd_new(ctx: _BridgeContext) -> None:
@@ -1426,16 +1467,25 @@ def _bridge_interactive_loop(ctx: _BridgeContext) -> int:
 def _run_bridge_mode(args: argparse.Namespace, base_url: str) -> int:
     """bridge 模式主入口（与 in-process :func:`main` 平行）。"""
     with BridgeClient(base_url) as client:
-        # 探活：拉一次 /sessions 验证 bridge 可达 + URL 正确
+        # 探活和恢复最近会话只需首条；指定前缀时仍需判断歧义。
         try:
-            initial_sessions = client.list_sessions()
+            latest = (
+                client.latest_session(include_config=args.resume is not None)
+                if args.resume is None or args.resume == RESUME_LATEST_SENTINEL
+                else _bridge_match_session_prefix(client, args.resume)
+            )
         except httpx.HTTPError as e:
             stderr.print(rf"[red]\[bridge 不可达] {base_url}: {e}[/red]")
             stderr.print("[dim]提示：先用 ./scripts/bridge/run.sh 启动 agent-bridge[/dim]")
             return 1
 
-        # 解析 --resume
-        if args.resume is None:
+        if args.resume is None or latest is None:
+            if args.resume == RESUME_LATEST_SENTINEL:
+                stderr.print(
+                    "[yellow]bridge 上找不到任何已保存的会话。发首条消息或 /new 即可创建。[/yellow]"
+                )
+            elif args.resume is not None:
+                return 1
             ctx = _BridgeContext(
                 client=client,
                 thread_id=uuid4().hex,
@@ -1445,53 +1495,15 @@ def _run_bridge_mode(args: argparse.Namespace, base_url: str) -> int:
             )
             _bridge_print_banner(ctx)
             return _bridge_interactive_loop(ctx)
-
-        if args.resume == RESUME_LATEST_SENTINEL:
-            if not initial_sessions:
-                stderr.print(
-                    "[yellow]bridge 上找不到任何已保存的会话。发首条消息或 /new 即可创建。[/yellow]"
-                )
-                ctx = _BridgeContext(
-                    client=client,
-                    thread_id=uuid4().hex,
-                    known_in_bridge=False,
-                    pending_persona_name=args.persona,
-                    pending_model=args.model or "(bridge default)",
-                )
-                _bridge_print_banner(ctx)
-                return _bridge_interactive_loop(ctx)
-            latest = initial_sessions[0]
-            ctx = _BridgeContext(
-                client=client,
-                thread_id=latest.session_id,
-                known_in_bridge=True,
-                pending_persona_name=latest.persona,
-                pending_model=latest.model,
-            )
-            _bridge_load_and_apply(ctx, latest.session_id)
-            return _bridge_interactive_loop(ctx)
-
-        # --resume <prefix>
-        candidates = [s for s in initial_sessions if s.session_id.startswith(args.resume)]
-        if not candidates:
-            stderr.print(f"[red]找不到匹配的会话: {args.resume}[/red]")
-            return 1
-        if len(candidates) > 1:
-            stderr.print(
-                f"[red]前缀 {args.resume!r} 匹配到 {len(candidates)} 个会话，请用更长的 id：[/red]"
-            )
-            for s in candidates[:5]:
-                stderr.print(f"  [dim]{s.session_id[:12]} - {s.title}[/dim]")
-            return 1
-        matched = candidates[0]
         ctx = _BridgeContext(
             client=client,
-            thread_id=matched.session_id,
+            thread_id=latest.session_id,
             known_in_bridge=True,
-            pending_persona_name=matched.persona,
-            pending_model=matched.model,
+            pending_persona_name=latest.persona,
+            pending_model=latest.model,
         )
-        _bridge_load_and_apply(ctx, matched.session_id)
+        if not _bridge_load_and_apply(ctx, latest):
+            return 1
         return _bridge_interactive_loop(ctx)
 
 

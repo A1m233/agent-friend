@@ -16,6 +16,7 @@ from agent.session_delivery import SessionDeliveryStore
 from agent.sessions.access.service import ConversationAccessError, ConversationAccessService
 from agent.sessions.events import EventType
 from agent.sessions.manager import SessionManager
+from agent.sessions.navigation.index import DirectoryPage
 from agent.tools.builtin.conversation_access.delivery import SendConversationMessageTool
 from agent.tools.registry import ToolRegistry
 from agent_bridge.protocols.im.provider import OutboundSendResult
@@ -324,6 +325,42 @@ def test_first_contact_freezes_binding_only_when_target_selected(
     restarted.deliver_pending()
     assert restarted.store.get(did)["error"] == "binding_changed"
     im.send_proactive.assert_not_called()
+
+
+def test_first_contact_reads_one_verified_target_and_never_scans_on_a_hit(
+    service: SessionDeliveryService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = service.runtime.persistent_session_manager
+    directory = manager.directory
+    assert directory is not None
+    manager.archive("source")
+    manager.create("default", "test/model", session_id="inner", origin_kind="inner_world")
+    directory.ensure_current()
+    monkeypatch.setattr(manager, "list", Mock(side_effect=AssertionError("full list")))
+    page = Mock(wraps=directory.page)
+    monkeypatch.setattr(directory, "page", page)
+    target, archived = service._first_conversation()
+    assert target and target.session_id == "target" and not archived
+    page.assert_called_once_with(scope="active", limit=1)
+    manager.archive("target")
+    assert service._first_conversation() == (None, True)
+    page.assert_called_with(scope="archived", limit=1)
+
+
+def test_empty_or_outdated_directory_cannot_authorize_a_greeting(
+    service: SessionDeliveryService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = service.runtime.persistent_session_manager
+    directory = manager.directory
+    assert directory is not None
+    manager.archive("source")
+    directory.ensure_current()
+    cached = directory.page(scope="active", limit=1)
+    assert cached.items[0].session_id == "target"
+    manager.archive("target")
+    for stale_page in (cached, DirectoryPage([], None, None, "empty", 0)):
+        monkeypatch.setattr(directory, "page", Mock(return_value=stale_page))
+        assert service._first_conversation() == (None, True)
 
 
 def test_late_binding_check_cannot_erase_concurrent_delivery(

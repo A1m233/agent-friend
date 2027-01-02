@@ -19,6 +19,7 @@ from agent.session_delivery import SessionDeliveryStore
 from agent.session_requests import SessionRequestStore
 from agent.sessions.events import run_terminal_event
 from agent.sessions.manager import SessionManager
+from agent.sessions.metadata import SessionMetadataStore
 from agent.todos import TodoService, TodoStore
 from agent_bridge.assembly import BridgeRuntime
 from agent_bridge.migration_local import ledgers
@@ -157,6 +158,38 @@ async def test_rollback_and_reopen_preserve_existing_delivery_rights(tmp_path: P
     assert replies.resume(route.key) is not None
     with pytest.raises(OperationConflict):
         work.retire()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_retirement_checks_archive_without_changing_sealed_session_files(
+    tmp_path: Path, legacy: bool
+) -> None:
+    work, state = setup(tmp_path)
+    clock = datetime.now(UTC)
+    tasks = ScheduledTaskStore(tmp_path / "tasks.db")
+    service = ScheduledTaskService(tasks, clock=lambda: clock)
+    task = service.create(
+        name="later",
+        instruction="work",
+        model_id="test/model",
+        persona_name="default",
+        target_session_id="room",
+        schedule=FixedIntervalSchedule(clock + timedelta(hours=1), 3600),
+    )
+    snapshot = state.snapshot()
+    work.prepare(snapshot)
+    root = tmp_path / "sessions"
+    marker = root / "metadata.json"
+    marker.write_bytes(b'{"sessions":{"room":{"archived_at":"2025-01-01T01:00:00Z"}}}')
+    if not legacy:
+        assert SessionMetadataStore(marker).get("room").archived_at is not None
+    await work.replace("import", [CREDENTIAL], snapshot)
+    before = {path.name: path.read_bytes() for path in root.iterdir() if path.is_file()}
+    work, _ = device(tmp_path)
+    assert work.retire() == 1
+    assert tasks.get_task(task.id).status == "paused"
+    assert {path.name: path.read_bytes() for path in root.iterdir() if path.is_file()} == before
 
 
 @pytest.mark.asyncio

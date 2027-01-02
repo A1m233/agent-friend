@@ -33,7 +33,7 @@ import {
   resetSessionSyncForTests,
   startSessionSyncSubscriber,
 } from "./sessionSync";
-import { useSessionsStore } from "./sessions";
+import { resetSessionDirectoryReads, useSessionsStore } from "./sessions";
 import { useConnectionStore } from "./connection";
 import { useCommandRuntimeStore } from "./commandRuntime";
 import { useFilesystemApprovalsStore } from "./filesystemApprovals";
@@ -87,18 +87,19 @@ function delta(text: string, seq: number): PushEnvelope {
 }
 
 describe("sessionSync", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers();
     vi.restoreAllMocks();
     vi.clearAllMocks();
     resetConversationCoordinatorsForTests();
     resetSessionSyncForTests();
+    resetSessionDirectoryReads();
     useConnectionStore.setState({ ...useConnectionStore.getInitialState(), bridge: undefined });
     useConversationStore.setState(useConversationStore.getInitialState());
     useCommandRuntimeStore.setState(useCommandRuntimeStore.getInitialState());
     useFilesystemApprovalsStore.setState(useFilesystemApprovalsStore.getInitialState());
     useConversationStore.getState().invalidateBackgroundRefreshes();
-    useSessionsStore.setState({ list: [], loading: false, loaded: true, error: false });
+    useSessionsStore.setState(useSessionsStore.getInitialState());
     useConversationStore.setState({
       currentSessionId: "s1",
       approvalMode: "per_request",
@@ -116,6 +117,8 @@ describe("sessionSync", () => {
       unreadRunOutcomeBySession: {},
     });
     vi.mocked(sessionsApi.list).mockResolvedValue([]);
+    await useSessionsStore.getState().refresh();
+    vi.mocked(sessionsApi.list).mockClear();
     vi.mocked(runsApi.list).mockReset().mockResolvedValue({ runs: [] });
     vi.mocked(runsApi.runtimeSnapshot).mockReset();
     vi.mocked(runsApi.events).mockReset();

@@ -40,6 +40,10 @@ class SessionIndexBusyError(SessionPersistError):
     """The current business index could not be read within its contention budget."""
 
 
+class SessionPublicationBusyError(SessionIndexBusyError):
+    """A local append is still publishing the business rows for a receipt lookup."""
+
+
 class SessionHistoryChanged(ValueError):
     """A journal advanced before its pinned index snapshot could be consumed."""
 

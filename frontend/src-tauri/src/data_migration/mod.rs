@@ -10,6 +10,7 @@ mod inventory;
 pub(crate) mod journal;
 mod model;
 mod recovery;
+mod session_assets;
 mod transaction;
 
 pub use coordinator::MigrationCoordinator;

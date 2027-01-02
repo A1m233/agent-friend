@@ -6,6 +6,7 @@ import json
 import threading
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,7 +14,6 @@ import pytest
 from agent.approvals.broker import ApprovalBroker
 from agent.session_requests.errors import InputTargetChanged
 from agent.session_requests.user_input import UserInput
-from agent.sessions import metadata as metadata_module
 from agent.sessions.events import Event
 from agent_bridge.protocols.ag_ui.routes import register_routes
 from agent_bridge.routes.meta import register_routes as register_sessions
@@ -223,30 +223,27 @@ def test_composer_uses_one_metadata_record_without_listing_other_sessions(
 ) -> None:
     runtime, manager, _ = make_runtime(tmp_path, lambda _: cast(LanguageModel, None))
     manager.create("default", runtime.default_model, session_id="target")
-    store = SessionMetadataStore(tmp_path / "metadata.json")
+    store = SessionMetadataStore(runtime.settings.sessions_dir / "metadata.json")
     monkeypatch.setattr(manager, "_metadata_store", store)
     manager.approval_mode_provider = ApprovalBroker(mode_store=store).mode_state
-    records = {f"other-{i}": {"display_title": "old"} for i in range(unrelated)}
-    records["target"] = {"approval_mode": "session_auto"}
+    records: dict[str, dict[str, object]] = {
+        f"other-{i}": {"display_title": "old"} for i in range(unrelated)
+    }
+    records["target"] = {"approval_mode": "session_auto", "approval_mode_version": 1}
     store.path.write_text(json.dumps({"version": 1, "sessions": records}), encoding="utf-8")
-    reads = parses = 0
-    read, parse = store._parse_mapping, metadata_module._parse_metadata
+    assert store.get("target").approval_mode == "session_auto"  # Finish the one-time migration.
+    reads: list[object] = []
+    decode = store._decode
 
-    def raw(text: str | bytes) -> dict[str, Any]:
-        nonlocal reads
-        reads += 1
-        return read(text)
-
-    def record(data: dict[str, Any]) -> metadata_module.SessionMetadata:
-        nonlocal parses
-        parses += 1
-        return parse(data)
+    def record(row: tuple[object, ...]) -> Any:
+        reads.append(row[0])
+        return decode(row)
 
     def unexpected_list(*_args: object, **_kwargs: object) -> None:
         pytest.fail("restoring one target enumerated the session directory")
 
-    monkeypatch.setattr(store, "_parse_mapping", raw)
-    monkeypatch.setattr(metadata_module, "_parse_metadata", record)
+    monkeypatch.setattr(store, "_decode", record)
+    monkeypatch.setattr(store, "load_all", unexpected_list)
     monkeypatch.setattr(manager, "list", unexpected_list)
     app = FastAPI()
     register_sessions(app, runtime)
@@ -256,11 +253,13 @@ def test_composer_uses_one_metadata_record_without_listing_other_sessions(
         assert response.status_code == 200, response.text
         assert response.json()["approval_mode"] == "session_auto"
         assert response.json()["navigation_visible"] is True
-        assert (reads, parses) == (1, 1)
-        records["target"] = {"archived_at": "2026-12-12T10:00:00Z"}
-        store.path.write_text(json.dumps({"version": 1, "sessions": records}), encoding="utf-8")
+        # The approval broker must obtain its own fresh authority after the display read.
+        assert reads == ["target", "target"]
+        other = SessionMetadataStore(store.path)
+        other.compare_and_set_approval_mode("target", expected_version=1, mode="per_request")
+        other.set_archived_at("target", datetime(2026, 12, 12, 10, tzinfo=UTC))
         updated = http.get("/v1/sessions/target/composer").json()
         assert updated["approval_mode"] == "per_request" and updated["navigation_visible"] is False
-        assert (reads, parses) == (2, 2)
+        assert reads == ["target"] * 4
     finally:
         manager.close()

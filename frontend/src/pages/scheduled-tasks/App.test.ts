@@ -7,6 +7,15 @@ import { formatTimestamp } from "@/components/scheduling/presentation";
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), remove: vi.fn(), editor: vi.fn(), history: vi.fn(), taskId: "t" as string | null }));
 const stopMocks = vi.hoisted(() => ({ cancel: vi.fn(), success: vi.fn(), error: vi.fn() }));
+const push = vi.hoisted(() => ({ notify: vi.fn<(event: string, payload: unknown) => void>() }));
+vi.mock("@/services/pushInvalidation", () => ({
+  subscribePushInvalidation: (events: string[], refresh: (event: string, payload: unknown) => void) => {
+    push.notify.mockImplementation((event, payload) => {
+      if (events.includes(event)) refresh(event, payload);
+    });
+    return () => push.notify.mockReset();
+  },
+}));
 vi.mock("@/services/api/runs", () => ({ runsApi: { cancel: stopMocks.cancel } }));
 vi.mock("sonner", () => ({ toast: { success: stopMocks.success, error: stopMocks.error } }));
 vi.mock("@/lib/model-config", () => ({
@@ -45,9 +54,11 @@ const defaultHistory = {
         },
       ],
     };
-vi.mock("@/services/api/sessions", () => ({
-  sessionsApi: { list: vi.fn(async () => []) },
-}));
+const directory = vi.hoisted(() => vi.fn(async () => ({
+  items: [{ session_id: "s", title: "Bound title" }],
+  prev_cursor: null, next_cursor: null, watermark: "1",
+})));
+vi.mock("@/services/api/sessions", () => ({ sessionsApi: { directory } }));
 vi.mock("./TaskEditor", () => ({
   TaskEditor: (props: { task: ScheduledTask }) => {
     mocks.editor(props.task);
@@ -225,6 +236,81 @@ it("appends on intersection once, retains loaded rows on refresh, and ignores an
     await act(async () => finish({ tasks: [{ id: "stale", name: "stale list" }] }));
     expect(container.textContent).toContain("New detail");
     expect(container.textContent).not.toContain("stale list");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+it("reads only distinct task targets once across unchanged periodic refreshes", async () => {
+  vi.useFakeTimers();
+  mocks.taskId = null;
+  mocks.list.mockResolvedValue({ tasks: ["s", "s", null].map((target_session_id, index) => ({
+    id: String(index), name: String(index), status: "active", target_session_id,
+  })) });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(createElement(ScheduledTasksApp, { active: true })));
+    expect(container.textContent?.match(/Bound title/g)).toHaveLength(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(directory).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      ids: ["s"], limit: 1, include_config: false, scope: "active",
+    }));
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+it("ignores chat traffic and unrelated approvals while rechecking a pending run on its former target", async () => {
+  mocks.get.mockResolvedValue({
+    id: "t", name: "Task", status: "active", target_session_id: "s", schedule: {},
+    request_options: { attachments: [] },
+  });
+  mocks.history.mockResolvedValue({ occurrences: [{
+    ...defaultHistory.occurrences[0], state: "running", session_id: "former", run_id: "r", outcome: null,
+  }] });
+  const root = createRoot(document.createElement("div"));
+  try {
+    await act(async () => root.render(createElement(ScheduledTasksApp, { active: true })));
+    await act(async () => {
+      push.notify("session://changed", { session_id: "s", change_kind: "content" });
+      push.notify("session://changed", { session_id: "s", change_kind: "metadata" });
+      push.notify("session://run-changed", { session_id: "other" });
+      push.notify("session://filesystem-approval", { session_id: "other" });
+      push.notify("session://command-runtime", { session_id: "other" });
+    });
+    expect(mocks.history).toHaveBeenCalledOnce();
+    await act(async () => push.notify("session://filesystem-approval", { session_id: "former" }));
+    await act(async () => push.notify("session://changed", { session_id: "s", change_kind: "archived" }));
+    await act(async () => push.notify("session://push-reconnected", {}));
+    expect(mocks.history).toHaveBeenCalledTimes(4);
+    expect(directory).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("coalesces changes during loading and permits a failed title read to retry independently", async () => {
+  mocks.taskId = null;
+  let finish!: (value: unknown) => void;
+  mocks.list.mockResolvedValue({ tasks: [{ id: "t", name: "Restored", status: "active", target_session_id: "s" }] })
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  directory.mockRejectedValueOnce({ status: 503 });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(createElement(ScheduledTasksApp, { active: true })));
+    await act(async () => {
+      push.notify("scheduled-tasks://changed", {});
+      push.notify("scheduled-tasks://changed", {});
+      finish({ tasks: [] });
+    });
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Restored");
+    await act(async () => [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === "重新加载目标会话")!.click());
+    expect(container.textContent).toContain("Bound title");
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(directory).toHaveBeenCalledTimes(2);
   } finally {
     await act(async () => root.unmount());
   }

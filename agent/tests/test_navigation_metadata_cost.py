@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
 
 import pytest
 from agent.file_fingerprint import file_fingerprint
-from agent.sessions import metadata as metadata_module
 from agent.sessions import store as store_module
 from agent.sessions.errors import SessionPersistError
+from agent.sessions.management import database as management_database
 from agent.sessions.store import SessionSummary
 
 from agent import Event, JsonlSessionStore, Session, SessionManager, SessionMetadataStore
@@ -126,39 +128,31 @@ def test_metadata_display_validates_source_and_never_decides_mutation(
     path = tmp_path / "metadata.json"
     store = SessionMetadataStore(path)
     store.set_display_title("sid", "alpha")
-    with path.open("rb") as source:
-        if file_fingerprint(source) is None:
-            pytest.skip("this volume does not provide a reusable change token")
-    parses = 0
-    raw = store._parse_mapping
 
-    def observe(data: str | bytes) -> dict[str, Any]:
-        nonlocal parses
-        parses += 1
-        return raw(data)
+    def forbidden(*args: object, **kwargs: object) -> Any:
+        pytest.fail("management reads tried to reimport a whole legacy mapping")
 
-    monkeypatch.setattr(store, "_parse_mapping", observe)
+    monkeypatch.setattr(management_database, "_legacy", forbidden)
 
     def title() -> str | None:
         row = store.navigation_metadata()("sid")
         return row.display_title if row else None
 
-    assert title() == title() == "alpha" and parses == 1
-    before = path.stat()
-    body = path.read_bytes().replace(b"alpha", b"bravo")
-    temporary = tmp_path / "replacement.json"
-    temporary.write_bytes(body)
+    assert title() == title() == "alpha"
+    before = store.database_path.stat()
+    temporary = tmp_path / "replacement.sqlite3"
+    temporary.write_bytes(store.database_path.read_bytes())
+    with closing(sqlite3.connect(temporary)) as db, db:
+        db.execute("UPDATE metadata SET title='bravo' WHERE sid='sid'")
     os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
-    temporary.replace(path)
-    assert title() == "bravo" and parses == 2
+    temporary.replace(store.database_path)
+    assert title() == "bravo"
     # A different owner can overwrite the same underlying file, size and mtime.
-    with path.open("r+b") as writer:
-        writer.write(body.replace(b"bravo", b"delta"))
-    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert title() == "delta" and parses == 3
-    with monkeypatch.context() as scoped:
-        scoped.setattr(metadata_module, "file_fingerprint", lambda _f: None)
-        assert title() == title() == "delta" and parses == 5
+    with closing(sqlite3.connect(store.database_path)) as db, db:
+        db.execute("UPDATE metadata SET title='delta' WHERE sid='sid'")
+    os.utime(store.database_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert store.database_path.stat().st_size == before.st_size
+    assert title() == title() == "delta"
     path.write_bytes(b"{bad")
     with pytest.raises(SessionPersistError):
         title()
@@ -166,9 +160,11 @@ def test_metadata_display_validates_source_and_never_decides_mutation(
         store.set_display_title("else", "must-not-write")
     assert path.read_bytes() == b"{bad"
     path.unlink()
-    assert title() is None
+    with pytest.raises(SessionPersistError):
+        title()
     path.write_bytes(json.dumps({"sessions": {"sid": {"display_title": "new"}}}).encode())
-    assert title() == "new"
+    with pytest.raises(SessionPersistError):
+        title()
 
 
 def test_retargeted_session_directory_checks_the_opened_files(tmp_path: Path) -> None:
@@ -235,7 +231,7 @@ def test_visible_output_bounds_tail_work_and_healthy_metadata_decodes(
             assert [row.session_id for row in manager.list(navigation=True)] == ["visible"]
             assert len(list((tmp_path / ".activity").glob("*.json"))) == 1
             scoped.setattr(JsonlSessionStore, "_decode_summary_head", forbidden)
-            scoped.setattr(metadata, "_parse_mapping", forbidden)
+            scoped.setattr(management_database, "_legacy", forbidden)
             scoped.setattr(store_module, "latest_timestamp", forbidden)
             assert [row.session_id for row in manager.list(navigation=True)] == ["visible"]
         finally:

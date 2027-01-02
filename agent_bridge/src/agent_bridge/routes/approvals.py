@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Literal
 
 from agent.approvals import (
@@ -16,12 +18,21 @@ from agent.sessions.reading import session_reader
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from agent import SessionNotFoundError
+from agent import SessionNotFoundError, SessionPersistError
 
 from ..assembly import BridgeRuntime
 from .workspace_recovery import register_workspace_routes
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _approval_mode_storage() -> Iterator[None]:
+    """A failed policy read or write is neither a default mode nor a stale card."""
+    try:
+        yield
+    except SessionPersistError as exc:
+        raise HTTPException(status_code=503, detail="approval mode unavailable") from exc
 
 
 class CommandApprovalDecisionBody(BaseModel):
@@ -91,14 +102,15 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
         session = session_reader(runtime.persistent_store).identity(body.session_id)
         if session.origin_kind == "inner_world":
             raise HTTPException(status_code=409, detail="自主活动不能申请人工授权")
-        if broker.mode_state(body.session_id).mode != "auto_review":
-            raise HTTPException(status_code=409, detail="请在本会话选择帮我审批，再重新审查。")
-        try:
-            result = broker.automatic.reauthorize(
-                request_id, body.session_id, expected_version=body.expected_version
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        with _approval_mode_storage():
+            if broker.mode_state(body.session_id).mode != "auto_review":
+                raise HTTPException(status_code=409, detail="请在本会话选择帮我审批，再重新审查。")
+            try:
+                result = broker.automatic.reauthorize(
+                    request_id, body.session_id, expected_version=body.expected_version
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"accepted": True, **result}
 
     @router.get("/approvals")
@@ -160,7 +172,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except RuntimeError as exc:
+        except (RuntimeError, SessionPersistError) as exc:
             raise HTTPException(status_code=503, detail="approval mode unavailable") from exc
         return {"session_id": session_id, **state.to_dict()}
 
@@ -173,7 +185,8 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             manager = getattr(runtime, "persistent_session_manager", None)
             if manager is not None and not manager.exists(session_id):
                 raise SessionNotFoundError(f"会话不存在: {session_id}")
-            state = broker.mode_state(session_id)
+            with _approval_mode_storage():
+                state = broker.mode_state(session_id)
         except (KeyError, SessionNotFoundError) as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
         return {"session_id": session_id, **state.to_dict()}
@@ -229,7 +242,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except RuntimeError as exc:
+        except (RuntimeError, SessionPersistError) as exc:
             raise HTTPException(status_code=503, detail="approval mode unavailable") from exc
         return {"accepted": True, "session_id": body.session_id, **state.to_dict()}
 
@@ -270,16 +283,17 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
             raise HTTPException(status_code=stale_status, detail=stale_detail)
         if kind == "command" and body.allow:
             _ensure_command_request_ready(runtime, pending_request)
-        if not broker.decide(
-            request_id,
-            CommandApprovalDecision(allow=body.allow),
-            session_id=body.session_id,
-            run_id=body.run_id,
-            expected_kind=kind,
-            expected_version=body.expected_version,
-            lifetime=body.lifetime,
-        ):
-            raise HTTPException(status_code=stale_status, detail=stale_detail)
+        with _approval_mode_storage():
+            if not broker.decide(
+                request_id,
+                CommandApprovalDecision(allow=body.allow),
+                session_id=body.session_id,
+                run_id=body.run_id,
+                expected_kind=kind,
+                expected_version=body.expected_version,
+                lifetime=body.lifetime,
+            ):
+                raise HTTPException(status_code=stale_status, detail=stale_detail)
         return {"accepted": True, "approval": pending_request.to_dict()}
 
     @router.post("/approvals/{request_id}/command-decision")

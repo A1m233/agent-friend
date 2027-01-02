@@ -15,6 +15,32 @@ interface ListSessionsOptions {
   navigation?: boolean;
 }
 
+export type DirectoryScope = "active" | "archived" | "all";
+
+export interface SessionDirectoryQuery {
+  scope?: DirectoryScope;
+  q?: string;
+  limit?: number;
+  cursor?: string;
+  around_id?: string;
+  ids?: string[];
+  include_config?: boolean;
+}
+
+export interface SessionDirectoryPage {
+  items: SessionSummary[];
+  prev_cursor: string | null;
+  next_cursor: string | null;
+  watermark: string;
+}
+
+export interface SessionDirectoryChanges {
+  watermark: string;
+  reset: boolean;
+  items: SessionSummary[];
+  removed: string[];
+}
+
 interface DeleteArchivedSessionsOptions {
   q?: string;
   operationId?: string;
@@ -126,6 +152,16 @@ export const sessionsApi = {
   /** 列出历史会话（GET /v1/sessions）。 */
   list(options?: ListSessionsOptions): Promise<SessionSummary[]> {
     return http.get<unknown, SessionSummary[]>(`/v1/sessions${sessionQuery(options)}`);
+  },
+
+  directory(params: SessionDirectoryQuery): Promise<SessionDirectoryPage> {
+    return http.post<unknown, SessionDirectoryPage>("/v1/session-directory/page", params);
+  },
+
+  directoryChanges(after: string): Promise<SessionDirectoryChanges> {
+    return http.get<unknown, SessionDirectoryChanges>(
+      `/v1/session-directory/changes?after=${encodeURIComponent(after)}`,
+    );
   },
 
   search(query: string, options?: SearchSessionsOptions): Promise<SessionSearchResponse> {

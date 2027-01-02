@@ -3,6 +3,8 @@
 | Endpoint                          | 用途                                   | 等价 CLI 命令      |
 | --------------------------------- | -------------------------------------- | ------------------ |
 | ``GET /v1/sessions``              | 列出 sessions                          | ``/sessions``      |
+| ``POST /v1/session-directory/page`` | 查询可见会话页或一组会话           | （内部）           |
+| ``GET /v1/session-directory/changes`` | 补读目录变化                       | （内部）           |
 | ``GET /v1/sessions/search``       | 搜索全部用户可见会话内容               | （内部）           |
 | ``POST /v1/sessions``             | 显式创建 session（007 起；voice_bridge 用） | （内部）       |
 | ``GET /v1/sessions/{id}``         | 单个 session 的 events（调试用）       | （内部）           |
@@ -73,6 +75,7 @@ from ..protocols.streaming import run_stream_response
 from ..session_deletion import register_delete_routes
 from ..session_turns import SessionTurnCoordinator
 from .runs import DESKTOP_TEXT_CONTROL_SCOPE
+from .session_directory import register_session_directory_routes
 from .session_reads import read_session, stream_session_records
 from .voice_sessions import register_voice_session_routes
 
@@ -200,6 +203,7 @@ def register_routes(app: FastAPI, runtime: BridgeRuntime) -> None:
     router = APIRouter(prefix="/v1", tags=["meta"])
     register_voice_session_routes(router, runtime)
     mgr = runtime.persistent_session_manager
+    register_session_directory_routes(router, mgr, _session_summary_to_dict)
     # Titles can change during a turn, but not during a hard delete. In particular,
     # a successful rename must not invalidate a validated archive search.
     title_edits = SessionTurnCoordinator()

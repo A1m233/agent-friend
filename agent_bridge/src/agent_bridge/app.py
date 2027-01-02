@@ -323,6 +323,9 @@ def _make_lifespan(  # type: ignore[no-untyped-def]
         await asyncio.to_thread(
             runtime.persistent_session_manager.deletions.recover, deletion_cleanup_steps(runtime)
         )
+        directory = runtime.persistent_session_manager.directory
+        if directory is not None:
+            directory.start(share_recovery=runtime.transaction_reconciler is not None)
         if runtime.skill_service is not None:
             # The complete initial catalog is already installed by build_runtime.
             # The watcher reconciles the registration gap on its first poll.
