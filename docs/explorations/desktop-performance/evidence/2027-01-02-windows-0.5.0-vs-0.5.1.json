@@ -1,0 +1,332 @@
+{
+  "comparisonId": "2027-01-02-windows-0.5.0-vs-0.5.1",
+  "environment": {
+    "timeZone": "UTC+08:00",
+    "windows": "11",
+    "logicalProcessors": 20,
+    "cpu": "Core Ultra 7 255HX",
+    "gpu": "GeForce RTX 5070 Ti Laptop GPU",
+    "monitors": 2,
+    "overlayPhysicalPx": [5120, 1600],
+    "pet": "Spine 3.8",
+    "webviewDpr": 1.25
+  },
+  "sources": {
+    "A": {
+      "appVersion": "0.5.0",
+      "buildId": "20261227T141712Z-ee536acee57e-203c1023",
+      "buildMode": "release",
+      "platform": "windows",
+      "sourceCommit": "ee536acee57e30b7c666fa30758e65aad47ca9bc",
+      "sourceDirty": false,
+      "webviewVersion": "159.0.4402.78",
+      "evidence": "Recomputed from the first and last process counters of each six-point run. Hashes refer to local live-1.json and live-2.json.",
+      "baselineReportSHA256": "93469a9322a02617d0ca77fd5fef18564a8dd564e427f238c68ea477577099e6",
+      "backgroundGameObserved": false
+    },
+    "B": {
+      "appVersion": "0.5.1",
+      "buildId": "20270102T084908Z-3eb484f17489-becf9f7a",
+      "buildMode": "release",
+      "platform": "windows",
+      "sourceCommit": "3eb484f174895692e9ecbb6ad044d981ab4d656f",
+      "sourceDirty": false,
+      "webviewVersion": "159.0.4402.78",
+      "evidence": "Per-run summaries from the measurement session. Raw counter output is truncated. Pet samples and startup milestones independently checked against logs.",
+      "backgroundGameObserved": true
+    }
+  },
+  "method": {
+    "scope": "Windows installed builds, two runs per version on different dates. Normal pet rendering after manual recovery in B. No controlled attribution of system power.",
+    "time": "Local timestamps truncated to seconds for run boundaries. Rates use counterSeconds, not the displayed wall-clock interval.",
+    "aggregation": "Arithmetic mean of the two run values per version. Relative change = 100 * (B / A - 1). Null means unavailable.",
+    "process": "AF root and descendants present at both endpoints. CPU = 100 * delta(process CPU time) / elapsed time / 20. GPU 3D = 100 * delta(3D engine time) / elapsed time.",
+    "memory": "End-of-run private working set, private commit and dedicated GPU memory in MiB. Do not sum these categories.",
+    "io": "Logical process I/O including pipes. Bytes / 1048576 and operations normalized to 60 seconds.",
+    "breakdown": "Selected components. webViewGpu is included in webViewTotal. Defender and background game are outside the AF tree.",
+    "pet": "Complete visible summary intervals within the stated time window. FPS = renders / seconds, measured before desktop composition.",
+    "power": "Six nvidia-smi board readings per run. The 24 CPU package readings form a separate overlapping system-wide series."
+  },
+  "runs": [
+    {
+      "id": "A1",
+      "start": "2027-01-01T11:22:30",
+      "end": "2027-01-01T11:23:12",
+      "counterSeconds": 42.6249958,
+      "sourceFileSHA256": "4d84accd5a8e1563c9725c0b6b2916a219105c6db4499eb72878997dac31d3b5",
+      "afProcesses": 16,
+      "af": {
+        "cpuPct": 2.2874,
+        "gpu3dPct": 19.9795,
+        "privateWorkingSetMiB": 2303.2344,
+        "privateCommitMiB": 3089.0195,
+        "dedicatedVramMiB": 703.5781,
+        "threads": 453,
+        "readMiBPerMin": 19.4146,
+        "writeMiBPerMin": 15.4844,
+        "readsPerMin": 117478.9559,
+        "writesPerMin": 118717.6657
+      },
+      "cpuBreakdownPct": {
+        "webViewTotal": 2.0418,
+        "webViewGpu": 1.1602,
+        "native": 0.1961,
+        "bridge": 0.044
+      },
+      "bridgeWorkingSetMiB": 1927.5273,
+      "defenderCpuPct": 3.2001,
+      "gpuBoardPowerSamplesW": [19.84, 24.25, 18.54, 18.78, 22.91, 18.6],
+      "pet": {
+        "summaries": 6,
+        "seconds": 34.9988,
+        "renders": 7267,
+        "fps": 207.636,
+        "widthPx": 5120,
+        "heightPx": 1600,
+        "dpr": 1.25
+      }
+    },
+    {
+      "id": "A2",
+      "start": "2027-01-01T11:25:29",
+      "end": "2027-01-01T11:26:12",
+      "counterSeconds": 42.568522,
+      "sourceFileSHA256": "a3c5261abbc475fd155cef4f7c9697218f5eb1b402b6efe0b404b3df45a83b4a",
+      "afProcesses": 16,
+      "af": {
+        "cpuPct": 2.2464,
+        "gpu3dPct": 22.5664,
+        "privateWorkingSetMiB": 2302.1016,
+        "privateCommitMiB": 3120.1641,
+        "dedicatedVramMiB": 736.0859,
+        "threads": 479,
+        "readMiBPerMin": 19.221,
+        "writeMiBPerMin": 15.1861,
+        "readsPerMin": 116849.7229,
+        "writesPerMin": 118012.554
+      },
+      "cpuBreakdownPct": {
+        "webViewTotal": 2.0335,
+        "webViewGpu": 1.226,
+        "native": 0.1835,
+        "bridge": 0.0239
+      },
+      "bridgeWorkingSetMiB": 1927.5859,
+      "defenderCpuPct": 4.4524,
+      "gpuBoardPowerSamplesW": [18.56, 18.49, 19.48, 19.01, 19.56, 19.41],
+      "pet": {
+        "summaries": 6,
+        "seconds": 33.9994,
+        "renders": 7070,
+        "fps": 207.945,
+        "widthPx": 5120,
+        "heightPx": 1600,
+        "dpr": 1.25
+      }
+    },
+    {
+      "id": "B1",
+      "start": "2027-01-02T20:46:42",
+      "end": "2027-01-02T20:47:27",
+      "counterSeconds": 43.8291264,
+      "sourceFileSHA256": null,
+      "afProcesses": 16,
+      "af": {
+        "cpuPct": 1.6167,
+        "gpu3dPct": 0.7313,
+        "privateWorkingSetMiB": 1834.7266,
+        "privateCommitMiB": 2149.7539,
+        "dedicatedVramMiB": 229.0898,
+        "threads": 453,
+        "readMiBPerMin": 16.3887,
+        "writeMiBPerMin": 10.8401,
+        "readsPerMin": 91084.6354,
+        "writesPerMin": 92494.6567
+      },
+      "cpuBreakdownPct": {
+        "webViewTotal": 1.3244,
+        "webViewGpu": 0.5205,
+        "native": 0.2442,
+        "bridge": 0.0463
+      },
+      "bridgeWorkingSetMiB": 1343.8594,
+      "defenderCpuPct": 3.1122,
+      "backgroundGame3dPct": 4.4806,
+      "gpuBoardPowerSamplesW": [28.14, 28.52, 28.77, 32.12, 28.2, 33.98],
+      "pet": {
+        "summaries": 7,
+        "seconds": 41.0008,
+        "renders": 2460,
+        "fps": 59.999,
+        "widthPx": 256,
+        "heightPx": 256,
+        "dpr": 1.25
+      }
+    },
+    {
+      "id": "B2",
+      "start": "2027-01-02T20:47:28",
+      "end": "2027-01-02T20:48:12",
+      "counterSeconds": 43.6504096,
+      "sourceFileSHA256": null,
+      "afProcesses": 16,
+      "af": {
+        "cpuPct": 1.55,
+        "gpu3dPct": 0.7304,
+        "privateWorkingSetMiB": 1840.457,
+        "privateCommitMiB": 2153.4883,
+        "dedicatedVramMiB": 229.0859,
+        "threads": 453,
+        "readMiBPerMin": 15.7505,
+        "writeMiBPerMin": 11.212,
+        "readsPerMin": 90926.9818,
+        "writesPerMin": 92511.8467
+      },
+      "cpuBreakdownPct": {
+        "webViewTotal": 1.2511,
+        "webViewGpu": 0.4815,
+        "native": 0.2541,
+        "bridge": 0.043
+      },
+      "bridgeWorkingSetMiB": 1343.8594,
+      "defenderCpuPct": 1.8667,
+      "backgroundGame3dPct": 4.4596,
+      "gpuBoardPowerSamplesW": [30.13, 28.27, 29.55, 28.2, 28.95, 27.94],
+      "pet": {
+        "summaries": 7,
+        "seconds": 38.9997,
+        "renders": 2340,
+        "fps": 60,
+        "widthPx": 256,
+        "heightPx": 256,
+        "dpr": 1.25
+      }
+    }
+  ],
+  "inputAndRender5min": {
+    "source": "pet-input-evidence, pet-render-evidence",
+    "rows": "All input history rows including segment headers, bytes on disk including line endings. hitTests = sum of hit-summary counts.",
+    "A": {
+      "start": "2027-01-02T20:12:10",
+      "end": "2027-01-02T20:17:10",
+      "pet": {
+        "summaries": 51,
+        "seconds": 292.9989,
+        "renders": 87819,
+        "fps": 299.725,
+        "widthPx": 5120,
+        "heightPx": 1600,
+        "dpr": 1.25
+      },
+      "inputRows": 1978,
+      "inputBytes": 965781,
+      "hitTests": 17728,
+      "cursorObservations": 1111
+    },
+    "B": {
+      "start": "2027-01-02T20:33:10",
+      "end": "2027-01-02T20:38:10",
+      "pet": {
+        "summaries": 51,
+        "seconds": 292.0007,
+        "renders": 17520,
+        "fps": 60,
+        "widthPx": 256,
+        "heightPx": 256,
+        "dpr": 1.25
+      },
+      "inputRows": 947,
+      "inputBytes": 414196,
+      "hitTests": 17765,
+      "cursorObservations": 59
+    }
+  },
+  "startup": {
+    "source": "tauri.log.runtime",
+    "A": {
+      "start": "2027-01-02T17:41:14.782",
+      "verificationMs": 17978.234,
+      "verifiedFiles": 12377,
+      "verifiedBytes": 1427302189,
+      "composerReadyMs": 1946.915,
+      "restoreReadyMs": 26526.917,
+      "frontendReadyMs": 26527.783
+    },
+    "B": {
+      "start": "2027-01-02T20:18:57.430",
+      "verificationMs": 812.535,
+      "verifiedFiles": 12409,
+      "verifiedBytes": 1421783725,
+      "composerReadyMs": 2477.882,
+      "restoreReadyMs": 11362.75,
+      "frontendReadyMs": 11363.72
+    },
+    "priorBaseline": {
+      "count": 12,
+      "medianComposerReadyMs": 1630,
+      "medianVerificationMs": 21650,
+      "medianFrontendReadyMs": 27980
+    }
+  },
+  "excludedStartupB": {
+    "source": "pet-render-evidence, pet-input-evidence",
+    "summaries": 144,
+    "elapsedSeconds": 795.01,
+    "visible": 144,
+    "renders": 0,
+    "ticks": 0,
+    "lost": 0,
+    "rendererUnchanged": true,
+    "trayHide": "2027-01-02T20:32:16.440",
+    "trayShow": "2027-01-02T20:32:17.403",
+    "firstCursorSampleNumberAfterShow": 46894
+  },
+  "systemPowerB": {
+    "date": "2027-01-02",
+    "first": "20:46:51",
+    "last": "20:48:00",
+    "intervalSeconds": 3,
+    "packageW": [43.83, 54.01, 46.47, 41.25, 46.69, 45.65, 48.17, 48.09, 42.28, 43.1, 57.07, 38.13, 43.24, 49.21, 41.22, 42.82, 46.85, 46.7, 43.96, 48.55, 42.26, 47.3, 54.94, 39.37],
+    "cpuPct": [18.94, 24.75, 21.81, 20.34, 23.68, 22.33, 25.08, 21.22, 22.05, 20.34, 27.67, 18.28, 24.35, 25.75, 22.11, 20.84, 22.94, 20.15, 22.01, 21.58, 20.84, 20.62, 30.66, 21.19]
+  },
+  "otherObservations": {
+    "shellLogB": {
+      "start": "2027-01-02T20:46:42",
+      "end": "2027-01-02T20:48:12",
+      "batches": 270,
+      "snapshotReferences": 230,
+      "bytes": 544985
+    },
+    "defenderTraceA": {
+      "durationSeconds": 60,
+      "afScans": 597,
+      "afScanTimeSeconds": 2.97
+    },
+    "defenderTraceB": null,
+    "sessionDirectory": {
+      "units": "decimal GB",
+      "A": {
+        "primaryCount": 119,
+        "primaryGB": 7.28,
+        "totalGB": 11
+      },
+      "B": {
+        "primaryCount": 119,
+        "primaryGB": 7.31,
+        "totalGB": 10.84
+      }
+    },
+    "privateWorkingSetMeansMiB": {
+      "A": {
+        "webView": 306.4394,
+        "native": 13.0235,
+        "voice": 53.9727
+      },
+      "B": {
+        "webView": 368.2852,
+        "native": 70.0761,
+        "voice": 53.7383
+      }
+    }
+  }
+}
